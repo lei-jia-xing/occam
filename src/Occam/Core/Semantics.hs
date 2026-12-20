@@ -219,6 +219,7 @@ data CatalogOp
     | AttachSchemaOp !Ident
     | DetachSchemaOp !Ident
     | ReadOp !ReadFact
+    | ReadAttachedMetadataOp !NameRef
     | ReadCatalogOp
     | ReadFieldOp !SourceColumn
     | ReadTypeOp !TypeRefOp

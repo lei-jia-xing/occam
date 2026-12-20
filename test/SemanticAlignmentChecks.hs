@@ -4485,6 +4485,139 @@ sqliteSemanticTests =
             (_, _, txDeps, _) <- parseAndSlice SQLite txAttach 3
             assertBool "ATTACH inside transaction retains BEGIN" (IntSet.member 2 txDeps)
             assertBool "ATTACH inside transaction drops unrelated noise" (IntSet.notMember 1 txDeps)
+        , testCase "SQLite metadata pragmas resolve attached schemas and respect DETACH without GlobalScope" $ do
+            let attachedSQL =
+                    BSC.unlines
+                        [ "CREATE TABLE main.noise (z INT);"
+                        , "ATTACH ':memory:' AS a;"
+                        , "ATTACH ':memory:' AS b;"
+                        , "CREATE TABLE a.orders (id INT);"
+                        , "CREATE TABLE b.orders (id INT);"
+                        , "ALTER TABLE b.orders ADD COLUMN note TEXT;"
+                        , "PRAGMA \"B\".table_xinfo('orders');"
+                        ]
+            rows <- execSqliteOrFail attachedSQL
+            assertEqual "live SQLite returns b.orders columns" ["id", "note"] [n | _ : String n : _ <- rows]
+            (_, graph, deps, sliceSql) <- parseAndSlice SQLite attachedSQL 7
+            assertBool "no GlobalScope fence on attached PRAGMA table_xinfo" (not (graphHasGlobalBarrier graph))
+            assertEqual
+                "slice keeps ATTACH b, b.orders, ALTER b.orders, and PRAGMA"
+                (IntSet.fromList [3, 5, 6, 7])
+                deps
+            assertEqual "slice reproduces live attached metadata rows" rows =<< execSqliteOrFail sliceSql
+
+            let unqualSQL =
+                    BSC.unlines
+                        [ "ATTACH ':memory:' AS a;"
+                        , "ATTACH ':memory:' AS b;"
+                        , "CREATE TABLE b.t (from_b INT);"
+                        , "CREATE TABLE a.t (from_a INT);"
+                        , "PRAGMA table_info('t');"
+                        , "DETACH a;"
+                        , "PRAGMA table_info('t');"
+                        ]
+            beforeRows <- execSqliteOrFail (BSC.unlines (take 5 (BSC.lines unqualSQL)))
+            assertEqual
+                "unqualified PRAGMA prefers first attached schema"
+                ["from_a"]
+                [n | _ : String n : _ <- beforeRows]
+            (_, bGraph, bDeps, bSlice) <- parseAndSlice SQLite unqualSQL 5
+            assertBool
+                "no GlobalScope fence on unqualified attached PRAGMA"
+                (not (graphHasGlobalBarrier bGraph))
+            assertEqual "slice before DETACH drops b.t" (IntSet.fromList [1, 4, 5]) bDeps
+            assertEqual "slice before DETACH matches live SQLite" beforeRows =<< execSqliteOrFail bSlice
+
+            afterRows <- execSqliteOrFail unqualSQL
+            assertEqual
+                "unqualified PRAGMA after DETACH sees b.t"
+                ["from_b"]
+                [n | _ : String n : _ <- afterRows]
+            (_, aGraph, aDeps, aSlice) <- parseAndSlice SQLite unqualSQL 7
+            assertBool "no GlobalScope fence after DETACH" (not (graphHasGlobalBarrier aGraph))
+            assertBool
+                "slice after DETACH retains ATTACH a, DETACH a, ATTACH b, b.t"
+                (IntSet.fromList [1, 2, 3, 6, 7] `IntSet.isSubsetOf` aDeps)
+            assertEqual "slice after DETACH matches live SQLite" afterRows =<< execSqliteOrFail aSlice
+
+            let detachedMetaSQL =
+                    BSC.unlines
+                        [ "ATTACH ':memory:' AS aux;"
+                        , "CREATE TABLE aux.t (x INT);"
+                        , "DETACH aux;"
+                        , "PRAGMA aux.table_info('t');"
+                        ]
+            (_, dGraph, dDeps, dSlice) <- parseAndSlice SQLite detachedMetaSQL 4
+            assertBool "no GlobalScope fence on detached tracked PRAGMA" (not (graphHasGlobalBarrier dGraph))
+            assertEqual
+                "slice keeps ATTACH, DETACH, and PRAGMA while dropping table DDL"
+                (IntSet.fromList [1, 3, 4])
+                dDeps
+            detachedFullErr <- executeSqliteCandidate detachedMetaSQL
+            detachedSliceErr <- executeSqliteCandidate dSlice
+            assertEqual "detached PRAGMA preserves unknown database error" detachedFullErr detachedSliceErr
+
+            let externalMetaSQL =
+                    BSC.unlines
+                        [ "ATTACH 'external.db' AS ext;"
+                        , "PRAGMA ext.table_info('t');"
+                        ]
+            (_, eGraph, _, _) <- parseAndSlice SQLite externalMetaSQL 2
+            assertBool "unmodeled external ATTACH keeps PRAGMA globally fenced" (graphHasGlobalBarrier eGraph)
+
+            let detachedReadSQL =
+                    BSC.unlines
+                        [ "ATTACH ':memory:' AS aux;"
+                        , "CREATE TABLE aux.t (x INT);"
+                        , "DETACH aux;"
+                        , "SELECT x FROM aux.t;"
+                        ]
+            (_, drGraph, drDeps, drSlice) <- parseAndSlice SQLite detachedReadSQL 4
+            assertBool "no GlobalScope fence on detached qualified SELECT" (not (graphHasGlobalBarrier drGraph))
+            assertEqual
+                "detached qualified SELECT keeps ATTACH, DETACH, and SELECT"
+                (IntSet.fromList [1, 3, 4])
+                drDeps
+            drFullErr <- executeSqliteCandidate detachedReadSQL
+            drSliceErr <- executeSqliteCandidate drSlice
+            assertEqual "detached qualified SELECT preserves error" drFullErr drSliceErr
+
+            let attachedViewSQL =
+                    BSC.unlines
+                        [ "ATTACH ':memory:' AS a;"
+                        , "CREATE TABLE main.t (from_main INT);"
+                        , "INSERT INTO main.t VALUES (1);"
+                        , "CREATE TABLE a.t (from_a INT);"
+                        , "INSERT INTO a.t VALUES (2);"
+                        , "CREATE VIEW a.v AS SELECT * FROM t;"
+                        , "SELECT * FROM a.v;"
+                        ]
+            avRows <- execSqliteOrFail attachedViewSQL
+            assertEqual "permanent view in attached schema reads its own table" [[Number 2]] avRows
+            (_, avGraph, avDeps, avSlice) <- parseAndSlice SQLite attachedViewSQL 7
+            assertBool "no GlobalScope fence on attached view" (not (graphHasGlobalBarrier avGraph))
+            assertEqual
+                "attached view slice keeps a.t and drops main.t"
+                (IntSet.fromList [1, 4, 5, 6, 7])
+                avDeps
+            assertEqual "attached view slice matches live SQLite" avRows =<< execSqliteOrFail avSlice
+
+            let mainViewAfterDropSQL =
+                    BSC.unlines
+                        [ "ATTACH ':memory:' AS aux;"
+                        , "CREATE TABLE aux.t (x INT);"
+                        , "INSERT INTO aux.t VALUES (9);"
+                        , "CREATE TABLE main.t (x INT);"
+                        , "CREATE VIEW main.v AS SELECT * FROM t;"
+                        , "DROP TABLE main.t;"
+                        , "SELECT * FROM main.v;"
+                        ]
+            (_, mvGraph, mvDeps, mvSlice) <- parseAndSlice SQLite mainViewAfterDropSQL 7
+            assertBool "no GlobalScope fence on main view after DROP" (not (graphHasGlobalBarrier mvGraph))
+            assertBool "main view slice ignores aux.t after main.t drop" (IntSet.notMember 3 mvDeps)
+            mvFullErr <- executeSqliteCandidate mainViewAfterDropSQL
+            mvSliceErr <- executeSqliteCandidate mvSlice
+            assertEqual "main view after drop preserves missing table error" mvFullErr mvSliceErr
         , testCase "PRAGMA foreign_keys = ON inside transaction is a no-op" $ do
             let sql =
                     BSC.unlines

@@ -534,6 +534,7 @@ opTargetNames = \case
     AttachSchemaOp ident -> [Name [ident]]
     DetachSchemaOp ident -> [Name [ident]]
     ReadOp _ -> []
+    ReadAttachedMetadataOp _ -> []
     ReadCatalogOp -> []
     ReadFieldOp _ -> []
     ReadTypeOp _ -> []

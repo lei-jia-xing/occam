@@ -34,8 +34,9 @@ import Occam.Core.Schema (
     ForeignKey (..),
     Ident (..),
     Name (..),
-    NameRef,
-    ReadFact (readColumns, readSource),
+    NameRef (..),
+    ReadFact (ReadFact, readColumns, readSource),
+    ReadMode (ReadSchema),
     RelationKind (MaterializedViewRelation, ViewRelation),
     RenameOp (..),
  )
@@ -330,14 +331,19 @@ scanStatement capture priorState details (sid, facts) =
         eval0
             | capture == CaptureCascades = (initialEval sid state3) {evalCapturedCascades = Just []}
             | otherwise = initialEval sid state3
+        (effectiveOps, resolvedAttachedMeta) =
+            resolveAttachedMetadataOps (scanSession state3) (factOps facts)
+        effectiveBarriers
+            | resolvedAttachedMeta = filter (not . isFallbackSessionBarrier) (factBarriers facts)
+            | otherwise = factBarriers facts
         eval1 =
             preserveTransactionBoundaries
                 state1
                 state3
                 (factPreTx facts)
                 (factPostTx facts)
-                (recordWriteInputs (execState (processOps state3 sid (factOps facts)) eval0))
-        eval1' = foldl' (flip addBarrier) eval1 (factBarriers facts)
+                (recordWriteInputs (execState (processOps state3 sid effectiveOps) eval0))
+        eval1' = foldl' (flip addBarrier) eval1 effectiveBarriers
         (eval2, sessionTouched) = applySessionEffects sid (factSession facts) eval1'
         state4 = evalToState eval2 state3
         state5 = settleAutocommit sid state3 state4
@@ -371,6 +377,7 @@ scanStatement capture priorState details (sid, facts) =
             | otherwise = scanCatalogChanges priorState
         mutates = \case
             ReadOp _ -> False
+            ReadAttachedMetadataOp _ -> False
             ReadTypeOp _ -> False
             ReadCatalogOp -> False
             ReadFieldOp _ -> False
@@ -443,6 +450,7 @@ processOp scan sid op =
         AttachSchemaOp schema -> modify' (processAttachSchema sid schema)
         DetachSchemaOp schema -> modify' (processDetachSchema sid schema)
         ReadOp readFact -> modify' (`processRead` readFact)
+        ReadAttachedMetadataOp _ -> pure ()
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
         ReadTypeOp typeRef -> processReadType sid typeRef
@@ -576,6 +584,20 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
         hasBarrier = not (null declared) || sessionTouched
         barrierActions = length declared + if sessionTouched then 1 else 0
      in (allDeps, state', barrierEdges, hasBarrier, barrierActions)
+
+resolveAttachedMetadataOps :: SessionState -> [CatalogOp] -> ([CatalogOp], Bool)
+resolveAttachedMetadataOps session = foldr resolve ([], False)
+    where
+        resolve op (acc, resolved) = case op of
+            ReadAttachedMetadataOp target@(NameRef (Name [schema, _]) False)
+                | schema `elem` sessAttachedSchemas session
+                    || Map.member schema (sessDetachedBy session) ->
+                    (ReadOp (ReadFact target ReadSchema [] False) : acc, True)
+            _ -> (op : acc, resolved)
+
+isFallbackSessionBarrier :: ScopedBarrier -> Bool
+isFallbackSessionBarrier (ScopedBarrier GlobalScope UnknownSessionEffectBarrier _) = True
+isFallbackSessionBarrier _ = False
 
 processAttachSchema :: StatementId -> Ident -> Eval -> Eval
 processAttachSchema sid schema eval =

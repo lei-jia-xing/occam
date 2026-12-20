@@ -282,8 +282,10 @@ pragmaFacts ctx stmt baseFacts =
                 pragmaInertResult baseFacts
             | ctxDialect ctx == SQLite
             , name `elem` ["table_info", "table_xinfo"]
-            , Just target <- sqliteTablePragmaTarget ctx stmt ->
-                (appendFactOps [Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)] baseFacts, False)
+            , Just (metaOp, knownScope) <- sqliteTablePragmaOp ctx stmt ->
+                if knownScope
+                    then (appendFactOps [metaOp] baseFacts, False)
+                    else pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) (appendFactOps [metaOp] baseFacts)
             | ctxDialect ctx == SQLite
             , name == "foreign_keys"
             , isNothing (sqlitePragmaQualifier stmt) ->
@@ -328,9 +330,12 @@ pragmaFacts ctx stmt baseFacts =
 -- Upstream doc: https://www.sqlite.org/pragma.html#pragma_table_info
 -- Upstream source: https://github.com/sqlite/sqlite/blob/version-3.53.3/src/pragma.c#L1144-L1168
 -- The argument is one relation name. The schema, if present, prefixes PRAGMA.
-sqliteTablePragmaTarget :: AnalysisContext -> AST.PragmaStmt -> Maybe Core.NameRef
-sqliteTablePragmaTarget ctx stmt = do
-    qualifier <- sqlitePragmaQualifier stmt
+-- Unqualified, main, and temp resolve immediately; other valid schema names
+-- carry a fallback GlobalScope barrier until dependency analysis confirms an
+-- earlier modeled ATTACH/DETACH.
+sqliteTablePragmaOp :: AnalysisContext -> AST.PragmaStmt -> Maybe (Core.CatalogOp, Bool)
+sqliteTablePragmaOp ctx stmt = do
+    (qualifier, knownScope) <- sqliteTablePragmaQualifier ctx stmt
     ident <-
         AST.pragmaValue stmt >>= \case
             AST.PragmaBare (L _ raw) -> Just (foldName False (TE.decodeUtf8 raw))
@@ -340,13 +345,35 @@ sqliteTablePragmaTarget ctx stmt = do
                 foldName True <$> decodeStringLiteral lit
             _ -> Nothing
     let Core.Ident name = ident
-    if T.null name || T.any (== '\0') name || "sqlite_" `T.isPrefixOf` T.toLower name
+        target = relationFromParts SQLite (qualifier ++ [ident])
+    if not (isValidSqlitePragmaIdent name)
         then Nothing
-        else Just (relationFromParts SQLite (qualifier ++ [ident]))
+        else
+            Just
+                ( if knownScope
+                    then Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)
+                    else Core.ReadAttachedMetadataOp target
+                , knownScope
+                )
     where
         foldName = foldIdentText (ctxIdentRules ctx) IdentRelation
 
--- Attached schema identities are not available to the frontend.
+sqliteTablePragmaQualifier :: AnalysisContext -> AST.PragmaStmt -> Maybe ([Core.Ident], Bool)
+sqliteTablePragmaQualifier ctx stmt = case AST.nameParts (locValue (AST.pragmaName stmt)) of
+    [_] -> Just ([], True)
+    [L _ part, _] ->
+        let Core.Ident schema = canonicalIdent ctx IdentRelation part
+         in if not (isValidSqlitePragmaIdent schema)
+                then Nothing
+                else Just ([Core.Ident schema], schema `elem` ["main", "temp"])
+    _ -> Nothing
+
+isValidSqlitePragmaIdent :: Text -> Bool
+isValidSqlitePragmaIdent name =
+    not (T.null name)
+        && not (T.any (== '\0') name)
+        && not ("sqlite_" `T.isPrefixOf` T.toLower name)
+
 sqlitePragmaQualifier :: AST.PragmaStmt -> Maybe [Core.Ident]
 sqlitePragmaQualifier stmt = case AST.nameParts (locValue (AST.pragmaName stmt)) of
     [_] -> Just []

@@ -79,6 +79,7 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
+    relationSchemaBarrierKeys,
     relationTouchKeys,
     sequenceTouchKeys,
     touchersForBarrier,
@@ -138,7 +139,6 @@ import Occam.Dependency.State (
     TxFrame (frameCatalog),
     addBarrier,
     addDeps,
-    addTouch,
     addTouches,
     ambiguousMutation,
     definedRelationKind,
@@ -531,9 +531,10 @@ protectUnboundOwner eval
 finishRead :: SessionState -> [RelationKey] -> [SequenceKey] -> ReadFact -> Eval -> Eval
 finishRead session relationKeys sequenceKeys readFact eval
     | null relationKeys && null sequenceKeys =
-        addTouch
-            (RelationBarrierKey (relationFallbackKey session (readSource readFact)))
-            (protectUnboundOwner eval)
+        let fallbackKey = relationFallbackKey session (readSource readFact)
+         in addTouches
+                (RelationBarrierKey fallbackKey : relationSchemaBarrierKeys fallbackKey)
+                (protectUnboundOwner eval)
     | otherwise = eval
 
 -- | Variant of 'processRead' parameterized by custom relation-key resolution (used by views).

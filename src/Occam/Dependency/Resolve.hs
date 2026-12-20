@@ -615,7 +615,10 @@ resolveViewSourceKeysIn ::
     Maybe RelationKey -> RelationKey -> SessionState -> Catalog -> NameRef -> [RelationKey]
 resolveViewSourceKeysIn enclosing key session catalog ref
     | not (relationKeyTemp key) && sessPermViewIgnoresTemp session =
-        resolvePermanentRelationKeys session catalog ref
+        case (sessDefaultRelationSchema session, key, ref) of
+            (Just Core.SQLiteMain, RelationKey False (Name [viewSchema, _]), NameRef (Name [part]) False) ->
+                [RelationKey False (Name [viewSchema, part])]
+            _ -> resolvePermanentRelationKeys session catalog ref
     | inMemoryCatalog session =
         case (scope, localPart) of
             (Just (RelationKey False (Name [schema, _])), Just part)
