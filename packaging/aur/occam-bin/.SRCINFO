@@ -1,7 +1,7 @@
 pkgbase = occam-bin
 	pkgdesc = Dependency-aware minimizer for multi-statement SQL
 	pkgver = 0.3.0
-	pkgrel = 1
+	pkgrel = 2
 	url = https://github.com/lei-jia-xing/occam
 	arch = x86_64
 	license = MIT
