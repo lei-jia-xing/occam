@@ -320,6 +320,8 @@ statementCannotProduceResult = \case
         AST.DropTrigger -> True
         _ -> False
     AST.StatementAlter (L _ alterStmt) -> AST.alterObject alterStmt == AST.AlterObjectTable
+    AST.StatementAttach _ -> True
+    AST.StatementDetach _ -> True
     AST.StatementTransaction _ -> True
     AST.StatementInsert (L _ ins) -> isNothing (AST.insertWith ins) && null (AST.insertReturning ins)
     AST.StatementUpdate (L _ upd) -> isNothing (AST.updateWith upd) && null (AST.updateReturning upd)

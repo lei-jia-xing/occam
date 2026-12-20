@@ -310,7 +310,8 @@ baseOptionsParser =
             ( strOption
                 ( long "object"
                     <> metavar "NAME"
-                    <> help "With --slice, select statements that define, alter, target, or drop NAME (repeatable)"
+                    <> help
+                        "With --slice, select define/alter/target/drop statements for NAME, excluding readers (use --line for a query/PRAGMA; repeatable)"
                 )
             )
         <*> lintFormatParser

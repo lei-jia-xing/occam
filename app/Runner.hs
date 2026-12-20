@@ -533,8 +533,8 @@ timedCliStage reporter stage initialSQL action = do
 requireOracleCommand :: Logger -> Maybe String -> IO String
 requireOracleCommand _ (Just command) = pure command
 requireOracleCommand logger Nothing = do
-    let message = "specify --oracle COMMAND or --result-oracle"
-        hint = "specify predicate with -c or --oracle (e.g. -c './check.sh')"
+    let message = "no action specified: choose --oracle COMMAND, --result-oracle, or a static inspection flag"
+        hint = "e.g. -c './check.sh', --result-oracle (sqlite/duckdb), --slice, --lint, or --help"
     case logFormat (loggerConfig logger) of
         FormatJSON -> logError' logger "cli" message [("hint", toJSON (hint :: T.Text))]
         FormatText -> do

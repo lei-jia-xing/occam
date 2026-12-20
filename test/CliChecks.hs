@@ -607,6 +607,12 @@ staticSliceAndLintTests =
             assertEqual xErr (ExitFailure 2) xCode
             assertEqual "no stdout on conflict" "" xOut
             assertContains "lint conflicts with oracle" "--lint cannot be combined" xErr
+
+            (mCode, mOut, mErr) <- runOccamCLIWithStdin ["-d", "sqlite", "-"] "SELECT 1;"
+            assertEqual mErr (ExitFailure 2) mCode
+            assertEqual "no stdout when action missing" "" mOut
+            assertContains "missing action lists reduce flags" "no action specified" mErr
+            assertContains "missing action hint mentions static flags" "--slice, --lint" mErr
         ]
     where
         assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)

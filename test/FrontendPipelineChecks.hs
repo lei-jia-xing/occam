@@ -818,6 +818,16 @@ pipelineBehaviorTests =
                     "cannotProduceResult allowlist"
                     [True, False, True, False, False, True, True, False, True, True, False]
                     (map unitCannotProduceResult (parsedUnits parsed))
+                attachParsed <-
+                    expectRight
+                        ( parseFrontend
+                            (defaultParseOptions SQLite)
+                            "ATTACH ':memory:' AS aux; DETACH aux; PRAGMA aux.table_info('t');"
+                        )
+                assertEqual
+                    "ATTACH and DETACH cannot produce result sets"
+                    [True, True, False]
+                    (map unitCannotProduceResult (parsedUnits attachParsed))
                 case parsedUnits parsed of
                     firstUnit : _ -> assertEqual "first unit span" (Span 0 21) (stmtSpan (unitStatement firstUnit))
                     [] -> assertFailure "expected non-empty units"
