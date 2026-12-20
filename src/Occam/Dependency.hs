@@ -80,6 +80,7 @@ import Occam.Dependency.Define (
     processReadType,
  )
 import Occam.Dependency.Drop (processDrop)
+import Occam.Dependency.Enforcement (referencedParentColumns)
 import Occam.Dependency.Query (fieldReadDeps)
 import Occam.Dependency.Rename (processRename)
 import Occam.Dependency.Resolve (resolveRelationKeys)
@@ -762,11 +763,11 @@ collectLiveDependents session catalog ops =
                 , let owner = constraintKeyTable ck
                 , let parentKeys = Set.fromList (resolveRelationKeys session catalog (foreignKeyParent fk))
                 , let ownerAffected = Set.member owner targetKeys
-                      parentAffected = not (Set.disjoint parentKeys targetKeys)
+                      affectedParents = Set.intersection parentKeys targetKeys
                 , case mCols of
-                    Nothing -> parentAffected && not ownerAffected
+                    Nothing -> not (Set.null affectedParents) && not ownerAffected
                     Just cols ->
-                        (parentAffected && matchesColumns cols (foreignKeyParentColumns fk))
+                        any (\parent -> matchesColumns cols (referencedParentColumns catalog parent fk)) affectedParents
                             || (ownerAffected && matchesColumns cols (foreignKeyChildColumns fk))
                 ]
 
