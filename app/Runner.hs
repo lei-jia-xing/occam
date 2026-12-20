@@ -111,9 +111,11 @@ import Output (
     exitCliError,
     exitTimeout,
     explainSliceRetention,
+    lintStaticSQL,
     readInputBytes,
     reportCliError,
     resolveOutputTargets,
+    sliceStaticSQL,
     statsDestination,
     withTraceOutput,
     writeReductionOutputs,
@@ -171,6 +173,10 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
         case report of
             ExplainSlice request -> explainSliceRetention logger valDialect valInputFile request
             DumpDependencies root mode -> dumpDependencyGraph logger valDialect valInputFile root (mode == DumpFull)
+            StaticSlice direction lineNums objects ->
+                sliceStaticSQL logger valDialect valInputFile direction lineNums objects valOut
+            LintSQL fmt ->
+                lintStaticSQL logger valDialect valInputFile fmt valOut
         exitSuccess
     when valDumpFacts do
         dumpStatementFacts logger valDialect valDumpFactsFkOn valInputFile

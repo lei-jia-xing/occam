@@ -5,7 +5,9 @@ module Options (
     ConfigPatch (..),
     DependencyReport (..),
     DumpDepsMode (..),
+    LintFormat (..),
     RawOptions (..),
+    SliceDirection (..),
     SliceRequest (..),
     ReductionStrategy (..),
     Specified (..),
@@ -20,9 +22,11 @@ module Options (
     parseColorMode,
     parseConfigPatch,
     parseDumpDepsMode,
+    parseLintFormat,
     parseLogFormat,
     parseLogLevel,
     parseSQLDialectConfig,
+    parseSliceDirection,
     parseStatementOrder,
     parseStrategy,
     resolveColor,
@@ -32,7 +36,7 @@ module Options (
 
 import Completion (ShellType)
 import Control.Applicative ((<|>))
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, unless, when)
 import Data.Aeson (
     FromJSON (..),
     Value,
@@ -60,6 +64,7 @@ import Occam.Reducer (
     configErrorMessage,
     statementRanked,
  )
+import Occam.StaticAnalysis (SliceDirection (..))
 import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
 
@@ -215,6 +220,10 @@ data RawOptions = RawOptions
     , rawDumpFactsFkOn :: !Bool
     , rawExplainSlice :: !(Maybe String)
     , rawDumpDepsMode :: !(Maybe DumpDepsMode)
+    , rawSliceDirection :: !(Maybe SliceDirection)
+    , rawSliceLines :: ![String]
+    , rawSliceObjects :: ![String]
+    , rawLintFormat :: !(Maybe LintFormat)
     , rawGraphRoot :: !(Maybe String)
     }
     deriving (Eq, Show)
@@ -255,6 +264,10 @@ defaultRawOptions =
         , rawDumpFactsFkOn = False
         , rawExplainSlice = Nothing
         , rawDumpDepsMode = Nothing
+        , rawSliceDirection = Nothing
+        , rawSliceLines = []
+        , rawSliceObjects = []
+        , rawLintFormat = Nothing
         , rawGraphRoot = Nothing
         }
 
@@ -276,10 +289,26 @@ parseDumpDepsMode "reduced" = Right DumpReduced
 parseDumpDepsMode "full" = Right DumpFull
 parseDumpDepsMode _ = Left (ConfigOther "--dump-deps expects reduced or full")
 
+-- | Output format for @--lint@.
+data LintFormat = LintText | LintJSON
+    deriving (Eq, Show)
+
+parseLintFormat :: String -> Either ConfigError LintFormat
+parseLintFormat "text" = Right LintText
+parseLintFormat "json" = Right LintJSON
+parseLintFormat _ = Left (ConfigOther "--lint expects text or json")
+
+parseSliceDirection :: String -> Either ConfigError SliceDirection
+parseSliceDirection "backward" = Right SliceBackward
+parseSliceDirection "forward" = Right SliceForward
+parseSliceDirection _ = Left (ConfigOther "--slice expects backward or forward")
+
 -- | Read-only reports of the supplied static dependency graph.
 data DependencyReport
     = ExplainSlice !SliceRequest
     | DumpDependencies !(Maybe Int) !DumpDepsMode
+    | StaticSlice !SliceDirection ![Int] ![Text]
+    | LintSQL !LintFormat
     deriving (Eq, Show)
 
 -- | Partial JSON configuration decoded from @--config@ (e.g. compiled from Dhall).
@@ -517,18 +546,36 @@ validateCliOptions opts@RawOptions {..} = do
         color = getSpecified rawColor
 
     -- 1. Mutually exclusive flags
-    forM_ report \mode ->
-        when
-            ( resultOracle
-                || inPlace
-                || rawDumpFacts
-                || rawDumpFactsFkOn
-                || any isJust [rawOracleCmd, rawResetCmd, rawOut, rawStatsFile, rawTraceFile]
-            )
-            $ Left
-                ( ConfigMutuallyExclusive
-                    (reportFlag mode <> " cannot be combined with oracle, output, or fact-dump options")
+    let forbidAll mode =
+            when
+                ( resultOracle
+                    || inPlace
+                    || rawDumpFacts
+                    || rawDumpFactsFkOn
+                    || any isJust [rawOracleCmd, rawResetCmd, rawOut, rawStatsFile, rawTraceFile]
                 )
+                $ Left
+                    ( ConfigMutuallyExclusive
+                        (reportFlag mode <> " cannot be combined with oracle, output, or fact-dump options")
+                    )
+        forbidNonStatic mode =
+            when
+                ( resultOracle
+                    || inPlace
+                    || rawDumpFacts
+                    || rawDumpFactsFkOn
+                    || any isJust [rawOracleCmd, rawResetCmd, rawStatsFile, rawTraceFile]
+                )
+                $ Left
+                    ( ConfigMutuallyExclusive
+                        (reportFlag mode <> " cannot be combined with oracle, in-place, stats, trace, or fact-dump options")
+                    )
+    forM_ report \mode ->
+        case mode of
+            ExplainSlice _ -> forbidAll mode
+            DumpDependencies _ _ -> forbidAll mode
+            StaticSlice {} -> forbidNonStatic mode
+            LintSQL _ -> forbidNonStatic mode
     when (rawDumpFacts && isJust rawTraceFile) $
         Left (ConfigMutuallyExclusive "--trace-out requires a reduction run")
     when (verbose && quiet) $
@@ -605,21 +652,61 @@ reportFlag :: DependencyReport -> Text
 reportFlag = \case
     ExplainSlice _ -> "--explain-slice"
     DumpDependencies _ _ -> "--dump-deps"
+    StaticSlice {} -> "--slice"
+    LintSQL _ -> "--lint"
 
 dependencyReport :: RawOptions -> Either ConfigError (Maybe DependencyReport)
-dependencyReport RawOptions {..}
-    | isJust rawDumpDepsMode && isJust rawExplainSlice =
-        Left (ConfigMutuallyExclusive "--dump-deps cannot be combined with --explain-slice")
-    | Just mode <- rawDumpDepsMode =
-        (\root -> Just (DumpDependencies root mode)) <$> traverse parseRoot rawGraphRoot
-    | isJust rawGraphRoot =
-        Left (ConfigMutuallyExclusive "--root requires --dump-deps")
-    | otherwise =
-        traverse (fmap ExplainSlice . parseSliceRequest) rawExplainSlice
+dependencyReport RawOptions {..} =
+    case activeFlags of
+        (firstFlag : secondFlag : _) ->
+            Left (ConfigMutuallyExclusive (firstFlag <> " cannot be combined with " <> secondFlag))
+        _
+            | Just mode <- rawDumpDepsMode -> do
+                unless (null rawSliceObjects) $
+                    Left (ConfigMutuallyExclusive "--object requires --slice")
+                unless (null rawSliceLines) $
+                    Left (ConfigMutuallyExclusive "--line requires --slice")
+                (\root -> Just (DumpDependencies root mode)) <$> traverse parseRoot rawGraphRoot
+            | Just direction <- rawSliceDirection -> do
+                when (isJust rawGraphRoot) $
+                    Left (ConfigMutuallyExclusive "--root requires --dump-deps")
+                lineNums <- traverse parseLine rawSliceLines
+                let objects = map T.pack rawSliceObjects
+                when (null lineNums && null objects) $
+                    Left (ConfigMutuallyExclusive "--slice requires at least one --object or --line")
+                Right (Just (StaticSlice direction lineNums objects))
+            | Just fmt <- rawLintFormat -> do
+                when (isJust rawGraphRoot) $
+                    Left (ConfigMutuallyExclusive "--root requires --dump-deps")
+                unless (null rawSliceObjects) $
+                    Left (ConfigMutuallyExclusive "--object requires --slice")
+                unless (null rawSliceLines) $
+                    Left (ConfigMutuallyExclusive "--line requires --slice")
+                Right (Just (LintSQL fmt))
+            | isJust rawGraphRoot ->
+                Left (ConfigMutuallyExclusive "--root requires --dump-deps")
+            | not (null rawSliceObjects) ->
+                Left (ConfigMutuallyExclusive "--object requires --slice")
+            | not (null rawSliceLines) ->
+                Left (ConfigMutuallyExclusive "--line requires --slice")
+            | otherwise ->
+                traverse (fmap ExplainSlice . parseSliceRequest) rawExplainSlice
     where
+        activeFlags =
+            concat
+                [ ["--dump-deps" | isJust rawDumpDepsMode]
+                , ["--explain-slice" | isJust rawExplainSlice]
+                , ["--slice" | isJust rawSliceDirection]
+                , ["--lint" | isJust rawLintFormat]
+                ]
         parseRoot raw =
             maybe
                 (Left (ConfigNumericBounds "--root expects a positive one-based statement ID"))
+                Right
+                (positiveStatementId raw)
+        parseLine raw =
+            maybe
+                (Left (ConfigNumericBounds "--line expects a positive one-based line number"))
                 Right
                 (positiveStatementId raw)
 

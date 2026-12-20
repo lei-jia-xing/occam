@@ -8,6 +8,8 @@ module Output (
     dumpDependencyGraph,
     dumpStatementFacts,
     explainSliceRetention,
+    lintStaticSQL,
+    sliceStaticSQL,
     exitCliError,
     exitTimeout,
     readInputBytes,
@@ -42,7 +44,11 @@ import Occam.Core (
     StatementId (..),
     nameText,
  )
-import Occam.Dependency (DependencyGraph (graphFastEdges), analyzeStatementsWithBarriers)
+import Occam.Dependency (
+    DependencyGraph (graphFastEdges),
+    analyzeStatementsForLint,
+    analyzeStatementsWithBarriers,
+ )
 import Occam.Evaluation (
     EvaluationConfig (..),
     EvaluationMetrics (..),
@@ -63,14 +69,31 @@ import Occam.Parser (
     parseSQL,
     parserErrorMessage,
  )
+import Occam.Proposals (buildRelaxedGraph)
 import Occam.Reducer (
     ReductionConfig (..),
     columnModeName,
     statementSearchPolicyName,
  )
 import Occam.Slicer (backwardSliceFast)
+import Occam.StaticAnalysis (
+    LintReport (..),
+    LintSummary (..),
+    SliceDirection,
+    analyzeStaticRisks,
+    renderLintText,
+    selectLineStatements,
+    selectObjectStatements,
+    staticSliceSQL,
+ )
 import Occam.Trace (TraceSink (..), encodeTraceLine, nullTraceSink)
-import Options (ReductionStrategy, SliceRequest (..), ValidatedOptions (..), strategyName)
+import Options (
+    LintFormat (..),
+    ReductionStrategy,
+    SliceRequest (..),
+    ValidatedOptions (..),
+    strategyName,
+ )
 import System.Directory (canonicalizePath, doesFileExist)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
 import System.IO (IOMode (AppendMode), hFlush, hPutStrLn, stderr, stdout, withBinaryFile)
@@ -410,6 +433,86 @@ dumpDependencyGraph logger dialect inputFile root fullEdges = do
             line ("  " <> nodeId sid <> " -> " <> nodeId dep <> ";")
     line "}"
 
+{- | Emit an exact-byte backward or forward SQL slice derived from the static
+dependency graph with global barriers relaxed so dump boilerplate does not glue
+unrelated objects together. No SQL is executed.
+-}
+sliceStaticSQL ::
+    Logger ->
+    SQLDialect ->
+    FilePath ->
+    SliceDirection ->
+    [Int] ->
+    [T.Text] ->
+    Maybe FilePath ->
+    IO ()
+sliceStaticSQL logger dialect inputFile direction lineNums objects outPath = do
+    (sql, parsed) <- readParsedSnapshot logger dialect inputFile
+    let units = parsedUnits parsed
+        stmtList = map unitStatement units
+        initialSession = parsedInitialSession parsed
+        (graph, barriers) = analyzeStatementsWithBarriers initialSession units
+        relaxedGraph = buildRelaxedGraph initialSession stmtList graph
+        globalBarrierCount =
+            length
+                [ ()
+                | bs <- Map.elems barriers
+                , any (\b -> barrierScope b == GlobalScope) bs
+                ]
+    lineRoots <- case lineNums of
+        [] -> pure IntSet.empty
+        _ -> case selectLineStatements sql lineNums stmtList of
+            Right found -> pure found
+            Left missing ->
+                failCliPath
+                    logger
+                    ("no statement covers line(s): " <> T.intercalate ", " (map (T.pack . show) missing))
+    objectRoots <- case objects of
+        [] -> pure IntSet.empty
+        _ -> case selectObjectStatements dialect objects relaxedGraph of
+            Right found -> pure found
+            Left missing ->
+                failCliPath
+                    logger
+                    ("no statement defines, alters, targets, or drops object(s): " <> T.intercalate ", " missing)
+    when (globalBarrierCount > 0) $
+        hPutStrLn
+            stderr
+            ( "note: relaxed "
+                ++ show globalBarrierCount
+                ++ " statement(s) with global effects while slicing; review output if session settings or procedural bodies matter."
+            )
+    let allRoots = IntSet.union lineRoots objectRoots
+        (_, slicedSQL) = staticSliceSQL sql stmtList relaxedGraph direction allRoots
+    writeBytesDestination outPath slicedSQL
+
+{- | Run static migration and dependency risk checks without executing SQL.
+Writes the full report before exiting nonzero on parse errors.
+-}
+lintStaticSQL ::
+    Logger ->
+    SQLDialect ->
+    FilePath ->
+    LintFormat ->
+    Maybe FilePath ->
+    IO ()
+lintStaticSQL logger dialect inputFile fmt outPath = do
+    (sql, parsed) <- readParsedSnapshot logger dialect inputFile
+    let units = parsedUnits parsed
+        initialSession = parsedInitialSession parsed
+        (graph, _, implicitCommits, liveDependents) = analyzeStatementsForLint initialSession units
+        report = analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDependents
+        rendered = case fmt of
+            LintText -> TE.encodeUtf8 (renderLintText report)
+            LintJSON -> BSL.toStrict (encode report <> "\n")
+    writeBytesDestination outPath rendered
+    when (summaryErrors (lintSummary report) > 0) exitFailure
+
+writeBytesDestination :: Maybe FilePath -> BS.ByteString -> IO ()
+writeBytesDestination Nothing content = BS.putStr content
+writeBytesDestination (Just "-") content = BS.putStr content
+writeBytesDestination (Just path) content = writeAtomicBytes path content
+
 {- | Drop edges that another path of length at least two already implies.
 
 Reachability is computed per node over the (small) visible graph. Edges
@@ -446,22 +549,30 @@ reachableFrom edges start = go (IntSet.singleton start) IntSet.empty
                             (IntSet.insert node seen)
                  in go (IntSet.union (IntSet.deleteMin pending) fresh) (IntSet.insert node seen)
 
+readParsedSnapshot ::
+    Logger ->
+    SQLDialect ->
+    FilePath ->
+    IO (BS.ByteString, ParsedSQL)
+readParsedSnapshot logger dialect inputFile = do
+    sql <- readInputBytes logger inputFile
+    parseSQL (defaultParseOptions dialect) sql >>= \case
+        Left err -> do
+            reportCliError logger "parser" ("failed to parse input: " <> parserErrorMessage err)
+            exitFailure
+        Right parsed -> pure (sql, parsed)
+
 readDependencySnapshot ::
     Logger ->
     SQLDialect ->
     FilePath ->
     IO (IntMap.IntMap Statement, DependencyGraph, Map.Map StatementId [ScopedBarrier])
 readDependencySnapshot logger dialect inputFile = do
-    sql <- readInputBytes logger inputFile
-    parseSQL (defaultParseOptions dialect) sql >>= \case
-        Left err -> do
-            reportCliError logger "parser" ("failed to parse input: " <> parserErrorMessage err)
-            exitFailure
-        Right parsed ->
-            let units = parsedUnits parsed
-                statements = IntMap.fromList [(unStatementId (stmtId stmt), stmt) | stmt <- map unitStatement units]
-                (graph, barriers) = analyzeStatementsWithBarriers (parsedInitialSession parsed) units
-             in pure (statements, graph, barriers)
+    (_, parsed) <- readParsedSnapshot logger dialect inputFile
+    let units = parsedUnits parsed
+        statements = IntMap.fromList [(unStatementId (stmtId stmt), stmt) | stmt <- map unitStatement units]
+        (graph, barriers) = analyzeStatementsWithBarriers (parsedInitialSession parsed) units
+    pure (statements, graph, barriers)
 
 requireStatement :: Logger -> T.Text -> Int -> IntMap.IntMap Statement -> IO ()
 requireStatement logger label sid statements

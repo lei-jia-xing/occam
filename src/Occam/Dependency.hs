@@ -1,10 +1,14 @@
 -- | Dependency graph analysis for SQL statements.
 module Occam.Dependency (
     DependencyGraph (..),
+    DependentKind (..),
+    LiveDependent (..),
     emptyGraph,
     buildGraph,
     analyzeStatements,
     analyzeStatementsWithBarriers,
+    analyzeStatementsForLint,
+    isBreakingAlterChange,
     cascadeWrites,
 ) where
 
@@ -15,10 +19,26 @@ import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, listToMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
-import Occam.Core.Schema (DataWrite)
+import Occam.Core.Schema (
+    AlterChange (..),
+    AlterTable (..),
+    ColumnAlteration (..),
+    ColumnDrop (..),
+    ColumnNullabilityChange (SetColumnNotNull),
+    DataWrite,
+    DropObject (DropRelation),
+    DropOp (dropObjects),
+    ForeignKey (..),
+    Ident,
+    Name (..),
+    NameRef,
+    ReadFact (readColumns, readSource),
+    RelationKind (MaterializedViewRelation, ViewRelation),
+    RenameOp (..),
+ )
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
@@ -26,6 +46,7 @@ import Occam.Core.Semantics (
     ScopedBarrier (..),
     SemanticFacts (..),
     SessionInit,
+    TxEffect (TxCommit),
  )
 import Occam.Core.Types (Statement (..), StatementId (..))
 import Occam.Dependency.Alter (
@@ -59,11 +80,22 @@ import Occam.Dependency.Define (
 import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.Query (fieldReadDeps)
 import Occam.Dependency.Rename (processRename)
+import Occam.Dependency.Resolve (resolveRelationKeys)
 import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
     BarrierKey (..),
+    Catalog (..),
+    ConstraintIdentity (..),
+    ConstraintKey (..),
     Eval (..),
+    IndexKey (..),
+    IndexState (..),
+    RelationKey (..),
+    RelationState (..),
     ScanState (..),
+    SessionState,
+    TriggerKey (..),
+    TxFrame (frameBegin),
     addBarrier,
     addDeps,
     evalToState,
@@ -71,6 +103,7 @@ import Occam.Dependency.State (
     initialScanState,
     nameLast,
     recordWriteInputs,
+    transactionActive,
  )
 import Occam.Dependency.Transaction (
     applyTxEffects,
@@ -156,6 +189,42 @@ analyzeStatementsWithBarriers initialSession units =
     let (graph, details) = buildGraphWithDetails CaptureBarriers initialSession (statementFacts units)
      in (graph, detailedBarriers details)
 
+-- | Kind of live catalog object referencing a target of @DROP@, @ALTER@, or @RENAME@.
+data DependentKind
+    = DepView
+    | DepMaterializedView
+    | DepForeignKey
+    | DepIndex
+    | DepTrigger
+    deriving (Eq, Ord, Show)
+
+-- | Live catalog object that references a relation or column before a destructive DDL runs.
+data LiveDependent = LiveDependent
+    { depKind :: !DependentKind
+    , depName :: !Name
+    }
+    deriving (Eq, Ord, Show)
+
+{- | Analyze the graph together with emitted barrier actions, DDL implicit
+commits executed while a transaction or autocommit-off session is active, and
+live catalog objects referencing targets of @DROP@/@ALTER@/@RENAME@.
+-}
+analyzeStatementsForLint ::
+    SessionInit ->
+    [StatementUnit] ->
+    ( DependencyGraph
+    , Map StatementId [ScopedBarrier]
+    , Map StatementId (Maybe StatementId)
+    , Map StatementId [LiveDependent]
+    )
+analyzeStatementsForLint initialSession units =
+    let (graph, details) = buildGraphWithDetails CaptureLint initialSession (statementFacts units)
+     in ( graph
+        , detailedBarriers details
+        , detailedImplicitCommits details
+        , detailedLiveDependents details
+        )
+
 statementFacts :: [StatementUnit] -> [(StatementId, SemanticFacts)]
 statementFacts units =
     [ (stmtId (unitStatement unit), extractFacts unit)
@@ -180,16 +249,18 @@ cascadeWrites initialSession units =
             let (!next, _, _, _, _, !captured) = scanStatement CaptureCascades prior details input
              in (next, captured)
 
-data GraphDetail = CaptureNothing | CaptureCascades | CaptureBarriers
+data GraphDetail = CaptureNothing | CaptureCascades | CaptureBarriers | CaptureLint
     deriving (Eq)
 
 data CapturedDetails = CapturedDetails
     { detailedCascades :: !(Map StatementId [DataWrite])
     , detailedBarriers :: !(Map StatementId [ScopedBarrier])
+    , detailedImplicitCommits :: !(Map StatementId (Maybe StatementId))
+    , detailedLiveDependents :: !(Map StatementId [LiveDependent])
     }
 
 emptyDetails :: CapturedDetails
-emptyDetails = CapturedDetails Map.empty Map.empty
+emptyDetails = CapturedDetails Map.empty Map.empty Map.empty Map.empty
 
 buildGraphWithDetails ::
     GraphDetail ->
@@ -299,10 +370,39 @@ scanStatement capture priorState details (sid, facts) =
             ReadCatalogOp -> False
             ReadFieldOp _ -> False
             _ -> True
+        isPreTxCommit = \case
+            TxCommit _ -> True
+            _ -> False
+        implicitCommitHere =
+            capture == CaptureLint
+                && transactionActive priorState
+                && any isPreTxCommit (factPreTx facts)
+        implicitOpener = listToMaybe (scanTransactions priorState) >>= frameBegin
+        liveDepsHere =
+            if capture == CaptureLint
+                then collectLiveDependents (scanSession state3) (scanCatalog state3) (factOps facts)
+                else []
         !details'
-            | capture == CaptureBarriers
-            , barriers@(_ : _) <- evalBarriers eval3 =
-                details {detailedBarriers = Map.insert sid (reverse barriers) (detailedBarriers details)}
+            | capture == CaptureBarriers || capture == CaptureLint =
+                let withBarriers = case evalBarriers eval3 of
+                        barriers@(_ : _) ->
+                            details {detailedBarriers = Map.insert sid (reverse barriers) (detailedBarriers details)}
+                        [] -> details
+                    withCommits =
+                        if implicitCommitHere
+                            then
+                                withBarriers
+                                    { detailedImplicitCommits =
+                                        Map.insert sid implicitOpener (detailedImplicitCommits withBarriers)
+                                    }
+                            else withBarriers
+                 in if null liveDepsHere
+                        then withCommits
+                        else
+                            withCommits
+                                { detailedLiveDependents =
+                                    Map.insert sid liveDepsHere (detailedLiveDependents withCommits)
+                                }
             | Just writes@(_ : _) <- evalCapturedCascades eval3 =
                 details {detailedCascades = Map.insert sid (reverse writes) (detailedCascades details)}
             | otherwise = details
@@ -447,3 +547,153 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
         hasBarrier = not (null declared) || sessionTouched
         barrierActions = length declared + if sessionTouched then 1 else 0
      in (allDeps, state', barrierEdges, hasBarrier, barrierActions)
+
+-- | True when an @ALTER TABLE@ action can break existing queries, views, or constraints.
+isBreakingAlterChange :: AlterChange -> Bool
+isBreakingAlterChange = \case
+    DropColumn {} -> True
+    DropConstraint {} -> True
+    DropIndexChange {} -> True
+    AlterColumn _ _ _ _ alteration -> case alteration of
+        ReplaceColumnType {} -> True
+        ChangeColumnNullability SetColumnNotNull -> True
+        ReplaceColumnDefinition {} -> True
+        OtherColumnAlteration -> True
+        ReplaceColumnDefault {} -> False
+        ChangeColumnNullability _ -> False
+        AddColumnIdentity -> False
+        SetColumnStatistics _ -> False
+    AddColumn {} -> False
+    AddConstraint {} -> False
+    RenameConstraint {} -> False
+    ValidateConstraint {} -> False
+    OtherChange _ -> False
+
+collectLiveDependents :: SessionState -> Catalog -> [CatalogOp] -> [LiveDependent]
+collectLiveDependents session catalog ops =
+    Set.toAscList (Set.unions (map forOp ops))
+    where
+        forOp = \case
+            DropCatalogOp dropOp ->
+                let droppedKeys =
+                        Set.unions
+                            [ Set.fromList (resolveRelationKeys session catalog nr)
+                            | DropRelation nr _ <- dropObjects dropOp
+                            ]
+                 in depsForTargetKeys droppedKeys Nothing
+            RenameOp _ (RenameRelation src _ _) ->
+                depsForTarget src Nothing
+            RenameOp _ (RenamePermanentRelation src _ _) ->
+                depsForTarget src Nothing
+            RenameOp _ (RenameColumnOp src oldCol _ _) ->
+                depsForTarget src (Just (Set.singleton oldCol))
+            AlterTableOp at ->
+                let affectedCols =
+                        Set.fromList
+                            [ col
+                            | ch <- alterTableChanges at
+                            , Just col <- [breakingColumn ch]
+                            ]
+                 in if Set.null affectedCols
+                        then Set.empty
+                        else depsForTarget (alterTableTarget at) (Just affectedCols)
+            _ -> Set.empty
+
+        breakingColumn = \case
+            DropColumn cd -> Just (columnDropName cd)
+            AlterColumn col _ _ _ alteration
+                | isBreakingAlterChange (AlterColumn col "" [] False alteration) -> Just col
+            _ -> Nothing
+
+        depsForTarget :: NameRef -> Maybe (Set Ident) -> Set LiveDependent
+        depsForTarget target =
+            depsForTargetKeys (Set.fromList (resolveRelationKeys session catalog target))
+
+        depsForTargetKeys :: Set RelationKey -> Maybe (Set Ident) -> Set LiveDependent
+        depsForTargetKeys targetKeys mCols
+            | Set.null targetKeys = Set.empty
+            | otherwise =
+                Set.unions
+                    [ viewDeps targetKeys mCols
+                    , fkDeps targetKeys mCols
+                    , indexDeps targetKeys mCols
+                    , triggerDeps targetKeys mCols
+                    ]
+
+        viewDeps targetKeys mCols =
+            Set.fromList
+                [ LiveDependent kind (relationKeyName relKey)
+                | (relKey, rel) <- Map.toAscList (catalogRelations catalog)
+                , not (Set.member relKey targetKeys)
+                , not (Set.disjoint (relSources rel) targetKeys)
+                , viewUsesCols rel targetKeys mCols
+                , Just kind <- [viewKind (relKind rel)]
+                ]
+
+        viewKind = \case
+            ViewRelation -> Just DepView
+            MaterializedViewRelation -> Just DepMaterializedView
+            _ -> Nothing
+
+        viewUsesCols _ _ Nothing = True
+        viewUsesCols rel targetKeys (Just cols) =
+            any matchesRead (relSourceReads rel)
+            where
+                matchesRead rf =
+                    let readTargets = Set.fromList (resolveRelationKeys session catalog (readSource rf))
+                        rCols = readColumns rf
+                     in not (Set.disjoint readTargets targetKeys)
+                            && (null rCols || any (`Set.member` cols) rCols)
+
+        fkDeps targetKeys mCols =
+            Set.fromList
+                [ LiveDependent DepForeignKey (fkDisplayName ck fk)
+                | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
+                , let owner = constraintKeyTable ck
+                , not (Set.member owner targetKeys)
+                , let parentKeys = Set.fromList (resolveRelationKeys session catalog (foreignKeyParent fk))
+                , not (Set.disjoint parentKeys targetKeys)
+                , fkUsesCols fk mCols
+                ]
+
+        fkUsesCols _ Nothing = True
+        fkUsesCols fk (Just cols) =
+            null (foreignKeyParentColumns fk) || any (`Set.member` cols) (foreignKeyParentColumns fk)
+
+        fkDisplayName ck fk =
+            let ownerParts = nameParts (relationKeyName (constraintKeyTable ck))
+             in case foreignKeyName fk of
+                    Just fkIdent -> Name (ownerParts ++ [fkIdent])
+                    Nothing -> case constraintKeyIdentity ck of
+                        NamedConstraint cIdent -> Name (ownerParts ++ [cIdent])
+                        UnnamedConstraint _ _ -> relationKeyName (constraintKeyTable ck)
+
+        indexDeps targetKeys mCols =
+            Set.fromList
+                [ LiveDependent DepIndex (indexDisplayName idxKey)
+                | targetKey <- Set.toAscList targetKeys
+                , Just rel <- [Map.lookup targetKey (catalogRelations catalog)]
+                , idxKey <- Set.toAscList (relIndexes rel)
+                , Just idx <- [Map.lookup idxKey (catalogIndexes catalog)]
+                , indexUsesCols (indexStateColumns idx) mCols
+                ]
+
+        indexUsesCols _ Nothing = True
+        indexUsesCols idxCols (Just cols) =
+            null idxCols || any (`Set.member` cols) idxCols
+
+        indexDisplayName = \case
+            NamedIndexKey n -> n
+            TableIndexKey rk ident -> Name (nameParts (relationKeyName rk) ++ [ident])
+
+        triggerDeps targetKeys _ =
+            Set.fromList
+                [ LiveDependent DepTrigger (triggerDisplayName trigKey)
+                | targetKey <- Set.toAscList targetKeys
+                , Just rel <- [Map.lookup targetKey (catalogRelations catalog)]
+                , trigKey <- Set.toAscList (relTriggers rel)
+                ]
+
+        triggerDisplayName = \case
+            NamedTriggerKey n -> n
+            TableTriggerKey rk ident -> Name (nameParts (relationKeyName rk) ++ [ident])

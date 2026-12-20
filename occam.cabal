@@ -111,6 +111,7 @@ library
     Occam.Reducer.Exact
     Occam.Reducer.Scoped
     Occam.Slicer
+    Occam.StaticAnalysis
     Occam.Trace
     Occam.UI
     Occam.Version
@@ -436,6 +437,7 @@ test-suite occam-test
     ReductionChecks.SyntaxAndColumnChecks
     SemanticAlignmentChecks
     SqliteOracleChecks
+    StaticAnalysisChecks
     SyntaxAlignmentChecks
     SyntaxAlignmentChecks.Corpus
     SyntaxAlignmentChecks.Differential

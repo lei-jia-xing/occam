@@ -1,0 +1,276 @@
+module StaticAnalysisChecks (tests) where
+
+import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as BSC
+import Data.IntSet qualified as IntSet
+import Data.Text qualified as T
+import Occam.Core (Statement (stmtId), StatementId (..))
+import Occam.Dependency (DependentKind (..), analyzeStatementsForLint)
+import Occam.Facts (StatementUnit (unitStatement))
+import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, parseSQL)
+import Occam.Proposals (buildRelaxedGraph)
+import Occam.StaticAnalysis (
+    DependentObject (..),
+    FindingLocation (..),
+    FindingSeverity (..),
+    LintReport (..),
+    LintSummary (..),
+    SliceDirection (..),
+    StaticFinding (..),
+    analyzeStaticRisks,
+    renderLintText,
+    selectLineStatements,
+    selectObjectStatements,
+    staticSliceSQL,
+ )
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
+
+parseOrFail :: SQLDialect -> ByteString -> IO ParsedSQL
+parseOrFail dialect sql =
+    parseSQL (defaultParseOptions dialect) sql >>= either (assertFailure . show) pure
+
+tests :: TestTree
+tests =
+    testGroup
+        "Static analysis"
+        [ testCase "backward object slice pulls prerequisites and ignores SET boilerplate" $ do
+            let sql =
+                    "-- header comment\n"
+                        <> "SET statement_timeout = 0;\n"
+                        <> "SET client_encoding = 'UTF8';\n"
+                        <> "SELECT pg_catalog.set_config('search_path', '', false);\n"
+                        <> "CREATE SCHEMA shop;\n"
+                        <> "CREATE TABLE shop.users (id INT PRIMARY KEY);\n"
+                        <> "CREATE TABLE shop.orders (id INT, user_id INT REFERENCES shop.users(id));\n"
+                        <> "CREATE TABLE shop.logs (msg TEXT);\n"
+                        <> "CREATE VIEW shop.v_orders AS SELECT id FROM shop.orders;\n"
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                stmts = map unitStatement units
+                initSess = parsedInitialSession parsed
+                (graph, _, _, _) = analyzeStatementsForLint initSess units
+                relaxed = buildRelaxedGraph initSess stmts graph
+            roots <- either (assertFailure . show) pure (selectObjectStatements PostgreSQL ["orders"] relaxed)
+            let (kept, out) = staticSliceSQL sql stmts relaxed SliceBackward roots
+            assertEqual
+                "keeps session SETs, schema, parent, and orders; drops unrelated logs and set_config"
+                [1, 2, 4, 5, 6]
+                (map (unStatementId . stmtId) kept)
+            assertBool "preserves preamble comment" ("-- header comment" `BSC.isInfixOf` out)
+            assertBool "excludes unrelated logs" (not ("logs" `BSC.isInfixOf` out))
+            assertBool "excludes downstream view in backward mode" (not ("v_orders" `BSC.isInfixOf` out))
+        , testCase "forward object slice finds downstream views and queries" $ do
+            let sql =
+                    "CREATE TABLE users (id INT PRIMARY KEY);\n"
+                        <> "CREATE TABLE orders (id INT, user_id INT REFERENCES users(id));\n"
+                        <> "CREATE VIEW v_orders AS SELECT id FROM orders;\n"
+                        <> "SELECT * FROM v_orders;\n"
+                        <> "CREATE TABLE unrelated (x INT);\n"
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                stmts = map unitStatement units
+                initSess = parsedInitialSession parsed
+                (graph, _, _, _) = analyzeStatementsForLint initSess units
+                relaxed = buildRelaxedGraph initSess stmts graph
+            roots <- either (assertFailure . show) pure (selectObjectStatements PostgreSQL ["orders"] relaxed)
+            let (kept, _) = staticSliceSQL sql stmts relaxed SliceForward roots
+            assertEqual "keeps orders, view, and query" [2, 3, 4] (map (unStatementId . stmtId) kept)
+        , testCase "line selection matches multi-line statements and rejects blank or out-of-range lines" $ do
+            let sql =
+                    "-- leading comment\n"
+                        <> "CREATE TABLE a (\n"
+                        <> "  id INT\n"
+                        <> ");\n"
+                        <> "\n"
+                        <> "SELECT id\n"
+                        <> "FROM a;\n"
+            parsed <- parseOrFail PostgreSQL sql
+            let stmts = map unitStatement (parsedUnits parsed)
+            assertEqual
+                "line 3 selects CREATE TABLE a"
+                (Right (IntSet.singleton 1))
+                (selectLineStatements sql [3] stmts)
+            assertEqual
+                "line 7 selects SELECT"
+                (Right (IntSet.singleton 2))
+                (selectLineStatements sql [7] stmts)
+            assertEqual "blank line 5 fails" (Left [5]) (selectLineStatements sql [5] stmts)
+            assertEqual "comment line 1 fails" (Left [1]) (selectLineStatements sql [1] stmts)
+            assertEqual "out-of-range line 99 fails" (Left [99]) (selectLineStatements sql [99] stmts)
+        , testCase "object matching respects dialect case folding, schema qualification, and backticks" $ do
+            let pgSQL =
+                    "CREATE SCHEMA s1; CREATE SCHEMA s2;\n"
+                        <> "CREATE TABLE s1.Orders (id INT);\n"
+                        <> "CREATE TABLE s2.orders (id INT);\n"
+            pgParsed <- parseOrFail PostgreSQL pgSQL
+            let (pgGraph, _, _, _) = analyzeStatementsForLint (parsedInitialSession pgParsed) (parsedUnits pgParsed)
+            assertEqual
+                "PG folds unquoted Orders to orders and matches schema-qualified target"
+                (Right (IntSet.singleton 3))
+                (selectObjectStatements PostgreSQL ["S1.ORDERS"] pgGraph)
+            assertEqual
+                "unmatched schema fails explicitly"
+                (Left ["s3.orders"])
+                (selectObjectStatements PostgreSQL ["s3.orders"] pgGraph)
+
+            let mySQL = "CREATE TABLE `orders` (`id` INT);\n"
+            myParsed <- parseOrFail MySQL mySQL
+            let (myGraph, _, _, _) = analyzeStatementsForLint (parsedInitialSession myParsed) (parsedUnits myParsed)
+            assertEqual
+                "MySQL accepts backtick-quoted object names"
+                (Right (IntSet.singleton 1))
+                (selectObjectStatements MySQL ["`orders`"] myGraph)
+
+            let chSQL =
+                    "CREATE TABLE Events (id Int64) ENGINE = MergeTree ORDER BY id;\n"
+                        <> "CREATE TABLE events (id Int64) ENGINE = MergeTree ORDER BY id;\n"
+            chParsed <- parseOrFail ClickHouse chSQL
+            let (chGraph, _, _, _) = analyzeStatementsForLint (parsedInitialSession chParsed) (parsedUnits chParsed)
+            assertEqual
+                "ClickHouse preserves identifier case"
+                (Right (IntSet.singleton 1))
+                (selectObjectStatements ClickHouse ["Events"] chGraph)
+        , testCase "MySQL implicit DDL commit warns inside BEGIN and autocommit=0, not for temporary tables" $ do
+            let sql =
+                    "BEGIN;\n"
+                        <> "CREATE TEMPORARY TABLE tmp (x INT);\n"
+                        <> "DROP TEMPORARY TABLE tmp;\n"
+                        <> "CREATE TABLE real_t (x INT);\n"
+                        <> "ROLLBACK;\n"
+                        <> "SET autocommit = 0;\n"
+                        <> "CREATE TABLE auto_t (x INT);\n"
+            parsed <- parseOrFail MySQL sql
+            let units = parsedUnits parsed
+                initSess = parsedInitialSession parsed
+                (graph, _, implicitCommits, liveDeps) = analyzeStatementsForLint initSess units
+                report = analyzeStaticRisks MySQL initSess sql units graph implicitCommits liveDeps
+                commits = filter ((== "implicit-ddl-commit") . findingCode) (lintFindings report)
+            assertEqual
+                "only non-temporary DDL inside active tx/autocommit=0 triggers implicit commit"
+                [(4, [1]), (7, [])]
+                [ (locStatement (findingLocation f), findingRelatedStatements f)
+                | f <- commits
+                ]
+            assertBool
+                "all implicit commits are warnings"
+                (all ((== SeverityWarning) . findingSeverity) commits)
+
+            let pgSQL = "BEGIN;\nCREATE TABLE real_t (x INT);\nROLLBACK;\n"
+            pgParsed <- parseOrFail PostgreSQL pgSQL
+            let pgUnits = parsedUnits pgParsed
+                pgInit = parsedInitialSession pgParsed
+                (pgGraph, _, pgImplicit, pgLive) = analyzeStatementsForLint pgInit pgUnits
+                pgReport = analyzeStaticRisks PostgreSQL pgInit pgSQL pgUnits pgGraph pgImplicit pgLive
+            assertBool
+                "PostgreSQL transactional DDL never reports implicit-ddl-commit"
+                (not (any ((== "implicit-ddl-commit") . findingCode) (lintFindings pgReport)))
+        , testCase "lint reports live prior view and FK dependents on DROP and ALTER DROP COLUMN" $ do
+            let sql =
+                    "CREATE TABLE users (id INT PRIMARY KEY);\n"
+                        <> "CREATE TABLE orders (id INT PRIMARY KEY, user_id INT REFERENCES users(id));\n"
+                        <> "CREATE VIEW v_user_orders AS SELECT u.id, o.id AS order_id FROM users u JOIN orders o ON u.id = o.user_id;\n"
+                        <> "DROP TABLE orders;\n"
+                        <> "ALTER TABLE users DROP COLUMN id;\n"
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                initSess = parsedInitialSession parsed
+                (graph, _, implicitCommits, liveDeps) = analyzeStatementsForLint initSess units
+                report = analyzeStaticRisks PostgreSQL initSess sql units graph implicitCommits liveDeps
+                destructive = filter ((== "destructive-ddl") . findingCode) (lintFindings report)
+            assertEqual "both DROP and ALTER produce findings" 2 (length destructive)
+            case destructive of
+                [dropF, alterF] -> do
+                    assertEqual "DROP TABLE orders warns" SeverityWarning (findingSeverity dropF)
+                    assertBool
+                        "DROP TABLE reports public.v_user_orders"
+                        (DependentObject DepView "public.v_user_orders" `elem` findingDependents dropF)
+                    assertEqual "ALTER TABLE users DROP COLUMN id warns" SeverityWarning (findingSeverity alterF)
+                    assertBool
+                        "ALTER DROP COLUMN reports public.v_user_orders"
+                        (DependentObject DepView "public.v_user_orders" `elem` findingDependents alterF)
+                    assertBool
+                        "ALTER DROP COLUMN reports referencing foreign key"
+                        (any ((== DepForeignKey) . depObjKind) (findingDependents alterF))
+                _ -> assertFailure ("expected two destructive-ddl findings, got " ++ show destructive)
+        , testCase "lint suppresses internal barrier noise and reports parse-error cleanly" $ do
+            let sql =
+                    "SET statement_timeout = 0;\n"
+                        <> "CREATE TABLE t (x INT, y INT);\n"
+                        <> "ALTER TABLE t DROP COLUMN x;\n"
+                        <> "SELECT y FROM t;\n"
+                        <> "SELECT '前'; SELECT INTERVAL '1' DAY TO 7;\n"
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                initSess = parsedInitialSession parsed
+                (graph, _, implicitCommits, liveDeps) = analyzeStatementsForLint initSess units
+                report = analyzeStaticRisks PostgreSQL initSess sql units graph implicitCommits liveDeps
+                findings = lintFindings report
+                parseErrs = filter ((== "parse-error") . findingCode) findings
+                barrierNoise = filter ((== "global-barrier") . findingCode) findings
+                destructive = filter ((== "destructive-ddl") . findingCode) findings
+                textOut = renderLintText report
+            assertEqual "one parse error" 1 (length parseErrs)
+            assertEqual "no internal global-barrier warnings emitted" [] barrierNoise
+            case parseErrs of
+                [err] -> do
+                    assertEqual "exact line 5 for parse error" 5 (locStartLine (findingLocation err))
+                    assertEqual "error severity" SeverityError (findingSeverity err)
+                    assertEqual "summary counts error" 1 (summaryErrors (lintSummary report))
+                _ -> assertFailure "expected exactly one parse error"
+            case destructive of
+                [d] -> do
+                    assertEqual
+                        "ALTER DROP COLUMN warns when later statements depend on it"
+                        SeverityWarning
+                        (findingSeverity d)
+                    assertBool "identifies downstream SELECT" (4 `elem` findingRelatedStatements d)
+                    assertEqual "target table recorded" ["t"] (findingTargets d)
+                other -> assertFailure ("expected one destructive-ddl finding, got " ++ show other)
+            assertBool
+                "human text output includes error code and summary"
+                ("parse-error" `T.isInfixOf` textOut && "1 error(s)" `T.isInfixOf` textOut)
+        , testCase "non-breaking ALTER COLUMN SET DEFAULT is not flagged and clean report ends with newline" $ do
+            let sql =
+                    "CREATE TABLE t (x INT);\n"
+                        <> "ALTER TABLE t ALTER COLUMN x SET DEFAULT 0;\n"
+                        <> "DROP TABLE unused_t;\n"
+                        <> "SET statement_timeout = 0;\n"
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                initSess = parsedInitialSession parsed
+                (graph, _, implicitCommits, liveDeps) = analyzeStatementsForLint initSess units
+                report = analyzeStaticRisks PostgreSQL initSess sql units graph implicitCommits liveDeps
+                destructive = filter ((== "destructive-ddl") . findingCode) (lintFindings report)
+            assertEqual "only DROP is reported" 1 (length destructive)
+            case destructive of
+                [d] -> do
+                    assertEqual "isolated DROP stays info even when SET follows" SeverityInfo (findingSeverity d)
+                    assertEqual "no dependents" [] (findingRelatedStatements d)
+                _ -> assertFailure "expected single destructive finding"
+
+            let cleanSQL = "CREATE TABLE clean_t (x INT);\n"
+            cleanParsed <- parseOrFail PostgreSQL cleanSQL
+            let cleanUnits = parsedUnits cleanParsed
+                cleanInit = parsedInitialSession cleanParsed
+                (cg, _, cic, cld) = analyzeStatementsForLint cleanInit cleanUnits
+                cleanOut = renderLintText (analyzeStaticRisks PostgreSQL cleanInit cleanSQL cleanUnits cg cic cld)
+            assertBool "clean text output ends with newline" ("\n" `T.isSuffixOf` cleanOut)
+
+            let jointDropSQL =
+                    "CREATE TABLE p (id INT PRIMARY KEY);\n"
+                        <> "CREATE TABLE c (id INT, pid INT REFERENCES p(id));\n"
+                        <> "DROP TABLE p, c;\n"
+            jointParsed <- parseOrFail MySQL jointDropSQL
+            let jointUnits = parsedUnits jointParsed
+                jointInit = parsedInitialSession jointParsed
+                (jg, _, jic, jld) = analyzeStatementsForLint jointInit jointUnits
+                jointReport = analyzeStaticRisks MySQL jointInit jointDropSQL jointUnits jg jic jld
+            case filter ((== "destructive-ddl") . findingCode) (lintFindings jointReport) of
+                [jd] ->
+                    assertEqual
+                        "dropping parent and child together does not report child FK as broken"
+                        []
+                        (findingDependents jd)
+                other -> assertFailure ("expected one DROP finding, got " ++ show other)
+        ]

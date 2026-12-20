@@ -32,6 +32,7 @@ import PropertyChecks qualified
 import ReductionChecks qualified
 import SemanticAlignmentChecks qualified
 import SqliteOracleChecks qualified
+import StaticAnalysisChecks qualified
 import SyntaxAlignmentChecks qualified
 import System.Environment (getArgs)
 import System.Exit (die)
@@ -65,6 +66,7 @@ tests frontendSeedTests =
         , TraceChecks.tests
         , ReductionChecks.tests
         , ColumnChecks.tests
+        , StaticAnalysisChecks.tests
         , SqliteOracleChecks.tests
         , BenchmarkMetricsChecks.tests
         , BatchReportChecks.tests

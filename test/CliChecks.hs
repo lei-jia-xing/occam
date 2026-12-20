@@ -495,6 +495,122 @@ dumpDependenciesTests =
             assertEqual "invalid options do not write partial graphs" "" out
             assertContains "usage diagnostic" part err
 
+staticSliceAndLintTests :: TestTree
+staticSliceAndLintTests =
+    testGroup
+        "CLI static slice and lint"
+        [ testCase "backward and forward --slice emit exact SQL using --object and --line" $ do
+            let sql =
+                    "SET statement_timeout = 0;\n"
+                        <> "CREATE TABLE parent (id INT PRIMARY KEY);\n"
+                        <> "CREATE TABLE orders (id INT, p INT REFERENCES parent(id));\n"
+                        <> "CREATE VIEW v_orders AS SELECT id FROM orders;\n"
+                        <> "CREATE TABLE logs (msg TEXT);\n"
+            (bCode, bOut, bErr) <-
+                runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "--object", "orders", "-"] sql
+            assertEqual bErr ExitSuccess bCode
+            assertContains "keeps parent" "CREATE TABLE parent" bOut
+            assertContains "keeps orders" "CREATE TABLE orders" bOut
+            assertBool "drops unrelated logs even after SET" (not ("logs" `isInfixOf` bOut))
+            assertBool "drops downstream view in backward mode" (not ("v_orders" `isInfixOf` bOut))
+            assertContains "notes relaxed global statements on stderr" "relaxed" bErr
+
+            (fCode, fOut, fErr) <-
+                runOccamCLIWithStdin ["-d", "postgresql", "--slice", "forward", "--object", "orders", "-"] sql
+            assertEqual fErr ExitSuccess fCode
+            assertContains "keeps orders in forward slice" "CREATE TABLE orders" fOut
+            assertContains "keeps view in forward slice" "CREATE VIEW v_orders" fOut
+            assertBool "drops unrelated parent in forward slice" (not ("CREATE TABLE parent" `isInfixOf` fOut))
+
+            withCLIInput (BSC.pack sql) $ \input _ -> do
+                let outFile = input ++ ".sliced.sql"
+                finally
+                    ( do
+                        (oCode, oOut, oErr) <-
+                            runOccamCLI
+                                [input, "-d", "postgresql", "--slice", "backward", "--line", "2", "--line", "5", "-o", outFile]
+                        assertEqual oErr ExitSuccess oCode
+                        assertEqual "writes to --out instead of stdout" "" oOut
+                        written <- readFile outFile
+                        assertContains "keeps line 2 parent" "CREATE TABLE parent" written
+                        assertContains "keeps line 5 logs" "CREATE TABLE logs" written
+                        assertBool "omits orders" (not ("orders" `isInfixOf` written))
+                    )
+                    ( do
+                        exists <- doesFileExist outFile
+                        when exists (removeFile outFile)
+                    )
+        , testCase "--slice validates target presence, unresolved objects/lines, and flag conflicts" $ do
+            (c0, o0, e0) <- runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "-"] "SELECT 1;"
+            assertEqual e0 (ExitFailure 2) c0
+            assertEqual "no stdout on usage error" "" o0
+            assertContains "requires object or line" "--slice requires at least one --object or --line" e0
+
+            (c1, o1, e1) <- runOccamCLIWithStdin ["-d", "postgresql", "--object", "orders", "-"] "SELECT 1;"
+            assertEqual e1 (ExitFailure 2) c1
+            assertEqual "no stdout on usage error" "" o1
+            assertContains "--object requires --slice" "--object requires --slice" e1
+
+            (cLine, oLine, eLine) <- runOccamCLIWithStdin ["-d", "postgresql", "--line", "1", "-"] "SELECT 1;"
+            assertEqual eLine (ExitFailure 2) cLine
+            assertEqual "no stdout on usage error" "" oLine
+            assertContains "--line requires --slice" "--line requires --slice" eLine
+
+            (c2, o2, e2) <-
+                runOccamCLIWithStdin
+                    ["-d", "postgresql", "--slice", "backward", "--object", "missing_t", "-"]
+                    "CREATE TABLE a (x INT);"
+            assertEqual e2 (ExitFailure 2) c2
+            assertEqual "no stdout on unresolved object" "" o2
+            assertContains "reports unresolved object" "missing_t" e2
+
+            (cMissLine, _, eMissLine) <-
+                runOccamCLIWithStdin
+                    ["-d", "postgresql", "--slice", "backward", "--line", "5", "-"]
+                    "CREATE TABLE a (x INT);"
+            assertEqual eMissLine (ExitFailure 2) cMissLine
+            assertContains "reports unmatched line" "5" eMissLine
+
+            (cRoot, _, eRoot) <-
+                runOccamCLIWithStdin
+                    ["-d", "postgresql", "--slice", "backward", "--root", "1", "-"]
+                    "SELECT 1;"
+            assertEqual eRoot (ExitFailure 2) cRoot
+            assertContains "--root rejected with --slice" "--root requires --dump-deps" eRoot
+        , testCase "--lint emits text and JSON reports with live dependents and exits 1 on parse errors" $ do
+            let mysqlTx = "BEGIN;\nCREATE TABLE t (x INT);\nROLLBACK;\n"
+            (tCode, tOut, tErr) <- runOccamCLIWithStdin ["-d", "mysql", "--lint", "text", "-"] mysqlTx
+            assertEqual tErr ExitSuccess tCode
+            assertContains "text lint flags implicit DDL commit" "implicit-ddl-commit" tOut
+
+            let dropViewSQL =
+                    "CREATE TABLE orders (id INT PRIMARY KEY);\n"
+                        <> "CREATE VIEW v_orders AS SELECT id FROM orders;\n"
+                        <> "DROP TABLE orders;\n"
+            (jCode, jOut, jErr) <- runOccamCLIWithStdin ["-d", "postgresql", "--lint", "json", "-"] dropViewSQL
+            assertEqual jErr ExitSuccess jCode
+            case eitherDecodeStrict' (BSC.pack jOut) :: Either String Value of
+                Left e -> assertFailure ("--lint json invalid: " ++ e)
+                Right _ -> do
+                    assertContains "json flags live view dependent" "\"public.v_orders\"" jOut
+                    assertContains "json elevates DROP to warning" "\"warning\"" jOut
+
+            let badPG = "SELECT 1;\nSELECT INTERVAL '1' DAY TO 7;\n"
+            (pCode, pOut, _) <- runOccamCLIWithStdin ["-d", "postgresql", "--lint", "json", "-"] badPG
+            assertEqual "parse error exits 1" (ExitFailure 1) pCode
+            case eitherDecodeStrict' (BSC.pack pOut) :: Either String Value of
+                Left e -> assertFailure ("--lint json invalid on parse error: " ++ e)
+                Right _ -> assertContains "json still emitted with parse-error" "\"parse-error\"" pOut
+
+            (xCode, xOut, xErr) <-
+                runOccamCLIWithStdin ["-d", "sqlite", "--lint", "text", "--oracle", "false", "-"] "SELECT 1;"
+            assertEqual xErr (ExitFailure 2) xCode
+            assertEqual "no stdout on conflict" "" xOut
+            assertContains "lint conflicts with oracle" "--lint cannot be combined" xErr
+        ]
+    where
+        assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
+
 tests :: TestTree
 tests =
     testGroup
@@ -1027,6 +1143,7 @@ tests =
                     Right _ -> assertBool "missing statements key" ("\"statements\"" `isInfixOf` out)
         , explainSliceTests
         , dumpDependenciesTests
+        , staticSliceAndLintTests
         , testCase "informational actions exit 0 without input file" $ do
             (dCode, dOut, _) <- runOccamCLI ["--list-dialects"]
             assertEqual "--list-dialects exit code" ExitSuccess dCode

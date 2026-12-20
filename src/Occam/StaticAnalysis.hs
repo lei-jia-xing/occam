@@ -1,0 +1,602 @@
+-- | Pure static SQL slicing and migration/DDL risk analysis over the dependency graph.
+module Occam.StaticAnalysis (
+    SliceDirection (..),
+    FindingSeverity (..),
+    DestructiveKind (..),
+    FindingLocation (..),
+    DependentObject (..),
+    StaticFinding (..),
+    LintSummary (..),
+    LintReport (..),
+    selectObjectStatements,
+    selectLineStatements,
+    staticSliceSQL,
+    analyzeStaticRisks,
+    renderLintText,
+) where
+
+import Data.Aeson (ToJSON (..), object, (.=))
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.IntSet (IntSet)
+import Data.IntSet qualified as IntSet
+import Data.List (isSuffixOf)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Text.Encoding.Error (lenientDecode)
+import Occam.Core.Schema (
+    AlterDomainDef (alterDomainTarget),
+    AlterStatisticsDef (alterStatsTarget),
+    AlterTable (alterTableChanges, alterTableTarget),
+    AlterTypeDef (alterTypeTarget),
+    DataWrite (dataWriteKind, dataWriteTarget),
+    DomainDef (domainName),
+    DropObject (..),
+    DropOp (dropObjects),
+    Ident,
+    IndexDef (indexRef, indexTable),
+    IndexRef (..),
+    Name (..),
+    NameRef (nameRefName),
+    PartitionLink (linkChild),
+    RefreshOp (refreshTarget),
+    RenameOp (..),
+    SchemaDef (schemaName),
+    SequenceDef (sequenceName),
+    SequenceWrite (sequenceWriteTarget),
+    StatisticsDef (statsName, statsTable),
+    TableDef (tableName),
+    TriggerRef (..),
+    TypeDef (typeName),
+    ViewDef (viewName),
+    WriteKind (TruncateWrite),
+    nameText,
+ )
+import Occam.Core.Semantics (
+    CatalogOp (..),
+    SemanticFacts (factOps),
+    SessionInit,
+    TriggerDef (triggerRef, triggerTable),
+ )
+import Occam.Core.Types (Span (..), Statement (..), StatementId (..))
+import Occam.Dependency (
+    DependencyGraph (..),
+    DependentKind (..),
+    LiveDependent (..),
+    isBreakingAlterChange,
+ )
+import Occam.Facts (StatementUnit (..))
+import Occam.Frontend.Context (
+    IdentifierClass (IdentRelation),
+    IdentifierRules,
+    foldIdentText,
+    identifierRulesFor,
+    literalRelationName,
+ )
+import Occam.Frontend.Diagnostic (ParseError (..))
+import Occam.Frontend.Span (ByteSpan (..))
+import Occam.Parser.Types (SQLDialect (..), defaultServerConfig, dialectName)
+import Occam.Proposals (buildRelaxedGraph)
+import Occam.Reducer.Statement (cutRemovedStatementInts)
+import Occam.Slicer (backwardSliceManyFast, forwardSliceMany)
+
+-- | Direction of traversal when slicing the static dependency graph.
+data SliceDirection
+    = SliceBackward
+    | SliceForward
+    deriving (Eq, Show)
+
+-- | Severity level emitted by static risk analysis.
+data FindingSeverity
+    = SeverityError
+    | SeverityWarning
+    | SeverityInfo
+    deriving (Eq, Ord, Show)
+
+instance ToJSON FindingSeverity where
+    toJSON = \case
+        SeverityError -> toJSON ("error" :: Text)
+        SeverityWarning -> toJSON ("warning" :: Text)
+        SeverityInfo -> toJSON ("info" :: Text)
+
+-- | Class of potentially breaking or destructive DDL statement.
+data DestructiveKind
+    = DestructiveDrop
+    | DestructiveTruncate
+    | DestructiveRename
+    | DestructiveAlter
+    deriving (Eq, Show)
+
+instance ToJSON DestructiveKind where
+    toJSON = \case
+        DestructiveDrop -> toJSON ("drop" :: Text)
+        DestructiveTruncate -> toJSON ("truncate" :: Text)
+        DestructiveRename -> toJSON ("rename" :: Text)
+        DestructiveAlter -> toJSON ("alter" :: Text)
+
+-- | Source location of a finding in 1-based line/column and UTF-8 byte offsets.
+data FindingLocation = FindingLocation
+    { locStatement :: !Int
+    , locStartByte :: !Int
+    , locEndByte :: !Int
+    , locStartLine :: !Int
+    , locStartCol :: !Int
+    }
+    deriving (Eq, Show)
+
+instance ToJSON FindingLocation where
+    toJSON FindingLocation {..} =
+        object
+            [ "statement" .= locStatement
+            , "start_byte" .= locStartByte
+            , "end_byte" .= locEndByte
+            , "line" .= locStartLine
+            , "column" .= locStartCol
+            ]
+
+-- | Live catalog object referencing a target modified or removed by a DDL statement.
+data DependentObject = DependentObject
+    { depObjKind :: !DependentKind
+    , depObjName :: !Text
+    }
+    deriving (Eq, Ord, Show)
+
+instance ToJSON DependentObject where
+    toJSON DependentObject {..} =
+        object
+            [ "kind" .= dependentKindText depObjKind
+            , "name" .= depObjName
+            ]
+
+dependentKindText :: DependentKind -> Text
+dependentKindText = \case
+    DepView -> "view"
+    DepMaterializedView -> "materialized_view"
+    DepForeignKey -> "foreign_key"
+    DepIndex -> "index"
+    DepTrigger -> "trigger"
+
+-- | Single diagnostic produced by static migration/SQL analysis.
+data StaticFinding = StaticFinding
+    { findingSeverity :: !FindingSeverity
+    , findingCode :: !Text
+    , findingMessage :: !Text
+    , findingLocation :: !FindingLocation
+    , findingTargets :: ![Text]
+    , findingDependents :: ![DependentObject]
+    , findingRelatedStatements :: ![Int]
+    }
+    deriving (Eq, Show)
+
+instance ToJSON StaticFinding where
+    toJSON StaticFinding {..} =
+        object
+            [ "severity" .= findingSeverity
+            , "code" .= findingCode
+            , "message" .= findingMessage
+            , "location" .= findingLocation
+            , "targets" .= findingTargets
+            , "dependents" .= findingDependents
+            , "related_statements" .= findingRelatedStatements
+            ]
+
+-- | Aggregate finding counts across a lint report.
+data LintSummary = LintSummary
+    { summaryErrors :: !Int
+    , summaryWarnings :: !Int
+    , summaryInfo :: !Int
+    }
+    deriving (Eq, Show)
+
+instance ToJSON LintSummary where
+    toJSON LintSummary {..} =
+        object
+            [ "errors" .= summaryErrors
+            , "warnings" .= summaryWarnings
+            , "info" .= summaryInfo
+            ]
+
+-- | Complete static risk report for one SQL script.
+data LintReport = LintReport
+    { lintDialect :: !SQLDialect
+    , lintStatements :: !Int
+    , lintSummary :: !LintSummary
+    , lintFindings :: ![StaticFinding]
+    }
+    deriving (Eq, Show)
+
+instance ToJSON LintReport where
+    toJSON LintReport {..} =
+        object
+            [ "dialect" .= dialectName lintDialect
+            , "statements" .= lintStatements
+            , "summary" .= lintSummary
+            , "findings" .= lintFindings
+            ]
+
+{- | Resolve user-supplied object names against statements that define, alter, target, or drop them.
+Accepts backtick-quoted segments for MySQL/MariaDB and returns all unresolved names on 'Left'.
+-}
+selectObjectStatements :: SQLDialect -> [Text] -> DependencyGraph -> Either [Text] IntSet
+selectObjectStatements dialect queries graph =
+    case unresolved of
+        (_ : _) -> Left unresolved
+        [] -> Right (IntSet.fromList matched)
+    where
+        rules = identifierRulesFor dialect defaultServerConfig
+        stmtTargets =
+            [ (unStatementId sid, concatMap opTargetNames (factOps facts))
+            | (sid, facts) <- Map.toAscList (graphFacts graph)
+            ]
+        resolveOne raw = case parseObjectQuery dialect rules raw of
+            Nothing -> Left raw
+            Just target ->
+                let hits =
+                        [ sid
+                        | (sid, names) <- stmtTargets
+                        , any (matchObjectName target) names
+                        ]
+                 in if null hits then Left raw else Right hits
+        (unresolved, matchedGroups) = foldr collect ([], []) queries
+        collect q (errs, hits) = case resolveOne q of
+            Left err -> (err : errs, hits)
+            Right found -> (errs, found : hits)
+        matched = concat matchedGroups
+
+parseObjectQuery :: SQLDialect -> IdentifierRules -> Text -> Maybe Name
+parseObjectQuery dialect rules raw
+    | dialect `elem` [MySQL, MariaDB] && T.isInfixOf "`" raw = do
+        rawParts <- splitBacktickName (T.strip raw)
+        Name <$> traverse (\(txt, quoted) -> Just (foldIdentText rules IdentRelation quoted txt)) rawParts
+    | otherwise = literalRelationName rules raw
+
+-- Split dot-separated identifier parts where segments may be wrapped in MySQL backticks.
+splitBacktickName :: Text -> Maybe [(Text, Bool)]
+splitBacktickName input
+    | T.null input = Nothing
+    | otherwise = go input
+    where
+        go rest = case T.uncons rest of
+            Nothing -> Nothing
+            Just ('`', afterOpen) -> do
+                (part, remaining) <- readQuoted afterOpen ""
+                if T.null part
+                    then Nothing
+                    else case T.uncons remaining of
+                        Nothing -> Just [(part, True)]
+                        Just ('.', more) -> ((part, True) :) <$> go more
+                        Just _ -> Nothing
+            Just _ ->
+                let (part, remaining) = T.break (== '.') rest
+                    trimmed = T.strip part
+                 in if T.null trimmed || T.isInfixOf "`" trimmed
+                        then Nothing
+                        else case T.uncons remaining of
+                            Nothing -> Just [(trimmed, False)]
+                            Just ('.', more) -> ((trimmed, False) :) <$> go more
+                            Just _ -> Nothing
+        readQuoted src acc = case T.uncons src of
+            Nothing -> Nothing
+            Just ('`', afterTick) -> case T.uncons afterTick of
+                Just ('`', more) -> readQuoted more (acc <> "`")
+                _ -> Just (acc, afterTick)
+            Just (c, more) -> readQuoted more (T.snoc acc c)
+
+{- | Resolve 1-based source line numbers to statements whose UTF-8 span covers each line.
+Returns any line numbers that fall outside every statement on 'Left'.
+-}
+selectLineStatements :: ByteString -> [Int] -> [Statement] -> Either [Int] IntSet
+selectLineStatements sql lineNums statements =
+    case unmatched of
+        (_ : _) -> Left unmatched
+        [] -> Right (IntSet.fromList matched)
+    where
+        ranges =
+            [ ( unStatementId (stmtId stmt)
+              , fst (byteOffsetToLineCol sql start)
+              , fst (byteOffsetToLineCol sql (max start (end - 1)))
+              )
+            | stmt <- statements
+            , let Span start end = stmtSpan stmt
+            ]
+        (unmatched, matchedGroups) = foldr collect ([], []) lineNums
+        collect lineNo (errs, hits) =
+            let matching = [sid | (sid, sLine, eLine) <- ranges, lineNo >= sLine && lineNo <= eLine]
+             in if null matching then (lineNo : errs, hits) else (errs, matching : hits)
+        matched = concat matchedGroups
+
+{- | Suffix-match normalized identifier parts so @orders@ matches @public.orders@
+while @public.orders@ does not match @archive.orders@.
+-}
+matchObjectName :: Name -> Name -> Bool
+matchObjectName (Name wanted) (Name actual) =
+    not (null wanted) && wanted `isSuffixOf` actual
+
+-- | Slice @sql@ in exact source bytes using the supplied dependency graph.
+staticSliceSQL ::
+    ByteString ->
+    [Statement] ->
+    DependencyGraph ->
+    SliceDirection ->
+    IntSet ->
+    ([Statement], ByteString)
+staticSliceSQL sql statements graph direction roots =
+    let kept = case direction of
+            SliceBackward -> backwardSliceManyFast roots graph
+            SliceForward -> forwardSliceMany roots graph
+     in ( filter (\stmt -> IntSet.member (unStatementId (stmtId stmt)) kept) statements
+        , cutRemovedStatementInts sql statements kept
+        )
+
+{- | Compute actionable static migration and DDL risks: syntax errors, MySQL/MariaDB
+implicit DDL commits inside active transactions, and destructive DDL annotated with
+live catalog dependents (views, FKs, indexes, triggers) and downstream statements.
+-}
+analyzeStaticRisks ::
+    SQLDialect ->
+    SessionInit ->
+    ByteString ->
+    [StatementUnit] ->
+    DependencyGraph ->
+    Map StatementId (Maybe StatementId) ->
+    Map StatementId [LiveDependent] ->
+    LintReport
+analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDependents =
+    LintReport
+        { lintDialect = dialect
+        , lintStatements = length units
+        , lintSummary = summarize findings
+        , lintFindings = findings
+        }
+    where
+        stmtList = map unitStatement units
+        -- Use the barrier-free graph for downstream statement attribution so
+        -- unrelated SET or procedural statements do not fabricate impact.
+        relaxedGraph = buildRelaxedGraph initialSession stmtList graph
+        findings = concatMap unitFindings units
+
+        unitFindings unit =
+            let stmt = unitStatement unit
+                sid = stmtId stmt
+                sidInt = unStatementId sid
+                stmtLoc = makeLocation sql sidInt (stmtSpan stmt)
+                parseFindings = case unitParseError unit of
+                    Nothing -> []
+                    Just err ->
+                        let ByteSpan s e = parseErrorSpan err
+                         in [ StaticFinding
+                                { findingSeverity = SeverityError
+                                , findingCode = "parse-error"
+                                , findingMessage = parseErrorMessage err
+                                , findingLocation = makeLocation sql sidInt (Span s e)
+                                , findingTargets = []
+                                , findingDependents = []
+                                , findingRelatedStatements = []
+                                }
+                            ]
+                implicitCommitFindings = case Map.lookup sid implicitCommits of
+                    Nothing -> []
+                    Just opener ->
+                        let related = maybe [] (pure . unStatementId) opener
+                            openerText = case opener of
+                                Just (StatementId openId) ->
+                                    " opened at statement #" <> T.pack (show openId)
+                                Nothing ->
+                                    " (active transaction or autocommit disabled)"
+                         in [ StaticFinding
+                                { findingSeverity = SeverityWarning
+                                , findingCode = "implicit-ddl-commit"
+                                , findingMessage =
+                                    "DDL statement forces an implicit commit inside an active transaction"
+                                        <> openerText
+                                , findingLocation = stmtLoc
+                                , findingTargets = []
+                                , findingDependents = []
+                                , findingRelatedStatements = related
+                                }
+                            ]
+                ops = maybe [] factOps (Map.lookup sid (graphFacts graph))
+                dependents =
+                    IntSet.toAscList $
+                        IntSet.delete sidInt (forwardSliceMany (IntSet.singleton sidInt) relaxedGraph)
+                liveObjs =
+                    [ DependentObject (depKind d) (nameText (depName d))
+                    | d <- Map.findWithDefault [] sid liveDependents
+                    ]
+                destructiveFindings =
+                    [ mkDestructiveFinding stmtLoc kind targets liveObjs dependents
+                    | (kind, targets) <- concatMap destructiveTargets ops
+                    ]
+             in parseFindings ++ implicitCommitFindings ++ destructiveFindings
+
+        mkDestructiveFinding loc kind targets liveObjs dependents =
+            let severity =
+                    if null liveObjs && null dependents
+                        then SeverityInfo
+                        else SeverityWarning
+                targetTexts = map nameText targets
+                targetList =
+                    if null targetTexts
+                        then ""
+                        else " on " <> T.intercalate ", " targetTexts
+                objSuffix =
+                    if null liveObjs
+                        then ""
+                        else
+                            " (breaks/references: "
+                                <> T.intercalate
+                                    ", "
+                                    [dependentKindText (depObjKind o) <> " " <> depObjName o | o <- liveObjs]
+                                <> ")"
+                stmtSuffix =
+                    if null dependents
+                        then ""
+                        else
+                            " (later dependents: "
+                                <> T.intercalate ", " (map (\i -> "#" <> T.pack (show i)) dependents)
+                                <> ")"
+             in StaticFinding
+                    { findingSeverity = severity
+                    , findingCode = "destructive-ddl"
+                    , findingMessage =
+                        destructiveVerb kind <> targetList <> objSuffix <> stmtSuffix
+                    , findingLocation = loc
+                    , findingTargets = targetTexts
+                    , findingDependents = liveObjs
+                    , findingRelatedStatements = dependents
+                    }
+
+        destructiveVerb = \case
+            DestructiveDrop -> "DROP statement"
+            DestructiveTruncate -> "TRUNCATE statement"
+            DestructiveRename -> "RENAME statement"
+            DestructiveAlter -> "Potentially breaking ALTER TABLE"
+
+        summarize = foldl' step (LintSummary 0 0 0)
+        step acc finding = case findingSeverity finding of
+            SeverityError -> acc {summaryErrors = summaryErrors acc + 1}
+            SeverityWarning -> acc {summaryWarnings = summaryWarnings acc + 1}
+            SeverityInfo -> acc {summaryInfo = summaryInfo acc + 1}
+
+-- | Render a 'LintReport' as concise single-line diagnostics.
+renderLintText :: LintReport -> Text
+renderLintText LintReport {..}
+    | null lintFindings =
+        "No static risks found (" <> T.pack (show lintStatements) <> " statements).\n"
+    | otherwise =
+        T.unlines (map formatFinding lintFindings ++ [summaryLine])
+    where
+        formatFinding StaticFinding {..} =
+            let FindingLocation {..} = findingLocation
+                singleLineMsg =
+                    let collapsed = T.unwords (T.words findingMessage)
+                        (prefix, rest) = T.splitAt 160 collapsed
+                     in if T.null rest then prefix else prefix <> "…"
+             in T.pack (show locStartLine)
+                    <> ":"
+                    <> T.pack (show locStartCol)
+                    <> ": "
+                    <> severityText findingSeverity
+                    <> " ["
+                    <> findingCode
+                    <> "]: "
+                    <> singleLineMsg
+        severityText = \case
+            SeverityError -> "error"
+            SeverityWarning -> "warning"
+            SeverityInfo -> "info"
+        LintSummary {..} = lintSummary
+        summaryLine =
+            T.pack (show lintStatements)
+                <> " statements: "
+                <> T.pack (show summaryErrors)
+                <> " error(s), "
+                <> T.pack (show summaryWarnings)
+                <> " warning(s), "
+                <> T.pack (show summaryInfo)
+                <> " info."
+
+makeLocation :: ByteString -> Int -> Span -> FindingLocation
+makeLocation sql sid (Span start end) =
+    let (line, col) = byteOffsetToLineCol sql start
+     in FindingLocation
+            { locStatement = sid
+            , locStartByte = start
+            , locEndByte = end
+            , locStartLine = line
+            , locStartCol = col
+            }
+
+byteOffsetToLineCol :: ByteString -> Int -> (Int, Int)
+byteOffsetToLineCol sql rawOffset =
+    let clamped = max 0 (min (BS.length sql) rawOffset)
+        prefix = BS.take clamped sql
+        newlineIndices = BS.elemIndices 0x0A prefix
+        line = length newlineIndices + 1
+        lineStart = if null newlineIndices then 0 else last newlineIndices + 1
+        col = T.length (TE.decodeUtf8With lenientDecode (BS.drop lineStart prefix)) + 1
+     in (line, col)
+
+opTargetNames :: CatalogOp -> [Name]
+opTargetNames = \case
+    DefineTableOp td -> [tableName td]
+    DefineViewOp vd -> [viewName vd]
+    DefineIndexOp idx -> indexRefNames (indexRef idx) ++ [nameRefName (indexTable idx)]
+    DefineTriggerOp tr -> triggerRefNames (triggerRef tr) ++ [nameRefName (triggerTable tr)]
+    DefineSequenceOp sd -> [sequenceName sd]
+    DefineTypeOp td -> [typeName td]
+    DefineDomainOp dd -> [domainName dd]
+    DefineStatisticsOp sd -> [statsName sd, nameRefName (statsTable sd)]
+    DefineSchemaOp sd -> [schemaName sd]
+    ReadOp _ -> []
+    ReadCatalogOp -> []
+    ReadFieldOp _ -> []
+    ReadTypeOp _ -> []
+    CheckCatalogWriteOp _ -> []
+    WriteDataOp dw -> [nameRefName (dataWriteTarget dw)]
+    PurgeMariaDBHistoryOp target _ -> [nameRefName target]
+    WriteSequenceOp sw -> [nameRefName (sequenceWriteTarget sw)]
+    AlterTableOp at -> [nameRefName (alterTableTarget at)]
+    AlterTypeOp at -> [alterTypeTarget at]
+    AlterDomainOp ad -> [alterDomainTarget ad]
+    AlterStatisticsOp as -> [alterStatsTarget as]
+    AttachPartitionOp link -> [nameRefName (linkChild link)]
+    DetachPartitionOp link -> [nameRefName (linkChild link)]
+    AttachInheritOp link -> [nameRefName (linkChild link)]
+    DetachInheritOp link -> [nameRefName (linkChild link)]
+    DropCatalogOp dropOp -> concatMap dropObjectNames (dropObjects dropOp)
+    RenameOp _ renameOp -> renameOpNames renameOp
+    RefreshCatalogOp rf -> [nameRefName (refreshTarget rf)]
+
+destructiveTargets :: CatalogOp -> [(DestructiveKind, [Name])]
+destructiveTargets = \case
+    DropCatalogOp dropOp ->
+        [(DestructiveDrop, concatMap dropObjectNames (dropObjects dropOp))]
+    RenameOp _ renameOp ->
+        [(DestructiveRename, renameSourceNames renameOp)]
+    WriteDataOp dw
+        | TruncateWrite _ _ <- dataWriteKind dw ->
+            [(DestructiveTruncate, [nameRefName (dataWriteTarget dw)])]
+    AlterTableOp at
+        | any isBreakingAlterChange (alterTableChanges at) ->
+            [(DestructiveAlter, [nameRefName (alterTableTarget at)])]
+    _ -> []
+
+dropObjectNames :: DropObject -> [Name]
+dropObjectNames = \case
+    DropRelation nr _ -> [nameRefName nr]
+    DropIndex ref -> indexRefNames ref
+    DropTrigger ref -> triggerRefNames ref
+    DropSequence nr -> [nameRefName nr]
+    DropType n -> [n]
+    DropDomain n -> [n]
+    DropStatistics n -> [n]
+    DropSchema n -> [n]
+
+indexRefNames :: IndexRef -> [Name]
+indexRefNames = \case
+    NamedIndex n -> [n]
+    TableIndex nr ident -> [appendIdent (nameRefName nr) ident]
+
+triggerRefNames :: TriggerRef -> [Name]
+triggerRefNames = \case
+    NamedTrigger n -> [n]
+    TableTrigger nr ident -> [appendIdent (nameRefName nr) ident]
+
+renameOpNames :: RenameOp -> [Name]
+renameOpNames = \case
+    RenameRelation src dst _ -> [nameRefName src, dst]
+    RenamePermanentRelation src dst _ -> [nameRefName src, dst]
+    RenameColumnOp src _ _ _ -> [nameRefName src]
+
+renameSourceNames :: RenameOp -> [Name]
+renameSourceNames = \case
+    RenameRelation src _ _ -> [nameRefName src]
+    RenamePermanentRelation src _ _ -> [nameRefName src]
+    RenameColumnOp src _ _ _ -> [nameRefName src]
+
+appendIdent :: Name -> Ident -> Name
+appendIdent (Name parts) ident = Name (parts ++ [ident])

@@ -8,7 +8,7 @@ module Options.Parser (
 ) where
 
 import Completion (parseShellType, supportedShells)
-import Control.Applicative ((<|>))
+import Control.Applicative (many, (<|>))
 import Data.Text qualified as T
 import Occam qualified
 
@@ -17,16 +17,20 @@ import Occam.Reducer (ColumnMode (..), ConfigError (..), StatementSearchPolicy, 
 import Options (
     Action (..),
     DumpDepsMode,
+    LintFormat,
     RawOptions (..),
     ReductionStrategy (..),
+    SliceDirection,
     Specified (..),
     defaultRawOptions,
     getSpecified,
     parseColorMode,
     parseDumpDepsMode,
+    parseLintFormat,
     parseLogFormat,
     parseLogLevel,
     parseSQLDialectConfig,
+    parseSliceDirection,
     parseStatementOrder,
     parseStrategy,
  )
@@ -294,6 +298,22 @@ baseOptionsParser =
                 )
             )
         <*> dumpDepsParser
+        <*> sliceDirectionParser
+        <*> many
+            ( strOption
+                ( long "line"
+                    <> metavar "LINE"
+                    <> help "With --slice, select the statement covering one-based LINE (repeatable)"
+                )
+            )
+        <*> many
+            ( strOption
+                ( long "object"
+                    <> metavar "NAME"
+                    <> help "With --slice, select statements that define, alter, target, or drop NAME (repeatable)"
+                )
+            )
+        <*> lintFormatParser
         <*> optional
             ( strOption
                 ( long "root"
@@ -312,6 +332,28 @@ dumpDepsParser =
                 <> metavar "reduced|full"
                 <> help "Write Graphviz DOT without running SQL. Use reduced for reachability or full for every edge."
                 <> completeWith ["reduced", "full"]
+            )
+
+sliceDirectionParser :: Parser (Maybe SliceDirection)
+sliceDirectionParser =
+    optional $
+        option
+            (eitherReader (configReader parseSliceDirection))
+            ( long "slice"
+                <> metavar "backward|forward"
+                <> help "Emit exact-byte static SQL slice without running SQL; requires --object or --line."
+                <> completeWith ["backward", "forward"]
+            )
+
+lintFormatParser :: Parser (Maybe LintFormat)
+lintFormatParser =
+    optional $
+        option
+            (eitherReader (configReader parseLintFormat))
+            ( long "lint"
+                <> metavar "text|json"
+                <> help "Report static migration and dependency risks without running SQL (exit 1 on parse errors)."
+                <> completeWith ["text", "json"]
             )
 
 optionSpecified :: ReadM a -> Mod OptionFields (Specified a) -> Specified a -> Parser (Specified a)
@@ -412,16 +454,17 @@ quickHelp =
         , "  -c, --oracle COMMAND  Feed SQL to COMMAND on stdin; exit 0 keeps it"
         , ""
         , "Inspect instead (no SQL execution):"
+        , "  --slice DIR           Exact slice (backward|forward) via --object/--line"
+        , "  --lint text|json      Check syntax, implicit DDL commits, and breaking DDL"
         , "  --explain-slice 7:5   Why does statement 7 depend on 5? IDs start at 1"
         , "  --dump-deps reduced   Graphviz DOT; full keeps all edges, --root ID to slice"
         , ""
         , "Common options:"
-        , "  -o, --out FILE        Write reduced SQL to FILE"
+        , "  -o, --out FILE        Write output to FILE"
         , "  -j, --jobs N          Concurrent oracle runs (default: 1)"
         , "  --timeout SECONDS     Per oracle run (default: 10)"
         , "  --budget SECONDS      Total time; exit 124 keeps the last checkpoint"
-        , "  --scope LEVEL         statements (default), syntax or syntax+columns"
-        , "                        Each level includes the previous one."
+        , "  --scope LEVEL         statements (default), syntax, or syntax+columns"
         , ""
         , "Example: occam case.sql -d sqlite --result-oracle -o small.sql"
         , "See --list-dialects for dialects or --help-all for every option."
