@@ -10,6 +10,7 @@ module Occam.Frontend.Semantics.Sequence (
     inIgnoredFunctionRoot,
     recordSequenceExpr,
     sequenceEffectsForStatement,
+    tableDefaultSequenceBindings,
 ) where
 
 import Data.List (unsnoc)
@@ -238,15 +239,29 @@ sequenceEffectsForStatement ctx stmt = case stmt of
     _ -> initialSequenceState []
     where
         visitAlterAction st (L _ action) = case action of
-            AST.AlterAddColumn _ cols _ -> foldl' visitColDefaults st cols
+            AST.AlterAddColumn _ cols _ -> foldl' (visitColDefaults ctx) st cols
             _ -> st
-        visitColDefaults st (L _ col) =
-            foldl' visitColConstraint st (AST.columnConstraints col)
-        visitColConstraint st (L _ cc) = case cc of
-            AST.ColumnConstraintNamed _ inner -> visitColConstraint st (L (ByteSpan 0 0) inner)
-            AST.ColumnConstraintOnConflict inner _ -> visitColConstraint st (L (ByteSpan 0 0) inner)
-            AST.ColumnConstraintDefault (L sp expr) -> visitExprSeq ctx sp expr st
-            _ -> st
+
+-- DuckDB binds sequence names in column defaults at CREATE time, but
+-- evaluates the expressions only when rows need their defaults.
+tableDefaultSequenceBindings :: AnalysisContext -> AST.Statement -> [Core.NameRef]
+tableDefaultSequenceBindings ctx (AST.StatementCreate (L _ create))
+    | ctxDialect ctx == DuckDB
+    , AST.CreateTableObject ct <- locValue (AST.createObject create) =
+        let defs = [col | L _ (AST.TableElementColumn col) <- AST.createTableElements ct]
+            bindings = foldl' (visitColDefaults ctx) (initialSequenceState []) defs
+         in seqReads bindings ++ seqWrites bindings
+tableDefaultSequenceBindings _ _ = []
+
+visitColDefaults :: AnalysisContext -> SequenceState -> Located AST.ColumnDef -> SequenceState
+visitColDefaults ctx st (L _ col) =
+    foldl' visitColConstraint st (AST.columnConstraints col)
+    where
+        visitColConstraint acc (L _ cc) = case cc of
+            AST.ColumnConstraintNamed _ inner -> visitColConstraint acc (L (ByteSpan 0 0) inner)
+            AST.ColumnConstraintOnConflict inner _ -> visitColConstraint acc (L (ByteSpan 0 0) inner)
+            AST.ColumnConstraintDefault (L sp expr) -> visitExprSeq ctx sp expr acc
+            _ -> acc
 
 visitExprSeq :: AnalysisContext -> ByteSpan -> AST.Expr -> SequenceState -> SequenceState
 visitExprSeq ctx sp expr st0 =
