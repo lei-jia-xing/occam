@@ -2881,8 +2881,9 @@ duckdbLimitPercentTests =
         , testCase "reject invalid percentage forms and don't route other dialects through DuckDB"
             $ forM_
                 [ (duckdbProfile, "SELECT 1 LIMIT (20) PERCENT;", "PERCENT")
-                , (duckdbProfile, "SELECT 1 LIMIT 0x14 PERCENT;", "0x14")
-                , (duckdbProfile, "SELECT 1 LIMIT 0b10100%;", "0b10100")
+                , -- DuckDB reads decimal 0 first; the following identifier is the unexpected token.
+                  (duckdbProfile, "SELECT 1 LIMIT 0x14 PERCENT;", "x14")
+                , (duckdbProfile, "SELECT 1 LIMIT 0b10100%;", "b10100")
                 , (duckdbProfile, "SELECT 1 LIMIT 2 + 18%;", "")
                 , (duckdbProfile, "SELECT 1 LIMIT ALL%;", "%")
                 , (duckdbProfile, "SELECT 1 LIMIT (20%);", ")")
