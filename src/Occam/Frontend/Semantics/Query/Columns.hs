@@ -702,7 +702,7 @@ simpleProjectionOrdinal dialect (AST.ExprLiteral (AST.Literal LitNumber raw))
         Just pos
     where
         token
-            | dialect == SQLite = BSC.filter (/= '_') raw
+            | dialect `elem` [SQLite, DuckDB] = BSC.filter (/= '_') raw
             | otherwise = raw
         readPosition bytes
             | dialect == SQLite

@@ -39,6 +39,7 @@ import Data.Char (chr, isAlpha, isAlphaNum)
 import Data.Word (Word8)
 import Occam.Frontend.Lexer.Keyword (Keyword (..))
 import Occam.Frontend.Lexer.Token (LiteralKind (..), Token (..), WordToken (..))
+import Occam.Parser.Dialect (NumericLexing (..))
 import Occam.Parser.Types (SQLDialect (..))
 
 {-# INLINE isAsciiWhitespace #-}
@@ -214,45 +215,47 @@ scanDollarTagCont bs = go
             | otherwise = idx
 
 -- | Scan a numeric literal body starting at @i@.
-scanNumber :: ByteString -> Int -> Bool -> Int -> Int
-scanNumber bs !len !sqliteNumbers !i
-    | at i == 48
+scanNumber :: ByteString -> Int -> NumericLexing -> Int -> Int
+scanNumber bs !len !numbers !i
+    | numbers /= DuckDBNumbers
+    , at i == 48
     , hasByteAt (i + 1) 120 || hasByteAt (i + 1) 88
     , Just b2 <- byteAt (i + 2)
     , isAsciiHexDigit b2 =
-        scanDigits bs len sqliteNumbers isAsciiHexDigit (i + 2)
-    | not sqliteNumbers
+        scanDigits bs len separators isAsciiHexDigit (i + 2)
+    | numbers == StandardNumbers
     , at i == 48
     , hasByteAt (i + 1) 98 || hasByteAt (i + 1) 66
     , Just b2 <- byteAt (i + 2)
     , isAsciiBinDigit b2 =
         scanWhile bs len isAsciiBinDigit (i + 2)
     | otherwise =
-        let !intEnd = scanDigits bs len sqliteNumbers isAsciiDigit i
+        let !intEnd = scanDigits bs len separators isAsciiDigit i
          in if hasByteAt intEnd 46 && not (hasByteAt (intEnd + 1) 46)
                 then
-                    scanNumberExponent bs len sqliteNumbers (scanDigits bs len sqliteNumbers isAsciiDigit (intEnd + 1))
-                else scanNumberExponent bs len sqliteNumbers intEnd
+                    scanNumberExponent bs len separators (scanDigits bs len separators isAsciiDigit (intEnd + 1))
+                else scanNumberExponent bs len separators intEnd
     where
+        separators = numbers /= StandardNumbers
         at = BSU.unsafeIndex bs
         hasByteAt idx b = idx < len && at idx == b
         byteAt idx = if idx < len then Just (at idx) else Nothing
 
 -- | Scan the fraction after a leading dot.
 scanNumberFraction :: ByteString -> Int -> Bool -> Int -> Int
-scanNumberFraction bs len sqliteNumbers digitStart =
-    scanNumberExponent bs len sqliteNumbers (scanDigits bs len sqliteNumbers isAsciiDigit digitStart)
+scanNumberFraction bs len separators digitStart =
+    scanNumberExponent bs len separators (scanDigits bs len separators isAsciiDigit digitStart)
 
 -- | Extend a number across an exponent marker when one is present.
 scanNumberExponent :: ByteString -> Int -> Bool -> Int -> Int
-scanNumberExponent bs !len !sqliteNumbers !idx
+scanNumberExponent bs !len !separators !idx
     | hasByteAt idx 101 || hasByteAt idx 69 =
         let !afterExp =
                 if hasByteAt (idx + 1) 43 || hasByteAt (idx + 1) 45
                     then idx + 2
                     else idx + 1
          in case byteAt afterExp of
-                Just b | isAsciiDigit b -> scanDigits bs len sqliteNumbers isAsciiDigit afterExp
+                Just b | isAsciiDigit b -> scanDigits bs len separators isAsciiDigit afterExp
                 _ -> idx
     | otherwise = idx
     where
@@ -260,12 +263,12 @@ scanNumberExponent bs !len !sqliteNumbers !idx
         hasByteAt pos b = pos < len && at pos == b
         byteAt pos = if pos < len then Just (at pos) else Nothing
 
-{- | Scan digits, accepting SQLite-style underscores between digits when
-@sqliteNumbers@ is set.
+{- | Scan digits, accepting single underscores between digits when
+@separators@ is set.
 -}
 scanDigits :: ByteString -> Int -> Bool -> (Word8 -> Bool) -> Int -> Int
-scanDigits bs !len !sqliteNumbers digit !start
-    | not sqliteNumbers = scanWhile bs len digit start
+scanDigits bs !len !separators digit !start
+    | not separators = scanWhile bs len digit start
     | Just b <- byteAt start, digit b = more (start + 1)
     | otherwise = start
     where

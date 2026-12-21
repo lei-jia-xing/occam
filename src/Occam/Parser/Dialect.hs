@@ -12,6 +12,7 @@ module Occam.Parser.Dialect (
     CaseFolding (..),
     applyCaseFolding,
     LexicalProfile (..),
+    NumericLexing (..),
     IdentifierProfile (..),
     NamespaceRule (..),
     IndexScopeRule (..),
@@ -66,6 +67,10 @@ applyCaseFolding FoldAsciiLower = T.map toAsciiLower
             | otherwise = c
 applyCaseFolding FoldPreserve = id
 
+-- | Numeric token spellings; base prefixes and digit separators need not coincide.
+data NumericLexing = StandardNumbers | SQLiteNumbers | DuckDBNumbers
+    deriving (Eq, Show)
+
 -- | Dialect-specific lexical rules used by the pure-Haskell lexer and splitter.
 data LexicalProfile = LexicalProfile
     { lexBacktickQuotes :: !Bool
@@ -75,7 +80,7 @@ data LexicalProfile = LexicalProfile
     , lexHashComments :: !Bool
     , lexSlashSlashComments :: !Bool
     , lexSlashSlashDivision :: !Bool
-    , lexSqliteNumberLiterals :: !Bool
+    , lexNumericLiterals :: !NumericLexing
     , lexDashDashRequiresSpace :: !Bool
     , lexConditionalComments :: !Bool
     , lexMariaDBExecutableComments :: !Bool
@@ -288,7 +293,7 @@ postgresqlProfile =
                 , lexHashComments = False
                 , lexSlashSlashComments = False
                 , lexSlashSlashDivision = False
-                , lexSqliteNumberLiterals = False
+                , lexNumericLiterals = StandardNumbers
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexMariaDBExecutableComments = False
@@ -380,7 +385,7 @@ mysqlSharedLexical =
         , lexHashComments = True
         , lexSlashSlashComments = False
         , lexSlashSlashDivision = False
-        , lexSqliteNumberLiterals = False
+        , lexNumericLiterals = StandardNumbers
         , lexDashDashRequiresSpace = True
         , lexConditionalComments = True
         , lexMariaDBExecutableComments = False
@@ -515,7 +520,7 @@ sqliteProfile =
                 , lexHashComments = False
                 , lexSlashSlashComments = False
                 , lexSlashSlashDivision = False
-                , lexSqliteNumberLiterals = True
+                , lexNumericLiterals = SQLiteNumbers
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexMariaDBExecutableComments = False
@@ -604,7 +609,7 @@ duckdbProfile =
                 , lexHashComments = False
                 , lexSlashSlashComments = False
                 , lexSlashSlashDivision = True
-                , lexSqliteNumberLiterals = False
+                , lexNumericLiterals = DuckDBNumbers
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexMariaDBExecutableComments = False
@@ -699,7 +704,7 @@ clickhouseProfile =
                 , lexHashComments = False
                 , lexSlashSlashComments = True
                 , lexSlashSlashDivision = False
-                , lexSqliteNumberLiterals = False
+                , lexNumericLiterals = StandardNumbers
                 , lexDashDashRequiresSpace = False
                 , lexConditionalComments = False
                 , lexMariaDBExecutableComments = False

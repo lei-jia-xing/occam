@@ -4619,6 +4619,16 @@ expressionAndSetRegressions =
                         assertSlice sql (locSpan number) raw
                         assertNumberLiteral "2" rhs
                     other -> assertFailure ("expected addition, got " <> show other)
+        , testCase "DuckDB numeric separators remain inside decimal literals" $ do
+            forM_ ["1_000", "1.2_3", "1e1_0", "1_2.3_4e+0_1", ".1_2"] \raw -> do
+                number <- singleSelectExpr duckdbProfile ("SELECT " <> raw)
+                assertNumberLiteral raw number
+            forM_ ["1__2", "1_", "1_.2", "1._2", "1e_2", "1e+_2", "1e2_", "0x12_34", "0x1234", "0b10"] \raw ->
+                assertRejected duckdbProfile ("SELECT (" <> raw <> ")")
+            core <- parseSelect duckdbProfile "SELECT 1__2"
+            case selectItems core of
+                [L _ (SelectItem number (Just _) _)] -> assertNumberLiteral "1" number
+                other -> assertFailure ("expected a legal alias, got " <> show other)
         , testCase "PostgreSQL and DuckDB exponentiation groups from the left" $
             forM_ [postgresqlProfile, duckdbProfile] \profile -> do
                 let sql = "SELECT 2 ^ 3 ^ 2;"
