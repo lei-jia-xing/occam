@@ -4396,6 +4396,27 @@ sqliteSemanticTests =
                 assertBool "does not retain unrelated metadata" (IntSet.notMember 2 deps)
                 assertBool "scoped setting has no global barrier" (not (graphHasGlobalBarrier graph))
                 assertEqual "CHECK behavior survives replay" native =<< execSqliteOrFail sliceSql
+        , testCase "SQLite table-valued PRAGMAs keep literal attached metadata producers" $ do
+            let sql =
+                    BSC.unlines
+                        [ "ATTACH ':memory:' AS aux;"
+                        , "CREATE TABLE main.t(main_col);"
+                        , "CREATE TABLE aux.t(aux_col);"
+                        , "CREATE INDEX aux.i ON t(aux_col);"
+                        , "SELECT name FROM pragma_index_list('t','aux');"
+                        ]
+            fullRows <- execSqliteOrFail sql
+            (parsed, graph, deps, sliceSql) <- parseAndSlice SQLite sql 5
+            facts <- singleUnitFacts parsed 5
+            assertEqual
+                "emits schema reads for the target and callable"
+                [ReadSchema, ReadSchema]
+                [readMode r | ReadOp r <- factOps facts]
+            assertBool
+                "keeps the attachment, table and index"
+                (IntSet.isSubsetOf (IntSet.fromList [1, 3, 4, 5]) deps)
+            assertBool "retains the existing external-schema fallback" (graphHasGlobalBarrier graph)
+            assertEqual "attached index metadata replays" fullRows =<< execSqliteOrFail sliceSql
         , testCase "table metadata pragmas preserve SQLite schema and TEMP lookup in slices" $ do
             let tableSetup =
                     [ "CREATE TABLE Orders (id INT);"
