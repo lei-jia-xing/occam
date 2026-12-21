@@ -1,5 +1,6 @@
 module StaticAnalysisChecks (tests) where
 
+import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
@@ -194,6 +195,34 @@ tests =
                         "ALTER DROP COLUMN reports referencing foreign key"
                         (any ((== DepForeignKey) . depObjKind) (findingDependents alterF))
                 _ -> assertFailure ("expected two destructive-ddl findings, got " ++ show destructive)
+        , testCase "SQLite lint attributes DROP COLUMN to a cross-table trigger read" $ do
+            forM_
+                [ ("b", "", "t", True)
+                , ("a", "", "t", False)
+                , ("b", "CREATE TEMP TABLE t(a,b);\n", "main.t", True)
+                , ("b", "CREATE TEMP TABLE t(a,b);\n", "temp.t", False)
+                ]
+                \(bodyColumn, shadow, target, depends) -> do
+                    let sql =
+                            "CREATE TABLE t(a INT, b INT);\n"
+                                <> "CREATE TABLE u(c);\n"
+                                <> "CREATE TRIGGER tr AFTER INSERT ON u BEGIN SELECT "
+                                <> bodyColumn
+                                <> " FROM t; END;\n"
+                                <> shadow
+                                <> "ALTER TABLE "
+                                <> target
+                                <> " DROP COLUMN b;"
+                    parsed <- parseOrFail SQLite sql
+                    let units = parsedUnits parsed
+                        initSess = parsedInitialSession parsed
+                        (graph, _, commits, deps) = analyzeStatementsForLint initSess units
+                        report = analyzeStaticRisks SQLite initSess sql units graph commits deps
+                        triggers = [name | f <- lintFindings report, DependentObject DepTrigger name <- findingDependents f]
+                    assertEqual
+                        "only the removed-column read implicates tr"
+                        ["main.tr" | depends]
+                        triggers
         , testCase "lint describes only the breaking actions in a multi-action ALTER" $ do
             let sql =
                     "CREATE TABLE t(a INT, b INT, c INT);\nALTER TABLE t ALTER COLUMN a SET DEFAULT 1, DROP COLUMN b, ALTER COLUMN c SET NOT NULL;"
