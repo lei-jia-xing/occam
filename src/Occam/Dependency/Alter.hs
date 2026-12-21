@@ -537,11 +537,11 @@ duckColumnAlterFailure eval key changes
         isForeignKey _ = False
         keyAddFailure owner constraint
             | Just declared <- duckDBDeclaredColumns owner
-            , any (flip Set.notMember declared) columns =
+            , any (`Set.notMember` declared) columns =
                 Just "DuckDB cannot add a key with a missing column"
             | Set.size (Set.fromList columns) /= length columns =
                 Just "DuckDB cannot add a key that repeats a column"
-            | any (flip Map.member (relGeneratedInputs owner)) columns =
+            | any (`Map.member` relGeneratedInputs owner) columns =
                 Just "DuckDB cannot add a key on a generated column"
             | tableOwnedConstraintMatches (sameDuckKey constraint) catalog key owner =
                 Just "DuckDB cannot add a duplicate table-owned key"
@@ -572,7 +572,7 @@ duckColumnAlterFailure eval key changes
 -- Compound ALTER and IF NOT EXISTS have other ordering/validation rules.
 duplicateColumnAddition :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe Ident
 duplicateColumnAddition session catalog key changes
-    | elem (sessDefaultRelationSchema session) [Just SQLiteMain, Just DuckDBMain, Just PostgreSQLPublic]
+    | sessDefaultRelationSchema session `elem` [Just SQLiteMain, Just DuckDBMain, Just PostgreSQLPublic]
     , Just addition <- existingColumnAddition catalog key changes
     , not (columnAdditionIfNotExists addition) =
         Just (columnName (columnAdditionDefinition addition))
@@ -929,7 +929,7 @@ duckDBKnownCatalogReplacement :: RelationState -> AlterChange -> Bool
 duckDBKnownCatalogReplacement _ (AddColumn addition)
     | columnAdditionIfNotExists addition = False
 duckDBKnownCatalogReplacement relation change =
-    duckDBCatalogReplacingAlter (flip Set.member (relColumns relation)) change
+    duckDBCatalogReplacingAlter (`Set.member` relColumns relation) change
 
 -- | Process @ALTER TABLE ... ATTACH PARTITION@.
 processAttachPartition :: StatementId -> PartitionLink -> State Eval ()

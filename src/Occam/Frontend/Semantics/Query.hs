@@ -55,6 +55,7 @@ import Data.Functor (($>))
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (
+    catMaybes,
     fromMaybe,
     isJust,
     isNothing,
@@ -904,7 +905,7 @@ selectScanOrderInputs ctx query =
                                 aliasOrderWitnesses alias binding value =
                                     [Core.PredicateOrderAlias alias binding | orderObservingCall sc [value]]
                                         ++ map (\column -> Core.StoredPredicateAlias alias column binding) (representativeColumns [value])
-                                representativeColumns = mapMaybe (rawStoredColumn source) . concatMap (localRepresentativeArguments ctx)
+                                representativeColumns = concatMap (mapMaybe (rawStoredColumn source) . localRepresentativeArguments ctx)
                                 aliases = Map.fromListWith (++) [(name, [value]) | (name, value) <- namedOutputs sc]
                                 aliasPredicates =
                                     [(True, locValue e) | e <- maybeToList (AST.selectHaving sc)]
@@ -946,9 +947,9 @@ selectScanOrderInputs ctx query =
                                     _ -> []
                             _ -> []
                         aggregateRepresentatives =
-                            mapMaybe
-                                rawSourceColumn
-                                (concatMap (localRepresentativeArguments ctx) (localOutputExpressions outputs))
+                            concatMap
+                                (mapMaybe rawSourceColumn . localRepresentativeArguments ctx)
+                                (localOutputExpressions outputs)
                 -- A collation can collapse distinct raw values while retaining
                 -- one of their spellings. ORDER BY here sorts the result; it
                 -- does not choose which spelling survives deduplication.
@@ -1034,11 +1035,10 @@ selectScanOrderInputs ctx query =
                             observes name = maybe False (`Set.notMember` keys) (sourceColumnIdentifier ctx source name)
                         pure (hasSQLiteBareGroupedRow ctx observes outputs having)
                 resolvedGroupingColumns normalize sc outputs source items =
-                    Set.fromList . mapMaybe id <$> groupingColumnWitnesses normalize sc outputs source items
-                groupingColumnWitnesses normalize sc outputs source items =
+                    Set.fromList . catMaybes <$> groupingColumnWitnesses normalize sc outputs source items
+                groupingColumnWitnesses normalize sc outputs source =
                     traverse
                         (\item -> singleGroupExpr (locValue item) >>= groupKey source aliases normalized . normalize)
-                        items
                     where
                         normalized = map normalize outputs
                         aliases =

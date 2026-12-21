@@ -427,7 +427,7 @@ alterChange ctx visitor table actionSpan renameRequirement action =
                     [ let (col, cons) = columnDefinition ctx cdef
                           alias
                             | ifNotExists = Nothing
-                            | otherwise = (locValue <$> AST.columnType cdef) >>= alterStoragePeerAlias ctx
+                            | otherwise = AST.columnType cdef >>= alterStoragePeerAlias ctx . locValue
                        in Core.AddColumn
                             Core.ColumnAddition
                                 { Core.columnAdditionDefinition = col
@@ -655,20 +655,19 @@ duckColumnAddTypeCheck ctx column
     , Just name <- alterStoragePeerAlias ctx ty =
         case AST.typeNameParts ty of
             [L _ (AST.NamePart raw False)]
-                | elem
-                    (asciiUpperBS raw)
-                    [ "BIGINT"
-                    , "BOOL"
-                    , "BOOLEAN"
-                    , "DOUBLE"
-                    , "FLOAT"
-                    , "INT"
-                    , "INTEGER"
-                    , "INTERVAL"
-                    , "REAL"
-                    , "TEXT"
-                    , "VARCHAR"
-                    ] ->
+                | asciiUpperBS raw
+                    `elem` [ "BIGINT"
+                           , "BOOL"
+                           , "BOOLEAN"
+                           , "DOUBLE"
+                           , "FLOAT"
+                           , "INT"
+                           , "INTEGER"
+                           , "INTERVAL"
+                           , "REAL"
+                           , "TEXT"
+                           , "VARCHAR"
+                           ] ->
                     Just Core.DuckAddBuiltinType
             _ -> Just (Core.DuckAddBoundType name)
     | otherwise = Nothing

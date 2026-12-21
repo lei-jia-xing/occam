@@ -718,8 +718,8 @@ processDefineTable scan sid definition =
                 ]
             parentDeps =
                 foldMap
-                    (\parent -> relationReadDeps session catalog parent ReadSchema [] False)
-                    (concatMap snd parents)
+                    (foldMap (\parent -> relationReadDeps session catalog parent ReadSchema [] False) . snd)
+                    parents
             duckParents
                 | Just DuckDBMain <- sessDefaultRelationSchema session =
                     [(foreignKey, keys, knownDuckDBForeignKeyParent catalog keys) | (foreignKey, keys) <- parents]
@@ -848,8 +848,8 @@ sqliteTableDeclarationProblem definition
     , sqliteStorageRowLayout storage == SqliteWithoutRowidTable
     , null primary =
         Just "SQLite WITHOUT ROWID table needs a primary key"
-    | any (any (flip Set.notMember declared)) keys = Just "SQLite table key names a missing column"
-    | any (any (flip Set.member generated)) primary = Just "SQLite primary key names a generated column"
+    | any (any (`Set.notMember` declared)) keys = Just "SQLite table key names a missing column"
+    | any (any (`Set.member` generated)) primary = Just "SQLite primary key names a generated column"
     | not (null columns) && all columnGenerated columns = Just "SQLite table needs a physical column"
     | otherwise = Nothing
     where

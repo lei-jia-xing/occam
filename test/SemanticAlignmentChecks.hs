@@ -4362,8 +4362,8 @@ sqliteSemanticTests =
                             ]
                 (_, _, deps, sliceSql) <- parseAndSlice SQLite sql 3
                 assertBool "keeps the relation hiding the builtin" (IntSet.member 2 deps)
-                forM_ [sql, sliceSql] \script ->
-                    executeSqliteCandidate script >>= \case
+                forM_ [sql, sliceSql] $
+                    executeSqliteCandidate >=> \case
                         Left _ -> pure ()
                         Right rows -> assertFailure ("expected SQLite not-a-function error, got " <> show rows)
             let setup = ["CREATE TABLE main.t(main_col);", "CREATE TEMP TABLE t(temp_col);"]
