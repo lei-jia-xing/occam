@@ -3,6 +3,7 @@ module Occam.Frontend.Parser (
     ParseErrorKind (..),
     ParseError (..),
     ParsedScript (..),
+    parseQualifiedName,
     parseUnit,
     parseScript,
     parseScriptUnits,
@@ -12,6 +13,7 @@ module Occam.Frontend.Parser (
 ) where
 
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Char (isAsciiUpper, isDigit)
 import Data.Map.Strict qualified as Map
@@ -29,6 +31,8 @@ import Occam.Frontend.Lexer (
     asciiUpperBS,
     isExecutableCommentToken,
     isTriviaToken,
+    isWhitespaceToken,
+    lexSQLStrict,
  )
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Query (parseQueryIn)
@@ -43,6 +47,19 @@ import Occam.Parser.Grammar (
     SymbolicOperatorStyle (..),
  )
 import Occam.Parser.Types (SQLDialect (MariaDB), ServerConfig (..))
+
+-- | Parse exactly one SQL name under the dialect's identifier rules.
+parseQualifiedName :: DialectProfile -> ByteString -> Either ParseError (Located Name)
+parseQualifiedName profile sql = do
+    tokens <- either (Left . lexErrorToParseError) Right (lexSQLStrict profile sql)
+    let names = V.filter (not . isWhitespaceToken . locValue) tokens
+    runParser
+        profile
+        names
+        (BS.length sql)
+        parseQueryIn
+        parseStatement
+        (parseName <* expectStatementEnd)
 
 {- | Parse a single split unit.  Leading/trailing trivia and a trailing
 statement terminator are excluded from the returned statement span.

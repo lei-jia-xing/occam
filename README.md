@@ -100,8 +100,10 @@ exit status.
 A static slice emits original SQL bytes for the selected statements and
 their graph dependencies (`backward`) or dependents (`forward`). Use
 `--line LINE` for a read-only statement; `--object NAME` selects statements
-that operate on the named object, not its readers. Neither operation runs
-an oracle.
+that operate on the named object, not its readers. Use the dialect's SQL
+identifier quoting and pass the name as one shell argument, for example
+`--object '[Team.Events]'` for a single SQLite name containing a dot.
+Neither operation runs an oracle.
 
 ## Choose search, limits, and output
 

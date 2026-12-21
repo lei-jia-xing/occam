@@ -542,6 +542,29 @@ staticSliceAndLintTests =
                         exists <- doesFileExist outFile
                         when exists (removeFile outFile)
                     )
+        , testCase "--slice object selectors use dialect SQL quoting" $ do
+            let check dialect name definition = do
+                    (code, out, err) <-
+                        runOccamCLIWithStdin
+                            ["-d", dialect, "--slice", "backward", "--object", name, "-"]
+                            (definition <> "SELECT 99;\n")
+                    assertEqual err ExitSuccess code
+                    assertEqual ("slice for " <> name) definition out
+            check "sqlite" "[Team.Events]" "CREATE TABLE [Team.Events] (id INT);\n"
+            check
+                "clickhouse"
+                "`Team.Events`"
+                "CREATE TABLE `Team.Events` (id Int64) ENGINE = MergeTree ORDER BY id;\n"
+            check "mysql" "`Team.Events`" "CREATE TABLE `Team.Events` (id INT);\n"
+            check "postgresql" "public.\"Team\"\"Events\"" "CREATE TABLE public.\"Team\"\"Events\" (id INT);\n"
+            let malformed = "[Team.Events]; SELECT 99"
+            (code, out, err) <-
+                runOccamCLIWithStdin
+                    ["-d", "sqlite", "--slice", "backward", "--object", malformed, "-"]
+                    "CREATE TABLE [Team.Events] (id INT);\n"
+            assertEqual err (ExitFailure 2) code
+            assertEqual "partial object selector emits no slice" "" out
+            assertContains "reports unresolved selector" malformed err
         , testCase "--slice validates target presence, unresolved objects/lines, and flag conflicts" $ do
             (c0, o0, e0) <- runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "-"] "SELECT 1;"
             assertEqual e0 (ExitFailure 2) c0
