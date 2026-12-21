@@ -4378,6 +4378,24 @@ sqliteSemanticTests =
                     assertEqual "keeps exactly the selected schema and query" (IntSet.fromList [definition, 3]) deps
                     fullRows <- execSqliteOrFail sql
                     assertEqual "the slice returns the same metadata" fullRows =<< execSqliteOrFail sliceSql
+        , testCase "SQLite ignore_check_constraints remains active across rollback" $ do
+            forM_ ["ignore_check_constraints", "main.ignore_check_constraints"] \setting -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TEMP TABLE t(v CHECK(v > 0));"
+                            , "CREATE TABLE noise(n);"
+                            , "BEGIN;"
+                            , "PRAGMA " <> setting <> "=ON;"
+                            , "ROLLBACK;"
+                            , "INSERT INTO temp.t VALUES(-5);"
+                            , "SELECT v FROM temp.t;"
+                            ]
+                native <- execSqliteOrFail sql
+                (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 7
+                assertBool "retains the enabling setting" (IntSet.member 4 deps)
+                assertBool "does not retain unrelated metadata" (IntSet.notMember 2 deps)
+                assertBool "scoped setting has no global barrier" (not (graphHasGlobalBarrier graph))
+                assertEqual "CHECK behavior survives replay" native =<< execSqliteOrFail sliceSql
         , testCase "table metadata pragmas preserve SQLite schema and TEMP lookup in slices" $ do
             let tableSetup =
                     [ "CREATE TABLE Orders (id INT);"
