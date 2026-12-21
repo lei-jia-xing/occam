@@ -105,7 +105,6 @@ import Occam.Dependency.Drop (
     duckDBHasProvenTypeDependents,
     duckDBSchemaHasKnownMembers,
     recordViewTypeReleases,
-    schemaContents,
  )
 import Occam.Dependency.Query (
     childrenOf,
@@ -172,6 +171,7 @@ import Occam.Dependency.Resolve (
     tableTypePath,
     vacantRelationRelease,
  )
+import Occam.Dependency.Schema (schemaContents)
 import Occam.Dependency.State (
     AllocationOwner (..),
     Catalog (..),
