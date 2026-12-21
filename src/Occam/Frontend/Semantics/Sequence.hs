@@ -285,7 +285,7 @@ visitExprSeq ctx sp expr st0 =
                 visitExprSeq ctx s2 e2 (visitExprSeq ctx s1 e1 (visitExprSeq ctx s e st1))
             AST.ExprInList _ (L s e) xs ->
                 foldl' (\acc (L sx ex) -> visitExprSeq ctx sx ex acc) (visitExprSeq ctx s e st1) xs
-            AST.ExprInSubquery _ (L s e) (L _ q) -> visitQuerySeq ctx q (visitExprSeq ctx s e st1)
+            AST.ExprInSubquery _ _ (L s e) (L _ q) -> visitQuerySeq ctx q (visitExprSeq ctx s e st1)
             AST.ExprLike _ _ (L s1 e1) (L s2 e2) mEsc ->
                 let st2 = visitExprSeq ctx s2 e2 (visitExprSeq ctx s1 e1 st1)
                  in maybe st2 (\(L s3 e3) -> visitExprSeq ctx s3 e3 st2) mEsc

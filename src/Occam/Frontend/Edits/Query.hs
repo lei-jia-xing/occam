@@ -867,7 +867,7 @@ collectRecursivePredicateSpans ctx ti ctes =
         exprRefsAny targets = \case
             AST.ExprSubquery q -> queryRefsAny q targets
             AST.ExprExists q -> queryRefsAny q targets
-            AST.ExprInSubquery _ _ q -> queryRefsAny q targets
+            AST.ExprInSubquery _ _ _ q -> queryRefsAny q targets
             AST.ExprParen (L _ inner) -> exprRefsAny targets inner
             _ -> False
 

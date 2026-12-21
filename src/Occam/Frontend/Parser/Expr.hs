@@ -510,18 +510,23 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
     InfixIn negated -> do
         when negated (void (expectWordCI "NOT"))
         _ <- expectWordCI "IN"
-        predicate <- inParens do
-            isQuery <- queryStartsAt 0
-            if isQuery
-                then ExprInSubquery negated lhs <$> parseQueryHook WrappedOperand
-                else do
-                    mClose <- peekToken
-                    items <- case mClose of
-                        Just TokRParen -> do
-                            _ <- requireSupport (exprEmptyInList . gramExpr) (locSpan lhs) "empty IN () list"
-                            pure []
-                        _ -> parseCommaSeparated parseExpr
-                    pure (ExprInList negated lhs items)
+        next <- peekToken
+        shorthand <- asksGrammar (exprSqliteInTable . gramExpr)
+        predicate <-
+            if shorthand && next /= Just TokLParen
+                then ExprInSubquery negated InSubqueryTableShorthand lhs <$> inSubqueryP parseSqliteInTable
+                else inParens do
+                    isQuery <- queryStartsAt 0
+                    if isQuery
+                        then ExprInSubquery negated InSubqueryWritten lhs <$> parseQueryHook WrappedOperand
+                        else do
+                            mClose <- peekToken
+                            items <- case mClose of
+                                Just TokRParen -> do
+                                    _ <- requireSupport (exprEmptyInList . gramExpr) (locSpan lhs) "empty IN () list"
+                                    pure []
+                                _ -> parseCommaSeparated parseExpr
+                            pure (ExprInList negated lhs items)
         locatedSpanning (locSpan lhs) predicate
     InfixLike negated likeOp -> do
         when negated (void (expectWordCI "NOT"))
@@ -1572,6 +1577,54 @@ parsePositionExpr = do
                     , infixDescPrecedence desc == precCompare ->
                         parseInfix NoExprEnd desc lhs >>= parsePositionCompareLhs
                 _ -> pure lhs
+
+-- SQLite binds the shorthand as SELECT * FROM the given source.
+parseSqliteInTable :: P (Located Query)
+parseSqliteInTable = do
+    name <- parseName
+    when (length (nameParts (locValue name)) > 2) $
+        throwParse
+            ParseUnexpectedToken
+            (locSpan name)
+            "expected a table name with at most one schema qualifier"
+    next <- peekToken
+    source <- case next of
+        Just TokLParen -> do
+            call <- parseFunctionApplication name
+            pure (L (mergeSpan (locSpan name) (locSpan call)) (TableSourceFunction call))
+        _ -> pure (L (locSpan name) (TableSourceName name))
+    let sp = locSpan source
+        ref = TableRef False source False Nothing Nothing Nothing False Nothing Nothing Nothing Nothing [] []
+        core =
+            SelectCore
+                SelectDefault
+                []
+                [L sp (SelectItem (L sp ExprStar) Nothing False)]
+                Nothing
+                (Just (FromClause [L sp ref]))
+                Nothing
+                Nothing
+                Nothing
+                Nothing
+                []
+                Nothing
+                Nothing
+    pure
+        ( L
+            sp
+            ( Query
+                Nothing
+                (L sp (QueryBodySelect core))
+                Nothing
+                Nothing
+                Nothing
+                Nothing
+                Nothing
+                []
+                Nothing
+                Nothing
+            )
+        )
 
 parseExistsExpr :: P Expr
 parseExistsExpr = expectWordCI "EXISTS" *> (ExprExists <$> inParens (parseQueryHook RequiredQuery))

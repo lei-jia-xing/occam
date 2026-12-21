@@ -1760,7 +1760,7 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprIsDistinct _ l r -> visitLocatedExpr l >> visitLocatedExpr r
         AST.ExprBetween _ e l h -> visitLocatedExpr e >> visitLocatedExpr l >> visitLocatedExpr h
         AST.ExprInList _ e xs -> visitLocatedExpr e >> traverse_ visitLocatedExpr xs
-        AST.ExprInSubquery _ e (L _ q) -> visitLocatedExpr e >> visitQuery q
+        AST.ExprInSubquery _ _ e (L _ q) -> visitLocatedExpr e >> visitQuery q
         AST.ExprLike _ _ e pat mEsc -> visitLocatedExpr e >> visitLocatedExpr pat >> traverse_ visitLocatedExpr mEsc
         AST.ExprQuantified _ _ l r -> visitLocatedExpr l >> visitLocatedExpr r
         AST.ExprArray xs -> traverse_ visitLocatedExpr xs

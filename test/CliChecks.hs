@@ -542,6 +542,15 @@ staticSliceAndLintTests =
                         exists <- doesFileExist outFile
                         when exists (removeFile outFile)
                     )
+        , testCase "SQLite IN table shorthand keeps the actual source in a backward slice" $ do
+            let setup = "CREATE TABLE [Allowed Values](id);\nINSERT INTO [Allowed Values] VALUES(1),(NULL);\n"
+                query = "SELECT 2 NOT IN main.[Allowed Values];\n"
+            (code, out, err) <-
+                runOccamCLIWithStdin
+                    ["-d", "sqlite", "--slice", "backward", "--line", "4", "-"]
+                    (setup <> "CREATE TABLE unrelated(id);\n" <> query)
+            assertEqual err ExitSuccess code
+            assertEqual "definition, rows and unchanged query" (setup <> query) out
         , testCase "--slice object selectors use dialect SQL quoting" $ do
             let check dialect name definition = do
                     (code, out, err) <-
