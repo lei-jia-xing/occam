@@ -162,6 +162,10 @@ cteBodyTests =
                 ExprBinary OpEq _ (L sp (ExprBinary (OpCustom "^@") _ _)) ->
                     assertSlice sql sp "'hello' ^@ 'he'"
                 other -> assertFailure (show other)
+            _ <- singleSelectExpr duckdbProfile "SELECT 'hello'^@/* boundary */'he'"
+            _ <- singleSelectExpr duckdbProfile "SELECT 'hello'^@-- boundary\n'he'"
+            assertRejected duckdbProfile "SELECT 20^@-2"
+            assertRejected duckdbProfile "SELECT 20^@>2"
             assertRejected duckdbProfile "SELECT 'hello' ^ @ 'he'"
             assertRejected sqliteProfile "SELECT 'hello' ^@ 'he'"
         , testCase "DuckDB MERGE USING keys have their own syntax and spans" $ do
