@@ -3810,6 +3810,27 @@ dialectAstTests =
         , windowFrameExclusionTests
         , windowFrameGroupsTests
         , cteBodyTests
+        , testCase "CREATE TABLE without AS is gated to the MySQL family" $ do
+            forM_
+                [ "SELECT 7 AS i"
+                , "WITH q AS (SELECT 7 AS i) SELECT i FROM q"
+                , "(SELECT 7 AS i)"
+                ]
+                $ \body -> do
+                    let sql = "CREATE TEMPORARY TABLE choices " <> body <> ";"
+                    forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                        table <- expectCreateTable =<< parseSingle profile sql
+                        assertBool "parsed query body" (isJust (createTableAs table))
+                    forM_ [postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile] $ \profile ->
+                        case parseScript profile sql of
+                            Left _ -> pure ()
+                            Right _ -> assertFailure "non-MySQL dialect accepted omitted AS"
+        , testCase "MySQL family CREATE TABLE without AS retains declared columns" $ do
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                table <-
+                    expectCreateTable =<< parseSingle profile "CREATE TEMPORARY TABLE choices (i INT) SELECT 7 AS i;"
+                assertBool "parsed query body" (isJust (createTableAs table))
+                assertEqual "kept column definition" 1 (length (createTableElements table))
         , cteMaterializationTests
         , mysqlSymbolicOperators
         , expressionAndSetRegressions

@@ -87,7 +87,8 @@ parseCreateTable = do
     ifNotExists <- parseIfNotExists
     name <- parseName
     parseOptionalOnCluster
-    hasParens <- (== Just TokLParen) <$> peekToken
+    bareQuery <- startsBareCtas
+    hasParens <- if bareQuery then pure False else (== Just TokLParen) <$> peekToken
     standaloneLike <- allowSupport (tblStandaloneLike . gramTable)
     bareLike <- (standaloneLike &&) <$> wordIsCurrent "LIKE"
     elements <-
@@ -97,7 +98,7 @@ parseCreateTable = do
                 source <- parseName
                 let clause = L (mergeSpan (locSpan tok) (locSpan source)) (TableConstraintLike source [])
                 pure [rewrap TableElementConstraint clause]
-            else parseOptParenList parseTableElement
+            else if bareQuery then pure [] else parseOptParenList parseTableElement
     -- In MySQL and MariaDB LIKE is the entire table body, with or
     -- without parentheses. Do not accept PostgreSQL's mixed elements.
     likeOnly <-
@@ -183,13 +184,15 @@ parsePartitionBoundSpec = evalContT do
     lift (unexpectedHere "expected IN, FROM, or WITH after FOR VALUES")
 
 parseCreateTableTail :: StateT CreateTableTail P ()
-parseCreateTableTail =
+parseCreateTableTail = do
+    bareQuery <- lift startsBareCtas
+    if bareQuery then collectCreateTableQuery else parseCreateTableNonQueryTail
+
+parseCreateTableNonQueryTail :: StateT CreateTableTail P ()
+parseCreateTableNonQueryTail =
     lift currentHeadWord >>= \case
         Just w
-            | asciiEqCI "AS" w -> do
-                q <- lift (expectWordCI "AS" *> parseQuery)
-                withData <- lift parseOptionalWithData
-                modify' (\s -> s {cttAs = Just q, cttWithData = withData})
+            | asciiEqCI "AS" w -> lift (expectWordCI "AS") *> collectCreateTableQuery
             | asciiEqCI "SETTINGS" w -> do
                 items <- lift do
                     tok <- expectWordCI "SETTINGS"
@@ -254,6 +257,25 @@ parseCreateTableTail =
             option <- lift parseTableOption
             modify' (\s -> s {cttOptions = option : cttOptions s})
             parseCreateTableTail
+
+collectCreateTableQuery :: StateT CreateTableTail P ()
+collectCreateTableQuery = do
+    q <- lift parseQuery
+    withData <- lift parseOptionalWithData
+    modify' (\s -> s {cttAs = Just q, cttWithData = withData})
+
+-- Restrict omitted AS to the SELECT and WITH forms verified on both engines.
+startsBareCtas :: P Bool
+startsBareCtas = do
+    allowed <- allowSupport (tblCtasWithoutAs . gramTable)
+    if allowed then go 0 else pure False
+    where
+        go offset =
+            peekTokAt offset >>= \case
+                Just (L _ TokLParen) -> go (offset + 1)
+                _ -> do
+                    starts <- (||) <$> wordIsAt offset "SELECT" <*> wordIsAt offset "WITH"
+                    if starts then queryStartsAt 0 else pure False
 
 parseTableElement :: P (Located TableElement)
 parseTableElement = do
