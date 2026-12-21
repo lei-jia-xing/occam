@@ -95,7 +95,7 @@ precOr
     , precAnd
     , precNot
     , precCompare
-    , precMySQLSoundsLike
+    , precMySQLPredicate
     , precSqliteRelational
     , precOther
     , precConcat
@@ -114,8 +114,8 @@ precXor = 2
 precAnd = 3
 precNot = 4
 precCompare = 5
--- MySQL-family comparisons can take an entire SOUNDS LIKE predicate as their operand.
-precMySQLSoundsLike = precCompare + 1
+-- MySQL-family comparisons can take an entire predicate as their operand.
+precMySQLPredicate = precCompare + 1
 precSqliteRelational = 6
 precOther = 7
 precBitOr = 8
@@ -296,6 +296,11 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
                     pure (predDesc kind)
             case infixDescKind desc of
                 InfixBinary OpSoundsLike -> guard =<< lift (wordIsAt (offset + 1) "LIKE")
+                InfixBinary OpMemberOf ->
+                    guard =<< lift do
+                        ofKeyword <- wordIsAt (offset + 1) "OF"
+                        next <- peekTokAt (offset + 1)
+                        pure (ofKeyword || fmap locValue next == Just TokLParen)
                 InfixLike negated LikeSimilar -> guard =<< lift (wordIsAt (offset + if negated then 2 else 1) "TO")
                 _ -> pure ()
             pure desc
@@ -320,7 +325,8 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
             , ("IN", predDesc (InfixIn False))
             ]
                 ++ [("XOR", plain OpXor precXor) | isSupported (exprLogicalXor grammar)]
-                ++ [("SOUNDS", plain OpSoundsLike precMySQLSoundsLike) | isSupported (exprSoundsLike grammar)]
+                ++ [("SOUNDS", plain OpSoundsLike precMySQLPredicate) | isSupported (exprSoundsLike grammar)]
+                ++ [("MEMBER", plain OpMemberOf precMySQLPredicate) | isSupported (exprMemberOf grammar)]
                 ++ [ (word, plain op precMul)
                    | isSupported (exprWordArithmetic grammar)
                    , (word, op) <- [("DIV", OpIntDiv), ("MOD", OpMod)]
@@ -438,6 +444,13 @@ usesPostgreSQLOperators = (== PostgreSQLSymbolicOperators) . exprSymbolicOperato
 
 parseInfix :: ExprEnd -> InfixDesc -> Located Expr -> P (Located Expr)
 parseInfix endsHere desc lhs = case infixDescKind desc of
+    InfixBinary OpMemberOf -> do
+        _ <- expectWordCI "MEMBER"
+        _ <- matchWordCI "OF"
+        -- The required delimiter encloses a simple expression. Extra
+        -- parentheses can contain a full expression or a scalar subquery.
+        rhs <- withLocated (inParens (ExprParen <$> parseExprPrec precMySQLConcat))
+        pure (L (mergeSpan (locSpan lhs) (locSpan rhs)) (ExprBinary OpMemberOf lhs rhs))
     InfixBinary op -> do
         tok <- advanceTok
         when (op == OpSoundsLike) (void (expectWordCI "LIKE"))

@@ -727,6 +727,7 @@ data ExprGrammar = ExprGrammar
     , exprWordArithmetic :: !Support
     , exprLogicalXor :: !Support
     , exprSoundsLike :: !Support
+    , exprMemberOf :: !Support
     , exprSymbolicOperators :: !SymbolicOperatorStyle
     , exprPatternKeywords :: !(Set ByteString)
     , exprSqlitePredicates :: !Support
@@ -1341,6 +1342,7 @@ defaultBaseGrammar =
                 , exprWordArithmetic = Unsupported
                 , exprLogicalXor = Unsupported
                 , exprSoundsLike = Unsupported
+                , exprMemberOf = Unsupported
                 , exprSymbolicOperators = SharedSymbolicOperators
                 , exprPatternKeywords = Set.empty
                 , exprSqlitePredicates = Unsupported
