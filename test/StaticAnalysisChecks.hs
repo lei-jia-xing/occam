@@ -194,6 +194,18 @@ tests =
                         "ALTER DROP COLUMN reports referencing foreign key"
                         (any ((== DepForeignKey) . depObjKind) (findingDependents alterF))
                 _ -> assertFailure ("expected two destructive-ddl findings, got " ++ show destructive)
+        , testCase "lint describes only the breaking actions in a multi-action ALTER" $ do
+            let sql =
+                    "CREATE TABLE t(a INT, b INT, c INT);\nALTER TABLE t ALTER COLUMN a SET DEFAULT 1, DROP COLUMN b, ALTER COLUMN c SET NOT NULL;"
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                initSess = parsedInitialSession parsed
+                (graph, _, commits, deps) = analyzeStatementsForLint initSess units
+                report = analyzeStaticRisks PostgreSQL initSess sql units graph commits deps
+            assertEqual
+                "one finding preserves source order without the harmless default change"
+                ["Potentially breaking ALTER TABLE on t (actions: DROP COLUMN b; ALTER COLUMN c SET NOT NULL)"]
+                (map findingMessage (lintFindings report))
         , testCase "lint reports both sides of a self-referential foreign key" $ do
             let sql =
                     "CREATE TABLE tree (id INT PRIMARY KEY, parent_id INT, note INT, CONSTRAINT parent_fk FOREIGN KEY (parent_id) REFERENCES tree);\n"
