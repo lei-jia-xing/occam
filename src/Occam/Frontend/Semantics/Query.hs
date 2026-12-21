@@ -96,6 +96,7 @@ import Occam.Frontend.Semantics.Builtin (
     isPureDeterministicCallInCtx,
     isSpecialFuncPureDeterministic,
     isTableGeneratorNameInCtx,
+    isUnmodifiedCall,
  )
 
 import Occam.Frontend.Semantics.Expr (
@@ -1576,6 +1577,14 @@ visitTableFunction ctx fn = do
         ignored = modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
     case () of
         _
+            | Just target <- sqliteMetadataFunctionTarget ctx fn -> do
+                ignored
+                -- An ordinary relation with this name can hide the eponymous
+                -- virtual table. Keep its catalog definition if present.
+                let reads =
+                        [Core.ReadFact ref Core.ReadSchema [] False | ref <- target : maybeToList (relationRef ctx fnName)]
+                modify' (\s -> s {vsMetadataReads = reads ++ vsMetadataReads s})
+                pure Nothing
             | isTableGeneratorNameInCtx ctx fnName -> ignored $> Nothing
             | isExternalIOTableFuncInCtx ctx fnName
             , not (null paths) -> do
@@ -1587,6 +1596,31 @@ visitTableFunction ctx fn = do
             | otherwise -> do
                 modify' (\s -> s {vsUnmodeledRelationSpans = fnNameSpan : vsUnmodeledRelationSpans s})
                 pure Nothing
+
+-- The eponymous SQLite metadata tables accept a literal relation name and
+-- optional schema. These are catalog names, not SQL references or CTEs.
+sqliteMetadataFunctionTarget :: AnalysisContext -> AST.FunctionCall -> Maybe Core.NameRef
+sqliteMetadataFunctionTarget ctx fn
+    | ctxDialect ctx == SQLite
+    , isUnmodifiedCall fn
+    , [L _ name] <- AST.nameParts (locValue (AST.functionName fn))
+    , T.toLower (unquoteNamePart name)
+        `elem` ["pragma_table_info", "pragma_table_xinfo", "pragma_index_list"] =
+        case map locValue (AST.functionArgs fn) of
+            [arg] -> relationFromParts SQLite . pure <$> metadataName arg
+            [arg, schemaArg]
+                | Just schema@(Core.Ident schemaName) <- metadataName schemaArg
+                , schemaName `elem` ["main", "temp"] ->
+                    relationFromParts SQLite . (schema :) . pure <$> metadataName arg
+            _ -> Nothing
+    | otherwise = Nothing
+    where
+        metadataName (AST.FunctionArgExpr (L _ (AST.ExprLiteral lit@(AST.Literal LitString _)))) = do
+            name <- decodeStringLiteral lit
+            if T.null name || T.any (== '\0') name || "sqlite_" `T.isPrefixOf` T.toLower name
+                then Nothing
+                else Just (foldIdentText (ctxIdentRules ctx) IdentRelation True name)
+        metadataName _ = Nothing
 
 visitRecordDefinition :: Located (NonEmpty (Located AST.FunctionRecordColumn)) -> VisitM ()
 visitRecordDefinition =

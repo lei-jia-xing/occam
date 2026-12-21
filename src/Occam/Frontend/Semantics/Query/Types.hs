@@ -146,6 +146,7 @@ data VisitorState = VisitorState
     , vsSequences :: !(Maybe SequenceState)
     , vsUserVars :: ![Core.Ident]
     , vsUnknownUserVarRead :: !Bool
+    , vsMetadataReads :: ![Core.ReadFact]
     , vsTypeNames :: ![Core.Name]
     , vsIndexHints :: ![Core.NameRef]
     , vsUnknownIndexCollation :: !Bool

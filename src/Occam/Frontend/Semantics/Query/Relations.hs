@@ -360,31 +360,32 @@ visitorReads st = visitorReadsKeepingNamedColumns (ctxSqliteValidationReads (vsC
 visitorReadsKeepingNamedColumns ::
     Bool -> VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
 visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
-    [ Core.ReadFact ref resolvedMode cols (relOnly usage)
-    | (ref, usage) <- visitorRelations st excluded
-    , let readMode = readModeFor usage
-          inputs =
-            if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence] || readsWholeHistory readMode
-                then []
-                else relationColumns ref usage columns wholeRows (vsAliases st)
-    , -- A star does not erase written column references. Retain these
-    -- separately for SQLite stored SQL validation, and keep explicit history
-    -- locators for ordinary reads. The whole-row fact still applies.
-    (resolvedMode, cols) <-
-        (readMode, inputs)
-            : [ (predicateMode, inputs)
-              | mode == Core.ReadData
-              , readMode `notElem` [Core.ReadScanOrderForPredicate, Core.ReadScanOrderForEvaluation]
-              , let predicate = storedPeerColumnsFor st usage predicateColumns
-                    predicateMode = Core.ReadScanOrderIfPredicateWitnesses predicate
-              , not (null predicate)
-              , predicateMode /= readMode
-              ]
-            ++ [ extra
-               | null inputs
-               , extra <- extraReads readMode (relationColumns ref usage columns [] (vsAliases st))
-               ]
-    ]
+    reverse (vsMetadataReads st)
+        ++ [ Core.ReadFact ref resolvedMode cols (relOnly usage)
+           | (ref, usage) <- visitorRelations st excluded
+           , let readMode = readModeFor usage
+                 inputs =
+                    if mode `elem` [Core.ReadRowCount, Core.ReadRowExistence] || readsWholeHistory readMode
+                        then []
+                        else relationColumns ref usage columns wholeRows (vsAliases st)
+           , -- A star does not erase written column references. Retain these
+           -- separately for SQLite stored SQL validation, and keep explicit history
+           -- locators for ordinary reads. The whole-row fact still applies.
+           (resolvedMode, cols) <-
+            (readMode, inputs)
+                : [ (predicateMode, inputs)
+                  | mode == Core.ReadData
+                  , readMode `notElem` [Core.ReadScanOrderForPredicate, Core.ReadScanOrderForEvaluation]
+                  , let predicate = storedPeerColumnsFor st usage predicateColumns
+                        predicateMode = Core.ReadScanOrderIfPredicateWitnesses predicate
+                  , not (null predicate)
+                  , predicateMode /= readMode
+                  ]
+                ++ [ extra
+                   | null inputs
+                   , extra <- extraReads readMode (relationColumns ref usage columns [] (vsAliases st))
+                   ]
+           ]
     where
         wholeRows = visitorWholeRows st
         columns = visitorColumnReads st
