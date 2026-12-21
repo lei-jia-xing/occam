@@ -84,6 +84,7 @@ import Occam.Frontend.Semantics.Sequence (
     SequenceState (..),
     initialSequenceState,
     sequenceEffectsForStatement,
+    tableDefaultSequenceBindings,
  )
 import Occam.Frontend.Semantics.Session (
     pgCatalogSetConfigFacts,
@@ -277,7 +278,11 @@ analyzeStatement ctx stmt
             txCommitEffs = [Core.TxCommit False | implicitCommit ctx stmt]
             baseFacts =
                 Core.SemanticFacts
-                    { Core.factOps = seqOps
+                    { Core.factOps =
+                        seqOps
+                            ++ [ Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)
+                               | target <- dedupPreserve (tableDefaultSequenceBindings ctx stmt)
+                               ]
                     , Core.factSession = []
                     , Core.factPreTx = txCommitEffs
                     , Core.factPostTx = txCommitEffs

@@ -664,6 +664,20 @@ staticSliceAndLintTests =
                 assertBool
                     "does not infer catalog effects from a different function"
                     (not ("CREATE TABLE audit_t" `isInfixOf` out))
+        , testCase "DuckDB column DEFAULT binds a sequence without advancing it at definition" $ do
+            let sql =
+                    "CREATE SEQUENCE tick START 4;\n"
+                        <> "CREATE SEQUENCE unrelated;\n"
+                        <> "CREATE TABLE audit_t(i BIGINT DEFAULT nextval('tick'));\n"
+                        <> "SELECT nextval('tick');\n"
+                run line = runOccamCLIWithStdin ["-d", "duckdb", "--slice", "backward", "--line", line, "-"] sql
+            (ddlCode, ddlOut, ddlErr) <- run "3"
+            assertEqual ddlErr ExitSuccess ddlCode
+            assertContains "retains the sequence used by the default" "CREATE SEQUENCE tick" ddlOut
+            assertBool "drops another sequence" (not ("CREATE SEQUENCE unrelated" `isInfixOf` ddlOut))
+            (readCode, readOut, readErr) <- run "4"
+            assertEqual readErr ExitSuccess readCode
+            assertBool "definition did not advance the sequence" (not ("CREATE TABLE" `isInfixOf` readOut))
         , testCase "--slice validates target presence, unresolved objects/lines, and flag conflicts" $ do
             (c0, o0, e0) <- runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "-"] "SELECT 1;"
             assertEqual e0 (ExitFailure 2) c0
