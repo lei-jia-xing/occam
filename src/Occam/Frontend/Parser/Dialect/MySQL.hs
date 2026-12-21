@@ -18,7 +18,8 @@ import Occam.Parser.Grammar
 mysqlGrammar :: GrammarProfile
 mysqlGrammar =
     mysqlFamilyGrammar
-        { gramTable =
+        { gramExpr = (gramExpr mysqlFamilyGrammar) {exprMemberOf = Native}
+        , gramTable =
             (gramTable mysqlFamilyGrammar)
                 { tblColumnDefaultPolicy = DefaultExprMySQLValid
                 , tblOptions =

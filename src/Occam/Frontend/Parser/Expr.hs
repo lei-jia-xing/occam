@@ -95,7 +95,7 @@ precOr
     , precAnd
     , precNot
     , precCompare
-    , precMySQLSoundsLike
+    , precMySQLPredicate
     , precSqliteRelational
     , precOther
     , precConcat
@@ -114,8 +114,8 @@ precXor = 2
 precAnd = 3
 precNot = 4
 precCompare = 5
--- MySQL-family comparisons can take an entire SOUNDS LIKE predicate as their operand.
-precMySQLSoundsLike = precCompare + 1
+-- MySQL-family comparisons can take an entire predicate as their operand.
+precMySQLPredicate = precCompare + 1
 precSqliteRelational = 6
 precOther = 7
 precBitOr = 8
@@ -302,6 +302,11 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
                         pure (predDesc kind)
             case infixDescKind desc of
                 InfixBinary OpSoundsLike -> guard =<< lift (wordIsAt (offset + 1) "LIKE")
+                InfixBinary OpMemberOf ->
+                    guard =<< lift do
+                        ofKeyword <- wordIsAt (offset + 1) "OF"
+                        next <- peekTokAt (offset + 1)
+                        pure (ofKeyword || fmap locValue next == Just TokLParen)
                 InfixLike negated LikeSimilar -> guard =<< lift (wordIsAt (offset + if negated then 2 else 1) "TO")
                 _ -> pure ()
             pure desc
@@ -326,7 +331,8 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
             , ("IN", predDesc (InfixIn False InSubqueryWritten))
             ]
                 ++ [("XOR", plain OpXor precXor) | isSupported (exprLogicalXor grammar)]
-                ++ [("SOUNDS", plain OpSoundsLike precMySQLSoundsLike) | isSupported (exprSoundsLike grammar)]
+                ++ [("SOUNDS", plain OpSoundsLike precMySQLPredicate) | isSupported (exprSoundsLike grammar)]
+                ++ [("MEMBER", plain OpMemberOf precMySQLPredicate) | isSupported (exprMemberOf grammar)]
                 ++ [ (word, plain op precMul)
                    | isSupported (exprWordArithmetic grammar)
                    , (word, op) <- [("DIV", OpIntDiv), ("MOD", OpMod)]
@@ -444,6 +450,13 @@ usesPostgreSQLOperators = (== PostgreSQLSymbolicOperators) . exprSymbolicOperato
 
 parseInfix :: ExprEnd -> InfixDesc -> Located Expr -> P (Located Expr)
 parseInfix endsHere desc lhs = case infixDescKind desc of
+    InfixBinary OpMemberOf -> do
+        _ <- expectWordCI "MEMBER"
+        _ <- matchWordCI "OF"
+        -- The required delimiter encloses a simple expression. Extra
+        -- parentheses can contain a full expression or a scalar subquery.
+        rhs <- withLocated (inParens (ExprParen <$> parseMySQLMemberOperand))
+        pure (L (mergeSpan (locSpan lhs) (locSpan rhs)) (ExprBinary OpMemberOf lhs rhs))
     InfixBinary op -> do
         tok <- advanceTok
         when (op == OpSoundsLike) (void (expectWordCI "LIKE"))
@@ -562,6 +575,26 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         let endLoc = maybe (locSpan rhs) locSpan escapeExpr
         pure
             (L (ByteSpan (spanStart (locSpan lhs)) (spanEnd endLoc)) (ExprLike negated likeOp lhs rhs escapeExpr))
+
+-- MySQL's simple_expr includes column JSON extraction, even though the
+-- general Pratt table groups these tokens below this operand's floor.
+parseMySQLMemberOperand :: P (Located Expr)
+parseMySQLMemberOperand = do
+    lhs <- parseExprPrec precMySQLConcat
+    next <- peekToken
+    case (locValue lhs, next) of
+        (ExprColumn _, Just TokArrow) -> extraction lhs OpJsonGet
+        (ExprColumn _, Just TokDoubleArrow) -> extraction lhs OpJsonGetText
+        _ -> pure lhs
+    where
+        extraction lhs op = do
+            _ <- advanceTok
+            peekTok >>= \case
+                Just (L sp (TokLiteral LitString raw)) -> do
+                    _ <- advanceTok
+                    let path = L sp (ExprLiteral (Literal LitString raw))
+                    pure (L (mergeSpan (locSpan lhs) sp) (ExprBinary op lhs path))
+                _ -> unexpectedHere "expected a JSON path string literal"
 
 -- A bare '*' or expression.* cannot be a binary operand. A qualified
 -- relation reference t.* can be a composite value, and count(*) is a call.

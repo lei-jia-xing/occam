@@ -3886,6 +3886,50 @@ dialectAstTests =
                 case parseScript profile sql of
                     Left _ -> pure ()
                     Right _ -> assertFailure "unexpected SOUNDS LIKE support"
+        , testCase "MySQL MEMBER OF uses a mandatory simple RHS and predicate precedence" $ do
+            let member = "SELECT 1 MEMBER OF (JSON_ARRAY(1));"
+            forM_ [member, "SELECT 1 MEMBER (JSON_ARRAY(1));", "SELECT 1 MEMBER OF ((SELECT JSON_ARRAY(1)));"] $ \sql -> do
+                L _ expr <- singleSelectExpr mysqlProfile sql
+                case expr of
+                    ExprBinary OpMemberOf _ (L _ ExprParen {}) -> pure ()
+                    other -> assertFailure (show other)
+            L _ relation <- singleSelectExpr mysqlProfile "SELECT '1' = 1 MEMBER OF (JSON_ARRAY(1));"
+            case relation of
+                ExprBinary OpEq _ (L _ (ExprBinary OpMemberOf _ _)) -> pure ()
+                other -> assertFailure (show other)
+            L _ negated <- singleSelectExpr mysqlProfile "SELECT NOT 2 MEMBER OF (JSON_ARRAY(1)) AND TRUE;"
+            case negated of
+                ExprBinary OpAnd (L _ (ExprUnary UnaryNot (L _ (ExprBinary OpMemberOf _ _)))) _ -> pure ()
+                other -> assertFailure (show other)
+            forM_
+                [ "SELECT 1 MEMBER OF JSON_ARRAY(1);"
+                , "SELECT 1 NOT MEMBER OF (JSON_ARRAY(1));"
+                , "SELECT 1 MEMBER OF (1 + 1);"
+                , "SELECT 1 MEMBER OF (SELECT JSON_ARRAY(1));"
+                ]
+                (assertRejected mysqlProfile)
+            forM_ [mariadbProfile, postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile] $ \profile ->
+                assertRejected profile member
+        , testCase "MySQL MEMBER OF accepts column JSON arrows but not arbitrary bare RHS expressions" $ do
+            forM_ [("->", OpJsonGet), ("->>", OpJsonGetText)] $ \(arrow, expected) -> do
+                let rhs = "t.doc" <> arrow <> "'$.items'"
+                    sql = "SELECT 1 MEMBER OF (" <> rhs <> ") FROM t;"
+                L _ expr <- singleSelectExpr mysqlProfile sql
+                case expr of
+                    ExprBinary OpMemberOf _ (L _ (ExprParen (L sp (ExprBinary op (L _ ExprColumn {}) _)))) -> do
+                        assertEqual "JSON operator" expected op
+                        assertSlice sql sp rhs
+                    other -> assertFailure (show other)
+            forM_
+                [ "t.doc->t.path"
+                , "(t.doc)->'$.items'"
+                , "JSON_OBJECT()->'$.items'"
+                , "t.doc->'$.items' + 1"
+                , "1 + 1"
+                , "SELECT JSON_ARRAY(1)"
+                ]
+                $ \rhs ->
+                    assertRejected mysqlProfile ("SELECT 1 MEMBER OF (" <> rhs <> ") FROM t;")
         , expressionAndSetRegressions
         , testCase "MySQL index prefix is a structured IndexKeyPart, not a function call" $ do
             table <-
