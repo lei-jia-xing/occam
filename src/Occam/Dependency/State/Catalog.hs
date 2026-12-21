@@ -231,6 +231,7 @@ data BarrierKey
     | SchemaBarrierKey !Name
     | ObjectBarrierKey !ObjectKey
     | UserVariableBarrierKey !Ident
+    | AnyUserVariableBarrierKey
     deriving (Eq, Ord, Show)
 
 -- | Tracked catalog metadata and defining statement IDs for a relation.

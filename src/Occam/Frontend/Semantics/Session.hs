@@ -461,7 +461,7 @@ resetTargetFacts ctx target baseFacts = case target of
     AST.SetTargetUserVar _ -> unmodeledSpelling
     AST.SetTargetSysVar _ -> unmodeledSpelling
     AST.SetTargetSpecial _ -> unmodeledSpelling
-    AST.SetTargetDuckVariable _ -> unmodeledSpelling
+    AST.SetTargetDuckVariable (L _ part) -> appendFactBarriers (duckVariableBarriers ctx part) baseFacts
     AST.SetTargetName (L sp astName) ->
         case nameFromAST ctx IdentOther astName of
             Nothing ->
@@ -599,12 +599,22 @@ barrierEffects barriers = ([], barriers)
 setItemEffects :: AnalysisContext -> AST.SetScope -> AST.SetItem -> SetEffects
 setItemEffects ctx setScope item = case AST.setItemTarget item of
     AST.SetTargetSpecial (L _ raw) -> setSpecialEffects ctx setScope values raw
-    AST.SetTargetDuckVariable _ -> barrierEffects [unknownSessionBarrier (Just "SET VARIABLE")]
+    AST.SetTargetDuckVariable (L _ part) -> barrierEffects (duckVariableBarriers ctx part)
     AST.SetTargetUserVar (L _ raw) -> setUserVariableEffects ctx setScope raw
     AST.SetTargetSysVar (L _ raw) -> setSystemVariableEffects ctx setScope values raw
     AST.SetTargetName (L sp astName) -> setNamedTargetEffects ctx setScope values sp astName
     where
         values = map locValue (AST.setItemValue item)
+
+duckVariableBarriers :: AnalysisContext -> AST.NamePart -> [Core.ScopedBarrier]
+duckVariableBarriers ctx part =
+    let name = canonicalIdent ctx IdentOther part
+     in [ unknownSessionBarrier (Just "DuckDB session variable")
+        , Core.ScopedBarrier
+            (Core.UserVariableScope name)
+            Core.UnknownSessionEffectBarrier
+            (Just "DuckDB session variable")
+        ]
 
 setUserVariableEffects :: AnalysisContext -> AST.SetScope -> ByteString -> SetEffects
 setUserVariableEffects ctx setScope raw

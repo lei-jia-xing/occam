@@ -81,6 +81,7 @@ import Occam.Frontend.Context (
     IdentifierClass (..),
     canonicalIdent,
     canonicalIdentText,
+    foldIdentText,
     indexOwnerRef,
     isVariableIdent,
     nameParts,
@@ -121,6 +122,7 @@ import Occam.Frontend.Semantics.Expr (
  )
 import Occam.Frontend.Semantics.Nested (isDmlStatement)
 import Occam.Frontend.Semantics.Pure (
+    decodeStringLiteral,
     extractPathsFromFunctionArgs,
     hasPostgreSQLPartialConflict,
     isEmptyClickHouseTuple,
@@ -1640,6 +1642,23 @@ parenthesizedName (L _ (AST.ExprParen inner)) = bareName inner
         bareName _ = Nothing
 parenthesizedName _ = Nothing
 
+duckVariableLookupArg :: AnalysisContext -> AST.FunctionCall -> Maybe AST.Expr
+duckVariableLookupArg ctx fn
+    | ctxDialect ctx == DuckDB
+    , map (canonicalIdentText ctx IdentOther . locValue) (AST.nameParts (locValue (AST.functionName fn)))
+        `elem` [ ["getvariable"]
+               , ["main", "getvariable"]
+               , ["system", "getvariable"]
+               , ["system", "main", "getvariable"]
+               ]
+    , null (AST.functionParamArgs fn) =
+        case AST.functionArgs fn of
+            [L _ (AST.FunctionArgExpr arg)] -> Just (locValue arg)
+            [L _ (AST.FunctionArgNamed (L _ name) arg)]
+                | canonicalIdentText ctx IdentOther name == "variable_name" -> Just (locValue arg)
+            _ -> Nothing
+    | otherwise = Nothing
+
 visitLocatedExpr :: Located AST.Expr -> VisitM ()
 visitLocatedExpr (L sp expr) = do
     ctx <- gets vsContext
@@ -1649,6 +1668,14 @@ visitLocatedExpr (L sp expr) = do
     roots <- gets vsIgnoredFunctionRoots
     let ignoredFn = inIgnoredFunctionRoot roots sp
     case expr of
+        AST.ExprCall (L _ fn)
+            | not ignoredFn
+            , Just arg <- duckVariableLookupArg ctx fn ->
+                case arg of
+                    AST.ExprLiteral lit
+                        | Just name <- decodeStringLiteral lit ->
+                            recordUserVar (foldIdentText (ctxIdentRules ctx) IdentOther True name)
+                    _ -> modify' (\s -> s {vsUnknownUserVarRead = True})
         AST.ExprCall (L _ fn)
             | ctxDialect ctx == MariaDB
             , [L _ part] <- AST.nameParts (locValue (AST.functionName fn))

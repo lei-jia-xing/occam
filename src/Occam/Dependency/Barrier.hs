@@ -117,6 +117,7 @@ barrierKeysForScope session catalog scope =
         ObjectScope objectRef ->
             map ObjectBarrierKey (resolveObjectKeys session catalog objectRef)
         UserVariableScope ident -> [UserVariableBarrierKey ident]
+        AnyUserVariableScope -> [AnyUserVariableBarrierKey]
 
 {- | A scoped metadata write can reject even when no later read
 touches the object. Keep a DuckDB failure on a proven released target
@@ -153,6 +154,11 @@ lastBarrierDeps state = foldl' addLast Set.empty
 
 touchersForBarrier :: ScanState -> BarrierKey -> Set StatementId
 touchersForBarrier state = \case
+    AnyUserVariableBarrierKey ->
+        Map.foldlWithKey' collectVariableSlot Set.empty (scanLastBarriers state)
+        where
+            collectVariableSlot acc (UserVariableBarrierKey _) sid = Set.insert sid acc
+            collectVariableSlot acc _ _ = acc
     SchemaBarrierKey left -> case nameLast left of
         Nothing ->
             Set.unions
