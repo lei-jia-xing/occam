@@ -89,6 +89,10 @@ MariaDB, and potentially destructive DDL. It reports dependents visible
 from the supplied script; it does not inspect a live catalog, execute SQL,
 or certify that a migration is safe. Parse errors produce a nonzero exit
 status after writing the report; warnings alone do not fail the command.
+The JSON `unmodeled_statements` array lists one-based IDs of statements
+whose effects lint cannot assess (for example, opaque procedural blocks).
+Text output notes these separately from findings; they do not change the
+exit status.
 
 A static slice emits original SQL bytes for the selected statements and
 their graph dependencies (`backward`) or dependents (`forward`). Use

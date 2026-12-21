@@ -58,8 +58,10 @@ import Occam.Core.Schema (
     nameText,
  )
 import Occam.Core.Semantics (
+    BarrierReason (UnknownDDLBarrier, UnknownStatementBarrier),
     CatalogOp (..),
-    SemanticFacts (factOps),
+    ScopedBarrier (barrierReason),
+    SemanticFacts (factBarriers, factOps),
     SessionInit,
     TriggerDef (triggerRef, triggerTable),
  )
@@ -207,6 +209,7 @@ data LintReport = LintReport
     , lintStatements :: !Int
     , lintSummary :: !LintSummary
     , lintFindings :: ![StaticFinding]
+    , lintUnmodeledStatements :: ![Int]
     }
     deriving (Eq, Show)
 
@@ -217,6 +220,7 @@ instance ToJSON LintReport where
             , "statements" .= lintStatements
             , "summary" .= lintSummary
             , "findings" .= lintFindings
+            , "unmodeled_statements" .= lintUnmodeledStatements
             ]
 
 {- | Resolve user-supplied object names against statements that define, alter, target, or drop them.
@@ -353,8 +357,18 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
         , lintStatements = length units
         , lintSummary = summarize findings
         , lintFindings = findings
+        , lintUnmodeledStatements =
+            [ unStatementId sid
+            | (sid, facts) <- Map.toAscList (graphFacts graph)
+            , any (isUnmodeled . barrierReason) (factBarriers facts)
+            ]
         }
     where
+        isUnmodeled = \case
+            UnknownStatementBarrier -> True
+            UnknownDDLBarrier -> True
+            _ -> False
+
         stmtList = map unitStatement units
         source = indexSource sql
         -- Use the barrier-free graph for downstream statement attribution so
@@ -467,12 +481,20 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
 
 -- | Render a 'LintReport' as concise single-line diagnostics.
 renderLintText :: LintReport -> Text
-renderLintText LintReport {..}
-    | null lintFindings =
-        "No static risks found (" <> T.pack (show lintStatements) <> " statements).\n"
-    | otherwise =
-        T.unlines (map formatFinding lintFindings ++ [summaryLine])
+renderLintText LintReport {..} =
+    T.unlines (diagnostics ++ coverage)
     where
+        diagnostics
+            | null lintFindings && null lintUnmodeledStatements =
+                ["No static risks found (" <> T.pack (show lintStatements) <> " statements)."]
+            | otherwise = map formatFinding lintFindings ++ [summaryLine]
+        coverage
+            | null lintUnmodeledStatements = []
+            | otherwise =
+                [ "Static coverage is incomplete for unmodeled statements: "
+                    <> T.intercalate ", " (map (("#" <>) . T.pack . show) lintUnmodeledStatements)
+                    <> "."
+                ]
         formatFinding StaticFinding {..} =
             let FindingLocation {..} = findingLocation
                 singleLineMsg =
