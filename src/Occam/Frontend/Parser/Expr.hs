@@ -292,6 +292,7 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
                     (_, kind) <- MaybeT . pure $ find (\(w, _) -> asciiEqCI w nextRaw) (notWordTable grammar)
                     pure (predDesc kind)
             case infixDescKind desc of
+                InfixBinary OpSoundsLike -> guard =<< lift (wordIsAt (offset + 1) "LIKE")
                 InfixLike negated LikeSimilar -> guard =<< lift (wordIsAt (offset + if negated then 2 else 1) "TO")
                 _ -> pure ()
             pure desc
@@ -316,6 +317,7 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
             , ("IN", predDesc (InfixIn False))
             ]
                 ++ [("XOR", plain OpXor precXor) | isSupported (exprLogicalXor grammar)]
+                ++ [("SOUNDS", plain OpSoundsLike precCompare) | isSupported (exprSoundsLike grammar)]
                 ++ [ (word, plain op precMul)
                    | isSupported (exprWordArithmetic grammar)
                    , (word, op) <- [("DIV", OpIntDiv), ("MOD", OpMod)]
@@ -435,6 +437,7 @@ parseInfix :: ExprEnd -> InfixDesc -> Located Expr -> P (Located Expr)
 parseInfix endsHere desc lhs = case infixDescKind desc of
     InfixBinary op -> do
         tok <- advanceTok
+        when (op == OpSoundsLike) (void (expectWordCI "LIKE"))
         when (op == OpJsonbExists && isExpansionOperand lhs) $
             throwParse ParseUnexpectedToken (locSpan tok) "wildcard expansion cannot be an operand of '?'"
         when (op == OpCustom ":=") do

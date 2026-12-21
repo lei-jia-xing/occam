@@ -3846,6 +3846,19 @@ dialectAstTests =
                 assertEqual "kept column definition" 1 (length (createTableElements table))
         , cteMaterializationTests
         , mysqlSymbolicOperators
+        , testCase "SOUNDS LIKE is a MySQL-family predicate" $ do
+            let sql = "SELECT t.name SOUNDS LIKE 'Jon' AND TRUE FROM t;"
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                L _ expression <- expectSelectSingleItemExpr =<< parseSingle profile sql
+                case expression of
+                    ExprBinary OpAnd (L _ (ExprBinary OpSoundsLike _ _)) _ -> pure ()
+                    other -> assertFailure (show other)
+                _ <- parseSingle profile "SELECT t.name AS `sounds` FROM t;"
+                pure ()
+            forM_ [postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile] $ \profile ->
+                case parseScript profile sql of
+                    Left _ -> pure ()
+                    Right _ -> assertFailure "unexpected SOUNDS LIKE support"
         , expressionAndSetRegressions
         , testCase "MySQL index prefix is a structured IndexKeyPart, not a function call" $ do
             table <-

@@ -200,6 +200,7 @@ data BinaryOp
     | OpMul
     | OpDiv
     | OpIntDiv
+    | OpSoundsLike
     | OpMod
     | OpPow
     | OpConcat
