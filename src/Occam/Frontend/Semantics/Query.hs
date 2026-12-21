@@ -1605,8 +1605,8 @@ visitTableFunction ctx fn = do
         unmodeled = modify' (\s -> s {vsUnmodeledRelationSpans = fnNameSpan : vsUnmodeledRelationSpans s})
     case () of
         _
-            | Just target <- sqliteMetadataFunctionTarget ctx fn -> do
-                ignored
+            | Just (target, knownSchema) <- sqliteMetadataFunctionTarget ctx fn -> do
+                if knownSchema then ignored else unmodeled
                 -- An ordinary relation with this name can hide the eponymous
                 -- virtual table. Keep its catalog definition if present.
                 let reads =
@@ -1629,7 +1629,7 @@ visitTableFunction ctx fn = do
 
 -- The eponymous SQLite metadata tables accept a literal relation name and
 -- optional schema. These are catalog names, not SQL references or CTEs.
-sqliteMetadataFunctionTarget :: AnalysisContext -> AST.FunctionCall -> Maybe Core.NameRef
+sqliteMetadataFunctionTarget :: AnalysisContext -> AST.FunctionCall -> Maybe (Core.NameRef, Bool)
 sqliteMetadataFunctionTarget ctx fn
     | ctxDialect ctx == SQLite
     , isUnmodifiedCall fn
@@ -1637,11 +1637,14 @@ sqliteMetadataFunctionTarget ctx fn
     , T.toLower (unquoteNamePart name)
         `elem` ["pragma_table_info", "pragma_table_xinfo", "pragma_index_list"] =
         case map locValue (AST.functionArgs fn) of
-            [arg] -> relationFromParts SQLite . pure <$> metadataName arg
-            [arg, schemaArg]
-                | Just schema@(Core.Ident schemaName) <- metadataName schemaArg
-                , schemaName `elem` ["main", "temp"] ->
-                    relationFromParts SQLite . (schema :) . pure <$> metadataName arg
+            [arg] -> do
+                nameRef <- relationFromParts SQLite . pure <$> metadataName arg
+                pure (nameRef, True)
+            [arg, schemaArg] -> do
+                schema@(Core.Ident schemaName) <- metadataName schemaArg
+                nameRef <- relationFromParts SQLite . (schema :) . pure <$> metadataName arg
+                -- Keep the existing fallback for potentially external schemas.
+                pure (nameRef, schemaName `elem` ["main", "temp"])
             _ -> Nothing
     | otherwise = Nothing
     where
