@@ -4328,6 +4328,56 @@ sqliteSemanticTests =
             case result of
                 Left _ -> pure ()
                 Right rows -> assertFailure ("expected native FK rejection, got " <> show rows)
+        , testCase "SQLite table-valued PRAGMAs retain schema and index producers, not rows" $ do
+            let setup =
+                    [ "CREATE TABLE t(x);"
+                    , "CREATE INDEX i ON t(x);"
+                    , "INSERT INTO t VALUES(1);"
+                    , "CREATE TABLE noise(n);"
+                    ]
+            forM_ ["pragma_table_info('t')", "pragma_table_xinfo('T','main')", "pragma_index_list('t')"] \source -> do
+                let sql = BSC.unlines (setup ++ ["SELECT name FROM " <> source <> ";"])
+                fullRows <- execSqliteOrFail sql
+                (parsed, graph, deps, sliceSql) <- parseAndSlice SQLite sql 5
+                facts <- singleUnitFacts parsed 5
+                assertEqual
+                    "records argument and callable name schema reads"
+                    [ReadSchema, ReadSchema]
+                    [readMode r | ReadOp r <- factOps facts]
+                assertBool "does not add a global barrier" (not (graphHasGlobalBarrier graph))
+                assertBool
+                    "slice keeps definitions but not writes or noise"
+                    ( IntSet.isSubsetOf (IntSet.fromList [1, 5]) deps
+                        && IntSet.notMember 3 deps
+                        && IntSet.notMember 4 deps
+                    )
+                assertEqual "the slice replays" fullRows =<< execSqliteOrFail sliceSql
+        , testCase "SQLite table-valued PRAGMAs preserve builtin lookup and schema selection" $ do
+            forM_ ["main", "temp"] \schema -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(x);"
+                            , "CREATE TABLE " <> schema <> ".pragma_table_info(y);"
+                            , "SELECT name FROM pragma_table_info('t');"
+                            ]
+                (_, _, deps, sliceSql) <- parseAndSlice SQLite sql 3
+                assertBool "keeps the relation hiding the builtin" (IntSet.member 2 deps)
+                forM_ [sql, sliceSql] \script ->
+                    executeSqliteCandidate script >>= \case
+                        Left _ -> pure ()
+                        Right rows -> assertFailure ("expected SQLite not-a-function error, got " <> show rows)
+            let setup = ["CREATE TABLE main.t(main_col);", "CREATE TEMP TABLE t(temp_col);"]
+            forM_
+                [ ("'t'", 2)
+                , ("'t','main'", 1)
+                , ("'t','temp'", 2)
+                ]
+                \(args, definition) -> do
+                    let sql = BSC.unlines (setup ++ ["SELECT name FROM pragma_table_info(" <> args <> ");"])
+                    (_, _, deps, sliceSql) <- parseAndSlice SQLite sql 3
+                    assertEqual "keeps exactly the selected schema and query" (IntSet.fromList [definition, 3]) deps
+                    fullRows <- execSqliteOrFail sql
+                    assertEqual "the slice returns the same metadata" fullRows =<< execSqliteOrFail sliceSql
         , testCase "table metadata pragmas preserve SQLite schema and TEMP lookup in slices" $ do
             let tableSetup =
                     [ "CREATE TABLE Orders (id INT);"
