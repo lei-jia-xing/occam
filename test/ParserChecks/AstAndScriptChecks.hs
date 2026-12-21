@@ -31,6 +31,7 @@ import Occam.Parser.Dialect (
     sqliteProfile,
  )
 import Occam.Parser.Grammar (
+    ExprGrammar (..),
     GrammarProfile (..),
     QueryGrammar (..),
     SelectIntoMode (..),
@@ -4234,6 +4235,25 @@ reviewedRegressions =
                     assertEqual "lexical error" ParseLexicalError (parseErrorKind lexical)
                 other -> assertFailure (show other)
             assertRejected mysqlProfile sql
+        , testCase "ClickHouse GLOBAL IN records distinct subquery execution and keeps source spans" $ do
+            forM_ [("GLOBAL IN", False), ("GLOBAL NOT IN", True)] \(op, negated) -> do
+                let predicateSql = "id " <> op <> " (SELECT id FROM allowed)"
+                    sql = "SELECT " <> predicateSql
+                predicate <- singleSelectExpr clickhouseProfile sql
+                case locValue predicate of
+                    ExprInSubquery actual InSubqueryGlobalWritten _ _ -> do
+                        assertEqual "negation" negated actual
+                        assertSlice sql (locSpan predicate) predicateSql
+                    other -> assertFailure (show other)
+                assertRejected postgresqlProfile sql
+            assertRejected clickhouseProfile "SELECT id NOT GLOBAL IN (SELECT id FROM allowed)"
+            let grammar = dialectGrammar clickhouseProfile
+                both =
+                    clickhouseProfile
+                        { dialectGrammar = grammar {gramExpr = (gramExpr grammar) {exprSqliteInTable = True}}
+                        }
+            _ <- parseSingle both "SELECT id IN allowed"
+            assertRejected both "SELECT id GLOBAL IN allowed"
         , testCase "SQLite table RHS for IN preserves its original bytes" $ do
             let predSql = "x NOT IN main.[Allowed Values]"
             predicate <- singleSelectExpr sqliteProfile ("SELECT " <> predSql)

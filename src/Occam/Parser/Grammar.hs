@@ -699,6 +699,7 @@ data ExprGrammar = ExprGrammar
     , exprTupleFieldIndex :: !Support
     , exprCompositeWildcard :: !Support
     , exprColonEqAssign :: !Support
+    , exprGlobalInSubquery :: !Bool
     , exprSqliteInTable :: !Bool
     , exprEmptyInList :: !Support
     , exprCharsetStringIntroducer :: !Support
@@ -1313,6 +1314,7 @@ defaultBaseGrammar =
                 , exprTupleFieldIndex = Unsupported
                 , exprCompositeWildcard = Unsupported
                 , exprColonEqAssign = Unsupported
+                , exprGlobalInSubquery = False
                 , exprSqliteInTable = False
                 , exprEmptyInList = Unsupported
                 , exprCharsetStringIntroducer = Unsupported

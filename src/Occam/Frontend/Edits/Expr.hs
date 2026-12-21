@@ -388,6 +388,7 @@ visitExpr visitQuery expr@(L sp node) = do
             visitExpr visitQuery lhs
             case origin of
                 AST.InSubqueryWritten -> visitQuery q
+                AST.InSubqueryGlobalWritten -> visitQuery q
                 AST.InSubqueryTableShorthand -> pure ()
         AST.ExprBetween _ inner low high -> do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
