@@ -3851,6 +3851,40 @@ dialectAstTests =
                 assertEqual "kept column definition" 1 (length (createTableElements table))
         , cteMaterializationTests
         , mysqlSymbolicOperators
+        , testCase "SOUNDS LIKE is a MySQL-family predicate" $ do
+            let sql = "SELECT t.name SOUNDS LIKE 'Jon' AND TRUE FROM t;"
+            forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
+                L _ expression <- expectSelectSingleItemExpr =<< parseSingle profile sql
+                case expression of
+                    ExprBinary OpAnd (L _ (ExprBinary OpSoundsLike _ _)) _ -> pure ()
+                    other -> assertFailure (show other)
+                L _ leftCmp <-
+                    expectSelectSingleItemExpr =<< parseSingle profile "SELECT '1' = 'Jon' SOUNDS LIKE 'John';"
+                case leftCmp of
+                    ExprBinary OpEq _ (L _ (ExprBinary OpSoundsLike _ _)) -> pure ()
+                    other -> assertFailure (show other)
+                L _ rightCmp <-
+                    expectSelectSingleItemExpr =<< parseSingle profile "SELECT 'Jon' SOUNDS LIKE 'John' = '1';"
+                case rightCmp of
+                    ExprBinary OpEq (L _ (ExprBinary OpSoundsLike _ _)) _ -> pure ()
+                    other -> assertFailure (show other)
+                L _ negated <-
+                    expectSelectSingleItemExpr =<< parseSingle profile "SELECT NOT 'Jon' SOUNDS LIKE 'John' AND TRUE;"
+                case negated of
+                    ExprBinary OpAnd (L _ (ExprUnary UnaryNot (L _ (ExprBinary OpSoundsLike _ _)))) _ -> pure ()
+                    other -> assertFailure (show other)
+                forM_ ["SELECT 'Jon' SOUNDS LIKE 'John' LIKE '1';", "SELECT '1' LIKE '1' SOUNDS LIKE 'John';"] $ \mixed ->
+                    case parseScript profile mixed of
+                        Left err -> assertEqual "bare mixed predicates" ParseUnsupported (parseErrorKind err)
+                        Right _ -> assertFailure "unexpected support for bare mixed predicates"
+                _ <- parseSingle profile "SELECT ('Jon' SOUNDS LIKE 'John') LIKE '1';"
+                _ <- parseSingle profile "SELECT '1' LIKE ('Jon' SOUNDS LIKE 'John');"
+                _ <- parseSingle profile "SELECT t.name AS `sounds` FROM t;"
+                pure ()
+            forM_ [postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile] $ \profile ->
+                case parseScript profile sql of
+                    Left _ -> pure ()
+                    Right _ -> assertFailure "unexpected SOUNDS LIKE support"
         , expressionAndSetRegressions
         , testCase "MySQL index prefix is a structured IndexKeyPart, not a function call" $ do
             table <-

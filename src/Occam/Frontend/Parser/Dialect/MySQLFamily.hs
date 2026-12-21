@@ -138,6 +138,7 @@ mysqlFamilyGrammar =
                 { exprColonEqAssign = Native
                 , exprWordArithmetic = Native
                 , exprLogicalXor = Native
+                , exprSoundsLike = Native
                 , exprSymbolicOperators = MySQLSymbolicOperators PipesAsOr
                 , exprPatternKeywords = Set.fromList ["REGEXP", "NOT REGEXP", "RLIKE", "NOT RLIKE"]
                 , exprCharsetStringIntroducer = Native
