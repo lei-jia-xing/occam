@@ -31,6 +31,7 @@ import Occam.Frontend.Context (
     unitSource,
     unwrapExplainAnalyze,
  )
+import Occam.Frontend.Lexer (asciiUpperBS)
 import Occam.Frontend.Lexer.Token (QuoteKind (QuoteUnicodeDouble), Token (TokWord), WordToken (..))
 import Occam.Frontend.Semantics.DDL (
     alterFacts,
@@ -611,6 +612,9 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
         (reindexFacts ctx rdx baseFacts, False)
     AST.StatementDescribe (L _ desc) ->
         (describeFacts analyzeStatement ctx visitor desc baseFacts, False)
+    AST.StatementShow (L _ s)
+        | Just target <- showSchemaTarget ctx s ->
+            (appendFactOps [Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)] baseFacts, False)
     AST.StatementExists (L _ ex) ->
         (existsFacts ctx ex baseFacts, False)
     AST.StatementExchange (L _ ex) ->
@@ -767,6 +771,21 @@ reindexFacts ctx rdx baseFacts
                 (Just (TE.decodeUtf8 (unitSource ctx)))
             ]
             baseFacts
+
+showSchemaTarget :: AnalysisContext -> AST.ShowStmt -> Maybe Core.NameRef
+showSchemaTarget ctx s
+    | isJust (AST.showLike s) || isJust (AST.showWhere s) = Nothing
+    | otherwise = do
+        L _ name <- AST.showTarget s
+        subject <- traverse unquotedKeyword (AST.showSubject s)
+        case subject of
+            ["CREATE", "TABLE"] | ctxDialect ctx == ClickHouse -> relationRef ctx name
+            ["COLUMNS"] | ctxDialect ctx `elem` [MySQL, MariaDB] -> relationRef ctx name
+            _ -> Nothing
+    where
+        unquotedKeyword (L _ part)
+            | AST.namePartQuoted part = Nothing
+            | otherwise = Just (asciiUpperBS (AST.namePartRaw part))
 
 describeFacts ::
     (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
