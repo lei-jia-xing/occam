@@ -2750,7 +2750,7 @@ fetchStyleTests =
                 assertEqual "ties policy" ties (isJust (fetchWithTies fetch))
                 assertSlice sql sp tailSql
             let sql = selectSql "FETCH FIRST 1 ROWS ONLY"
-            forM_ [mysqlProfile, mariadbProfile, sqliteProfile] \profile ->
+            forM_ [mysqlProfile, sqliteProfile] \profile ->
                 reject profile sql ParseUnsupported "FETCH"
         ]
     where
@@ -4279,6 +4279,22 @@ reviewedRegressions =
                     assertEqual "lexical error" ParseLexicalError (parseErrorKind lexical)
                 other -> assertFailure (show other)
             assertRejected mysqlProfile sql
+        , testCase "MariaDB standard pagination keeps OFFSET and FETCH separate from LIMIT" $ do
+            _ <- parseSingle mariadbProfile "SELECT i FROM t ORDER BY i OFFSET 1 ROW FETCH NEXT 1 ROW ONLY"
+            _ <- parseSingle mariadbProfile "SELECT i FROM t ORDER BY i FETCH FIRST ROW WITH TIES"
+            _ <- parseSingle mariadbProfile "SELECT i FROM t OFFSET 1 ROWS"
+            _ <- parseSingle mariadbProfile "SELECT i FROM t LIMIT 1 OFFSET 1"
+            forM_
+                [ "SELECT i FROM t OFFSET 1"
+                , "SELECT i FROM t OFFSET (1+1) ROWS"
+                , "SELECT i FROM t FETCH FIRST +1 ROWS ONLY"
+                , "SELECT i FROM t FETCH FIRST 1 ROW WITH TIES"
+                , "SELECT i FROM t FETCH FIRST 1 ROW ONLY OFFSET 1 ROW"
+                , "SELECT i FROM t LIMIT 1 OFFSET 1 ROWS"
+                , "SELECT i FROM t OFFSET 1 ROWS LIMIT 1"
+                ]
+                (assertRejected mariadbProfile)
+            assertRejected mysqlProfile "SELECT i FROM t ORDER BY i OFFSET 1 ROWS FETCH FIRST ROW ONLY"
         , testCase "ClickHouse GLOBAL IN records distinct subquery execution and keeps source spans" $ do
             forM_ [("GLOBAL IN", False), ("GLOBAL NOT IN", True)] \(op, negated) -> do
                 let predicateSql = "id " <> op <> " (SELECT id FROM allowed)"
