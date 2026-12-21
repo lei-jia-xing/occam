@@ -274,8 +274,14 @@ startsBareCtas = do
             peekTokAt offset >>= \case
                 Just (L _ TokLParen) -> go (offset + 1)
                 _ -> do
-                    starts <- (||) <$> wordIsAt offset "SELECT" <*> wordIsAt offset "WITH"
-                    if starts then queryStartsAt 0 else pure False
+                    select <- wordIsAt offset "SELECT"
+                    withQuery <- wordIsAt offset "WITH"
+                    versioning <- startsSystemVersioningAt (offset + 1)
+                    if select || (withQuery && not versioning) then queryStartsAt 0 else pure False
+
+-- WITH SYSTEM VERSIONING is a table option, not the start of a CTE.
+startsSystemVersioningAt :: Int -> P Bool
+startsSystemVersioningAt offset = (&&) <$> wordIsAt offset "SYSTEM" <*> wordIsAt (offset + 1) "VERSIONING"
 
 parseTableElement :: P (Located TableElement)
 parseTableElement = do
@@ -936,7 +942,7 @@ validateTableOptionName sp parts
         void (requireSupport (tblOptSqliteRowid . tblOptions . gramTable) sp "SQLite table option")
     | anyWord "INHERITS" =
         void (requireSupport (tblOptPgInherits . tblOptions . gramTable) sp "INHERITS table option")
-    | raws == ["WITH", "SYSTEM", "VERSIONING"] =
+    | map asciiUpperBS raws == ["WITH", "SYSTEM", "VERSIONING"] =
         void (requireSupport (tblPeriodFor . gramTable) sp "WITH SYSTEM VERSIONING")
     | otherwise = pure ()
     where
@@ -961,7 +967,7 @@ parseTableOptionName = do
             else
                 if asciiEqCI "WITH" firstRaw
                     then do
-                        isSysVer <- (&&) <$> wordIsCurrent "SYSTEM" <*> wordIsAt 1 "VERSIONING"
+                        isSysVer <- startsSystemVersioningAt 0
                         if isSysVer
                             then do
                                 sysTok <- expectWordCI "SYSTEM"
