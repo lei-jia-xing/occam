@@ -125,20 +125,6 @@ The reducer exits `0` on a validated completion, `1` on an initial predicate
 failure or runtime error, `2` for option validation errors, and `124` on
 time/execution budget exhaustion (keeps the last accepted checkpoint).
 
-### Migrating from v0.1.1
-
-- Use `--scope syntax` instead of `--intra-statement`, or `--scope syntax+columns`
-  instead of `--intra-statement --column-mode atomic`. Use `--scope statements`
-  instead of `--no-intra-statement`. Levels are cumulative, not columns-only.
-  Existing JSON configs still work: omit `--scope` to use their settings, or
-  specify it to override both `intra_statement` and `column_mode`. See `--help`
-  for the levels rather than `--list-column-modes`.
-- Replace bare `--dump-deps` with `--dump-deps full` to retain every edge.
-  If you used the reduced graph on development builds, choose `--dump-deps reduced`.
-- Use `--budget` for `--time-limit` and `--max-oracle-executions` for `--max-evals`.
-- Invalid arguments now exit 2 consistently, including parser errors. Runtime
-  failures still exit 1. Use `--help-all` for the full option reference.
-
 ## Install
 
 ### Nix
@@ -214,14 +200,10 @@ full project gate.
 
 ### Inspect a reduction trace
 
-Run `make example` to build the visualizer and open a live SQLite demo.
-It saves the trace as `dist-newstyle-tui/demo.jsonl` and the reduced SQL as
-`dist-newstyle-tui/demo.min.sql`. The visualizer uses your terminal's default
-background, including transparency when enabled.
-
-The development visualizer builds from its own Cabal project. Use the Occam
-binary installed on `PATH`, or set `OCCAM_BIN` to the executable you want to
-inspect.
+Run `make example` to build the visualizer and open a live SQLite demo (saves
+`dist-newstyle-tui/demo.jsonl` and `dist-newstyle-tui/demo.min.sql`). The
+visualizer lives in its own Cabal project and uses `occam` on `PATH` unless
+`OCCAM_BIN` is set:
 
 ```bash
 cabal build --project-file=cabal.tui.project all
@@ -231,62 +213,15 @@ cabal run --project-file=cabal.tui.project occam-tui -- run --save-trace run.jso
 cabal run --project-file=cabal.tui.project occam-tui -- replay run.jsonl
 ```
 
-You can also collect a trace on another machine with
-`occam input.sql --dialect sqlite --result-oracle --trace-out run.jsonl`.
-Trace files contain the SQL and its candidates. Tracing adds work to a run,
-so allow for that when comparing time-limited reductions.
+To record a trace offline, pass `--trace-out run.jsonl` to `occam`. Trace files
+contain candidate SQL and add runtime overhead, so account for that in
+time-limited comparisons.
 
-Select an event in the left Timeline with `j`/`k` or `↓`/`↑` to see its SQL
-on the right. The default Changes filter shows the initial SQL, accepted
-shrinks, exact bounds, and the final status. Press `f` and select **All events**
-to inspect candidate execution and stage transitions.
-
-Press `Enter` to focus SQL and `Esc` to return to Timeline. `Tab` switches
-focus between panes. In SQL, `j`/`k` scroll and `h`/`l` pan.
-`Ctrl-d`/`Ctrl-u` move by half a page,
-`PageDown`/`PageUp` move by a full page, and `gg`/`G` go to the ends of the
-focused pane.
-
-Press `p` to preview statement relationships for the selected step while
-keeping the timeline visible. On taller terminals the current SQL or diff stays
-above the preview. The heading identifies the source: candidate relationships
-come from **before** the edit, even when viewing the best SQL. This is why a
-removed statement can still be inspected. Slices open at the recorded root and offer the
-removed statements. A rewrite affecting one statement opens there. When
-several statements are affected, choose one from the list. Use `j`/`k` to
-preview a statement and `Enter` to follow its **Used by** and **Requires**
-links. In the preview, `Ctrl-d`/`Ctrl-u` scroll the statement SQL. The preview
-shows recorded slice retention and barriers. Press `Esc` to retrace one jump
-or close the initial preview. Press `p` at any depth to return directly to the
-same SQL view and scroll position.
-
-Use `J`/`K` to jump between accepted shrinks and `[`/`]` to jump by stage.
-The candidate diff shows whole-line additions and deletions in hunks with three
-lines of context.
-Use `v` to switch between the diff and the full best SQL. `/` searches
-events, `n`/`N` repeat the search, and `Esc` clears the highlights.
-`f` opens the event filter.
-On Timeline, `G` goes to the latest visible event. `Space` pauses or resumes
-live following. Press `?` for the keymap and `q` to quit. Quitting a live
-session interrupts a running reduction.
-
-### Browse the library API with Hoogle
-
-Run from the repository root:
-
-```bash
-nix develop .#docs
-cabal update  # If the Cabal package index is missing or stale
-cabal haddock lib:occam --disable-tests --disable-benchmarks \
-  --haddock-html --haddock-hoogle --haddock-output-dir="$PWD/dist-newstyle/occam-docs"
-hoogle generate --local="$PWD/dist-newstyle/occam-docs" --download=no --database="$PWD/dist-newstyle/occam-docs/occam.hoo"
-hoogle search --database="$PWD/dist-newstyle/occam-docs/occam.hoo" analyzeStatements
-```
-
-The search finds `Occam.Dependency.analyzeStatements` and its type. Open
-`dist-newstyle/occam-docs/index.html` for the Haddock pages. This indexes the main library's
-public API, not private helpers or the Stackage package set. Rerun Haddock
-and regenerate the index after API changes.
+In the visualizer, navigate the timeline with `j`/`k` (or `↓`/`↑`), switch focus
+with `Enter`/`Tab`/`Esc`, toggle diff vs. full SQL with `v`, inspect statement
+relationships for the selected step with `p`, filter events with `f`, search
+with `/`, and pause live following with `Space`. Press `?` for the full keymap
+and `q` to quit (interrupting a live run).
 
 ## License
 
