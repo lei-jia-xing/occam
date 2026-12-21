@@ -1568,6 +1568,32 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
             forM_ mAlias (\(L _ alias) -> recordAliasTarget alias target)
             visitFromClause fc
 
+-- Keep the same conservative catalog-read dependency as information_schema
+-- without reclassifying unrelated table functions or matching aliases.
+duckCatalogFunction :: AnalysisContext -> AST.FunctionCall -> Maybe Bool
+duckCatalogFunction ctx fn
+    | ctxDialect ctx == DuckDB
+    , null (AST.functionParamArgs fn)
+    , null (AST.functionArgs fn)
+    , fnName : qualifiers <-
+        reverse
+            (map (canonicalIdentText ctx IdentOther . locValue) (AST.nameParts (locValue (AST.functionName fn))))
+    , fnName
+        `elem` [ "duckdb_tables"
+               , "duckdb_columns"
+               , "duckdb_views"
+               , "duckdb_types"
+               , "duckdb_sequences"
+               , "duckdb_schemas"
+               ] =
+        case qualifiers of
+            [] -> Just False
+            ["main"] -> Just False
+            ["system"] -> Just False
+            ["main", "system"] -> Just True
+            _ -> Nothing
+    | otherwise = Nothing
+
 visitTableFunction :: AnalysisContext -> AST.FunctionCall -> VisitM (Maybe [Text])
 visitTableFunction ctx fn = do
     let fnName = locValue (AST.functionName fn)
@@ -1575,6 +1601,8 @@ visitTableFunction ctx fn = do
         fnArgs = map locValue (AST.functionParamArgs fn ++ AST.functionArgs fn)
         paths = extractPathsFromFunctionArgs fnArgs
         ignored = modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
+        -- A macro can shadow an unqualified catalog function.
+        unmodeled = modify' (\s -> s {vsUnmodeledRelationSpans = fnNameSpan : vsUnmodeledRelationSpans s})
     case () of
         _
             | Just target <- sqliteMetadataFunctionTarget ctx fn -> do
@@ -1585,6 +1613,10 @@ visitTableFunction ctx fn = do
                         [Core.ReadFact ref Core.ReadSchema [] False | ref <- target : maybeToList (relationRef ctx fnName)]
                 modify' (\s -> s {vsMetadataReads = reads ++ vsMetadataReads s})
                 pure Nothing
+            | Just explicitSystemCatalog <- duckCatalogFunction ctx fn -> do
+                if explicitSystemCatalog then ignored else unmodeled
+                modify' (\s -> s {vsReadsCatalogFunction = True})
+                pure Nothing
             | isTableGeneratorNameInCtx ctx fnName -> ignored $> Nothing
             | isExternalIOTableFuncInCtx ctx fnName
             , not (null paths) -> do
@@ -1593,9 +1625,7 @@ visitTableFunction ctx fn = do
                     let parts = [Core.Ident path]
                     recordRelationWith (Just (relationFromParts (ctxDialect ctx) parts)) (ByteSpan 0 0) 0 Nothing False
                 pure (fmap (: []) (listToMaybe paths))
-            | otherwise -> do
-                modify' (\s -> s {vsUnmodeledRelationSpans = fnNameSpan : vsUnmodeledRelationSpans s})
-                pure Nothing
+            | otherwise -> unmodeled $> Nothing
 
 -- The eponymous SQLite metadata tables accept a literal relation name and
 -- optional schema. These are catalog names, not SQL references or CTEs.

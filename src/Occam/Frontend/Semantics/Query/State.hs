@@ -70,6 +70,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsVisitedCteBodies = []
         , vsRelations = []
         , vsUnmodeledRelationSpans = []
+        , vsReadsCatalogFunction = False
         , vsUnmodeledTableSource = False
         , vsDuckDBTableSample = False
         , vsCteCopyTo = False

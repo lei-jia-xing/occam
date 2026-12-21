@@ -342,9 +342,10 @@ analyzeStatement ctx stmt
                 AST.StatementQuery _ -> []
                 _ ->
                     [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "system catalog")
-                    | any
-                        (\use -> not (relIsCte use) && maybe False (catalogSource (ctxDialect ctx)) (relName use))
-                        (vsRelations visitor)
+                    | vsReadsCatalogFunction visitor
+                        || any
+                            (\use -> not (relIsCte use) && maybe False (catalogSource (ctxDialect ctx)) (relName use))
+                            (vsRelations visitor)
                     ]
             sqliteSequenceBarriers =
                 [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "sqlite_sequence")
@@ -917,7 +918,10 @@ queryFacts ctx visitor query baseFacts =
                 else Core.ReadData
         readFacts = visitorReads visitor [] readMode
         -- Retain ordinary binding too: a user relation may shadow a catalog name.
-        catalogReads = [Core.ReadCatalogOp | any (catalogSource (ctxDialect ctx) . Core.readSource) readFacts]
+        catalogReads =
+            [ Core.ReadCatalogOp
+            | vsReadsCatalogFunction visitor || any (catalogSource (ctxDialect ctx) . Core.readSource) readFacts
+            ]
         mIntoTable = case locValue (AST.queryBody query) of
             AST.QueryBodySelect sc | vsSelectIntoCount visitor == 1 -> selectIntoDefinition ctx query sc
             _ -> Nothing
