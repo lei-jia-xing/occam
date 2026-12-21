@@ -59,7 +59,7 @@ import Occam.Frontend.Lexer.Token (
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), unsafeSliceSpan, validateUtf8)
 import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..))
-import Occam.Parser.Types (SQLDialect (PostgreSQL))
+import Occam.Parser.Types (SQLDialect (DuckDB, PostgreSQL))
 
 -- | Strict lexer returning 'Left' on any lexical error (including invalid UTF-8).
 lexSQLStrict :: DialectProfile -> ByteString -> Either LexError (Vector SpannedToken)
@@ -527,7 +527,9 @@ scanAll profile kwTable bs = do
                 | lexQuestionOperators lp && (hasByteAt (i + 1) 124 || hasByteAt (i + 1) 38) -> emitOp i 2
                 | otherwise -> emitSpan i (i + 1) TokQuestion
             37 -> emitOp i 1
-            94 -> emitOp i 1
+            94
+                | dialectId profile == DuckDB && hasByteAt (i + 1) 64 -> emitOp i 2
+                | otherwise -> emitOp i 1
             _ ->
                 let !endPos = min len (i + utf8CharLen b0)
                  in emitSpan i endPos (TokUnknown (slice i endPos))
