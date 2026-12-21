@@ -119,6 +119,7 @@ data VisitorState = VisitorState
     , vsVisitedCteBodies :: ![ByteSpan]
     , vsRelations :: ![RelationUse]
     , vsUnmodeledRelationSpans :: ![ByteSpan]
+    , vsReadsCatalogFunction :: !Bool
     , vsUnmodeledTableSource :: !Bool
     , vsDuckDBTableSample :: !Bool
     , vsCteCopyTo :: !Bool

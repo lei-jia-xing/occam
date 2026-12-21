@@ -621,12 +621,35 @@ staticSliceAndLintTests =
                 [ "main.getvariable('tenant')"
                 , "system.getvariable('tenant')"
                 , "system.main.getvariable(variable_name := 'tenant')"
-                ] $ \lookupExpr -> do
-                let sql = "SET VARIABLE tenant = 17;\nSET VARIABLE other = 9;\nSELECT " <> lookupExpr <> ";\n"
-                (qualifiedCode, qualifiedOut, qualifiedErr) <- run "3" sql
-                assertEqual qualifiedErr ExitSuccess qualifiedCode
-                assertContains "keeps the qualified variable assignment" "SET VARIABLE tenant" qualifiedOut
-                assertBool "does not preserve a different slot" (not ("VARIABLE other" `isInfixOf` qualifiedOut))
+                ]
+                $ \lookupExpr -> do
+                    let sql = "SET VARIABLE tenant = 17;\nSET VARIABLE other = 9;\nSELECT " <> lookupExpr <> ";\n"
+                    (qualifiedCode, qualifiedOut, qualifiedErr) <- run "3" sql
+                    assertEqual qualifiedErr ExitSuccess qualifiedCode
+                    assertContains "keeps the qualified variable assignment" "SET VARIABLE tenant" qualifiedOut
+                    assertBool "does not preserve a different slot" (not ("VARIABLE other" `isInfixOf` qualifiedOut))
+        , testCase "DuckDB catalog table functions retain the DDL their result can observe" $ do
+            let ddl = "CREATE TABLE audit_t(a INT);\n"
+                run source =
+                    runOccamCLIWithStdin
+                        ["-d", "duckdb", "--slice", "backward", "--line", "2", "-"]
+                        (ddl <> "SELECT count(*) FROM " <> source <> ";\n")
+            forM_
+                [ "duckdb_tables()"
+                , "main.duckdb_columns()"
+                , "system.duckdb_tables()"
+                , "system.main.duckdb_tables()"
+                ]
+                $ \source -> do
+                    (code, out, err) <- run source
+                    assertEqual err ExitSuccess code
+                    assertContains "retains visible definition" "CREATE TABLE audit_t" out
+            forM_ ["range(3) AS duckdb_tables", "app.duckdb_tables()"] $ \source -> do
+                (code, out, err) <- run source
+                assertEqual err ExitSuccess code
+                assertBool
+                    "does not infer catalog effects from a different function"
+                    (not ("CREATE TABLE audit_t" `isInfixOf` out))
         , testCase "--slice validates target presence, unresolved objects/lines, and flag conflicts" $ do
             (c0, o0, e0) <- runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "-"] "SELECT 1;"
             assertEqual e0 (ExitFailure 2) c0
