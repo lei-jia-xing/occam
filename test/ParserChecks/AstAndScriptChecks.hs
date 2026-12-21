@@ -155,6 +155,19 @@ cteBodyTests =
             forM_ [postgresqlProfile, duckdbProfile] $ \profile -> do
                 let sql = "WITH p AS (SELECT 3 AS a) MERGE INTO t USING p ON t.a=p.a WHEN MATCHED THEN DELETE;"
                 validateStatementInvariants sql =<< parseSingle profile sql
+        , testCase "DuckDB ^@ is one infix operator above equality" $ do
+            let sql = "SELECT true = 'hello' ^@ 'he'"
+            L _ expr <- singleSelectExpr duckdbProfile sql
+            case expr of
+                ExprBinary OpEq _ (L sp (ExprBinary (OpCustom "^@") _ _)) ->
+                    assertSlice sql sp "'hello' ^@ 'he'"
+                other -> assertFailure (show other)
+            _ <- singleSelectExpr duckdbProfile "SELECT 'hello'^@/* boundary */'he'"
+            _ <- singleSelectExpr duckdbProfile "SELECT 'hello'^@-- boundary\n'he'"
+            assertRejected duckdbProfile "SELECT 20^@-2"
+            assertRejected duckdbProfile "SELECT 20^@>2"
+            assertRejected duckdbProfile "SELECT 'hello' ^ @ 'he'"
+            assertRejected sqliteProfile "SELECT 'hello' ^@ 'he'"
         , testCase "DuckDB MERGE USING keys have their own syntax and spans" $ do
             let prefix = "MERGE INTO t USING s AS src "
                 suffix = " WHEN MATCHED THEN DELETE;"

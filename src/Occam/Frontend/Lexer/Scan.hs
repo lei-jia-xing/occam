@@ -59,7 +59,7 @@ import Occam.Frontend.Lexer.Token (
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), unsafeSliceSpan, validateUtf8)
 import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..))
-import Occam.Parser.Types (SQLDialect (PostgreSQL))
+import Occam.Parser.Types (SQLDialect (DuckDB, PostgreSQL))
 
 -- | Strict lexer returning 'Left' on any lexical error (including invalid UTF-8).
 lexSQLStrict :: DialectProfile -> ByteString -> Either LexError (Vector SpannedToken)
@@ -527,7 +527,12 @@ scanAll profile kwTable bs = do
                 | lexQuestionOperators lp && (hasByteAt (i + 1) 124 || hasByteAt (i + 1) 38) -> emitOp i 2
                 | otherwise -> emitSpan i (i + 1) TokQuestion
             37 -> emitOp i 1
-            94 -> emitOp i 1
+            94
+                | dialectId profile == DuckDB
+                , hasByteAt (i + 1) 64
+                , duckdbOperatorEndsAt (i + 2) ->
+                    emitOp i 2
+                | otherwise -> emitOp i 1
             _ ->
                 let !endPos = min len (i + utf8CharLen b0)
                  in emitSpan i endPos (TokUnknown (slice i endPos))
@@ -535,6 +540,14 @@ scanAll profile kwTable bs = do
         pgQuestionOperators = dialectId profile == PostgreSQL && lexQuestionOperators lp
 
         isPgOperatorByte b = BS.elem b "+-*/<>=~!@#%^&|`?"
+
+        -- Do not take ^@ out of a longer operator; a comment ends the run.
+        -- DuckDB reserves # for positional references, backticks for names, and ?/$ for parameters.
+        duckdbOperatorEndsAt i =
+            i >= len
+                || not (BS.elem (at i) "+-*/<>=~!@%^&|")
+                || (hasByteAt i 45 && hasByteAt (i + 1) 45)
+                || (hasByteAt i 47 && hasByteAt (i + 1) 42)
 
         -- Only question-mark operators use this scan. Leave all other tokens
         -- to the existing rules, and remember the examined suffix so a long
