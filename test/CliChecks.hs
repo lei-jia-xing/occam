@@ -45,6 +45,7 @@ import System.Directory (
  )
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO (hClose, openTempFile)
 import System.Process (
     CreateProcess (..),
@@ -577,6 +578,21 @@ staticSliceAndLintTests =
                     "SELECT 1;"
             assertEqual eRoot (ExitFailure 2) cRoot
             assertContains "--root rejected with --slice" "--root requires --dump-deps" eRoot
+        , testCase "static output cannot replace its input, including a different path spelling" $ do
+            let sql = "SELECT 1;\nSELECT 2;\n"
+            tempDir <- getTemporaryDirectory
+            (input, handle) <- openTempFile tempDir "occam-static-out.sql"
+            hClose handle
+            flip finally (removeFile input) $ do
+                BSC.writeFile input sql
+                let alias = takeDirectory input </> "." </> takeFileName input
+                forM_ [(["--lint", "json"], input), (["--slice", "backward", "--line", "1"], alias)] $ \(mode, output) -> do
+                    (code, out, err) <- runOccamCLI ([input, "-d", "sqlite", "-o", output] ++ mode)
+                    assertEqual err (ExitFailure 2) code
+                    assertEqual "no report on path collision" "" out
+                    assertContains "diagnoses colliding paths" "--out path must differ from the input path" err
+                    preserved <- BSC.readFile input
+                    assertEqual "preserves original SQL bytes" sql preserved
         , testCase "--lint emits text and JSON reports with live dependents and exits 1 on parse errors" $ do
             let mysqlTx = "BEGIN;\nCREATE TABLE t (x INT);\nROLLBACK;\n"
             (tCode, tOut, tErr) <- runOccamCLIWithStdin ["-d", "mysql", "--lint", "text", "-"] mysqlTx
