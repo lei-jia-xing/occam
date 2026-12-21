@@ -31,6 +31,7 @@ import Occam.Parser.Dialect (
     sqliteProfile,
  )
 import Occam.Parser.Grammar (
+    ExprGrammar (..),
     GrammarProfile (..),
     QueryGrammar (..),
     SelectIntoMode (..),
@@ -4246,6 +4247,13 @@ reviewedRegressions =
                     other -> assertFailure (show other)
                 assertRejected postgresqlProfile sql
             assertRejected clickhouseProfile "SELECT id NOT GLOBAL IN (SELECT id FROM allowed)"
+            let grammar = dialectGrammar clickhouseProfile
+                both =
+                    clickhouseProfile
+                        { dialectGrammar = grammar {gramExpr = (gramExpr grammar) {exprSqliteInTable = True}}
+                        }
+            _ <- parseSingle both "SELECT id IN allowed"
+            assertRejected both "SELECT id GLOBAL IN allowed"
         , testCase "SQLite table RHS for IN preserves its original bytes" $ do
             let predSql = "x NOT IN main.[Allowed Values]"
             predicate <- singleSelectExpr sqliteProfile ("SELECT " <> predSql)

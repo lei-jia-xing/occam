@@ -527,7 +527,7 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         next <- peekToken
         shorthand <- asksGrammar (exprSqliteInTable . gramExpr)
         predicate <-
-            if shorthand && next /= Just TokLParen
+            if not global && shorthand && next /= Just TokLParen
                 then ExprInSubquery negated InSubqueryTableShorthand lhs <$> inSubqueryP parseSqliteInTable
                 else inParens do
                     isQuery <- queryStartsAt 0
