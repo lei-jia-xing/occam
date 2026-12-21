@@ -102,7 +102,11 @@ data ParamKind
 -- ---------------------------------------------------------------------------
 
 -- | The table shorthand has query semantics but no written inner clauses.
-data InSubqueryOrigin = InSubqueryWritten | InSubqueryTableShorthand
+data InSubqueryOrigin
+    = InSubqueryWritten
+    | InSubqueryTableShorthand
+    | -- | ClickHouse GLOBAL changes where the RHS executes.
+      InSubqueryGlobalWritten
     deriving (Eq, Show)
 
 -- | Expression tree; spans cover the full expression text.

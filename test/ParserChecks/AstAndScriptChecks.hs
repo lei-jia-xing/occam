@@ -31,6 +31,7 @@ import Occam.Parser.Dialect (
     sqliteProfile,
  )
 import Occam.Parser.Grammar (
+    ExprGrammar (..),
     GrammarProfile (..),
     QueryGrammar (..),
     SelectIntoMode (..),
@@ -3909,6 +3910,26 @@ dialectAstTests =
                 (assertRejected mysqlProfile)
             forM_ [mariadbProfile, postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile] $ \profile ->
                 assertRejected profile member
+        , testCase "MySQL MEMBER OF accepts column JSON arrows but not arbitrary bare RHS expressions" $ do
+            forM_ [("->", OpJsonGet), ("->>", OpJsonGetText)] $ \(arrow, expected) -> do
+                let rhs = "t.doc" <> arrow <> "'$.items'"
+                    sql = "SELECT 1 MEMBER OF (" <> rhs <> ") FROM t;"
+                L _ expr <- singleSelectExpr mysqlProfile sql
+                case expr of
+                    ExprBinary OpMemberOf _ (L _ (ExprParen (L sp (ExprBinary op (L _ ExprColumn {}) _)))) -> do
+                        assertEqual "JSON operator" expected op
+                        assertSlice sql sp rhs
+                    other -> assertFailure (show other)
+            forM_
+                [ "t.doc->t.path"
+                , "(t.doc)->'$.items'"
+                , "JSON_OBJECT()->'$.items'"
+                , "t.doc->'$.items' + 1"
+                , "1 + 1"
+                , "SELECT JSON_ARRAY(1)"
+                ]
+                $ \rhs ->
+                    assertRejected mysqlProfile ("SELECT 1 MEMBER OF (" <> rhs <> ") FROM t;")
         , expressionAndSetRegressions
         , testCase "MySQL index prefix is a structured IndexKeyPart, not a function call" $ do
             table <-
@@ -4258,6 +4279,25 @@ reviewedRegressions =
                     assertEqual "lexical error" ParseLexicalError (parseErrorKind lexical)
                 other -> assertFailure (show other)
             assertRejected mysqlProfile sql
+        , testCase "ClickHouse GLOBAL IN records distinct subquery execution and keeps source spans" $ do
+            forM_ [("GLOBAL IN", False), ("GLOBAL NOT IN", True)] \(op, negated) -> do
+                let predicateSql = "id " <> op <> " (SELECT id FROM allowed)"
+                    sql = "SELECT " <> predicateSql
+                predicate <- singleSelectExpr clickhouseProfile sql
+                case locValue predicate of
+                    ExprInSubquery actual InSubqueryGlobalWritten _ _ -> do
+                        assertEqual "negation" negated actual
+                        assertSlice sql (locSpan predicate) predicateSql
+                    other -> assertFailure (show other)
+                assertRejected postgresqlProfile sql
+            assertRejected clickhouseProfile "SELECT id NOT GLOBAL IN (SELECT id FROM allowed)"
+            let grammar = dialectGrammar clickhouseProfile
+                both =
+                    clickhouseProfile
+                        { dialectGrammar = grammar {gramExpr = (gramExpr grammar) {exprSqliteInTable = True}}
+                        }
+            _ <- parseSingle both "SELECT id IN allowed"
+            assertRejected both "SELECT id GLOBAL IN allowed"
         , testCase "SQLite table RHS for IN preserves its original bytes" $ do
             let predSql = "x NOT IN main.[Allowed Values]"
             predicate <- singleSelectExpr sqliteProfile ("SELECT " <> predSql)

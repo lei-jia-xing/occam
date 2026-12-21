@@ -265,7 +265,7 @@ data InfixKind
     = InfixBinary !BinaryOp
     | InfixIs
     | InfixBetween !Bool
-    | InfixIn !Bool
+    | InfixIn !Bool !InSubqueryOrigin
     | InfixLike !Bool !LikeOp
 
 data InfixDesc = InfixDesc
@@ -289,11 +289,17 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
             grammar <- lift (asksGrammar gramExpr)
             desc <- case find (\(w, _) -> asciiEqCI w raw) (wordTable grammar) of
                 Just (_, found) -> pure found
-                Nothing -> do
-                    guard (asciiEqCI "NOT" raw)
-                    (_, nextRaw) <- MaybeT (wordAt (offset + 1))
-                    (_, kind) <- MaybeT . pure $ find (\(w, _) -> asciiEqCI w nextRaw) (notWordTable grammar)
-                    pure (predDesc kind)
+                Nothing
+                    | asciiEqCI "GLOBAL" raw
+                    , exprGlobalInSubquery grammar -> do
+                        negated <- lift (wordIsAt (offset + 1) "NOT")
+                        guard =<< lift (wordIsAt (offset + if negated then 2 else 1) "IN")
+                        pure (predDesc (InfixIn negated InSubqueryGlobalWritten))
+                    | otherwise -> do
+                        guard (asciiEqCI "NOT" raw)
+                        (_, nextRaw) <- MaybeT (wordAt (offset + 1))
+                        (_, kind) <- MaybeT . pure $ find (\(w, _) -> asciiEqCI w nextRaw) (notWordTable grammar)
+                        pure (predDesc kind)
             case infixDescKind desc of
                 InfixBinary OpSoundsLike -> guard =<< lift (wordIsAt (offset + 1) "LIKE")
                 InfixBinary OpMemberOf ->
@@ -322,7 +328,7 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
             , ("AND", plain OpAnd precAnd)
             , ("IS", predDesc InfixIs)
             , ("BETWEEN", predDesc (InfixBetween False))
-            , ("IN", predDesc (InfixIn False))
+            , ("IN", predDesc (InfixIn False InSubqueryWritten))
             ]
                 ++ [("XOR", plain OpXor precXor) | isSupported (exprLogicalXor grammar)]
                 ++ [("SOUNDS", plain OpSoundsLike precMySQLPredicate) | isSupported (exprSoundsLike grammar)]
@@ -335,7 +341,7 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
 
         notWordTable grammar =
             [ ("BETWEEN", InfixBetween True)
-            , ("IN", InfixIn True)
+            , ("IN", InfixIn True InSubqueryWritten)
             ]
                 ++ [(word, InfixLike True op) | (word, op) <- patternWords grammar True]
 
@@ -449,7 +455,7 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         _ <- matchWordCI "OF"
         -- The required delimiter encloses a simple expression. Extra
         -- parentheses can contain a full expression or a scalar subquery.
-        rhs <- withLocated (inParens (ExprParen <$> parseExprPrec precMySQLConcat))
+        rhs <- withLocated (inParens (ExprParen <$> parseMySQLMemberOperand))
         pure (L (mergeSpan (locSpan lhs) (locSpan rhs)) (ExprBinary OpMemberOf lhs rhs))
     InfixBinary op -> do
         tok <- advanceTok
@@ -526,19 +532,22 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         _ <- expectWordCI "AND"
         high <- parseExprPrecWithin endsHere (precCompare + 1)
         pure (L (mergeSpan (locSpan lhs) (locSpan high)) (ExprBetween negated lhs low high))
-    InfixIn negated -> do
+    InfixIn negated origin -> do
+        let global = origin == InSubqueryGlobalWritten
+        when global (void (expectWordCI "GLOBAL"))
         when negated (void (expectWordCI "NOT"))
         _ <- expectWordCI "IN"
         next <- peekToken
         shorthand <- asksGrammar (exprSqliteInTable . gramExpr)
         predicate <-
-            if shorthand && next /= Just TokLParen
+            if not global && shorthand && next /= Just TokLParen
                 then ExprInSubquery negated InSubqueryTableShorthand lhs <$> inSubqueryP parseSqliteInTable
                 else inParens do
                     isQuery <- queryStartsAt 0
                     if isQuery
-                        then ExprInSubquery negated InSubqueryWritten lhs <$> parseQueryHook WrappedOperand
+                        then ExprInSubquery negated origin lhs <$> parseQueryHook WrappedOperand
                         else do
+                            when global (unexpectedHere "expected a subquery for GLOBAL IN")
                             mClose <- peekToken
                             items <- case mClose of
                                 Just TokRParen -> do
@@ -566,6 +575,26 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         let endLoc = maybe (locSpan rhs) locSpan escapeExpr
         pure
             (L (ByteSpan (spanStart (locSpan lhs)) (spanEnd endLoc)) (ExprLike negated likeOp lhs rhs escapeExpr))
+
+-- MySQL's simple_expr includes column JSON extraction, even though the
+-- general Pratt table groups these tokens below this operand's floor.
+parseMySQLMemberOperand :: P (Located Expr)
+parseMySQLMemberOperand = do
+    lhs <- parseExprPrec precMySQLConcat
+    next <- peekToken
+    case (locValue lhs, next) of
+        (ExprColumn _, Just TokArrow) -> extraction lhs OpJsonGet
+        (ExprColumn _, Just TokDoubleArrow) -> extraction lhs OpJsonGetText
+        _ -> pure lhs
+    where
+        extraction lhs op = do
+            _ <- advanceTok
+            peekTok >>= \case
+                Just (L sp (TokLiteral LitString raw)) -> do
+                    _ <- advanceTok
+                    let path = L sp (ExprLiteral (Literal LitString raw))
+                    pure (L (mergeSpan (locSpan lhs) sp) (ExprBinary op lhs path))
+                _ -> unexpectedHere "expected a JSON path string literal"
 
 -- A bare '*' or expression.* cannot be a binary operand. A qualified
 -- relation reference t.* can be a composite value, and count(*) is a call.
