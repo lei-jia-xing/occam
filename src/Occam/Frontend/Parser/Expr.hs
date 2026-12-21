@@ -265,7 +265,7 @@ data InfixKind
     = InfixBinary !BinaryOp
     | InfixIs
     | InfixBetween !Bool
-    | InfixIn !Bool
+    | InfixIn !Bool !InSubqueryOrigin
     | InfixLike !Bool !LikeOp
 
 data InfixDesc = InfixDesc
@@ -289,11 +289,17 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
             grammar <- lift (asksGrammar gramExpr)
             desc <- case find (\(w, _) -> asciiEqCI w raw) (wordTable grammar) of
                 Just (_, found) -> pure found
-                Nothing -> do
-                    guard (asciiEqCI "NOT" raw)
-                    (_, nextRaw) <- MaybeT (wordAt (offset + 1))
-                    (_, kind) <- MaybeT . pure $ find (\(w, _) -> asciiEqCI w nextRaw) (notWordTable grammar)
-                    pure (predDesc kind)
+                Nothing
+                    | asciiEqCI "GLOBAL" raw
+                    , exprGlobalInSubquery grammar -> do
+                        negated <- lift (wordIsAt (offset + 1) "NOT")
+                        guard =<< lift (wordIsAt (offset + if negated then 2 else 1) "IN")
+                        pure (predDesc (InfixIn negated InSubqueryGlobalWritten))
+                    | otherwise -> do
+                        guard (asciiEqCI "NOT" raw)
+                        (_, nextRaw) <- MaybeT (wordAt (offset + 1))
+                        (_, kind) <- MaybeT . pure $ find (\(w, _) -> asciiEqCI w nextRaw) (notWordTable grammar)
+                        pure (predDesc kind)
             case infixDescKind desc of
                 InfixBinary OpSoundsLike -> guard =<< lift (wordIsAt (offset + 1) "LIKE")
                 InfixLike negated LikeSimilar -> guard =<< lift (wordIsAt (offset + if negated then 2 else 1) "TO")
@@ -317,7 +323,7 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
             , ("AND", plain OpAnd precAnd)
             , ("IS", predDesc InfixIs)
             , ("BETWEEN", predDesc (InfixBetween False))
-            , ("IN", predDesc (InfixIn False))
+            , ("IN", predDesc (InfixIn False InSubqueryWritten))
             ]
                 ++ [("XOR", plain OpXor precXor) | isSupported (exprLogicalXor grammar)]
                 ++ [("SOUNDS", plain OpSoundsLike precMySQLSoundsLike) | isSupported (exprSoundsLike grammar)]
@@ -329,7 +335,7 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
 
         notWordTable grammar =
             [ ("BETWEEN", InfixBetween True)
-            , ("IN", InfixIn True)
+            , ("IN", InfixIn True InSubqueryWritten)
             ]
                 ++ [(word, InfixLike True op) | (word, op) <- patternWords grammar True]
 
@@ -513,7 +519,9 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         _ <- expectWordCI "AND"
         high <- parseExprPrecWithin endsHere (precCompare + 1)
         pure (L (mergeSpan (locSpan lhs) (locSpan high)) (ExprBetween negated lhs low high))
-    InfixIn negated -> do
+    InfixIn negated origin -> do
+        let global = origin == InSubqueryGlobalWritten
+        when global (void (expectWordCI "GLOBAL"))
         when negated (void (expectWordCI "NOT"))
         _ <- expectWordCI "IN"
         next <- peekToken
@@ -524,8 +532,9 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
                 else inParens do
                     isQuery <- queryStartsAt 0
                     if isQuery
-                        then ExprInSubquery negated InSubqueryWritten lhs <$> parseQueryHook WrappedOperand
+                        then ExprInSubquery negated origin lhs <$> parseQueryHook WrappedOperand
                         else do
+                            when global (unexpectedHere "expected a subquery for GLOBAL IN")
                             mClose <- peekToken
                             items <- case mClose of
                                 Just TokRParen -> do
