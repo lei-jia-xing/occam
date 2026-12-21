@@ -3833,6 +3833,7 @@ dialectAstTests =
             forM_
                 [ "SELECT 7 AS i"
                 , "WITH q AS (SELECT 7 AS i) SELECT i FROM q"
+                , "WITH `system` (i) AS (SELECT 7) SELECT i FROM `system`"
                 , "(SELECT 7 AS i)"
                 ]
                 $ \body -> do
@@ -3844,6 +3845,17 @@ dialectAstTests =
                         case parseScript profile sql of
                             Left _ -> pure ()
                             Right _ -> assertFailure "non-MySQL dialect accepted omitted AS"
+        , testCase "MariaDB versioned table option is not an omitted-AS query" $ do
+            let sql = "CREATE TABLE h(i INT) with /* option */ system versioning;"
+            table <- expectCreateTable =<< parseSingle mariadbProfile sql
+            assertEqual "no CTAS body" Nothing (createTableAs table)
+            assertEqual "one table option" 1 (length (createTableOptions table))
+            assertRejected mysqlProfile sql
+            ctas <-
+                expectCreateTable
+                    =<< parseSingle mariadbProfile "CREATE TABLE h(i INT) WITH SYSTEM VERSIONING AS SELECT 41 AS j;"
+            assertEqual "option retained before CTAS" 1 (length (createTableOptions ctas))
+            assertBool "parsed query after option" (isJust (createTableAs ctas))
         , testCase "MySQL family CREATE TABLE without AS retains declared columns" $ do
             forM_ [mysqlProfile, mariadbProfile] $ \profile -> do
                 table <-
