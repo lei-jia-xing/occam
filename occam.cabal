@@ -175,6 +175,7 @@ library
     Occam.Frontend.Parser.Dialect.PostgreSQL
     Occam.Frontend.Parser.Dialect.SQLite
     Occam.Frontend.Parser.Expr
+    Occam.Frontend.Parser.Expr.Operators
     Occam.Frontend.Parser.Query
     Occam.Frontend.Parser.Query.Select
     Occam.Frontend.Parser.Query.Table
