@@ -717,7 +717,12 @@ parseWordExpr endsHere minPrec sp raw
         mNext <- peekTokAt 1
         case mNext of
             Just (L _ TokLBracket) -> withLocated (advanceTok *> (ExprArray <$> parseBracketArrayItems))
-            Just (L _ TokLParen) -> withLocated (advanceTok *> (ExprArray <$> parseOptionalParenList parseExpr))
+            Just (L _ TokLParen) -> withLocated do
+                _ <- advanceTok
+                postgres <- asksGrammar (usesPostgreSQLOperators . gramExpr)
+                if postgres
+                    then inParens (ExprArrayQuery <$> parseQueryHook WrappedOperand)
+                    else ExprArray <$> parseOptionalParenList parseExpr
             _ -> parseName >>= nameSuffix
     | wordIn ["DATE", "TIME", "TIMESTAMP"] raw = do
         mNext <- peekTokAt 1

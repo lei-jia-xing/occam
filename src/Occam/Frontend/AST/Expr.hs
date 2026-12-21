@@ -147,6 +147,7 @@ data Expr
         !(Located Expr)
         !(Located Expr)
     | ExprArray ![Located Expr]
+    | ExprArrayQuery !(Located Query)
     | ExprStruct ![(Located Expr, Located Expr)]
     | ExprBareKeyword !(Located ByteString)
     | ExprTuple ![Located Expr]

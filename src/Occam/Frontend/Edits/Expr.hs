@@ -500,6 +500,7 @@ visitExpr visitQuery expr@(L sp node) = do
             visitExpr visitQuery left
             visitExpr visitQuery right
         AST.ExprArray items -> mapM_ (visitExpr visitQuery) items
+        AST.ExprArrayQuery q -> visitQuery q
         AST.ExprStruct fields -> forM_ fields \(_, v) ->
             visitExpr visitQuery v
         AST.ExprCollate inner _ -> visitExpr visitQuery inner

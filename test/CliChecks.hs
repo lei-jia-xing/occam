@@ -501,7 +501,25 @@ staticSliceAndLintTests :: TestTree
 staticSliceAndLintTests =
     testGroup
         "CLI static slice and lint"
-        [ testCase "backward and forward --slice emit exact SQL using --object and --line" $ do
+        [ testCase "PostgreSQL ARRAY queries retain relation dependencies" $ do
+            let setup = "CREATE TABLE t(i int);\nINSERT INTO t VALUES (2), (1);\n"
+            forM_ ["SELECT ARRAY(SELECT i FROM t ORDER BY i);", "SELECT ARRAY(TABLE t);"] $ \query -> do
+                let sql = setup <> "CREATE TABLE unrelated(x int);\n" <> query
+                (code, out, err) <-
+                    runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "--line", "4", "-"] sql
+                assertEqual err ExitSuccess code
+                assertEqual "keeps ARRAY input and original syntax" (setup <> query) (stripEnd out)
+        , testCase "PostgreSQL ARRAY subquery aggregate keeps separate query inputs" $ do
+            let setup =
+                    "CREATE TABLE outer_t(i int);\nINSERT INTO outer_t VALUES (2), (1);\n"
+                        <> "CREATE TABLE inner_t(j int);\nINSERT INTO inner_t VALUES (5);\n"
+                query = "SELECT i, ARRAY(SELECT count(*) FROM inner_t) FROM outer_t ORDER BY i;"
+                sql = setup <> "CREATE TABLE unrelated(x int);\n" <> query
+            (code, out, err) <-
+                runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "--line", "6", "-"] sql
+            assertEqual err ExitSuccess code
+            assertEqual "retains both scopes and drops the unrelated table" (setup <> query) (stripEnd out)
+        , testCase "backward and forward --slice emit exact SQL using --object and --line" $ do
             let sql =
                     "CREATE FUNCTION touch() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;\n"
                         <> "CREATE TABLE parent (id INT PRIMARY KEY);\n"

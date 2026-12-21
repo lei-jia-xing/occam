@@ -298,6 +298,7 @@ visitExprSeq ctx sp expr st0 =
                     pairs
             AST.ExprTuple xs -> foldl' (\acc (L sx ex) -> visitExprSeq ctx sx ex acc) st1 xs
             AST.ExprSubquery (L _ q) -> visitQuerySeq ctx q st1
+            AST.ExprArrayQuery (L _ q) -> visitQuerySeq ctx q st1
             AST.ExprParen (L s e) -> visitExprSeq ctx s e st1
             AST.ExprCollate (L s e) _ -> visitExprSeq ctx s e st1
             AST.ExprInterval (L s e) _ -> visitExprSeq ctx s e st1

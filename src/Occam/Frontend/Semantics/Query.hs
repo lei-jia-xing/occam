@@ -1764,6 +1764,7 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprLike _ _ e pat mEsc -> visitLocatedExpr e >> visitLocatedExpr pat >> traverse_ visitLocatedExpr mEsc
         AST.ExprQuantified _ _ l r -> visitLocatedExpr l >> visitLocatedExpr r
         AST.ExprArray xs -> traverse_ visitLocatedExpr xs
+        AST.ExprArrayQuery (L _ q) -> visitOrderObservingQuery ctx q
         AST.ExprStruct pairs -> forM_ pairs \(k, v) -> visitLocatedExpr k >> visitLocatedExpr v
         AST.ExprTuple xs -> traverse_ visitLocatedExpr xs
         -- SQLite scalar and row-value expressions use the first row,

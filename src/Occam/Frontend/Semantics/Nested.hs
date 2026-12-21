@@ -512,6 +512,7 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot Nothing (0 :: Int)
                     pairs
             AST.ExprTuple xs -> collectLocatedExprs depth xs acc
             AST.ExprSubquery (L _ q) -> collectQuery depth q acc
+            AST.ExprArrayQuery (L _ q) -> collectQuery depth q acc
             AST.ExprParen (L _ e) -> collectExpr depth e acc
             AST.ExprCollate (L _ e) _ -> collectExpr depth e acc
             AST.ExprInterval (L _ e) _ -> collectExpr depth e acc
