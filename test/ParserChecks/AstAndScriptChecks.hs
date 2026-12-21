@@ -4161,6 +4161,16 @@ reviewedRegressions =
                     assertEqual "lexical error" ParseLexicalError (parseErrorKind lexical)
                 other -> assertFailure (show other)
             assertRejected mysqlProfile sql
+        , testCase "SQLite table RHS for IN preserves its original bytes" $ do
+            let predSql = "x NOT IN main.[Allowed Values]"
+            predicate <- singleSelectExpr sqliteProfile ("SELECT " <> predSql)
+            case locValue predicate of
+                ExprInSubquery True InSubqueryTableShorthand _ _ -> assertSlice ("SELECT " <> predSql) (locSpan predicate) predSql
+                other -> assertFailure (show other)
+            _ <- singleSelectExpr sqliteProfile "SELECT x IN generate_series(1,3)"
+            assertRejected sqliteProfile "SELECT x IN main.temp.allowed"
+            assertRejected postgresqlProfile "SELECT x IN allowed"
+            assertRejected mysqlProfile "SELECT x IN allowed"
         , testCase "parenthesized set queries and scalar operands are distinguished" $ do
             let sub = "((SELECT 1) UNION (SELECT 2))"
             scalar <- singleSelectExpr postgresqlProfile ("SELECT " <> sub)

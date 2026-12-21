@@ -100,7 +100,7 @@ exprSpan ctx ti (L sp node) = case node of
         case reverse items of
             lastItem : _ -> exprSpan ctx ti lastItem >> Just absSp
             [] -> Nothing
-    AST.ExprInSubquery _ lhs _ -> exprSpan ctx ti lhs >> Just absSp
+    AST.ExprInSubquery _ _ lhs _ -> exprSpan ctx ti lhs >> Just absSp
     AST.ExprCast style inner _
         | style == AST.CastDotColon -> Nothing
         | otherwise -> exprSpan ctx ti inner >> Just absSp
@@ -379,14 +379,16 @@ visitExpr visitQuery expr@(L sp node) = do
                     addLowYieldExprEdit start end repl L.simplifyInList
             visitExpr visitQuery lhs
             mapM_ (visitExpr visitQuery) items
-        AST.ExprInSubquery _ lhs q -> do
+        AST.ExprInSubquery _ origin lhs q -> do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ (sliceExpr ctx ti lhs) \repl ->
                     addExprEdit UnwrapExpr start end repl L.simplifyInSubquery
                 forM_ ["1", "0"] \repl ->
                     addLowYieldExprEdit start end repl L.simplifyInSubquery
             visitExpr visitQuery lhs
-            visitQuery q
+            case origin of
+                AST.InSubqueryWritten -> visitQuery q
+                AST.InSubqueryTableShorthand -> pure ()
         AST.ExprBetween _ inner low high -> do
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ [inner, low, high] \cand ->

@@ -102,6 +102,7 @@ sqliteGrammar =
         , gramExpr =
             (gramExpr defaultBaseGrammar)
                 { exprEmptyInList = Native
+                , exprSqliteInTable = True
                 , exprSqlitePredicates = Native
                 , exprCaret = Unsupported
                 , exprPatternKeywords =

@@ -734,7 +734,7 @@ foldLocalExprChildren :: (AST.Expr -> s -> s) -> AST.Expr -> s -> s
 foldLocalExprChildren step expr acc = case expr of
     AST.ExprExists {} -> acc
     AST.ExprSubquery {} -> acc
-    AST.ExprInSubquery _ (L _ lhs) _ -> step lhs acc
+    AST.ExprInSubquery _ _ (L _ lhs) _ -> step lhs acc
     _ -> foldExprChildren step expr acc
 
 foldExprChildren :: (AST.Expr -> s -> s) -> AST.Expr -> s -> s
@@ -773,7 +773,7 @@ foldExprChildren step expr st = case expr of
     AST.ExprIsDistinct _ (L _ l) (L _ r) -> step r (step l st)
     AST.ExprBetween _ (L _ e) (L _ l) (L _ h) -> step h (step l (step e st))
     AST.ExprInList _ (L _ e) xs -> foldl' (\a (L _ x) -> step x a) (step e st) xs
-    AST.ExprInSubquery _ (L _ e) (L _ q) -> foldQueryExprs step q (step e st)
+    AST.ExprInSubquery _ _ (L _ e) (L _ q) -> foldQueryExprs step q (step e st)
     AST.ExprLike _ _ (L _ e) (L _ pat) mEsc ->
         let s1 = step pat (step e st)
          in maybe s1 (flip step s1 . locValue) mEsc

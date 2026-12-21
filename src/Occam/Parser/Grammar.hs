@@ -697,6 +697,7 @@ data ExprGrammar = ExprGrammar
     , exprTupleFieldIndex :: !Support
     , exprCompositeWildcard :: !Support
     , exprColonEqAssign :: !Support
+    , exprSqliteInTable :: !Bool
     , exprEmptyInList :: !Support
     , exprCharsetStringIntroducer :: !Support
     , exprLambdaArrow :: !Support
@@ -1307,6 +1308,7 @@ defaultBaseGrammar =
                 , exprTupleFieldIndex = Unsupported
                 , exprCompositeWildcard = Unsupported
                 , exprColonEqAssign = Unsupported
+                , exprSqliteInTable = False
                 , exprEmptyInList = Unsupported
                 , exprCharsetStringIntroducer = Unsupported
                 , exprLambdaArrow = Unsupported

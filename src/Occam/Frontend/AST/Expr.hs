@@ -8,6 +8,7 @@ module Occam.Frontend.AST.Expr (
     partitionSelectionExpr,
     ParamKind (..),
     Expr (..),
+    InSubqueryOrigin (..),
     IntervalModifier (..),
     UnaryOp (..),
     BinaryOp (..),
@@ -98,6 +99,10 @@ data ParamKind
 -- Expressions
 -- ---------------------------------------------------------------------------
 
+-- | The table shorthand has query semantics but no written inner clauses.
+data InSubqueryOrigin = InSubqueryWritten | InSubqueryTableShorthand
+    deriving (Eq, Show)
+
 -- | Expression tree; spans cover the full expression text.
 data Expr
     = ExprLiteral !Literal
@@ -134,7 +139,7 @@ data Expr
     | ExprIsDistinct !Bool !(Located Expr) !(Located Expr)
     | ExprBetween !Bool !(Located Expr) !(Located Expr) !(Located Expr)
     | ExprInList !Bool !(Located Expr) ![Located Expr]
-    | ExprInSubquery !Bool !(Located Expr) !(Located Query)
+    | ExprInSubquery !Bool !InSubqueryOrigin !(Located Expr) !(Located Query)
     | ExprLike !Bool !LikeOp !(Located Expr) !(Located Expr) !(Maybe (Located Expr))
     | ExprQuantified
         !Quantifier
