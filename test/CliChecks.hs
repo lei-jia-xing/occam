@@ -569,6 +569,20 @@ staticSliceAndLintTests =
                     (setup <> "CREATE TABLE unrelated(id);\n" <> query)
             assertEqual err ExitSuccess code
             assertEqual "definition, rows and unchanged query" (setup <> query) out
+        , testCase "SHOW table metadata retains schema but not inserted rows" $ do
+            let check dialect definition showStmt = do
+                    let script =
+                            "CREATE TABLE unrelated (i INT);\n"
+                                <> definition
+                                <> "INSERT INTO tracked VALUES (7);\n"
+                                <> showStmt
+                    (code, out, err) <-
+                        runOccamCLIWithStdin ["-d", dialect, "--slice", "backward", "--line", "4", "-"] script
+                    assertEqual err ExitSuccess code
+                    assertEqual "schema-only slice" (definition <> showStmt) out
+            forM_ ["mysql", "mariadb"] $ \dialect -> do
+                check dialect "CREATE TABLE tracked (i INT);\n" "SHOW COLUMNS FROM tracked;\n"
+            check "clickhouse" "CREATE TABLE tracked (i Int32) ENGINE=Memory;\n" "show create table tracked;\n"
         , testCase "--slice object selectors use dialect SQL quoting" $ do
             let check dialect name definition = do
                     (code, out, err) <-
