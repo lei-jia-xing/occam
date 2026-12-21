@@ -77,14 +77,14 @@ import Occam.Dependency (
 import Occam.Facts (StatementUnit (..))
 import Occam.Frontend.Context (
     IdentifierClass (IdentRelation),
-    IdentifierRules,
-    foldIdentText,
     identifierRulesFor,
-    literalRelationName,
+    nameFromASTWith,
  )
 import Occam.Frontend.Diagnostic (ParseError (..))
-import Occam.Frontend.Span (ByteSpan (..), partitionPoint)
-import Occam.Parser.Types (SQLDialect (..), defaultServerConfig, dialectName)
+import Occam.Frontend.Parser (parseQualifiedName)
+import Occam.Frontend.Span (ByteSpan (..), locValue, partitionPoint)
+import Occam.Parser.Dialect (dialectProfile)
+import Occam.Parser.Types (SQLDialect, defaultServerConfig, dialectName)
 import Occam.Proposals (buildRelaxedGraph)
 import Occam.Reducer.Statement (cutRemovedStatementInts)
 import Occam.Slicer (backwardSliceManyFast, forwardSliceMany)
@@ -226,7 +226,7 @@ instance ToJSON LintReport where
             ]
 
 {- | Resolve user-supplied object names against statements that define, alter, target, or drop them.
-Accepts backtick-quoted segments for MySQL/MariaDB and returns all unresolved names on 'Left'.
+Accepts the dialect's SQL identifiers and returns all unresolved names on 'Left'.
 -}
 selectObjectStatements :: SQLDialect -> [Text] -> DependencyGraph -> Either [Text] IntSet
 selectObjectStatements dialect queries graph =
@@ -234,12 +234,13 @@ selectObjectStatements dialect queries graph =
         (_ : _) -> Left unresolved
         [] -> Right (IntSet.fromList matched)
     where
+        profile = dialectProfile dialect
         rules = identifierRulesFor dialect defaultServerConfig
         stmtTargets =
             [ (unStatementId sid, concatMap opTargetNames (factOps facts))
             | (sid, facts) <- Map.toAscList (graphFacts graph)
             ]
-        resolveOne raw = case parseObjectQuery dialect rules raw of
+        resolveOne raw = case parseTarget raw of
             Nothing -> Left raw
             Just target ->
                 let hits =
@@ -248,50 +249,15 @@ selectObjectStatements dialect queries graph =
                         , any (matchObjectName target) names
                         ]
                  in if null hits then Left raw else Right hits
+        parseTarget =
+            either (const Nothing) (nameFromASTWith rules IdentRelation . locValue)
+                . parseQualifiedName profile
+                . TE.encodeUtf8
         (unresolved, matchedGroups) = foldr collect ([], []) queries
         collect q (errs, hits) = case resolveOne q of
             Left err -> (err : errs, hits)
             Right found -> (errs, found : hits)
         matched = concat matchedGroups
-
-parseObjectQuery :: SQLDialect -> IdentifierRules -> Text -> Maybe Name
-parseObjectQuery dialect rules raw
-    | dialect `elem` [MySQL, MariaDB] && T.isInfixOf "`" raw = do
-        rawParts <- splitBacktickName (T.strip raw)
-        Name <$> traverse (\(txt, quoted) -> Just (foldIdentText rules IdentRelation quoted txt)) rawParts
-    | otherwise = literalRelationName rules raw
-
--- Split dot-separated identifier parts where segments may be wrapped in MySQL backticks.
-splitBacktickName :: Text -> Maybe [(Text, Bool)]
-splitBacktickName input
-    | T.null input = Nothing
-    | otherwise = go input
-    where
-        go rest = case T.uncons rest of
-            Nothing -> Nothing
-            Just ('`', afterOpen) -> do
-                (part, remaining) <- readQuoted afterOpen ""
-                if T.null part
-                    then Nothing
-                    else case T.uncons remaining of
-                        Nothing -> Just [(part, True)]
-                        Just ('.', more) -> ((part, True) :) <$> go more
-                        Just _ -> Nothing
-            Just _ ->
-                let (part, remaining) = T.break (== '.') rest
-                    trimmed = T.strip part
-                 in if T.null trimmed || T.isInfixOf "`" trimmed
-                        then Nothing
-                        else case T.uncons remaining of
-                            Nothing -> Just [(trimmed, False)]
-                            Just ('.', more) -> ((trimmed, False) :) <$> go more
-                            Just _ -> Nothing
-        readQuoted src acc = case T.uncons src of
-            Nothing -> Nothing
-            Just ('`', afterTick) -> case T.uncons afterTick of
-                Just ('`', more) -> readQuoted more (acc <> "`")
-                _ -> Just (acc, afterTick)
-            Just (c, more) -> readQuoted more (T.snoc acc c)
 
 {- | Resolve 1-based source line numbers to statements whose UTF-8 span covers each line.
 Returns any line numbers that fall outside every statement on 'Left'.
