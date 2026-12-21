@@ -374,6 +374,7 @@ barrierScopeName SessionStateScope = "session"
 barrierScopeName (SessionConfigKeyScope key) = "session_config:" <> key
 barrierScopeName TransactionStateScope = "transaction"
 barrierScopeName (UserVariableScope ident) = "user_var:" <> identText ident
+barrierScopeName AnyUserVariableScope = "user_vars"
 
 objectRefName :: ObjectRef -> T.Text
 objectRefName (ObjectRelation r) = "relation:" <> nameText (nameRefName r)

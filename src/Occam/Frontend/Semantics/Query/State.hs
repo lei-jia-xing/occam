@@ -96,6 +96,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsPendingDerivedLimits = Nothing
         , vsSequences = mSeq
         , vsUserVars = []
+        , vsUnknownUserVarRead = False
         , vsTypeNames = []
         , vsIndexHints = []
         , vsUnknownIndexCollation = False

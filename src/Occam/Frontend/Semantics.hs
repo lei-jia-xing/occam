@@ -318,6 +318,13 @@ analyzeStatement ctx stmt
                 , not
                     (any (\b -> Core.barrierScope b == Core.UserVariableScope varName) (Core.factBarriers factsWithBody))
                 ]
+            unknownUserVarBarriers =
+                [ Core.ScopedBarrier
+                    Core.AnyUserVariableScope
+                    Core.UnsupportedExpressionBarrier
+                    (Just "DuckDB session variable lookup")
+                | vsUnknownUserVarRead visitor
+                ]
             visitorTypeOps =
                 [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False)
                 | shouldEmitVisitorTypeOps stmt
@@ -345,7 +352,12 @@ analyzeStatement ctx stmt
                 , any sqliteSequenceUse (vsRelations visitor) || any sqliteSequenceWrite dedupedOps
                 ]
          in appendFactBarriers
-                (sessionBarriers ++ userVarBarriers ++ catalogBarriers ++ sqliteSequenceBarriers)
+                ( sessionBarriers
+                    ++ userVarBarriers
+                    ++ unknownUserVarBarriers
+                    ++ catalogBarriers
+                    ++ sqliteSequenceBarriers
+                )
                 factsWithBody {Core.factOps = dedupedOps}
 
 -- A catalog row can represent an unrelated definition or mutation. A

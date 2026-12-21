@@ -592,6 +592,41 @@ staticSliceAndLintTests =
             assertEqual err (ExitFailure 2) code
             assertEqual "partial object selector emits no slice" "" out
             assertContains "reports unresolved selector" malformed err
+        , testCase "DuckDB backward slice keeps the named session variable across rollback and reset" $ do
+            let session =
+                    "SET VARIABLE \"Tenant\" = 17;\n"
+                        <> "SET VARIABLE other = 9;\n"
+                        <> "BEGIN;\n"
+                        <> "SET VARIABLE tenant = 20;\n"
+                        <> "ROLLBACK;\n"
+                query = "SELECT getvariable('TENANT');\n"
+                run line sql =
+                    runOccamCLIWithStdin ["-d", "duckdb", "--slice", "backward", "--line", line, "-"] sql
+            (code, out, err) <- run "6" (session <> query)
+            assertEqual err ExitSuccess code
+            assertContains "keeps assignment that survives rollback" "SET VARIABLE tenant = 20" out
+            assertBool "drops unrelated variable" (not ("VARIABLE other" `isInfixOf` out))
+            (resetCode, resetOut, resetErr) <- run "7" (session <> "RESET VARIABLE tenant;\n" <> query)
+            assertEqual resetErr ExitSuccess resetCode
+            assertContains "keeps the named reset" "RESET VARIABLE tenant" resetOut
+            let dynamic =
+                    "SET VARIABLE tenant = 17;\n"
+                        <> "CREATE TABLE unrelated(i INT);\n"
+                        <> "SELECT getvariable('ten' || 'ant');\n"
+            (dynamicCode, dynamicOut, dynamicErr) <- run "3" dynamic
+            assertEqual dynamicErr ExitSuccess dynamicCode
+            assertContains "keeps possible variable assignment" "SET VARIABLE tenant" dynamicOut
+            assertBool "does not preserve unrelated DDL" (not ("CREATE TABLE" `isInfixOf` dynamicOut))
+            forM_
+                [ "main.getvariable('tenant')"
+                , "system.getvariable('tenant')"
+                , "system.main.getvariable(variable_name := 'tenant')"
+                ] $ \lookupExpr -> do
+                let sql = "SET VARIABLE tenant = 17;\nSET VARIABLE other = 9;\nSELECT " <> lookupExpr <> ";\n"
+                (qualifiedCode, qualifiedOut, qualifiedErr) <- run "3" sql
+                assertEqual qualifiedErr ExitSuccess qualifiedCode
+                assertContains "keeps the qualified variable assignment" "SET VARIABLE tenant" qualifiedOut
+                assertBool "does not preserve a different slot" (not ("VARIABLE other" `isInfixOf` qualifiedOut))
         , testCase "--slice validates target presence, unresolved objects/lines, and flag conflicts" $ do
             (c0, o0, e0) <- runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "-"] "SELECT 1;"
             assertEqual e0 (ExitFailure 2) c0

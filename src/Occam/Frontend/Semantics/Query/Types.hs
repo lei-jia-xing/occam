@@ -145,6 +145,7 @@ data VisitorState = VisitorState
     , vsPendingDerivedLimits :: !(Maybe (ByteSpan, Int, Int))
     , vsSequences :: !(Maybe SequenceState)
     , vsUserVars :: ![Core.Ident]
+    , vsUnknownUserVarRead :: !Bool
     , vsTypeNames :: ![Core.Name]
     , vsIndexHints :: ![Core.NameRef]
     , vsUnknownIndexCollation :: !Bool

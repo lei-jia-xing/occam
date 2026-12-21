@@ -362,6 +362,7 @@ data BarrierScope
     | SessionConfigKeyScope !Text
     | TransactionStateScope
     | UserVariableScope !Ident
+    | AnyUserVariableScope
     deriving (Eq, Ord, Show, Generic)
     deriving anyclass (FromJSON, ToJSON)
 
