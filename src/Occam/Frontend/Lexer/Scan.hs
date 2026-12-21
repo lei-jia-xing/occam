@@ -58,7 +58,7 @@ import Occam.Frontend.Lexer.Token (
     WordToken (..),
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), unsafeSliceSpan, validateUtf8)
-import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..))
+import Occam.Parser.Dialect (DialectProfile (..), LexicalProfile (..), NumericLexing (..))
 import Occam.Parser.Types (SQLDialect (DuckDB, PostgreSQL))
 
 -- | Strict lexer returning 'Left' on any lexical error (including invalid UTF-8).
@@ -406,7 +406,7 @@ scanAll profile kwTable bs = do
             let !endPos =
                     if fieldIndex
                         then scanWhile bs len isAsciiDigit (i + 1)
-                        else scanNumber bs len (lexSqliteNumberLiterals lp) i
+                        else scanNumber bs len (lexNumericLiterals lp) i
             if fieldIndex
                 then emitSpan i endPos (TokLiteral LitNumber (slice i endPos))
                 else emitNumber i endPos
@@ -416,11 +416,11 @@ scanAll profile kwTable bs = do
             if blocksLeadingDot (dialectId profile) prev
                 then emitSpan i (i + 1) TokDot
                 else
-                    let !endPos = scanNumberFraction bs len (lexSqliteNumberLiterals lp) (i + 1)
+                    let !endPos = scanNumberFraction bs len (lexNumericLiterals lp /= StandardNumbers) (i + 1)
                      in emitNumber i endPos
 
         emitNumber !start !endPos
-            | lexSqliteNumberLiterals lp
+            | lexNumericLiterals lp == SQLiteNumbers
             , let wordEnd = scanWordCont bs len endPos
             , wordEnd > endPos =
                 emitSpan start wordEnd (TokUnknown (slice start wordEnd))
