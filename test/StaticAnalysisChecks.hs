@@ -4,6 +4,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Occam.Core (Statement (stmtId), StatementId (..))
 import Occam.Dependency (DependentKind (..), analyzeStatementsForLint)
 import Occam.Facts (StatementUnit (unitStatement))
@@ -211,6 +212,21 @@ tests =
                 [ (locStatement (findingLocation f), name)
                 | f <- lintFindings report
                 , DependentObject DepForeignKey name <- findingDependents f
+                ]
+        , testCase "lint locations keep UTF-8 columns, CRLF lines and byte offsets" $ do
+            let sql = TE.encodeUtf8 "-- header\r\nSELECT '前'; DROP TABLE t;\r\n  DROP TABLE u;"
+                prefix = TE.encodeUtf8 "-- header\r\nSELECT '前'; "
+            parsed <- parseOrFail SQLite sql
+            let units = parsedUnits parsed
+                initSess = parsedInitialSession parsed
+                (graph, _, commits, deps) = analyzeStatementsForLint initSess units
+                report = analyzeStaticRisks SQLite initSess sql units graph commits deps
+            assertEqual
+                "line and character column differ from a byte offset"
+                [(2, 13, BSC.length prefix), (3, 3, BSC.length prefix + 17)]
+                [ (locStartLine loc, locStartCol loc, locStartByte loc)
+                | f <- lintFindings report
+                , let loc = findingLocation f
                 ]
         , testCase "lint suppresses internal barrier noise and reports parse-error cleanly" $ do
             let sql =

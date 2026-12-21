@@ -27,6 +27,8 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Data.Vector (Vector)
+import Data.Vector qualified as V
 import Occam.Core.Schema (
     AlterDomainDef (alterDomainTarget),
     AlterStatisticsDef (alterStatsTarget),
@@ -77,7 +79,7 @@ import Occam.Frontend.Context (
     literalRelationName,
  )
 import Occam.Frontend.Diagnostic (ParseError (..))
-import Occam.Frontend.Span (ByteSpan (..))
+import Occam.Frontend.Span (ByteSpan (..), partitionPoint)
 import Occam.Parser.Types (SQLDialect (..), defaultServerConfig, dialectName)
 import Occam.Proposals (buildRelaxedGraph)
 import Occam.Reducer.Statement (cutRemovedStatementInts)
@@ -294,10 +296,11 @@ selectLineStatements sql lineNums statements =
         (_ : _) -> Left unmatched
         [] -> Right (IntSet.fromList matched)
     where
+        source = indexSource sql
         ranges =
             [ ( unStatementId (stmtId stmt)
-              , fst (byteOffsetToLineCol sql start)
-              , fst (byteOffsetToLineCol sql (max start (end - 1)))
+              , lineNumber source start
+              , lineNumber source (max start (end - 1))
               )
             | stmt <- statements
             , let Span start end = stmtSpan stmt
@@ -353,6 +356,7 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
         }
     where
         stmtList = map unitStatement units
+        source = indexSource sql
         -- Use the barrier-free graph for downstream statement attribution so
         -- unrelated SET or procedural statements do not fabricate impact.
         relaxedGraph = buildRelaxedGraph initialSession stmtList graph
@@ -362,7 +366,7 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
             let stmt = unitStatement unit
                 sid = stmtId stmt
                 sidInt = unStatementId sid
-                stmtLoc = makeLocation sql sidInt (stmtSpan stmt)
+                stmtLoc = makeLocation source sidInt (stmtSpan stmt)
                 parseFindings = case unitParseError unit of
                     Nothing -> []
                     Just err ->
@@ -371,7 +375,7 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
                                 { findingSeverity = SeverityError
                                 , findingCode = "parse-error"
                                 , findingMessage = parseErrorMessage err
-                                , findingLocation = makeLocation sql sidInt (Span s e)
+                                , findingLocation = makeLocation source sidInt (Span s e)
                                 , findingTargets = []
                                 , findingDependents = []
                                 , findingRelatedStatements = []
@@ -499,9 +503,24 @@ renderLintText LintReport {..}
                 <> T.pack (show summaryInfo)
                 <> " info."
 
-makeLocation :: ByteString -> Int -> Span -> FindingLocation
-makeLocation sql sid (Span start end) =
-    let (line, col) = byteOffsetToLineCol sql start
+data SourceIndex = SourceIndex !ByteString !(Vector Int)
+
+indexSource :: ByteString -> SourceIndex
+indexSource sql = SourceIndex sql (V.fromList (BS.elemIndices 0x0A sql))
+
+lineNumber :: SourceIndex -> Int -> Int
+lineNumber (SourceIndex sql newlines) offset =
+    partitionPoint (< clampByteOffset sql offset) newlines + 1
+
+clampByteOffset :: ByteString -> Int -> Int
+clampByteOffset sql = max 0 . min (BS.length sql)
+
+makeLocation :: SourceIndex -> Int -> Span -> FindingLocation
+makeLocation source@(SourceIndex sql newlines) sid (Span start end) =
+    let line = lineNumber source start
+        lineStart = if line == 1 then 0 else newlines V.! (line - 2) + 1
+        prefix = BS.take (clampByteOffset sql start - lineStart) (BS.drop lineStart sql)
+        col = T.length (TE.decodeUtf8With lenientDecode prefix) + 1
      in FindingLocation
             { locStatement = sid
             , locStartByte = start
@@ -509,16 +528,6 @@ makeLocation sql sid (Span start end) =
             , locStartLine = line
             , locStartCol = col
             }
-
-byteOffsetToLineCol :: ByteString -> Int -> (Int, Int)
-byteOffsetToLineCol sql rawOffset =
-    let clamped = max 0 (min (BS.length sql) rawOffset)
-        prefix = BS.take clamped sql
-        newlineIndices = BS.elemIndices 0x0A prefix
-        line = length newlineIndices + 1
-        lineStart = if null newlineIndices then 0 else last newlineIndices + 1
-        col = T.length (TE.decodeUtf8With lenientDecode (BS.drop lineStart prefix)) + 1
-     in (line, col)
 
 opTargetNames :: CatalogOp -> [Name]
 opTargetNames = \case
