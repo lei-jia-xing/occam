@@ -220,8 +220,8 @@ stepOp unitIdx acc = \case
                         , Core.columnAdditionConstraints = constraints
                         }
                     ) ->
-                Core.columnReferences col
-                    ++ [fk | Core.ForeignKeyConstraint fk <- constraints]
+                    Core.columnReferences col
+                        ++ [fk | Core.ForeignKeyConstraint fk <- constraints]
             Core.AddConstraint (Core.ForeignKeyConstraint fk) -> [fk]
             _ -> []
         recordParentFk a fk =

@@ -1410,15 +1410,17 @@ phase4GrammarParserTests =
                 , "START READ ONLY;"
                 , "START WORK READ WRITE;"
                 , "CREATE TABLE start(k INT); SELECT k AS start FROM start;"
-                ] $ \sql ->
-                assertBool (BSC.unpack sql) (accepts DuckDB sql)
+                ]
+                $ \sql ->
+                    assertBool (BSC.unpack sql) (accepts DuckDB sql)
             for_
                 [ "START TRANSACTION WORK;"
                 , "START IMMEDIATE;"
                 , "START WITH CONSISTENT SNAPSHOT;"
                 , "START READ ONLY READ WRITE;"
-                ] $ \sql ->
-                assertBool (BSC.unpack sql) (not (accepts DuckDB sql))
+                ]
+                $ \sql ->
+                    assertBool (BSC.unpack sql) (not (accepts DuckDB sql))
             for_ [PostgreSQL, MySQL, MariaDB] $ \dialect -> do
                 assertBool "existing START TRANSACTION" (accepts dialect "START TRANSACTION;")
                 for_ ["START;", "START WORK;", "START READ ONLY;"] $ \sql ->

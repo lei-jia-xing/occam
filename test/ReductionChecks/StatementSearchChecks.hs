@@ -68,9 +68,10 @@ checks =
                 withPredicatePool
                     1
                     enableCache
-                    (\candidate -> modifyIORef' seen (candidate :) >> pure (candidate == sql)) $ \pool -> do
-                    reduced <- statementDdminWithOrder StatementRanked SQLite pool sql
-                    assertEqual "no proper subset passes" sql reduced
+                    (\candidate -> modifyIORef' seen (candidate :) >> pure (candidate == sql))
+                    $ \pool -> do
+                        reduced <- statementDdminWithOrder StatementRanked SQLite pool sql
+                        assertEqual "no proper subset passes" sql reduced
                 length . filter (== repeated) <$> readIORef seen
         cached <- runs True
         uncached <- runs False
