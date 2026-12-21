@@ -223,6 +223,28 @@ tests =
                         "only the removed-column read implicates tr"
                         ["main.tr" | depends]
                         triggers
+        , testCase "SQLite lint preserves stored view binding under TEMP table shadowing" $ do
+            let temp = "CREATE TEMP TABLE t(a,b);\n"
+                persistent = "CREATE VIEW main.v AS SELECT b FROM t;\n"
+                temporary = "CREATE TEMP VIEW v AS SELECT b FROM t;\n"
+            forM_
+                [ (persistent <> temp, "main", ["main.v"])
+                , (temp <> persistent, "main", ["main.v"])
+                , (persistent <> temp, "temp", [])
+                , (temporary <> temp, "temp", ["v"])
+                , (temporary <> temp, "main", [])
+                ]
+                \(setup, schema, expected) -> do
+                    let sql = "CREATE TABLE main.t(a,b);\n" <> setup <> "ALTER TABLE " <> schema <> ".t DROP COLUMN b;"
+                    parsed <- parseOrFail SQLite sql
+                    let units = parsedUnits parsed
+                        initSess = parsedInitialSession parsed
+                        (graph, _, commits, deps) = analyzeStatementsForLint initSess units
+                        report = analyzeStaticRisks SQLite initSess sql units graph commits deps
+                    assertEqual
+                        "only the view bound to the altered column is reported"
+                        expected
+                        [name | f <- lintFindings report, DependentObject DepView name <- findingDependents f]
         , testCase "lint describes only the breaking actions in a multi-action ALTER" $ do
             let sql =
                     "CREATE TABLE t(a INT, b INT, c INT);\nALTER TABLE t ALTER COLUMN a SET DEFAULT 1, DROP COLUMN b, ALTER COLUMN c SET NOT NULL;"

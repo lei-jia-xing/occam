@@ -83,7 +83,7 @@ import Occam.Dependency.Define (
  )
 import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.Enforcement (referencedParentColumns)
-import Occam.Dependency.Query (fieldReadDeps, sqliteTriggerValidationSources)
+import Occam.Dependency.Query (fieldReadDeps, sqliteTriggerValidationSources, storedViewSourceKeys)
 import Occam.Dependency.Rename (processRename)
 import Occam.Dependency.Resolve (resolveRelationKeys)
 import Occam.Dependency.Session (applySessionEffects)
@@ -751,8 +751,7 @@ collectLiveDependents session catalog ops =
                 [ LiveDependent kind (relationKeyName relKey)
                 | (relKey, rel) <- Map.toAscList (catalogRelations catalog)
                 , not (Set.member relKey targetKeys)
-                , not (Set.disjoint (relSources rel) targetKeys)
-                , viewUsesCols rel targetKeys mCols
+                , viewUsesTarget relKey rel targetKeys mCols
                 , Just kind <- [viewKind (relKind rel)]
                 ]
 
@@ -761,15 +760,25 @@ collectLiveDependents session catalog ops =
             MaterializedViewRelation -> Just DepMaterializedView
             _ -> Nothing
 
-        viewUsesCols _ _ Nothing = True
-        viewUsesCols rel targetKeys (Just cols) =
-            any matchesRead (relSourceReads rel)
-            where
-                matchesRead rf =
-                    let readTargets = Set.fromList (resolveRelationKeys session catalog (readSource rf))
-                        rCols = readColumns rf
-                     in not (Set.disjoint readTargets targetKeys)
-                            && (null rCols || any (`Set.member` cols) rCols)
+        viewUsesTarget viewKey rel targetKeys mCols
+            | sessDefaultRelationSchema session == Just SQLiteMain
+            , Just cols <- mCols =
+                any
+                    (viewReadMatches (storedViewSourceKeys session catalog viewKey rel) targetKeys cols)
+                    (relSourceReads rel)
+            | otherwise =
+                not (Set.disjoint (relSources rel) targetKeys)
+                    && maybe
+                        True
+                        ( \cols -> any (viewReadMatches (resolveRelationKeys session catalog) targetKeys cols) (relSourceReads rel)
+                        )
+                        mCols
+
+        viewReadMatches resolve targetKeys cols rf =
+            let readTargets = Set.fromList (resolve (readSource rf))
+                rCols = readColumns rf
+             in not (Set.disjoint readTargets targetKeys)
+                    && (null rCols || any (`Set.member` cols) rCols)
 
         fkDeps targetKeys mCols =
             Set.fromList
