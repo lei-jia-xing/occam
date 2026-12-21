@@ -83,7 +83,7 @@ import Occam.Dependency.Define (
  )
 import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.Enforcement (referencedParentColumns)
-import Occam.Dependency.Query (fieldReadDeps)
+import Occam.Dependency.Query (fieldReadDeps, sqliteTriggerValidationSources)
 import Occam.Dependency.Rename (processRename)
 import Occam.Dependency.Resolve (resolveRelationKeys)
 import Occam.Dependency.Session (applySessionEffects)
@@ -724,7 +724,11 @@ collectLiveDependents session catalog ops =
                         Set.fromList (mapMaybe (breakingAlterChange >=> breakingAlterColumn) (alterTableChanges at))
                  in if Set.null affectedCols
                         then Set.empty
-                        else depsForTarget (alterTableTarget at) (Just affectedCols)
+                        else
+                            let targets = Set.fromList (resolveRelationKeys session catalog (alterTableTarget at))
+                                dropped = Set.fromList [columnDropName c | DropColumn c <- alterTableChanges at]
+                             in depsForTargetKeys targets (Just affectedCols)
+                                    `Set.union` sqliteDropColumnTriggerDeps targets dropped
             _ -> Set.empty
 
         depsForTarget :: NameRef -> Maybe (Set Ident) -> Set LiveDependent
@@ -817,6 +821,17 @@ collectLiveDependents session catalog ops =
                 , Just rel <- [Map.lookup targetKey (catalogRelations catalog)]
                 , trigKey <- Set.toAscList (relTriggers rel)
                 ]
+
+        sqliteDropColumnTriggerDeps targets columns
+            | sessDefaultRelationSchema session /= Just SQLiteMain || Set.null targets || Set.null columns =
+                Set.empty
+            | otherwise =
+                Set.fromList
+                    [ LiveDependent DepTrigger (triggerDisplayName trigKey)
+                    | (trigKey, trigger) <- Map.toAscList (catalogTriggers catalog)
+                    , let sourceReads = Map.restrictKeys (sqliteTriggerValidationSources session catalog trigger) targets
+                    , not (all (Set.disjoint columns) sourceReads)
+                    ]
 
         triggerDisplayName = \case
             NamedTriggerKey n -> n
