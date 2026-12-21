@@ -37,7 +37,7 @@ module Occam.Frontend.Parser.Expr (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (guard, join, replicateM, unless, void, when)
+import Control.Monad (forM_, guard, join, replicateM, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
@@ -95,6 +95,7 @@ precOr
     , precAnd
     , precNot
     , precCompare
+    , precMySQLSoundsLike
     , precSqliteRelational
     , precOther
     , precConcat
@@ -113,6 +114,8 @@ precXor = 2
 precAnd = 3
 precNot = 4
 precCompare = 5
+-- MySQL-family comparisons can take an entire SOUNDS LIKE predicate as their operand.
+precMySQLSoundsLike = precCompare + 1
 precSqliteRelational = 6
 precOther = 7
 precBitOr = 8
@@ -317,7 +320,7 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
             , ("IN", predDesc (InfixIn False))
             ]
                 ++ [("XOR", plain OpXor precXor) | isSupported (exprLogicalXor grammar)]
-                ++ [("SOUNDS", plain OpSoundsLike precCompare) | isSupported (exprSoundsLike grammar)]
+                ++ [("SOUNDS", plain OpSoundsLike precMySQLSoundsLike) | isSupported (exprSoundsLike grammar)]
                 ++ [ (word, plain op precMul)
                    | isSupported (exprWordArithmetic grammar)
                    , (word, op) <- [("DIV", OpIntDiv), ("MOD", OpMod)]
@@ -536,6 +539,13 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         _ <- advanceTok
         when (likeOp == LikeSimilar) (void (expectWordCI "TO"))
         rhs <- parseExprPrecWithin endsHere (precCompare + 1)
+        -- Bare mixed chains differ across the MySQL family. Explicit
+        -- parentheses give a separate AST node and make the grouping clear.
+        when (likeOp == LikeLike) $
+            forM_ [lhs, rhs] \operand -> case locValue operand of
+                ExprBinary OpSoundsLike _ _ ->
+                    throwParse ParseUnsupported (locSpan operand) "parenthesize SOUNDS LIKE when mixing with LIKE"
+                _ -> pure ()
         escapeExpr <- whenWordTok "ESCAPE" \tok -> do
             when (likeOp == LikeSimilar) $
                 void (requireSupport (exprSimilarToEscape . gramExpr) (locSpan tok) "SIMILAR TO ... ESCAPE")

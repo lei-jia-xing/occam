@@ -45,6 +45,11 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 -- Dialect-specific AST shapes
 -- ---------------------------------------------------------------------------
 
+assertRejected :: DialectProfile -> BS.ByteString -> IO ()
+assertRejected profile sql = case parseScript profile sql of
+    Left _ -> pure ()
+    Right other -> assertFailure ("expected a parse error for " <> show sql <> ", got " <> show other)
+
 mysqlSymbolicOperators :: TestTree
 mysqlSymbolicOperators =
     testGroup
@@ -3853,6 +3858,27 @@ dialectAstTests =
                 case expression of
                     ExprBinary OpAnd (L _ (ExprBinary OpSoundsLike _ _)) _ -> pure ()
                     other -> assertFailure (show other)
+                L _ leftCmp <-
+                    expectSelectSingleItemExpr =<< parseSingle profile "SELECT '1' = 'Jon' SOUNDS LIKE 'John';"
+                case leftCmp of
+                    ExprBinary OpEq _ (L _ (ExprBinary OpSoundsLike _ _)) -> pure ()
+                    other -> assertFailure (show other)
+                L _ rightCmp <-
+                    expectSelectSingleItemExpr =<< parseSingle profile "SELECT 'Jon' SOUNDS LIKE 'John' = '1';"
+                case rightCmp of
+                    ExprBinary OpEq (L _ (ExprBinary OpSoundsLike _ _)) _ -> pure ()
+                    other -> assertFailure (show other)
+                L _ negated <-
+                    expectSelectSingleItemExpr =<< parseSingle profile "SELECT NOT 'Jon' SOUNDS LIKE 'John' AND TRUE;"
+                case negated of
+                    ExprBinary OpAnd (L _ (ExprUnary UnaryNot (L _ (ExprBinary OpSoundsLike _ _)))) _ -> pure ()
+                    other -> assertFailure (show other)
+                forM_ ["SELECT 'Jon' SOUNDS LIKE 'John' LIKE '1';", "SELECT '1' LIKE '1' SOUNDS LIKE 'John';"] $ \mixed ->
+                    case parseScript profile mixed of
+                        Left err -> assertEqual "bare mixed predicates" ParseUnsupported (parseErrorKind err)
+                        Right _ -> assertFailure "unexpected support for bare mixed predicates"
+                _ <- parseSingle profile "SELECT ('Jon' SOUNDS LIKE 'John') LIKE '1';"
+                _ <- parseSingle profile "SELECT '1' LIKE ('Jon' SOUNDS LIKE 'John');"
                 _ <- parseSingle profile "SELECT t.name AS `sounds` FROM t;"
                 pure ()
             forM_ [postgresqlProfile, sqliteProfile, duckdbProfile, clickhouseProfile] $ \profile ->
@@ -4492,9 +4518,6 @@ reviewedRegressions =
             assertRejected custom "SELECT 1 INTO t"
         ]
     where
-        assertRejected profile sql = case parseScript profile sql of
-            Left _ -> pure ()
-            Right other -> assertFailure ("expected a parse error for " <> show sql <> ", got " <> show other)
         tableElements (L _ (StatementCreate (L _ CreateStmt {createObject = L _ (CreateTableObject table)}))) =
             map locValue (createTableElements table)
         tableElements _ = []
@@ -5104,9 +5127,6 @@ grammarGapTests =
             stmt <- parseSingle profile sql
             validateStatementInvariants sql stmt
             pure stmt
-        assertRejected profile sql = case parseScript profile sql of
-            Left _ -> pure ()
-            Right other -> assertFailure ("expected a parse error for " <> show sql <> ", got " <> show other)
         alterActionsOf (L _ (StatementAlter (L _ alt))) = map locValue (alterActions alt)
         alterActionsOf _ = []
         tableElements (L _ (StatementCreate (L _ CreateStmt {createObject = L _ (CreateTableObject table)}))) =
