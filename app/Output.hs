@@ -75,7 +75,7 @@ import Occam.Reducer (
     columnModeName,
     statementSearchPolicyName,
  )
-import Occam.Slicer (backwardSliceFast)
+import Occam.Slicer (backwardSliceFast, reduceStatementDependencies)
 import Occam.StaticAnalysis (
     LintReport (..),
     LintSummary (..),
@@ -416,7 +416,7 @@ dumpDependencyGraph logger dialect inputFile root fullEdges = do
                 (`IntSet.intersection` visible)
                 (IntMap.restrictKeys (graphFastEdges graph) visible)
         drawnEdges =
-            if fullEdges then visibleEdges else transitiveReduction visibleEdges
+            if fullEdges then visibleEdges else reduceStatementDependencies visibleEdges
         -- Numeric statement IDs never contain any input text.
         nodeId sid = "s" <> T.pack (show sid)
         line row = BS.putStr (TE.encodeUtf8 (row <> "\n"))
@@ -524,42 +524,6 @@ writeBytesDestination logger inputFile (Just path) content = do
     input <- canonicalInputPath inputFile
     _ <- resolveSeparateOutput logger input path
     writeAtomicBytes path content
-
-{- | Drop edges that another path of length at least two already implies.
-
-Reachability is computed per node over the (small) visible graph. Edges
-inside a cycle are always kept: mutual reachability marks a strongly
-connected component, where the usual reduction is ambiguous.
--}
-transitiveReduction :: IntMap.IntMap IntSet.IntSet -> IntMap.IntMap IntSet.IntSet
-transitiveReduction edges =
-    IntMap.mapWithKey keep edges
-    where
-        nodes = IntMap.keysSet edges `IntSet.union` IntMap.foldr IntSet.union IntSet.empty edges
-        reach = IntMap.fromList [(node, reachableFrom edges node) | node <- IntSet.toAscList nodes]
-        reachesFrom src dst = IntSet.member dst (IntMap.findWithDefault IntSet.empty src reach)
-        sameComponent a b = reachesFrom a b && reachesFrom b a
-        keep src deps =
-            IntSet.filter
-                ( \dst ->
-                    src == dst
-                        || sameComponent src dst
-                        || not (any (\via -> via /= dst && reachesFrom via dst) (IntSet.toAscList deps))
-                )
-                deps
-
-reachableFrom :: IntMap.IntMap IntSet.IntSet -> Int -> IntSet.IntSet
-reachableFrom edges start = go (IntSet.singleton start) IntSet.empty
-    where
-        go pending seen
-            | IntSet.null pending = seen
-            | otherwise =
-                let node = IntSet.findMin pending
-                    fresh =
-                        IntSet.difference
-                            (IntMap.findWithDefault IntSet.empty node edges)
-                            (IntSet.insert node seen)
-                 in go (IntSet.union (IntSet.deleteMin pending) fresh) (IntSet.insert node seen)
 
 readParsedSnapshot ::
     Logger ->

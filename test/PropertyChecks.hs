@@ -1,6 +1,7 @@
 module PropertyChecks (tests) where
 
 import Data.Graph qualified as Graph
+import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
 import Data.List (subsequences)
 import Data.Map.Strict qualified as Map
@@ -27,7 +28,7 @@ import Occam.Core (
  )
 import Occam.Dependency (DependencyGraph (..), buildGraph)
 import Occam.Reducer (closeSet)
-import Occam.Slicer (backwardSlice, closeFromBoundary, successorIndex)
+import Occam.Slicer (backwardSlice, closeFromBoundary, reduceStatementDependencies, successorIndex)
 import Test.QuickCheck (
     Arbitrary (..),
     Property,
@@ -201,6 +202,26 @@ prop_closeSetReachability (SmallFactGraph rawFacts) =
             ("closeSet differs from reachability (roots, actual, boundary actual, expected): " ++ show mismatches)
             (null mismatches)
 
+prop_statementTransitiveReduction :: [[Bool]] -> Property
+prop_statementTransitiveReduction rows =
+    let edges =
+            IntMap.fromList
+                [ (src, IntSet.fromList [dst | (dst, True) <- zip [1 .. src - 1] row])
+                | (src, row) <- zip [1 .. 12] rows
+                ]
+        nodes = [(src, src, IntSet.toList deps) | (src, deps) <- IntMap.toList edges]
+        (graph, _, vertexFor) = Graph.graphFromEdges nodes
+        reaches from to = case (vertexFor from, vertexFor to) of
+            (Just fromVertex, Just toVertex) -> toVertex `elem` Graph.reachable graph fromVertex
+            _ -> False
+        expected =
+            IntMap.map
+                ( \deps ->
+                    IntSet.filter (\dst -> not (any (\via -> via /= dst && reaches via dst) (IntSet.toList deps))) deps
+                )
+                edges
+     in counterexample (show edges) (expected == reduceStatementDependencies edges)
+
 tests :: TestTree
 tests =
     testGroup
@@ -212,4 +233,7 @@ tests =
         , testProperty
             "Prop 2b: Set closure matches reachability for every valid root subset"
             prop_closeSetReachability
+        , testProperty
+            "Statement transitive reduction matches independent graph reachability"
+            prop_statementTransitiveReduction
         ]
