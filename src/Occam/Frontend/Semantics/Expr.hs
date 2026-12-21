@@ -727,6 +727,7 @@ hasSyntacticSubquery = go
     where
         go AST.ExprExists {} = True
         go AST.ExprSubquery {} = True
+        go AST.ExprArrayQuery {} = True
         go AST.ExprInSubquery {} = True
         go expr = foldLocalExprChildren (\child found -> found || go child) expr False
 
@@ -734,6 +735,7 @@ foldLocalExprChildren :: (AST.Expr -> s -> s) -> AST.Expr -> s -> s
 foldLocalExprChildren step expr acc = case expr of
     AST.ExprExists {} -> acc
     AST.ExprSubquery {} -> acc
+    AST.ExprArrayQuery {} -> acc
     AST.ExprInSubquery _ _ (L _ lhs) _ -> step lhs acc
     _ -> foldExprChildren step expr acc
 
@@ -782,6 +784,7 @@ foldExprChildren step expr st = case expr of
     AST.ExprStruct pairs -> foldl' (\a (L _ k, L _ v) -> step v (step k a)) st pairs
     AST.ExprTuple xs -> foldl' (\a (L _ x) -> step x a) st xs
     AST.ExprSubquery (L _ q) -> foldQueryExprs step q st
+    AST.ExprArrayQuery (L _ q) -> foldQueryExprs step q st
     AST.ExprParen (L _ e) -> step e st
     AST.ExprCollate (L _ e) _ -> step e st
     AST.ExprInterval (L _ e) _ -> step e st

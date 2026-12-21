@@ -454,6 +454,7 @@ requireRowCountAtom (L sp expr) =
             ExprCase {} -> True
             ExprExists {} -> True
             ExprArray {} -> True
+            ExprArrayQuery {} -> True
             ExprStruct {} -> True
             ExprTuple {} -> True
             ExprSubquery {} -> True

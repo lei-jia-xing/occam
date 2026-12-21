@@ -405,6 +405,10 @@ dialectTests =
                 postgresqlProfile
                 "CREATE POLICY p ON t AS RESTRICTIVE FOR SELECT TO r USING (true) WITH CHECK (true);"
             , acceptCase
+                "ClickHouse array function keeps its parenthesized argument list"
+                clickhouseProfile
+                "SELECT array(1, 2);"
+            , acceptCase
                 "PostgreSQL CREATE RULE"
                 postgresqlProfile
                 "CREATE RULE r AS ON UPDATE TO t WHERE a > 0 DO INSTEAD NOTHING;"
