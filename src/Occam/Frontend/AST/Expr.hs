@@ -9,6 +9,7 @@ module Occam.Frontend.AST.Expr (
     ParamKind (..),
     Expr (..),
     InSubqueryOrigin (..),
+    subscriptExprs,
     IntervalModifier (..),
     UnaryOp (..),
     BinaryOp (..),
@@ -40,6 +41,7 @@ module Occam.Frontend.AST.Expr (
 ) where
 
 import Data.ByteString (ByteString)
+import Data.Maybe (catMaybes)
 import {-# SOURCE #-} Occam.Frontend.AST.Query (Query)
 import Occam.Frontend.Diagnostic (OpaqueBody (..), OpaqueKind (..))
 import Occam.Frontend.Lexer (LiteralKind (..))
@@ -124,6 +126,7 @@ data Expr
     | ExprUnicodeEscape !(Located Literal) !(Located Literal)
     | ExprSubscript
         !(Located Expr)
+        !(Maybe (Located Expr))
         !(Maybe (Located Expr))
         !(Maybe (Located Expr))
     | ExprField !(Located Expr) !(Located NamePart)
@@ -223,6 +226,15 @@ data BinaryOp
     | OpRegexNotIMatch
     | OpCustom !ByteString
     deriving (Eq, Ord, Show)
+
+-- | Base, bounds, and step in evaluation order.
+subscriptExprs ::
+    Located Expr ->
+    Maybe (Located Expr) ->
+    Maybe (Located Expr) ->
+    Maybe (Located Expr) ->
+    [Located Expr]
+subscriptExprs base lo hi step = base : catMaybes [lo, hi, step]
 
 -- | Pattern-matching operator used by a LIKE-style expression.
 data LikeOp

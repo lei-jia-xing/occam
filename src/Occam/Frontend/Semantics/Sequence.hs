@@ -272,10 +272,11 @@ visitExprSeq ctx sp expr st0 =
             AST.ExprCast _ (L s e) _ -> visitExprSeq ctx s e st1
             AST.ExprCastExpr (L s1 e1) (L s2 e2) -> visitExprSeq ctx s2 e2 (visitExprSeq ctx s1 e1 st1)
             AST.ExprLambda _ (L s e) -> visitExprSeq ctx s e st1
-            AST.ExprSubscript (L s e) m1 m2 ->
-                let st2 = visitExprSeq ctx s e st1
-                    st3 = maybe st2 (\(L sa ea) -> visitExprSeq ctx sa ea st2) m1
-                 in maybe st3 (\(L sb eb) -> visitExprSeq ctx sb eb st3) m2
+            AST.ExprSubscript base lo hi step ->
+                foldl
+                    (\acc (L childSp child) -> visitExprSeq ctx childSp child acc)
+                    st1
+                    (AST.subscriptExprs base lo hi step)
             AST.ExprField (L s e) _ -> visitExprSeq ctx s e st1
             AST.ExprFieldIndex (L s e) _ -> visitExprSeq ctx s e st1
             AST.ExprFieldStar (L s e) -> visitExprSeq ctx s e st1

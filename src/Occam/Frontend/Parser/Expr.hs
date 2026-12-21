@@ -37,7 +37,7 @@ module Occam.Frontend.Parser.Expr (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (forM_, guard, join, replicateM, unless, void, when)
+import Control.Monad (forM_, guard, replicateM, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.Maybe (MaybeT (..), runMaybeT)
@@ -595,13 +595,23 @@ tryPostfix minPrec lhs = runMaybeT do
             _ <- expectTok TokLBracket
             mt <- peekToken
             lower <- if mt == Just TokColon || mt == Just TokRBracket then pure Nothing else Just <$> parseExpr
-            upper <-
-                join <$> whenTok TokColon do
-                    mt2 <- peekToken
-                    if mt2 == Just TokRBracket then pure Nothing else Just <$> parseExpr
+            hasStep <- asksGrammar (exprSubscriptStep . gramExpr)
+            slice <- whenTok TokColon do
+                upperTok <- peekToken
+                following <- fmap locValue <$> peekTokAt 1
+                upper <-
+                    if upperTok == Just TokRBracket || (hasStep && upperTok == Just TokColon)
+                        then pure Nothing
+                        else
+                            if hasStep && upperTok == Just TokMinus && following == Just TokColon
+                                then advanceTok $> Nothing
+                                else Just <$> parseExpr
+                step <- if hasStep then whenTok TokColon parseExpr else pure Nothing
+                pure (upper, step)
             close <- expectTok TokRBracket
             let sp = ByteSpan (spanStart (locSpan lhs)) (spanEnd (locSpan close))
-            pure (L sp (ExprSubscript lhs lower upper))
+                (upper, step) = fromMaybe (Nothing, Nothing) slice
+            pure (L sp (ExprSubscript lhs lower upper step))
         TokDot -> lift do
             _ <- expectTok TokDot
             peekTok >>= \case

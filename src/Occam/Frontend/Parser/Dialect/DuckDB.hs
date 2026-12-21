@@ -114,7 +114,8 @@ duckdbGrammar =
                 }
         , gramExpr =
             (gramExpr defaultBaseGrammar)
-                { exprColonCast = Native
+                { exprSubscriptStep = True
+                , exprColonCast = Native
                 , exprBraceStyle = BraceExprDuckStruct
                 , exprTryCast = Native
                 , exprPositionIn = Native

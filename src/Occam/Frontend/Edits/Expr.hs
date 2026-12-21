@@ -476,10 +476,8 @@ visitExpr visitQuery expr@(L sp node) = do
         AST.ExprUnicodeEscape (L _ lit) _ -> addScalarEdit sp (isStringLiteral lit)
         AST.ExprTypedString {} -> pure ()
         AST.ExprLambda _ body -> visitExpr visitQuery body
-        AST.ExprSubscript base lo hi -> do
-            visitExpr visitQuery base
-            traverse_ (visitExpr visitQuery) lo
-            traverse_ (visitExpr visitQuery) hi
+        AST.ExprSubscript base lo hi step ->
+            traverse_ (visitExpr visitQuery) (AST.subscriptExprs base lo hi step)
         AST.ExprField base _ -> visitExpr visitQuery base
         AST.ExprFieldIndex base index
             | editTypedParamFieldAccessAtomic edits

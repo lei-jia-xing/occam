@@ -746,10 +746,8 @@ foldExprChildren step expr st = case expr of
     AST.ExprCast _ (L _ e) _ -> step e st
     AST.ExprCastExpr (L _ e1) (L _ e2) -> step e2 (step e1 st)
     AST.ExprLambda _ (L _ e) -> step e st
-    AST.ExprSubscript (L _ e) m1 m2 ->
-        let s1 = step e st
-            s2 = maybe s1 (flip step s1 . locValue) m1
-         in maybe s2 (flip step s2 . locValue) m2
+    AST.ExprSubscript base lo hi stride ->
+        foldl (\acc child -> step (locValue child) acc) st (AST.subscriptExprs base lo hi stride)
     AST.ExprField (L _ e) _ -> step e st
     AST.ExprFieldIndex (L _ e) _ -> step e st
     AST.ExprFieldStar (L _ e) -> step e st

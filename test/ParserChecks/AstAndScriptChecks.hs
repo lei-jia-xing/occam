@@ -4645,6 +4645,18 @@ expressionAndSetRegressions =
                         assertEqual "null test negation" negated neg
                         assertSlice sql sp expr
                     other -> assertFailure ("expected a null test without a projection alias, got " <> show other)
+        , testCase "DuckDB bracket slices retain the step expression and its source span" $ do
+            let sql = "SELECT xs[:-:stride]"
+            L sp node <- singleSelectExpr duckdbProfile sql
+            assertSlice sql sp "xs[:-:stride]"
+            case node of
+                ExprSubscript _ Nothing Nothing (Just step) -> assertColumn "stride" step
+                other -> assertFailure (show other)
+            _ <- singleSelectExpr duckdbProfile "SELECT xs[3:1:-1]"
+            _ <- singleSelectExpr duckdbProfile "SELECT xs[1: :2]"
+            _ <- singleSelectExpr postgresqlProfile "SELECT xs[1:3]"
+            assertRejected postgresqlProfile "SELECT xs[1:3:2]"
+            assertRejected duckdbProfile "SELECT xs[1::2]"
         , testCase "SQLite digit separators stay inside the numeric literal" $
             forM_ ["1_000", "0xA_B", "1e1_0", ".5_0"] \raw -> do
                 let sql = "SELECT " <> raw <> " + 2;"
