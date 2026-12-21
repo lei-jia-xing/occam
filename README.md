@@ -53,6 +53,9 @@ validation did not finish. On exit 124, check stderr for the checkpoint
 destination and validation status. A validated checkpoint still means the
 search stopped early. The final oracle attempt count includes the initial
 check and fresh validation, matching `oracle_attempts` in `--stats`.
+`--no-cache` disables saved candidate verdicts, including DDMin's feedback.
+This reduces memory use but allows duplicate candidates to run again, so a
+fixed oracle-attempt budget can run out earlier.
 
 ## Inspect dependencies without running SQL
 

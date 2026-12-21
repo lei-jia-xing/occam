@@ -29,6 +29,7 @@ import Data.HashSet qualified as HashSet
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.IntSet qualified as IntSet
 import Data.Text (Text)
+import Occam.Cache (CacheMode (..))
 import Occam.Certificate (
     EarlyRejectCertifier,
     EarlyRejectTracker,
@@ -67,12 +68,19 @@ data CandidateVerdict
     deriving (Eq, Show)
 
 -- | Verdict memo keyed by exact candidate bytes.
-newtype Feedback = Feedback
-    { fbEvaluated :: IORef (HashMap ByteString CandidateVerdict)
-    }
+newtype Feedback = Feedback (Maybe (IORef (HashMap ByteString CandidateVerdict)))
 
-newFeedback :: IO Feedback
-newFeedback = Feedback <$> newIORef HashMap.empty
+newFeedback :: CacheMode -> IO Feedback
+newFeedback CacheDisabled = pure (Feedback Nothing)
+newFeedback CacheEnabled = Feedback . Just <$> newIORef HashMap.empty
+
+lookupFeedback :: Feedback -> ByteString -> IO (Maybe CandidateVerdict)
+lookupFeedback (Feedback store) sql =
+    maybe (pure Nothing) (fmap (HashMap.lookup sql) . readIORef) store
+
+rememberFeedback :: Feedback -> ByteString -> CandidateVerdict -> IO ()
+rememberFeedback (Feedback store) sql verdict =
+    for_ store (\ref -> modifyIORef' ref (HashMap.insert sql verdict))
 
 type CandidateBuilder = IntSet.IntSet -> IntSet.IntSet -> IO (Maybe IntSet.IntSet)
 
@@ -136,7 +144,7 @@ recordDDMinVerdict env sql = \case
     OracleRejected -> remember CandidateRejected
     OracleInconclusive -> pure ()
     where
-        remember verdict = modifyIORef' (fbEvaluated (ddFeedback env)) (HashMap.insert sql verdict)
+        remember = rememberFeedback (ddFeedback env) sql
 
 -- | Project, early-reject, deduplicate, and classify one candidate seed before oracle testing.
 classifyDDMinSeed ::
@@ -197,8 +205,8 @@ classifyDDMinSeed env maybeSeen lane tag current currentInts currentLen seedInts
                     recordGeneratedSkipped store "closure-projection-no-shrink"
             earlyExit Nothing
 
-        evaluated <- liftIO $ readIORef (fbEvaluated feedback)
-        case HashMap.lookup candidateSQL evaluated of
+        verdict <- liftIO $ lookupFeedback feedback candidateSQL
+        case verdict of
             Just CandidateAccepted -> earlyExit (Just (SeedAccepted kept saved))
             Just CandidateRejected -> do
                 liftIO do
@@ -213,7 +221,7 @@ classifyDDMinSeed env maybeSeen lane tag current currentInts currentLen seedInts
         for_ earlyBytes \reason -> do
             liftIO do
                 recordEarlyRejectSkip store reason
-                modifyIORef' (fbEvaluated feedback) (HashMap.insert candidateSQL CandidateRejected)
+                rememberFeedback feedback candidateSQL CandidateRejected
             earlyExit Nothing
 
         let count = IntSet.size (IntSet.intersection currentInts projected)

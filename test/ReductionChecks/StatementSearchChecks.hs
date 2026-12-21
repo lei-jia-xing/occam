@@ -31,6 +31,7 @@ import Occam.Oracle (OracleObservationDetails (..), observationOutcome)
 import Occam.Oracle.Inline (newResultTraceTracker, prepareResultOracleWithTrace)
 import Occam.Oracle.Sqlite (generateSqliteContract, sqliteContractOracle)
 import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, parseSQL)
+import Occam.Pool (withPredicatePool)
 import Occam.Proposals (
     DeletionProposalGroup (..),
     GroupProposalPlan (..),
@@ -59,7 +60,23 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
 checks :: [TestTree]
 checks =
-    [ testCase "Bisect leaves singleton deletions to the statement audit after a failed split" $ do
+    [ testCase "Disabling candidate caching also disables DDMin's prior verdict reuse" $ do
+        let repeated = "SELECT 1;"
+            sql = BS.concat (replicate 4 repeated)
+            runs enableCache = do
+                seen <- newIORef []
+                withPredicatePool
+                    1
+                    enableCache
+                    (\candidate -> modifyIORef' seen (candidate :) >> pure (candidate == sql)) $ \pool -> do
+                    reduced <- statementDdminWithOrder StatementRanked SQLite pool sql
+                    assertEqual "no proper subset passes" sql reduced
+                length . filter (== repeated) <$> readIORef seen
+        cached <- runs True
+        uncached <- runs False
+        assertEqual "the exact singleton is evaluated once with caching" 1 cached
+        assertBool "the same singleton may be evaluated again without caching" (uncached > cached)
+    , testCase "Bisect leaves singleton deletions to the statement audit after a failed split" $ do
         let sql = BSC.unlines ["SELECT 1;", "SELECT 2;", "SELECT 3;", "SELECT 4;"]
             config =
                 (defaultReductionConfigFor SQLite)
