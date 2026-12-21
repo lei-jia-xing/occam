@@ -3187,7 +3187,7 @@ duckdbNativeSliceChecks =
                 check setup cleanup noise = do
                     let needed = StatementId (length setup + 1)
                         input = setup ++ [cleanup] ++ noise ++ tailSql
-                        noiseIds = if null noise then [] else [length setup + 2]
+                        noiseIds = [length setup + 2 | not (null noise)]
                     checkNativeSlice DuckDB input (BSC.unlines (setup ++ [cleanup] ++ tailSql)) noiseIds []
                     (retained, render) <- nativeSlice DuckDB input
                     assertBool "retain the row-level release" (Set.member needed retained)

@@ -716,8 +716,8 @@ duckDBDeclaredTableProblem elements tbl
         Just "DuckDB column DEFAULT contains a subquery"
     | length primary > 1 = Just "DuckDB table declaration repeats the primary key"
     | any repeated keys = Just "DuckDB table key repeats a column"
-    | any (any (flip Set.notMember declared)) keys = Just "DuckDB table key names a missing column"
-    | any (any (flip Set.member generated)) keys = Just "DuckDB table key names a generated column"
+    | any (any (`Set.notMember` declared)) keys = Just "DuckDB table key names a missing column"
+    | any (any (`Set.member` generated)) keys = Just "DuckDB table key names a generated column"
     | otherwise = Nothing
     where
         hasWrittenColumns = not (null written)

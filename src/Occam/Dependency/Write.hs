@@ -684,7 +684,7 @@ processDataWrite scan sid write = do
             , Just relation <- lookupRelation catalog key
             , Just created <- relDefinition relation
             , Just attached <-
-                traverse (flip Map.lookup (catalogTriggers catalog)) (Set.toList (relTriggers relation))
+                traverse (`Map.lookup` catalogTriggers catalog) (Set.toList (relTriggers relation))
             , let triggerDefinitions = Set.fromList (mapMaybe triggerDefinition attached)
             , -- Only definitions of still-attached triggers explain any
               -- intervening changes. Never infer across an unmodeled change.
@@ -711,11 +711,11 @@ processDataWrite scan sid write = do
                         Just "SQLite writes a generated target column"
                     | Just declared <- sqliteDeclaredColumns owner
                     , let writableNames = Set.union declared (sqlitePhysicalKeyColumns catalog owner)
-                    , any (any (flip Set.notMember writableNames)) bindingColumnGroups ->
+                    , any (any (`Set.notMember` writableNames)) bindingColumnGroups ->
                         Just "SQLite writes a missing target column"
                     | Just declared <- sqliteDeclaredColumns owner
                     , let names = Set.union declared (sqlitePhysicalKeyColumns catalog owner)
-                    , any (flip Set.notMember names) conflictArbiters ->
+                    , any (`Set.notMember` names) conflictArbiters ->
                         Just "SQLite UPSERT names a missing target column"
                 _ -> Nothing
             pure (ScopedBarrier GlobalScope UnknownDMLBarrier (Just detail))
@@ -733,11 +733,11 @@ processDataWrite scan sid write = do
         conflictBinding = \case
             ConflictColumns {} -> True
             _ -> False
-        generatedTargetColumns owner = any (flip Map.member (relGeneratedInputs owner))
+        generatedTargetColumns owner = any (`Map.member` relGeneratedInputs owner)
         invalidDuckTargetColumns owner explicit =
             Set.size (Set.fromList explicit) /= length explicit
                 || generatedTargetColumns owner explicit
-                || maybe False (\declared -> any (flip Set.notMember declared) explicit) (duckDBDeclaredColumns owner)
+                || maybe False (\declared -> any (`Set.notMember` declared) explicit) (duckDBDeclaredColumns owner)
         applyTarget key =
             let columns = writeColumns key
              in -- An unqualified assignment that names none of this target's
@@ -1224,7 +1224,7 @@ duckDBParentForeignKeyDeps scan eval parent kind columns output
             snd (duckDBUpdateOrderImpact eval parent relation event inputs output)
         replacementReleases
             | reinsertsRows =
-                foldMap (flip detachedKeyDeps (const True)) parentRelation
+                foldMap (`detachedKeyDeps` const True) parentRelation
             | otherwise = Set.empty
         rowChecks
             | checks@(_ : _) <- filter matching incoming =

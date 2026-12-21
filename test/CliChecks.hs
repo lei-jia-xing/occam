@@ -600,8 +600,8 @@ staticSliceAndLintTests =
                         <> "SET VARIABLE tenant = 20;\n"
                         <> "ROLLBACK;\n"
                 query = "SELECT getvariable('TENANT');\n"
-                run line sql =
-                    runOccamCLIWithStdin ["-d", "duckdb", "--slice", "backward", "--line", line, "-"] sql
+                run line =
+                    runOccamCLIWithStdin ["-d", "duckdb", "--slice", "backward", "--line", line, "-"]
             (code, out, err) <- run "6" (session <> query)
             assertEqual err ExitSuccess code
             assertContains "keeps assignment that survives rollback" "SET VARIABLE tenant = 20" out

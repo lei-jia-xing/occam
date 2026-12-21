@@ -203,7 +203,7 @@ processDrop scan sid dropOp = do
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP relation target kind")))
             | [DropRelation _ TableRelation] <- objects
-            , [key] <- filter (flip Map.member (catalogRelations catalog)) roots
+            , [key] <- filter (`Map.member` catalogRelations catalog) roots
             , duckDBHasBoundForeignKeyChild session catalog key ->
                 modify'
                     ( addBarrier
@@ -263,21 +263,21 @@ sqliteDropSlotHasOtherClass session catalog object
     | sessDefaultRelationSchema session /= Just SQLiteMain = False
     | otherwise = case object of
         DropRelation ref expected
-            | elem expected [TableRelation, ViewRelation] ->
+            | expected `elem` [TableRelation, ViewRelation] ->
                 sqliteExactRelationSlotHasIndex session catalog ref
         DropIndex ref@(NamedIndex name)
             | sqliteExplicitSlot name
             , [key] <- resolveIndexKeys session catalog ref
             , not (knownIndexSlot key)
             , Just occupant <- definedRelationKind catalog (indexRelationKey session name) ->
-                elem occupant [TableRelation, ViewRelation]
+                occupant `elem` [TableRelation, ViewRelation]
         _ -> False
     where
         knownIndexSlot key = isJust (Map.lookup key (catalogIndexes catalog) >>= indexDefinition)
 
 alreadyReleasedRelation :: ScanState -> StatementId -> SessionState -> Catalog -> DropObject -> Bool
 alreadyReleasedRelation scan sid session catalog (DropRelation ref _)
-    | elem (sessDefaultRelationSchema session) [Just DuckDBMain, Just SQLiteMain] =
+    | sessDefaultRelationSchema session `elem` [Just DuckDBMain, Just SQLiteMain] =
         exactReleasedRelationStillVacant scan sid session catalog ref
     | otherwise = relationSlotJustDropped sid session catalog ref
 alreadyReleasedRelation _ _ _ _ _ = False
@@ -641,7 +641,7 @@ dropRelation sid mode reference = do
         [key]
             | Just barrier <- duckDBReadOnlyRelationBarrier eval key
             , Just kind <- definedRelationKind catalog key
-            , elem kind [TableRelation, ViewRelation] ->
+            , kind `elem` [TableRelation, ViewRelation] ->
                 modify' (addBarrier barrier)
             | Just rel <- lookupRelation catalog key
             , not (Set.null (relCreationFallbacks rel)) ->

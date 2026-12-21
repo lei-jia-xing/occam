@@ -89,7 +89,7 @@ module Occam.Dependency.Query (
 
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
@@ -549,7 +549,7 @@ sqliteExactRelationSlotHasIndex session catalog ref
     | sessDefaultRelationSchema session == Just SQLiteMain
     , nameRefTemp ref || sqliteExplicitSlot (nameRefName ref)
     , [key] <- resolveRelationKeys session catalog ref
-    , not (isJust (lookupRelation catalog key >>= relDefinition))
+    , isNothing (lookupRelation catalog key >>= relDefinition)
     , Just part <- nameLast (relationKeyName key) =
         isJust
             (Map.lookup (tableSchemaIndexKey session key part) (catalogIndexes catalog) >>= indexDefinition)
