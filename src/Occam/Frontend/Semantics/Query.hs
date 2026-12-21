@@ -1609,9 +1609,9 @@ visitTableFunction ctx fn = do
                 if knownSchema then ignored else unmodeled
                 -- An ordinary relation with this name can hide the eponymous
                 -- virtual table. Keep its catalog definition if present.
-                let reads =
+                let metadataReads =
                         [Core.ReadFact ref Core.ReadSchema [] False | ref <- target : maybeToList (relationRef ctx fnName)]
-                modify' (\s -> s {vsMetadataReads = reads ++ vsMetadataReads s})
+                modify' (\s -> s {vsMetadataReads = metadataReads ++ vsMetadataReads s})
                 pure Nothing
             | Just explicitSystemCatalog <- duckCatalogFunction ctx fn -> do
                 if explicitSystemCatalog then ignored else unmodeled
