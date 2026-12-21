@@ -763,9 +763,12 @@ collectLiveDependents session catalog ops =
         viewUsesTarget viewKey rel targetKeys mCols
             | sessDefaultRelationSchema session == Just SQLiteMain
             , Just cols <- mCols =
-                any
-                    (viewReadMatches (storedViewSourceKeys session catalog viewKey rel) targetKeys cols)
-                    (relSourceReads rel)
+                -- Empty readColumns also represents wildcard or unknown reads;
+                -- only the stored row-count proof makes this column-independent.
+                not (relKind rel == ViewRelation && relViewCountsRows rel)
+                    && any
+                        (viewReadMatches (storedViewSourceKeys session catalog viewKey rel) targetKeys cols)
+                        (relSourceReads rel)
             | otherwise =
                 not (Set.disjoint (relSources rel) targetKeys)
                     && maybe

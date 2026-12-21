@@ -195,6 +195,31 @@ tests =
                         "ALTER DROP COLUMN reports referencing foreign key"
                         (any ((== DepForeignKey) . depObjKind) (findingDependents alterF))
                 _ -> assertFailure ("expected two destructive-ddl findings, got " ++ show destructive)
+        , testCase "SQLite lint distinguishes row-count views from column-dependent views" $ do
+            let alter = "ALTER TABLE t DROP COLUMN b;"
+            forM_
+                [ (SQLite, "COUNT(*) FROM t", alter, [])
+                , (SQLite, "COUNT(1) FROM t", alter, [])
+                , (SQLite, "COUNT(b) FROM t", alter, ["main.v"])
+                , (SQLite, "COUNT(*) FROM t WHERE b IS NOT NULL", alter, ["main.v"])
+                , (SQLite, "COUNT(*) FILTER (WHERE b IS NOT NULL) FROM t", alter, ["main.v"])
+                , (SQLite, "* FROM t", alter, ["main.v"])
+                , (SQLite, "42 FROM t", alter, ["main.v"])
+                , (SQLite, "COUNT(*) FROM t", "DROP TABLE t;", ["main.v"])
+                , (SQLite, "COUNT(TRUE) FROM t", "ALTER TABLE t DROP COLUMN \"TRUE\";", ["main.v"])
+                , (PostgreSQL, "COUNT(*) FROM t", alter, ["public.v"])
+                ]
+                \(dialect, query, ddl, expected) -> do
+                    let sql = "CREATE TABLE t(a int, b int, \"TRUE\" int); CREATE VIEW v AS SELECT " <> query <> "; " <> ddl
+                    parsed <- parseOrFail dialect sql
+                    let units = parsedUnits parsed
+                        initSess = parsedInitialSession parsed
+                        (graph, _, commits, deps) = analyzeStatementsForLint initSess units
+                        report = analyzeStaticRisks dialect initSess sql units graph commits deps
+                    assertEqual
+                        (show (dialect, query, ddl))
+                        expected
+                        [name | f <- lintFindings report, DependentObject DepView name <- findingDependents f]
         , testCase "SQLite lint attributes DROP COLUMN to a cross-table trigger read" $ do
             forM_
                 [ ("b", "", "t", True)
