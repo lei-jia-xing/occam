@@ -32,6 +32,7 @@ import Occam.Metrics (FamilyTag (..))
 import Occam.Parser.Types (SQLDialect)
 import Occam.Pool (
     OraclePool,
+    poolCacheMode,
     poolMetricsStore,
     poolOracle,
     poolTrace,
@@ -86,7 +87,7 @@ searchStatementsWithCert ::
     [Statement] ->
     IO [Statement]
 searchStatementsWithCert origin tracker cert policy buildCandidate pool baseSQL allStatements initialStatements = do
-    feedback <- newFeedback
+    feedback <- newFeedback (poolCacheMode pool)
     searchDDMinWithCert
         origin
         tracker

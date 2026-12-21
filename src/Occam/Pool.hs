@@ -18,6 +18,7 @@ module Occam.Pool (
     poolMetricsStore,
     mapPoolRetire,
     withCandidateCountCleanup,
+    poolCacheMode,
     poolCacheStats,
     poolAttempts,
     poolCancelled,
@@ -127,6 +128,9 @@ import Occam.Trace.Runtime (
 
 withPoolTrace :: Maybe TraceRuntime -> OraclePool -> OraclePool
 withPoolTrace runtime pool = pool {poolTrace = runtime}
+
+poolCacheMode :: OraclePool -> CacheMode
+poolCacheMode = poolCacheModeData
 
 -- | Window-1 callback through the same ordered path; throws like 'testOrdered'.
 poolOracle :: OraclePool -> Oracle
