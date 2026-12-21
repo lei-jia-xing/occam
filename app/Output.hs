@@ -146,19 +146,15 @@ resolveOutputTargets logger ValidatedOptions {..} = do
             | valInPlace = ReplaceInput valInputFile (valInputFile ++ ".bak")
             | Just file <- valOut, file /= "-" = ToFile file
             | otherwise = ToStdout
-        canonical file = Just <$> canonicalizePath file
         reject = rejectPathCollision logger
-    input <- if valInputFile == "-" then pure Nothing else canonical valInputFile
+    input <- canonicalInputPath valInputFile
     output <- case sql of
         ToStdout -> pure Nothing
-        ToFile file -> do
-            path <- canonical file
-            reject input path "--out path must differ from the input path (use --in-place)"
-            pure path
+        ToFile file -> resolveSeparateOutput logger input file
         ReplaceInput {} -> pure input
 
     backup <- case sql of
-        ReplaceInput _ file | isJust valStatsFile || isJust valTraceFile -> canonical file
+        ReplaceInput _ file | isJust valStatsFile || isJust valTraceFile -> canonicalFile file
         _ -> pure Nothing
     stats <- case valStatsFile of
         Nothing -> pure Nothing
@@ -166,7 +162,7 @@ resolveOutputTargets logger ValidatedOptions {..} = do
             ToStdout -> failCliPath logger "--stats - cannot be combined with writing reduced SQL to stdout"
             _ -> pure Nothing
         Just file -> do
-            path <- canonical file
+            path <- canonicalFile file
             reject path input "--stats path must differ from the input path"
             reject path output "--stats path must differ from the output path"
             reject path backup "--stats path must differ from the in-place backup path"
@@ -174,10 +170,23 @@ resolveOutputTargets logger ValidatedOptions {..} = do
     forM_ valTraceFile \trace -> do
         when (trace == "-" || null trace) $
             failCliPath logger "--trace-out requires a file path"
-        path <- canonical trace
+        path <- canonicalFile trace
         forM_ [input, output, backup, stats] \other ->
             reject path other "--trace-out path must differ from input, output, backup and stats paths"
     pure OutputPlan {planSQL = sql, planStats = valStatsFile, planTrace = valTraceFile}
+
+canonicalFile :: FilePath -> IO (Maybe FilePath)
+canonicalFile file = Just <$> canonicalizePath file
+
+canonicalInputPath :: FilePath -> IO (Maybe FilePath)
+canonicalInputPath "-" = pure Nothing
+canonicalInputPath file = canonicalFile file
+
+resolveSeparateOutput :: Logger -> Maybe FilePath -> FilePath -> IO (Maybe FilePath)
+resolveSeparateOutput logger input file = do
+    path <- canonicalFile file
+    rejectPathCollision logger input path "--out path must differ from the input path"
+    pure path
 
 withTraceOutput :: OutputPlan -> (TraceSink -> IO a) -> IO a
 withTraceOutput OutputPlan {planTrace = Nothing} action = action nullTraceSink
@@ -484,7 +493,7 @@ sliceStaticSQL logger dialect inputFile direction lineNums objects outPath = do
             )
     let allRoots = IntSet.union lineRoots objectRoots
         (_, slicedSQL) = staticSliceSQL sql stmtList relaxedGraph direction allRoots
-    writeBytesDestination outPath slicedSQL
+    writeBytesDestination logger inputFile outPath slicedSQL
 
 {- | Run static migration and dependency risk checks without executing SQL.
 Writes the full report before exiting nonzero on parse errors.
@@ -505,13 +514,16 @@ lintStaticSQL logger dialect inputFile fmt outPath = do
         rendered = case fmt of
             LintText -> TE.encodeUtf8 (renderLintText report)
             LintJSON -> BSL.toStrict (encode report <> "\n")
-    writeBytesDestination outPath rendered
+    writeBytesDestination logger inputFile outPath rendered
     when (summaryErrors (lintSummary report) > 0) exitFailure
 
-writeBytesDestination :: Maybe FilePath -> BS.ByteString -> IO ()
-writeBytesDestination Nothing content = BS.putStr content
-writeBytesDestination (Just "-") content = BS.putStr content
-writeBytesDestination (Just path) content = writeAtomicBytes path content
+writeBytesDestination :: Logger -> FilePath -> Maybe FilePath -> BS.ByteString -> IO ()
+writeBytesDestination _ _ Nothing content = BS.putStr content
+writeBytesDestination _ _ (Just "-") content = BS.putStr content
+writeBytesDestination logger inputFile (Just path) content = do
+    input <- canonicalInputPath inputFile
+    _ <- resolveSeparateOutput logger input path
+    writeAtomicBytes path content
 
 {- | Drop edges that another path of length at least two already implies.
 
