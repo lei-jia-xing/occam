@@ -57,6 +57,7 @@ mariadbGrammar =
         , gramQuery =
             (gramQuery mysqlFamilyGrammar)
                 { qryCteTraversal = CteTraversalMariaDB
+                , qryFetchStyle = FetchMariaDB
                 , qryMariaDBSystemTime = Native
                 , qryGroupByModifierStyle = GroupByMariaDBRollup
                 , qrySelectIntoInSubquery = Unsupported

@@ -443,6 +443,7 @@ data FetchStyle
     = FetchNone
     | FetchOnly
     | FetchOnlyOrWithTies
+    | FetchMariaDB
     deriving (Eq, Ord, Show)
 
 -- | Dialect rules for GROUP BY's WITH modifiers.

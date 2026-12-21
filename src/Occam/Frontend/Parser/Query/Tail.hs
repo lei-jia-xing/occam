@@ -76,7 +76,8 @@ parseQueryTail body = do
         void $ whenWordTok "INTERPOLATE" \tok ->
             throwParse ParseUnsupported (locSpan tok) "ORDER BY WITH FILL INTERPOLATE is not modeled"
     earlyLocks <- if style == TailPostgreSQL then parseLocks style else pure []
-    (limitClause, limitBy, offset, fetch) <- parsePagination style
+    fetchStyle <- asksGrammar (qryFetchStyle . gramQuery)
+    (limitClause, limitBy, offset, fetch) <- parsePagination style fetchStyle
     forM_ limitClause \(L _ lim) -> case limitMode lim of
         LimitWithTies sp -> checkLimitWithTies body order sp
         _ -> pure ()
@@ -84,7 +85,9 @@ parseQueryTail body = do
         let explicitOffset = offset >>= \o -> o <$ offsetRowKeyword (locValue o)
             newPagination = fmap locSpan explicitOffset <|> fmap locSpan fetch
         forM_ newPagination $ checkClickHousePaginationScope body
-        forM_ (fetch >>= fetchWithTies . locValue) $ requireTieOrder "FETCH" order
+    when (style == TailClickHouse || fetchStyle == FetchMariaDB) $
+        forM_ (fetch >>= fetchWithTies . locValue) $
+            requireTieOrder "FETCH" order
     intoBeforeLocks <- if style == TailMySQL then parseInto else pure Nothing
     locks <- if null earlyLocks then parseLocks style else pure earlyLocks
     into <- if isJust intoBeforeLocks then pure intoBeforeLocks else parseInto
@@ -225,13 +228,14 @@ parseQueryTail body = do
 
 parsePagination ::
     QueryTailStyle ->
+    FetchStyle ->
     P
         ( Maybe (Located LimitClause)
         , Maybe (Located LimitByClause)
         , Maybe (Located OffsetClause)
         , Maybe (Located FetchClause)
         )
-parsePagination style
+parsePagination style fetchStyle
     | style == TailClickHouse = do
         first <- whenWordTok "LIMIT" parseClickHouseLimit
         case first of
@@ -257,8 +261,14 @@ parsePagination style
                 pure (Nothing, Nothing, offset, fetch)
     | otherwise = do
         let flexibleOffset = style `elem` [TailPostgreSQL, TailDuckDB]
-        firstOffset <- if flexibleOffset then parseOffset style else pure Nothing
-        limitClause <- whenWord "LIMIT" (if style == TailDuckDB then parseDuckDBLimit else parseLimitClause)
+        firstOffset <-
+            if fetchStyle == FetchMariaDB
+                then parseOffsetWith parseMariaDBPaginationCount (const (Just . locSpan . fst <$> requireRows))
+                else if flexibleOffset then parseOffset style else pure Nothing
+        limitClause <-
+            if fetchStyle == FetchMariaDB && isJust firstOffset
+                then pure Nothing
+                else whenWord "LIMIT" (if style == TailDuckDB then parseDuckDBLimit else parseLimitClause)
         fetch <- if isNothing limitClause then whenWordTok "FETCH" parseFetchClause else pure Nothing
         offset <- case firstOffset of
             Just _ -> pure firstOffset
@@ -304,11 +314,13 @@ parseOffsetAfterLimit ::
 parseOffsetAfterLimit style = \case
     Just (L _ lim)
         | not (limitCommaForm lim) ->
-            if style == TailClickHouse then parseOffsetWith (const (pure Nothing)) else parseOffset style
+            if style == TailClickHouse
+                then parseOffsetWith parseExpr (const (pure Nothing))
+                else parseOffset style
     _ -> pure Nothing
 
 parseOffset :: QueryTailStyle -> P (Maybe (Located OffsetClause))
-parseOffset style = parseOffsetWith \expr -> do
+parseOffset style = parseOffsetWith parseExpr \expr -> do
     let atom = style == TailPostgreSQL
     if atom || style `elem` [TailDuckDB, TailClickHouse]
         then do
@@ -317,9 +329,10 @@ parseOffset style = parseOffsetWith \expr -> do
             pure (locSpan . fst <$> rows)
         else pure Nothing
 
-parseOffsetWith :: (Located Expr -> P (Maybe ByteSpan)) -> P (Maybe (Located OffsetClause))
-parseOffsetWith parseRows = whenWordTok "OFFSET" \tok -> do
-    expr <- parseExpr
+parseOffsetWith ::
+    P (Located Expr) -> (Located Expr -> P (Maybe ByteSpan)) -> P (Maybe (Located OffsetClause))
+parseOffsetWith parseCount parseRows = whenWordTok "OFFSET" \tok -> do
+    expr <- parseCount
     rows <- parseRows expr
     locatedSpanning (locSpan tok) (OffsetClause expr rows)
 
@@ -385,18 +398,20 @@ parseFetchClause tok =
         FetchNone -> do
             dialect <- gets (dialectCanonicalName . psProfile)
             throwParse ParseUnsupported (locSpan tok) ("FETCH clause is not supported by " <> dialect)
-        FetchOnly -> parseFetchSyntax tok (parseAnsiCount False) (expectWordCI "ONLY" $> Nothing)
-        FetchOnlyOrWithTies -> parseFetchSyntax tok (parseAnsiCount True) parseOnlyOrWithTies
+        FetchOnly -> parseFetchSyntax tok (parseOptionalCount parseExpr) (expectWordCI "ONLY" $> Nothing)
+        FetchOnlyOrWithTies ->
+            parseFetchSyntax
+                tok
+                (parseOptionalCount (parseExpr >>= \expr -> requireRowCountAtom expr $> expr))
+                parseOnlyOrWithTies
+        FetchMariaDB -> parseFetchSyntax tok (parseOptionalCount parseMariaDBPaginationCount) parseOnlyOrWithTies
     where
-        parseAnsiCount requireAtom _ = do
+        parseOptionalCount parseCount _ = do
             rowKeyword <- maybe False (wordIn ["ROW", "ROWS"]) <$> currentHeadWord
             endKeyword <- (||) <$> wordIsAt 1 "ONLY" <*> wordIsAt 1 "WITH"
             if rowKeyword && endKeyword
                 then pure Nothing
-                else do
-                    expr <- parseExpr
-                    when requireAtom (requireRowCountAtom expr)
-                    pure (Just expr)
+                else Just <$> parseCount
 
 parseClickHouseFetch :: SpannedToken -> P (Located FetchClause)
 parseClickHouseFetch tok = parseFetchSyntax tok parseCount parseOnlyOrWithTies
@@ -415,10 +430,34 @@ parseFetchSyntax ::
 parseFetchSyntax tok parseCount ending = do
     firstOrNext <- matchAnyWordCI ["FIRST", "NEXT"]
     count <- maybe (unexpectedHere "expected FIRST or NEXT after FETCH") (parseCount . snd) firstOrNext
-    rows <- matchAnyWordCI ["ROW", "ROWS"]
-    when (isNothing rows) (unexpectedHere "expected ROW or ROWS in FETCH")
+    _ <- requireRows
     ties <- ending
     locatedSpanning (locSpan tok) (FetchClause count ties)
+
+requireRows :: P (SpannedToken, ByteString)
+requireRows =
+    matchAnyWordCI ["ROW", "ROWS"] >>= maybe (unexpectedHere "expected ROW or ROWS") pure
+
+-- MariaDB's LIMIT, OFFSET and FETCH counts use limit_option rather than
+-- a general SQL expression; routine name binding is not resolved here.
+parseMariaDBPaginationCount :: P (Located Expr)
+parseMariaDBPaginationCount = do
+    expr@(L sp node) <- parseExpr
+    unless (valid node) $
+        throwParse
+            ParseUnexpectedToken
+            sp
+            "expected an unsigned integer, parameter marker, or routine variable"
+    pure expr
+    where
+        valid = \case
+            ExprLiteral (Literal LitNumber raw) ->
+                let digits = BS.dropWhile (== 48) raw
+                 in BS.all (\b -> b >= 48 && b <= 57) raw
+                        && (BS.length digits < 20 || (BS.length digits == 20 && digits <= "18446744073709551615"))
+            ExprParam ParamPositional "?" -> True
+            ExprColumn (L _ (Name parts)) -> length parts <= 2
+            _ -> False
 
 parseOnlyOrWithTies :: P (Maybe ByteSpan)
 parseOnlyOrWithTies = evalContT do
