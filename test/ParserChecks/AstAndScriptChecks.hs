@@ -45,6 +45,11 @@ import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 -- Dialect-specific AST shapes
 -- ---------------------------------------------------------------------------
 
+assertRejected :: DialectProfile -> BS.ByteString -> IO ()
+assertRejected profile sql = case parseScript profile sql of
+    Left _ -> pure ()
+    Right other -> assertFailure ("expected a parse error for " <> show sql <> ", got " <> show other)
+
 mysqlSymbolicOperators :: TestTree
 mysqlSymbolicOperators =
     testGroup
@@ -4479,9 +4484,6 @@ reviewedRegressions =
             assertRejected custom "SELECT 1 INTO t"
         ]
     where
-        assertRejected profile sql = case parseScript profile sql of
-            Left _ -> pure ()
-            Right other -> assertFailure ("expected a parse error for " <> show sql <> ", got " <> show other)
         tableElements (L _ (StatementCreate (L _ CreateStmt {createObject = L _ (CreateTableObject table)}))) =
             map locValue (createTableElements table)
         tableElements _ = []
@@ -5091,9 +5093,6 @@ grammarGapTests =
             stmt <- parseSingle profile sql
             validateStatementInvariants sql stmt
             pure stmt
-        assertRejected profile sql = case parseScript profile sql of
-            Left _ -> pure ()
-            Right other -> assertFailure ("expected a parse error for " <> show sql <> ", got " <> show other)
         alterActionsOf (L _ (StatementAlter (L _ alt))) = map locValue (alterActions alt)
         alterActionsOf _ = []
         tableElements (L _ (StatementCreate (L _ CreateStmt {createObject = L _ (CreateTableObject table)}))) =
