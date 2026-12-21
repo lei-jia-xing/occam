@@ -583,6 +583,15 @@ staticSliceAndLintTests =
             forM_ ["mysql", "mariadb"] $ \dialect -> do
                 check dialect "CREATE TABLE tracked (i INT);\n" "SHOW COLUMNS FROM tracked;\n"
             check "clickhouse" "CREATE TABLE tracked (i Int32) ENGINE=Memory;\n" "show create table tracked;\n"
+        , testCase "DuckDB backward slice preserves a dependency used only by the list step" $ do
+            let setup = "CREATE TABLE steps(n INT);\nINSERT INTO steps VALUES (2);\n"
+                query = "SELECT [1,2,3][:-:(SELECT n FROM steps)];\n"
+            (code, out, err) <-
+                runOccamCLIWithStdin
+                    ["-d", "duckdb", "--slice", "backward", "--line", "4", "-"]
+                    (setup <> "CREATE TABLE unrelated(i INTEGER);\n" <> query)
+            assertEqual err ExitSuccess code
+            assertEqual "preserve the step source and original query" (setup <> query) out
         , testCase "--slice object selectors use dialect SQL quoting" $ do
             let check dialect name definition = do
                     (code, out, err) <-

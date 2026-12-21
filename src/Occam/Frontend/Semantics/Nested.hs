@@ -464,10 +464,8 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot Nothing (0 :: Int)
                 collectExpr depth e1 acc
                     & collectExpr depth e2
             AST.ExprLambda _ (L _ e) -> collectExpr depth e acc
-            AST.ExprSubscript (L _ e) m1 m2 ->
-                collectExpr depth e acc
-                    & maybe id (collectLocatedExpr depth) m1
-                    & maybe id (collectLocatedExpr depth) m2
+            AST.ExprSubscript base lo hi step ->
+                foldl (flip (collectLocatedExpr depth)) acc (AST.subscriptExprs base lo hi step)
             AST.ExprField (L _ e) _ -> collectExpr depth e acc
             AST.ExprFieldIndex (L _ e) _ -> collectExpr depth e acc
             AST.ExprFieldStar (L _ e) -> collectExpr depth e acc

@@ -1828,7 +1828,8 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprCast _ e (L _ ty) -> recordTypeName ty >> visitLocatedExpr e
         AST.ExprCastExpr e1 e2 -> visitLocatedExpr e1 >> visitLocatedExpr e2
         AST.ExprLambda _ e -> visitLocatedExpr e
-        AST.ExprSubscript e m1 m2 -> visitLocatedExpr e >> traverse_ visitLocatedExpr m1 >> traverse_ visitLocatedExpr m2
+        AST.ExprSubscript base lo hi step ->
+            traverse_ visitLocatedExpr (AST.subscriptExprs base lo hi step)
         AST.ExprField e _ -> visitLocatedExpr e
         AST.ExprFieldIndex e _ -> visitLocatedExpr e
         AST.ExprFieldStar e -> visitLocatedExpr e

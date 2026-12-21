@@ -693,12 +693,8 @@ collectStmtStars profile rules = walkStmt Set.empty
             AST.ExprCast _ (L _ e) _ -> walkExpr ctes e
             AST.ExprCastExpr (L _ e) (L _ t) -> combineStar [walkExpr ctes e, walkExpr ctes t]
             AST.ExprLambda _ (L _ e) -> walkExpr ctes e
-            AST.ExprSubscript (L _ e) a b ->
-                combineStar
-                    [ walkExpr ctes e
-                    , maybe ([], False) (walkExpr ctes . locValue) a
-                    , maybe ([], False) (walkExpr ctes . locValue) b
-                    ]
+            AST.ExprSubscript base lo hi step ->
+                combineStar (map (walkExpr ctes . locValue) (AST.subscriptExprs base lo hi step))
             AST.ExprField (L _ e) _ -> walkExpr ctes e
             AST.ExprFieldIndex (L _ e) _ -> walkExpr ctes e
             AST.ExprFieldStar (L _ e) -> walkExpr ctes e

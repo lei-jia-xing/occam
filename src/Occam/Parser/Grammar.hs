@@ -695,6 +695,7 @@ data ExprGrammar = ExprGrammar
     { exprCollationStyle :: !CollationStyle
     , exprColonCast :: !Support
     , exprDotColonCast :: !Support
+    , exprSubscriptStep :: !Bool
     , exprTupleFieldIndex :: !Support
     , exprCompositeWildcard :: !Support
     , exprColonEqAssign :: !Support
@@ -1308,6 +1309,7 @@ defaultBaseGrammar =
                 { exprCollationStyle = CollationExpressionName
                 , exprColonCast = Unsupported
                 , exprDotColonCast = Unsupported
+                , exprSubscriptStep = False
                 , exprTupleFieldIndex = Unsupported
                 , exprCompositeWildcard = Unsupported
                 , exprColonEqAssign = Unsupported
