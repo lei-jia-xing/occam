@@ -8,10 +8,12 @@ module Occam.Dependency (
     analyzeStatements,
     analyzeStatementsWithBarriers,
     analyzeStatementsForLint,
-    isBreakingAlterChange,
+    BreakingAlter (..),
+    breakingAlterChange,
     cascadeWrites,
 ) where
 
+import Control.Monad ((>=>))
 import Control.Monad.Trans.State.Strict (State, execState, modify', state)
 import Data.IntMap.Lazy (IntMap)
 import Data.IntMap.Lazy qualified as IntMap
@@ -19,7 +21,7 @@ import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, listToMaybe)
+import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
@@ -659,26 +661,45 @@ processDetachSchema sid schema eval =
                             }
                  in (withAttach touched) {evalCatalog = catalog', evalSession = session'}
 
--- | True when an @ALTER TABLE@ action can break existing queries, views, or constraints.
-isBreakingAlterChange :: AlterChange -> Bool
-isBreakingAlterChange = \case
-    DropColumn {} -> True
-    DropConstraint {} -> True
-    DropIndexChange {} -> True
-    AlterColumn _ _ _ _ alteration -> case alteration of
-        ReplaceColumnType {} -> True
-        ChangeColumnNullability SetColumnNotNull -> True
-        ReplaceColumnDefinition {} -> True
-        OtherColumnAlteration -> True
-        ReplaceColumnDefault {} -> False
-        ChangeColumnNullability _ -> False
-        AddColumnIdentity -> False
-        SetColumnStatistics _ -> False
-    AddColumn {} -> False
-    AddConstraint {} -> False
-    RenameConstraint {} -> False
-    ValidateConstraint {} -> False
-    OtherChange _ -> False
+-- | An ALTER action that can break existing queries, views, or constraints.
+data BreakingAlter
+    = DropColumnRisk !Ident
+    | DropConstraintRisk !Ident
+    | DropIndexRisk !Ident
+    | ChangeColumnTypeRisk !Ident
+    | SetColumnNotNullRisk !Ident
+    | ReplaceColumnRisk !Ident
+    | UnknownColumnAlterRisk !Ident
+
+breakingAlterChange :: AlterChange -> Maybe BreakingAlter
+breakingAlterChange = \case
+    DropColumn cd -> Just (DropColumnRisk (columnDropName cd))
+    DropConstraint constraint _ _ -> Just (DropConstraintRisk constraint)
+    DropIndexChange index -> Just (DropIndexRisk index)
+    AlterColumn column _ _ _ alteration -> case alteration of
+        ReplaceColumnType {} -> Just (ChangeColumnTypeRisk column)
+        ChangeColumnNullability SetColumnNotNull -> Just (SetColumnNotNullRisk column)
+        ReplaceColumnDefinition {} -> Just (ReplaceColumnRisk column)
+        OtherColumnAlteration -> Just (UnknownColumnAlterRisk column)
+        ReplaceColumnDefault {} -> Nothing
+        ChangeColumnNullability _ -> Nothing
+        AddColumnIdentity -> Nothing
+        SetColumnStatistics _ -> Nothing
+    AddColumn {} -> Nothing
+    AddConstraint {} -> Nothing
+    RenameConstraint {} -> Nothing
+    ValidateConstraint {} -> Nothing
+    OtherChange _ -> Nothing
+
+breakingAlterColumn :: BreakingAlter -> Maybe Ident
+breakingAlterColumn = \case
+    DropColumnRisk column -> Just column
+    ChangeColumnTypeRisk column -> Just column
+    SetColumnNotNullRisk column -> Just column
+    ReplaceColumnRisk column -> Just column
+    UnknownColumnAlterRisk column -> Just column
+    DropConstraintRisk _ -> Nothing
+    DropIndexRisk _ -> Nothing
 
 collectLiveDependents :: SessionState -> Catalog -> [CatalogOp] -> [LiveDependent]
 collectLiveDependents session catalog ops =
@@ -700,21 +721,11 @@ collectLiveDependents session catalog ops =
                 depsForTarget src (Just (Set.singleton oldCol))
             AlterTableOp at ->
                 let affectedCols =
-                        Set.fromList
-                            [ col
-                            | ch <- alterTableChanges at
-                            , Just col <- [breakingColumn ch]
-                            ]
+                        Set.fromList (mapMaybe (breakingAlterChange >=> breakingAlterColumn) (alterTableChanges at))
                  in if Set.null affectedCols
                         then Set.empty
                         else depsForTarget (alterTableTarget at) (Just affectedCols)
             _ -> Set.empty
-
-        breakingColumn = \case
-            DropColumn cd -> Just (columnDropName cd)
-            AlterColumn col _ _ _ alteration
-                | isBreakingAlterChange (AlterColumn col "" [] False alteration) -> Just col
-            _ -> Nothing
 
         depsForTarget :: NameRef -> Maybe (Set Ident) -> Set LiveDependent
         depsForTarget target =

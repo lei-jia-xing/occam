@@ -23,6 +23,7 @@ import Data.IntSet qualified as IntSet
 import Data.List (isSuffixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -38,7 +39,7 @@ import Occam.Core.Schema (
     DomainDef (domainName),
     DropObject (..),
     DropOp (dropObjects),
-    Ident,
+    Ident (identText),
     IndexDef (indexRef, indexTable),
     IndexRef (..),
     Name (..),
@@ -67,10 +68,11 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (Span (..), Statement (..), StatementId (..))
 import Occam.Dependency (
+    BreakingAlter (..),
     DependencyGraph (..),
     DependentKind (..),
     LiveDependent (..),
-    isBreakingAlterChange,
+    breakingAlterChange,
  )
 import Occam.Facts (StatementUnit (..))
 import Occam.Frontend.Context (
@@ -425,12 +427,12 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
                     | d <- Map.findWithDefault [] sid liveDependents
                     ]
                 destructiveFindings =
-                    [ mkDestructiveFinding stmtLoc kind targets liveObjs dependents
-                    | (kind, targets) <- concatMap destructiveTargets ops
+                    [ mkDestructiveFinding stmtLoc kind targets actions liveObjs dependents
+                    | (kind, targets, actions) <- concatMap destructiveTargets ops
                     ]
              in parseFindings ++ implicitCommitFindings ++ destructiveFindings
 
-        mkDestructiveFinding loc kind targets liveObjs dependents =
+        mkDestructiveFinding loc kind targets actions liveObjs dependents =
             let severity =
                     if null liveObjs && null dependents
                         then SeverityInfo
@@ -440,6 +442,10 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
                     if null targetTexts
                         then ""
                         else " on " <> T.intercalate ", " targetTexts
+                actionSuffix =
+                    case actions of
+                        [] -> ""
+                        _ -> " (actions: " <> T.intercalate "; " (map breakingActionText actions) <> ")"
                 objSuffix =
                     if null liveObjs
                         then ""
@@ -460,7 +466,7 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
                     { findingSeverity = severity
                     , findingCode = "destructive-ddl"
                     , findingMessage =
-                        destructiveVerb kind <> targetList <> objSuffix <> stmtSuffix
+                        destructiveVerb kind <> targetList <> actionSuffix <> objSuffix <> stmtSuffix
                     , findingLocation = loc
                     , findingTargets = targetTexts
                     , findingDependents = liveObjs
@@ -585,19 +591,29 @@ opTargetNames = \case
     RenameOp _ renameOp -> renameOpNames renameOp
     RefreshCatalogOp rf -> [nameRefName (refreshTarget rf)]
 
-destructiveTargets :: CatalogOp -> [(DestructiveKind, [Name])]
+destructiveTargets :: CatalogOp -> [(DestructiveKind, [Name], [BreakingAlter])]
 destructiveTargets = \case
     DropCatalogOp dropOp ->
-        [(DestructiveDrop, concatMap dropObjectNames (dropObjects dropOp))]
+        [(DestructiveDrop, concatMap dropObjectNames (dropObjects dropOp), [])]
     RenameOp _ renameOp ->
-        [(DestructiveRename, renameSourceNames renameOp)]
+        [(DestructiveRename, renameSourceNames renameOp, [])]
     WriteDataOp dw
         | TruncateWrite _ _ <- dataWriteKind dw ->
-            [(DestructiveTruncate, [nameRefName (dataWriteTarget dw)])]
+            [(DestructiveTruncate, [nameRefName (dataWriteTarget dw)], [])]
     AlterTableOp at
-        | any isBreakingAlterChange (alterTableChanges at) ->
-            [(DestructiveAlter, [nameRefName (alterTableTarget at)])]
+        | actions@(_ : _) <- mapMaybe breakingAlterChange (alterTableChanges at) ->
+            [(DestructiveAlter, [nameRefName (alterTableTarget at)], actions)]
     _ -> []
+
+breakingActionText :: BreakingAlter -> Text
+breakingActionText = \case
+    DropColumnRisk column -> "DROP COLUMN " <> identText column
+    DropConstraintRisk constraint -> "DROP CONSTRAINT " <> identText constraint
+    DropIndexRisk index -> "DROP INDEX " <> identText index
+    ChangeColumnTypeRisk column -> "ALTER COLUMN " <> identText column <> " TYPE"
+    SetColumnNotNullRisk column -> "ALTER COLUMN " <> identText column <> " SET NOT NULL"
+    ReplaceColumnRisk column -> "replace definition of column " <> identText column
+    UnknownColumnAlterRisk column -> "unmodeled alteration of column " <> identText column
 
 dropObjectNames :: DropObject -> [Name]
 dropObjectNames = \case
