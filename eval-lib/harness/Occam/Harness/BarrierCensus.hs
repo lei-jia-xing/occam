@@ -162,6 +162,7 @@ scopeName = \case
     SessionConfigKeyScope _ -> "session_config"
     TransactionStateScope -> "transaction"
     UserVariableScope _ -> "user_variable"
+    AnyUserVariableScope -> "any_user_variable"
 
 summarize :: [CaseCensus] -> Value
 summarize rows =

@@ -250,6 +250,21 @@ tests =
                                     [KM.lookup "case_id" row | Object row <- toList cases]
                             other -> assertFailure ("Unexpected census cases: " <> show other)
                     other -> assertFailure ("Unexpected barrier census: " <> show other)
+        , testCase "barrier census distinguishes named and dynamic session variable lookups" do
+            withTempDir "occam-variable-census" \outDir -> do
+                BSC.writeFile (outDir </> "vars.meta.json") "{\"dialect\":\"duckdb\"}"
+                BSC.writeFile
+                    (outDir </> "vars.sql")
+                    "SELECT getvariable('tenant'); SELECT getvariable('ten' || 'ant');"
+                report <- either assertFailure pure =<< barrierCensus outDir
+                case report of
+                    Object root
+                        | Just (Object overall) <- KM.lookup "overall" root ->
+                            assertEqual
+                                "distinct variable scopes without a global fence"
+                                (Just (object ["user_variable" .= (1 :: Int), "any_user_variable" .= (1 :: Int)]))
+                                (KM.lookup "declared_by_scope" overall)
+                    other -> assertFailure ("Unexpected census: " <> show other)
         , testCase
             "checkBarrierCensus passes defaultRealFuzzGate on benchmarks/real_fuzz_corpus and fails tighter bounds"
             do
