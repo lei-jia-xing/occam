@@ -13,7 +13,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isAlpha, isAlphaNum, isAscii)
 import Data.Foldable qualified as Foldable
-import Data.Maybe (isNothing, listToMaybe)
+import Data.Maybe (isJust, isNothing, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -304,8 +304,7 @@ pragmaFacts ctx stmt baseFacts =
             | name `elem` ["recursive_triggers", "defer_foreign_keys"] && isNothing mValue ->
                 pragmaInertResult baseFacts
             | dialectId (ctxProfile ctx) == SQLite
-            , [_] <- AST.nameParts (locValue (AST.pragmaName stmt))
-            , scopedRuntimeSetting ctx name -> case mValue of
+            , sqliteScopedPragma ctx stmt name -> case mValue of
                 Nothing -> pragmaInertResult baseFacts
                 Just value
                     | Just setting <- pragmaSessionValue value ->
@@ -326,6 +325,15 @@ pragmaFacts ctx stmt baseFacts =
                 pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
     where
         mValue = AST.pragmaValue stmt
+
+-- CHECK enforcement is a connection flag, including when addressed through
+-- main or temp. Unlike database-header PRAGMAs, it survives ROLLBACK.
+sqliteScopedPragma :: AnalysisContext -> AST.PragmaStmt -> Text -> Bool
+sqliteScopedPragma ctx stmt name
+    | name == "ignore_check_constraints" = isJust (sqlitePragmaQualifier stmt)
+    | otherwise = case AST.nameParts (locValue (AST.pragmaName stmt)) of
+        [_] -> scopedRuntimeSetting ctx name
+        _ -> False
 
 -- Upstream doc: https://www.sqlite.org/pragma.html#pragma_table_info
 -- Upstream source: https://github.com/sqlite/sqlite/blob/version-3.53.3/src/pragma.c#L1144-L1168
