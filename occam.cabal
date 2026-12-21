@@ -132,6 +132,7 @@ library
     Occam.Dependency.Query
     Occam.Dependency.Rename
     Occam.Dependency.Resolve
+    Occam.Dependency.Schema
     Occam.Dependency.Session
     Occam.Dependency.State
     Occam.Dependency.State.Catalog
