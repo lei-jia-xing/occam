@@ -594,6 +594,12 @@ dialectTests =
                 ParseUnsupported
                 (Just (ByteSpan 7 11))
             , rejectCase
+                "PostgreSQL CREATE RULE allows only one action mode"
+                postgresqlProfile
+                "CREATE RULE r AS ON INSERT TO t DO ALSO INSTEAD NOTHING;"
+                ParseUnsupported
+                Nothing
+            , rejectCase
                 "SQLite rejects CREATE OR REPLACE VIEW"
                 sqliteProfile
                 "CREATE OR REPLACE VIEW v AS SELECT 1;"
