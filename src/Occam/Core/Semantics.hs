@@ -221,6 +221,9 @@ data CatalogOp
     | DefineDomainOp !DomainDef
     | DefineStatisticsOp !StatisticsDef
     | DefineSchemaOp !SchemaDef
+    | -- A file-backed SQLite ATTACH may fail or expose pre-existing objects.
+      -- Record its alias provenance without declaring an empty schema.
+      ObserveOpaqueAttachOp !Ident
     | AttachSchemaOp !Ident
     | DetachSchemaOp !Ident
     | ReadOp !ReadFact

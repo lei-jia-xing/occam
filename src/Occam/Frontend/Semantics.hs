@@ -564,6 +564,16 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
         | ctxDialect ctx == SQLite
         , Just alias <- sqliteAttachAlias ctx sourceExpr aliasPart ->
             (appendFactOps [Core.AttachSchemaOp alias] baseFacts, False)
+    AST.StatementAttach (L _ (AST.AttachDatabase _ (Just (L _ aliasPart)) _))
+        | ctxDialect ctx == SQLite
+        , let alias = canonicalIdent ctx IdentRelation aliasPart
+        , alias `notElem` [Core.Ident "main", Core.Ident "temp"] ->
+            let barrier =
+                    Core.ScopedBarrier
+                        Core.GlobalScope
+                        Core.UnknownStatementBarrier
+                        (Just (TE.decodeUtf8 (unitSource ctx)))
+             in (appendFactOps [Core.ObserveOpaqueAttachOp alias] (appendFactBarriers [barrier] baseFacts), False)
     AST.StatementDetach (L _ (AST.DetachDatabase (L _ dbName) _))
         | ctxDialect ctx == SQLite
         , [L _ part] <- AST.nameParts dbName

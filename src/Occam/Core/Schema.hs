@@ -31,6 +31,7 @@ module Occam.Core.Schema (
     TableDef (..),
     SqliteRowLayout (..),
     SqliteTableStorage (..),
+    SqliteVirtualModule (..),
     QueryOutputTypeRef (..),
     QueryOutputTypeBinding (..),
     TableRollbackPolicy (..),
@@ -337,6 +338,10 @@ data SqliteTableStorage = SqliteTableStorage
     }
     deriving (Eq, Show)
 
+-- | A module can look up another relation when reading its rows.
+data SqliteVirtualModule = SqliteVirtualModule | SqliteVirtualBacking !NameRef
+    deriving (Eq, Ord, Show)
+
 -- | Normalized table creation metadata extracted from @CREATE TABLE@ or @SELECT ... INTO@.
 data TableDef = TableDef
     { tableName :: !Name
@@ -358,7 +363,7 @@ data TableDef = TableDef
     , tableIfNotExists :: !Bool
     , tableOrReplace :: !Bool
     , tableSqliteStorage :: !(Maybe SqliteTableStorage)
-    , tableSqliteVirtualModule :: !(Maybe Ident)
+    , tableSqliteVirtualModule :: !(Maybe SqliteVirtualModule)
     }
     deriving (Eq, Show)
 

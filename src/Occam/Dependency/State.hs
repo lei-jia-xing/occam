@@ -180,6 +180,7 @@ data SessionState = SessionState
     , sessForeignKeyActionsFireTriggers :: !Bool
     , sessAttachedSchemas :: ![Ident]
     -- ^ SQLite attached database names in attachment order (after temp and main).
+    , sessOpaqueAttachBy :: !(Map Ident StatementId)
     , sessAttachedBy :: !(Map Ident StatementId)
     , sessDetachedBy :: !(Map Ident StatementId)
     }
@@ -213,6 +214,7 @@ sessionFromInit SessionInit {..} =
         , sessViewSourceBinding = sessionViewSourceBinding
         , sessForeignKeyActionsFireTriggers = sessionForeignKeyActionsFireTriggers
         , sessAttachedSchemas = []
+        , sessOpaqueAttachBy = Map.empty
         , sessAttachedBy = Map.empty
         , sessDetachedBy = Map.empty
         }
