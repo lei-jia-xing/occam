@@ -8,6 +8,7 @@ module Occam.Frontend.Semantics.Query (
     VisitorState (..),
     TableSource (..),
     runAnalysisVisitor,
+    visitorViewReadEffects,
     visitorRelations,
     visitorFieldCandidates,
     visitorReads,
@@ -48,6 +49,7 @@ import Control.Monad.Trans.State.Strict (
     gets,
     modify',
  )
+import Data.Char (isAlphaNum)
 import Data.Foldable as Foldable (
     traverse_,
  )
@@ -1569,6 +1571,15 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
             forM_ mAlias (\(L _ alias) -> recordAliasTarget alias target)
             visitFromClause fc
 
+-- Stored ordinary views execute these observations at read time rather than
+-- freezing the catalog or physical order when the definition is bound.
+visitorViewReadEffects :: VisitorState -> Set.Set Core.ViewReadEffect
+visitorViewReadEffects visitor =
+    Set.fromList
+        ( [Core.SamplePhysicalOrder | vsDuckDBTableSample visitor]
+            ++ [Core.ObserveLiveCatalog | vsReadsLiveStorageCatalog visitor]
+        )
+
 -- Keep the same conservative catalog-read dependency as information_schema
 -- without reclassifying unrelated table functions or matching aliases.
 duckCatalogFunction :: AnalysisContext -> AST.FunctionCall -> Maybe Bool
@@ -1595,6 +1606,29 @@ duckCatalogFunction ctx fn
             _ -> Nothing
     | otherwise = Nothing
 
+-- ClickHouse function identifiers are case-sensitive. Do not recognize
+-- qualified names or similarly named functions from other dialects.
+clickHouseFunctionNamed :: AnalysisContext -> [Text] -> AST.FunctionCall -> Bool
+clickHouseFunctionNamed ctx names fn =
+    ctxDialect ctx == ClickHouse
+        && case AST.nameParts (locValue (AST.functionName fn)) of
+            [L _ part] -> unquoteNamePart part `elem` names
+            _ -> False
+
+-- joinGet names a physical Join table, not a FROM alias or CTE. For
+-- expressions or unusual spellings keep the catalog history rather than
+-- trying to interpret ClickHouse constant expressions or escape syntax.
+clickHouseJoinTarget :: AnalysisContext -> AST.FunctionCall -> Maybe Core.NameRef
+clickHouseJoinTarget ctx fn = do
+    L _ (AST.FunctionArgExpr (L _ (AST.ExprLiteral lit@(AST.Literal LitString _)))) : _ <-
+        pure (AST.functionArgs fn)
+    raw <- decodeStringLiteral lit
+    let parts = T.splitOn "." raw
+    guard
+        (length parts <= 2 && all (\p -> not (T.null p) && T.all (\c -> isAlphaNum c || c == '_') p) parts)
+    pure
+        (relationFromParts ClickHouse (map (foldIdentText (ctxIdentRules ctx) IdentRelation False) parts))
+
 visitTableFunction :: AnalysisContext -> AST.FunctionCall -> VisitM (Maybe [Text])
 visitTableFunction ctx fn = do
     let fnName = locValue (AST.functionName fn)
@@ -1617,14 +1651,29 @@ visitTableFunction ctx fn = do
             case binding of
                 LookupRelation ->
                     modify'
-                        (\s -> s {vsMetadataReads = Core.ReadFact ref Core.ReadSqliteTableCall [] False : vsMetadataReads s})
+                        ( \s ->
+                            s
+                                { vsImplicitRelationReads =
+                                    Core.ReadFact ref Core.ReadSqliteTableCall [] False : vsImplicitRelationReads s
+                                }
+                        )
                 _ -> pure ()
     case () of
         _
             | Just (target, knownSchema) <- sqliteMetadataFunctionTarget ctx fn -> do
                 if knownSchema then ignored else unmodeled
                 modify'
-                    (\s -> s {vsMetadataReads = Core.ReadFact target Core.ReadSchema [] False : vsMetadataReads s})
+                    ( \s ->
+                        s
+                            { vsImplicitRelationReads = Core.ReadFact target Core.ReadSchema [] False : vsImplicitRelationReads s
+                            }
+                    )
+                pure Nothing
+            | clickHouseFunctionNamed ctx ["merge"] fn -> do
+                -- A Merge table function can select any matching storage,
+                -- including tables created after a stored query was defined.
+                ignored
+                modify' (\s -> s {vsReadsLiveStorageCatalog = True})
                 pure Nothing
             | Just explicitSystemCatalog <- duckCatalogFunction ctx fn -> do
                 if explicitSystemCatalog then ignored else unmodeled
@@ -1774,6 +1823,16 @@ visitLocatedExpr (L sp expr) = do
         )
         (modify' (\s -> s {vsReadsCatalogExpression = True}))
     case expr of
+        AST.ExprCall (L _ fn)
+            | not ignoredFn
+            , clickHouseFunctionNamed ctx ["joinGet", "joinGetOrNull"] fn ->
+                case clickHouseJoinTarget ctx fn of
+                    Just ref ->
+                        modify'
+                            ( \s ->
+                                s {vsImplicitRelationReads = Core.ReadFact ref Core.ReadData [] False : vsImplicitRelationReads s}
+                            )
+                    Nothing -> modify' (\s -> s {vsReadsLiveStorageCatalog = True})
         AST.ExprCall (L _ fn)
             | not ignoredFn
             , Just arg <- duckVariableLookupArg ctx fn ->

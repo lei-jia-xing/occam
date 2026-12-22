@@ -120,6 +120,7 @@ data VisitorState = VisitorState
     , vsRelations :: ![RelationUse]
     , vsUnmodeledRelationSpans :: ![ByteSpan]
     , vsReadsCatalogExpression :: !Bool
+    , vsReadsLiveStorageCatalog :: !Bool
     , vsUnmodeledTableSource :: !Bool
     , vsDuckDBTableSample :: !Bool
     , vsCteCopyTo :: !Bool
@@ -148,7 +149,7 @@ data VisitorState = VisitorState
     , vsSequences :: !(Maybe SequenceState)
     , vsUserVars :: ![Core.Ident]
     , vsUnknownUserVarRead :: !Bool
-    , vsMetadataReads :: ![Core.ReadFact]
+    , vsImplicitRelationReads :: ![Core.ReadFact]
     , vsTypeNames :: ![Core.Name]
     , vsIndexHints :: ![Core.NameRef]
     , vsUnknownIndexCollation :: !Bool

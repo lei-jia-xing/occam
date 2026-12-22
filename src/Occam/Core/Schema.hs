@@ -42,6 +42,7 @@ module Occam.Core.Schema (
     SourceColumn (..),
     ViewColumnLineage (..),
     ViewDef (..),
+    ViewReadEffect (..),
     MaterializedViewPopulation (..),
     populationReadMode,
     IndexRef (..),
@@ -96,6 +97,7 @@ module Occam.Core.Schema (
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..))
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (toList)
+import Data.Set (Set)
 import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Generics (Generic)
@@ -427,6 +429,10 @@ populationReadMode :: MaterializedViewPopulation -> ReadMode
 populationReadMode ViewPopulated = ReadData
 populationReadMode ViewUnpopulated = ReadSchema
 
+-- | Effects evaluated on each read of an ordinary (not materialized) view.
+data ViewReadEffect = SamplePhysicalOrder | ObserveLiveCatalog
+    deriving (Eq, Ord, Show)
+
 -- | Normalized view or materialized-view metadata including sources and output lineage.
 data ViewDef = ViewDef
     { viewName :: !Name
@@ -440,8 +446,7 @@ data ViewDef = ViewDef
     -- ^ Names used by type references in the stored query.
     , viewOutputTypeReferences :: ![QueryOutputTypeBinding]
     -- ^ Storage type inputs, separate from the types used to bind the query.
-    , viewDuckDBTableSample :: !Bool
-    -- ^ Evaluating this DuckDB view can sample physical input order.
+    , viewReadEffects :: !(Set ViewReadEffect)
     , viewColumns :: ![Ident]
     , viewSources :: ![ReadFact]
     , viewFieldCandidates :: ![SourceColumn]

@@ -84,6 +84,7 @@ import Occam.Core.Schema (
     SqliteTableStorage,
     TableRollbackPolicy (..),
     ViewColumnLineage (..),
+    ViewReadEffect,
     WriteKind (..),
  )
 import Occam.Core.Semantics (SqliteHeaderField, TriggerBody, TriggerEvent, TriggerTiming)
@@ -247,7 +248,7 @@ data RelationState = RelationState
     -- ^ Dependencies of binding the stored DuckDB query, including nested sources.
     , relViewSourceReleases :: !(Set StatementId)
     -- ^ Releases of actual SQLite view sources, even after the name is reused.
-    , relDuckDBTableSample :: !Bool
+    , relViewReadEffects :: !(Set ViewReadEffect)
     , relColumns :: !(Set Ident)
     , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
     , relSqliteStorage :: !(Maybe SqliteTableStorage)
@@ -480,7 +481,7 @@ newRelation kind =
         , relViewTypeNames = []
         , relViewBindDeps = Set.empty
         , relViewSourceReleases = Set.empty
-        , relDuckDBTableSample = False
+        , relViewReadEffects = Set.empty
         , relColumns = Set.empty
         , relColumnStorageFeatures = Map.empty
         , relSqliteStorage = Nothing

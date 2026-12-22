@@ -31,7 +31,7 @@ import JoinContractFixtures qualified as Join
 import Occam.Core (
     BarrierReason (UnknownAlterBarrier, UnmodeledMergeEngineSourcesBarrier),
     BarrierScope (GlobalScope, RelationScope),
-    CatalogOp (DefineTableOp, DefineViewOp, ReadOp, WriteDataOp),
+    CatalogOp (DefineTableOp, DefineViewOp, ReadCatalogOp, ReadOp, WriteDataOp),
     DeleteScope (DeleteFilteredRows),
     Ident (..),
     ReadFact (readColumns, readMode, readSource),
@@ -50,8 +50,20 @@ import Occam.Core (
  )
 import Occam.Dependency (DependencyGraph (graphBarrierActions, graphHasGlobalBarrier))
 import Occam.Facts (StatementUnit (unitParseError))
-import Occam.Parser (ParsedSQL (parsedUnits), SQLDialect (ClickHouse))
-import SemanticAlignmentChecks.SliceAssertions (parseAndSlice, singleUnitFacts)
+import Occam.Frontend.Pipeline (parseFrontend)
+import Occam.Parser (
+    ParseOptions (parseServerConfig),
+    ParsedSQL (parsedUnits),
+    SQLDialect (ClickHouse),
+    ServerConfig (serverTableNamesCaseSensitive),
+    defaultParseOptions,
+    defaultServerConfig,
+ )
+import SemanticAlignmentChecks.SliceAssertions (
+    parseAndSlice,
+    relaxedBackwardSlice,
+    singleUnitFacts,
+ )
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
@@ -77,6 +89,54 @@ clickhouseMergeLiveSQL =
         , "SELECT x FROM occam_merge.union_t ORDER BY x;"
         ]
 
+-- Named Join storage is independent of FROM/CTE binding. A merge()
+-- pattern instead consults catalog contents and the matched tables' rows.
+functionReadCases :: [(String, [ByteString], T.Text)]
+functionReadCases =
+    [
+        ( "pattern table function"
+        ,
+            [ "CREATE TABLE t(i UInt32) ENGINE=Memory;"
+            , "INSERT INTO t VALUES(1);"
+            , "SELECT i FROM merge(currentDatabase(), '^t$');"
+            ]
+        , "1"
+        )
+    , ("Join lookup", joinSetup ++ ["SELECT joinGet('j','x',toUInt64(1));"], "one")
+    ,
+        ( "qualified Join lookup"
+        , joinSetup ++ ["SELECT joinGetOrNull('default.j','x',toUInt64(1));"]
+        , "one"
+        )
+    ,
+        ( "explicit default after unqualified definition"
+        ,
+            [ "CREATE TABLE j(k UInt64,x String) ENGINE=Join(ANY,LEFT,k);"
+            , "INSERT INTO j VALUES (1,'one');"
+            , "SELECT joinGet('default.j','x',toUInt64(1));"
+            ]
+        , "one"
+        )
+    ,
+        ( "nested live pattern view"
+        ,
+            [ "CREATE TABLE t(i UInt32) ENGINE=Memory;"
+            , "INSERT INTO t VALUES(1);"
+            , "CREATE VIEW v AS SELECT i FROM merge(currentDatabase(), '^t$');"
+            , "CREATE VIEW v2 AS SELECT i FROM v;"
+            , "INSERT INTO t VALUES(2);"
+            , "SELECT i FROM v2 ORDER BY i;"
+            ]
+        , "1\n2"
+        )
+    , ("computed Join name", joinSetup ++ ["SELECT joinGet(concat('j',''),'x',toUInt64(1));"], "one")
+    ]
+    where
+        joinSetup =
+            [ "CREATE TABLE default.j(k UInt64,x String) ENGINE=Join(ANY,LEFT,k);"
+            , "INSERT INTO default.j VALUES (1,'one');"
+            ]
+
 clickhouseMergeModelTests :: TestTree
 clickhouseMergeModelTests =
     testGroup
@@ -94,6 +154,30 @@ clickhouseMergeModelTests =
                 (length [() | DefineTableOp _ <- factOps facts])
             assertBool "all matching source definitions and writes stay" (all (`IntSet.member` deps) [1 .. 7])
             assertEqual "no syntax fallback" 1 (graphBarrierActions graph)
+        , testCase "relation-valued function arguments retain the definitions and rows" $
+            forM_ functionReadCases \(label, stmts, _) -> do
+                let sql = BSC.unlines stmts
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql (length stmts)
+                let (deps, _) = relaxedBackwardSlice sql parsed graph (length stmts)
+                assertEqual label (IntSet.fromList [1 .. length stmts]) deps
+        , testCase "Join storage uses configured table name folding, not function name folding" $
+            forM_ [(Nothing, "DB.J"), (Just False, "db.j")] \(override, expected) -> do
+                let opts =
+                        (defaultParseOptions ClickHouse)
+                            { parseServerConfig = defaultServerConfig {serverTableNamesCaseSensitive = override}
+                            }
+                parsed <-
+                    either (assertFailure . show) pure (parseFrontend opts "SELECT joinGet('DB.J','x',toUInt64(1));")
+                facts <- singleUnitFacts parsed 1
+                assertEqual
+                    "literal lookup uses declaration naming rules"
+                    [expected]
+                    [nameText (nameRefName (readSource f)) | ReadOp f <- factOps facts]
+        , testCase "dynamic catalog reads are case sensitive and do not affect numeric generators" $
+            forM_ ["SELECT * FROM MERGE('default','^t$');", "SELECT * FROM numbers(1);"] \stmt -> do
+                (parsed, _, _, _) <- parseAndSlice ClickHouse stmt 1
+                facts <- singleUnitFacts parsed 1
+                assertBool "no ClickHouse catalog read" (ReadCatalogOp `notElem` factOps facts)
         , testCase "MergeTree and Memory engine identifiers do not fence" $ do
             let sql =
                     BSC.unlines
@@ -1000,6 +1084,13 @@ clickhouseSemanticTests =
                 (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql root
                 assertEqual (scenario <> " original") expected =<< execClickHouseOrFail sql
                 assertEqual (scenario <> " slice") expected =<< execClickHouseOrFail sliceSql
+        , testCase "ClickHouse relation-valued function arguments preserve native values" $
+            forM_ functionReadCases \(label, stmts, expected) -> do
+                let sql = BSC.unlines stmts
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql (length stmts)
+                let (_, sliceSql) = relaxedBackwardSlice sql parsed graph (length stmts)
+                assertEqual (label <> " original") expected =<< execClickHouseOrFail sql
+                assertEqual (label <> " slice") expected =<< execClickHouseOrFail sliceSql
         , testCase "Merge reads matching tables and rows created after its declaration" $ do
             original <- execClickHouseOrFail clickhouseMergeLiveSQL
             assertEqual "live Merge returns all matching source rows" "1\n2\n3" original
