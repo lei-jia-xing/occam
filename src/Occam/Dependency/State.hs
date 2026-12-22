@@ -349,7 +349,9 @@ initialScanState initSession =
 
 -- | Per-statement dependency result and working copies of catalog/session state.
 data Eval = Eval
-    { evalDeps :: !(Set StatementId)
+    { evalPriorCatalogChanges :: !(Set StatementId)
+    -- ^ Shared scan frontier for a direct or deferred live catalog read.
+    , evalDeps :: !(Set StatementId)
     , evalTouches :: !(Set BarrierKey)
     , evalBarriers :: ![ScopedBarrier]
     , evalCatalog :: !Catalog
@@ -374,7 +376,8 @@ data Eval = Eval
 initialEval :: StatementId -> ScanState -> Eval
 initialEval _ state =
     Eval
-        { evalDeps = Set.empty
+        { evalPriorCatalogChanges = scanCatalogChanges state
+        , evalDeps = Set.empty
         , evalTouches = Set.empty
         , evalBarriers = []
         , evalCatalog = scanCatalog state

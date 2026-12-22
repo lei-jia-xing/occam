@@ -57,6 +57,7 @@ import Occam.Core.Schema (
     TruncateBehavior (..),
     TruncateIdentity (..),
     UpdateScope (..),
+    ViewReadEffect (..),
     WriteKind (..),
     mergeArmColumns,
     nameParts,
@@ -278,21 +279,21 @@ applyRelationReads enclosing resolve session catalog readFact relationKeys eval 
         eval
         relationKeys
 
--- Sampling observes physical order, including key updates no longer in the
--- value-write frontier. Defer the fence for ordinary views until they are read.
-readsSampledView ::
-    Maybe RelationKey -> SessionState -> Catalog -> ReadMode -> [RelationKey] -> Bool
-readsSampledView _ _ _ ReadSchema _ = False
-readsSampledView parent session catalog _ keys = go Set.empty [(parent, key) | key <- keys]
+-- Ordinary views sample physical order or observe the live catalog at the
+-- point of use. Materialized views are snapshots; do not follow them.
+liveViewReadEffects ::
+    Maybe RelationKey -> SessionState -> Catalog -> ReadMode -> [RelationKey] -> Set ViewReadEffect
+liveViewReadEffects _ _ _ ReadSchema _ = Set.empty
+liveViewReadEffects parent session catalog _ keys = go Set.empty [(parent, key) | key <- keys]
     where
-        go _ [] = False
+        go _ [] = Set.empty
         go seen (entry@(enclosing, key) : rest)
             | Set.notMember entry seen
             , Just rel <- lookupRelation catalog key
             , relKind rel == ViewRelation =
                 let sources = viewSourceRequirementsIn enclosing session catalog key rel Nothing
                     next = [(viewScope enclosing key, source) | source <- Map.keys sources]
-                 in relDuckDBTableSample rel || go (Set.insert entry seen) (next ++ rest)
+                 in Set.union (relViewReadEffects rel) (go (Set.insert entry seen) (next ++ rest))
             | otherwise = go seen rest
 
 {- | Observations requiring statement history rather than only the latest
@@ -555,12 +556,14 @@ processReadWith enclosing resolveRelKeys eval readFact =
             filter
                 (`Map.member` catalogSequences catalog)
                 (resolveSequenceKeys session catalog (readSource readFact))
+        viewEffects = liveViewReadEffects enclosing session catalog (readMode readFact) relationKeys
      in eval
+            & (if Set.member ObserveLiveCatalog viewEffects then addDeps (evalPriorCatalogChanges eval) else id)
             & applyRelationReads enclosing (resolveRelKeys session) session catalog readFact relationKeys
             & applySequenceReads catalog readFact sequenceKeys
             & addReadBarriers
                 [ ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing
-                | readsSampledView enclosing session catalog (readMode readFact) relationKeys
+                | Set.member SamplePhysicalOrder viewEffects
                 ]
             & addReadBarriers (historySensitiveInputBarriers enclosing session catalog readFact relationKeys)
             & addReadBarriers (unresolvedReadBarriers session catalog readFact relationKeys)

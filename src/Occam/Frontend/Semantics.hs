@@ -343,7 +343,18 @@ analyzeStatement ctx stmt
             fieldReads = case stmt of
                 AST.StatementCreate (L _ create) | AST.CreateViewObject _ <- locValue (AST.createObject create) -> []
                 _ -> map Core.ReadFieldOp (visitorFieldCandidates visitor [])
-            dedupedOps = fieldReads ++ dedupSequenceWrites (Core.factOps factsWithBody) ++ visitorTypeOps
+            dedupedOps =
+                fieldReads
+                    ++ catalogReadsAtBinding
+                    ++ dedupSequenceWrites (Core.factOps factsWithBody)
+                    ++ visitorTypeOps
+            -- The catalog may also be observed at bind time (e.g. the output
+            -- schema of a ClickHouse Merge view) or by an INSERT/CTAS source.
+            catalogReadsAtBinding =
+                [ Core.ReadCatalogOp
+                | vsReadsLiveStorageCatalog visitor
+                , Core.ReadCatalogOp `notElem` Core.factOps factsWithBody
+                ]
             -- A view or trigger may read the catalog after later statements
             -- have changed it. The one-way edge for a direct query is not
             -- enough for these deferred reads.

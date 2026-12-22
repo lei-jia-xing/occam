@@ -128,7 +128,9 @@ sessionInit :: ParseOptions -> Core.SessionInit
 sessionInit options =
     Core.SessionInit
         { Core.sessionNamespacePrefix =
-            map (sessionConfigIdent rules) (serverNamespacePrefix server)
+            case serverNamespacePrefix server of
+                [] | dialect == ClickHouse -> [Core.Ident "default"]
+                prefix -> map (sessionConfigIdent rules) prefix
         , Core.sessionSearchPath =
             map (sessionSearchPathEntry rules) (serverSearchPath server)
         , Core.sessionDefaultRelationSchema =

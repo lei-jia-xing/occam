@@ -360,7 +360,7 @@ visitorReads st = visitorReadsKeepingNamedColumns (ctxSqliteValidationReads (vsC
 visitorReadsKeepingNamedColumns ::
     Bool -> VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]
 visitorReadsKeepingNamedColumns keepSqliteNamedColumns st excluded mode =
-    reverse (vsMetadataReads st)
+    reverse (vsImplicitRelationReads st)
         ++ [ Core.ReadFact ref resolvedMode cols (relOnly usage)
            | (ref, usage) <- visitorRelations st excluded
            , let readMode = readModeFor usage

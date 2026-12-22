@@ -347,7 +347,7 @@ clickhouseBuiltins =
         , catSequenceRequiresSystemSchema = False
         , catTableGenerator =
             wordsSet
-                "dictionary generaterandom generateseries generate_series input loop merge null \
+                "dictionary generaterandom generateseries generate_series input loop null \
                 \numbers numbers_mt primes sqlstandardvalues unnest values view viewifpermitted \
                 \zeros zeros_mt"
         , catExternalIO =

@@ -102,6 +102,7 @@ import Occam.Frontend.Semantics.Query (
     visitorFieldCandidates,
     visitorReads,
     visitorTypeNames,
+    visitorViewReadEffects,
     visitorViewSources,
  )
 import Occam.Frontend.Semantics.Query.Columns (materializedOutputPeerFeatures)
@@ -881,7 +882,7 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewOutputTypeReferences = case AST.createViewBody cv of
                             AST.ViewBodyQuery (L _ query) -> queryOutputTypeBindings ctx cols query
                             AST.ViewBodyOpaque _ -> []
-                        , Core.viewDuckDBTableSample = vsDuckDBTableSample visitor
+                        , Core.viewReadEffects = visitorViewReadEffects visitor
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewFieldCandidates = visitorFieldCandidates visitor excluded
