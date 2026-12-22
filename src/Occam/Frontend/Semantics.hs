@@ -526,11 +526,22 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
     AST.StatementAnalyze (L _ an) ->
         (analyzeFacts ctx an baseFacts, False)
     AST.StatementSet (L _ setStmt) ->
-        (setFacts analyzeStatement ctx visitor setStmt baseFacts, False)
+        ( setFacts
+            analyzeStatement
+            ctx
+            visitor
+            setStmt
+            (observeChoice (any (isChoiceTarget . AST.setItemTarget . locValue) (AST.setItems setStmt)))
+        , False
+        )
     AST.StatementReset (L _ resetStmt) ->
-        (resetFacts ctx resetStmt baseFacts, False)
+        let changesChoice = case resetStmt of
+                AST.ResetAll -> True
+                AST.ResetTarget target -> isChoiceTarget target
+                _ -> False
+         in (resetFacts ctx resetStmt (observeChoice changesChoice), False)
     AST.StatementUse (L sp name) ->
-        (useFacts ctx (L sp name) baseFacts, False)
+        (useFacts ctx (L sp name) (observeChoice True), False)
     AST.StatementPragma (L _ pr) ->
         pragmaFacts ctx pr baseFacts
     AST.StatementTransaction (L _ tx) ->
@@ -572,11 +583,15 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
                     Core.ScopedBarrier (Core.RelationScope target) Core.UnknownAlterBarrier (Just "OPTIMIZE TABLE")
                         : addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)
              in (appendFactOps ops (replaceFactBarriers barriers baseFacts), False)
-    AST.StatementAttach (L _ (AST.AttachDatabase (L _ sourceExpr) (Just (L _ aliasPart)) _))
+    AST.StatementAttach (L _ (AST.AttachDatabase _ (Just (L _ part)) _ _))
+        | ctxDialect ctx == DuckDB -> duckAlias [] part
+    AST.StatementDetach (L _ (AST.DetachDatabase (L _ (AST.Name [L _ part])) _))
+        | ctxDialect ctx == DuckDB -> duckAlias [Core.ReadDuckCatalogChoice] part
+    AST.StatementAttach (L _ (AST.AttachDatabase (L _ sourceExpr) (Just (L _ aliasPart)) _ _))
         | ctxDialect ctx == SQLite
         , Just alias <- sqliteAttachAlias ctx sourceExpr aliasPart ->
             (appendFactOps [Core.AttachSchemaOp alias] baseFacts, False)
-    AST.StatementAttach (L _ (AST.AttachDatabase _ (Just (L _ aliasPart)) _))
+    AST.StatementAttach (L _ (AST.AttachDatabase _ (Just (L _ aliasPart)) _ _))
         | ctxDialect ctx == SQLite
         , let alias = canonicalIdent ctx IdentRelation aliasPart
         , alias `notElem` [Core.Ident "main", Core.Ident "temp"] ->
@@ -674,6 +689,27 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
             baseFacts
         , False
         )
+    where
+        -- Track attempts, not successful namespace switches. A failing SET
+        -- leaves the previous choice in effect, so preserve the producer chain.
+        observeChoice relevant = appendFactOps [Core.ObserveDuckCatalogChoice | ctxDialect ctx == DuckDB, relevant] baseFacts
+        isChoiceTarget (AST.SetTargetName (L _ name)) =
+            nameFromAST ctx IdentOther name
+                `elem` [Just (Core.Name [Core.Ident "schema"]), Just (Core.Name [Core.Ident "search_path"])]
+        isChoiceTarget _ = False
+        duckAlias readsChoice part =
+            ( appendFactBarriers
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownStatementBarrier
+                    (Just (TE.decodeUtf8 (unitSource ctx)))
+                ]
+                ( appendFactOps
+                    (readsChoice ++ [Core.ObserveDuckCatalogAlias (canonicalIdent ctx IdentRelation part)])
+                    baseFacts
+                )
+            , False
+            )
 
 commentFacts :: AnalysisContext -> AST.CommentStmt -> Core.SemanticFacts -> Core.SemanticFacts
 commentFacts ctx cmt baseFacts = case AST.commentTargetKind cmt of

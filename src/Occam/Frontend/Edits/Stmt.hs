@@ -232,7 +232,7 @@ visitStatementAt isNested stmt = do
         AST.StatementNotify (L _ n) -> traverse_ visitE (AST.notifyPayload n)
         AST.StatementVacuum (L _ v) -> traverse_ visitE (AST.vacuumInto v)
         AST.StatementAttach (L _ a) -> case a of
-            AST.AttachDatabase e _ _ -> visitE e
+            AST.AttachDatabase e _ _ _ -> visitE e
             AST.AttachObject {} -> pure ()
         AST.StatementOptimize (L _ o) -> traverse_ visitE (AST.optimizePartitionExpr o)
         AST.StatementShow (L _ s) -> do

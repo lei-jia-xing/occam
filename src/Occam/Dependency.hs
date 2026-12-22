@@ -487,6 +487,21 @@ processOp scan sid op =
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
         RecordRoutineDDLOp -> pure ()
+        ObserveDuckCatalogChoice -> modify' \eval ->
+            let session = evalSession eval
+             in (addDeps (Set.fromList (catMaybes [sessDuckCatalogChoice session])) eval)
+                    { evalSession = session {sessDuckCatalogChoice = Just sid}
+                    }
+        ReadDuckCatalogChoice -> modify' \eval ->
+            addDeps (Set.fromList (catMaybes [sessDuckCatalogChoice (evalSession eval)])) eval
+        ObserveDuckCatalogAlias alias -> modify' \eval ->
+            let catalog = evalCatalog eval
+                history = catalogDuckAliases catalog
+                boundary = [sid' | evalTransactionActive eval, Just sid' <- [evalTransactionBoundary eval]]
+                deps = maybe [] (\(event, exit) -> event : catMaybes [exit]) (Map.lookup alias history)
+             in (addDeps (Set.fromList (boundary ++ deps)) eval)
+                    { evalCatalog = catalog {catalogDuckAliases = Map.insert alias (sid, Nothing) history}
+                    }
         ReadSqliteMainHeaderOp field -> modify' \eval ->
             let deps = case Map.lookup field (catalogSqliteMainHeaders (evalCatalog eval)) of
                     Nothing -> Set.empty
@@ -567,6 +582,19 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
         attachedSchemaDeps =
             Set.unions
                 [schemaAttachmentDeps resolutionSession schema | SchemaBarrierKey (Name [schema]) <- touchedKeys]
+        duckAliasDeps =
+            Set.fromList
+                [ producer
+                | SchemaBarrierKey (Name parts) <- touchedKeys
+                , -- alias.table can also name a local schema; retain the alias event
+                -- as a possible prerequisite, never as proof of the bound owner.
+                alias <- case parts of
+                    [candidate] -> [candidate]
+                    [candidate, _] -> [candidate]
+                    _ -> []
+                , Just (event, exit) <- [Map.lookup alias (catalogDuckAliases resolutionCatalog)]
+                , producer <- event : catMaybes [exit]
+                ]
         detachedShadowDeps =
             Set.fromList
                 [ detachSid
@@ -580,7 +608,7 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
                 ]
         allDeps =
             Set.delete sid $
-                Set.unions [objectDeps, barrierDeps, attachedSchemaDeps, detachedShadowDeps]
+                Set.unions [objectDeps, barrierDeps, attachedSchemaDeps, duckAliasDeps, detachedShadowDeps]
         barrierEdges =
             Set.size (Set.delete sid (Set.difference barrierDeps objectDeps))
         sessionKeys = [SessionBarrierKey | sessionTouched]

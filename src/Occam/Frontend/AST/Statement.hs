@@ -27,6 +27,7 @@ module Occam.Frontend.AST.Statement (
     AnalyzeTable (..),
     VacuumStmt (..),
     AttachStmt (..),
+    AttachAccessMode (..),
     DetachStmt (..),
     PrepareStmt (..),
     PrepareSource (..),
@@ -320,12 +321,15 @@ data VacuumStmt = VacuumStmt
     }
     deriving (Eq, Show)
 
+data AttachAccessMode = AttachReadOnly deriving (Eq, Show)
+
 -- | SQLite/DuckDB database attachment or ClickHouse object attachment.
 data AttachStmt
     = AttachDatabase
         !(Located Expr)
         !(Maybe (Located NamePart))
         !Bool
+        !(Maybe (Located AttachAccessMode))
     | AttachObject
         !(Located ByteString)
         !(Located Name)
