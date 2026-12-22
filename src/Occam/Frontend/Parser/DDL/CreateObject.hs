@@ -769,8 +769,7 @@ parseCreateRule = do
     table <- parseName
     whereExpr <- whenWord "WHERE" parseExpr
     _ <- expectWordCI "DO"
-    _ <- matchWordCI "ALSO"
-    instead <- isJust <$> matchWordCI "INSTEAD"
+    instead <- maybe False ((== "INSTEAD") . snd) <$> matchAnyWordCI ["ALSO", "INSTEAD"]
     action <- evalContT do
         onWord "NOTHING" (pure Nothing)
         lift do
