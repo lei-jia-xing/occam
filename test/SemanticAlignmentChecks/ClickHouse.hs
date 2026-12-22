@@ -137,6 +137,26 @@ functionReadCases =
             , "INSERT INTO default.j VALUES (1,'one');"
             ]
 
+matcherCases :: [(ByteString, T.Text)]
+matcherCases =
+    [ ("COLUMNS('^[ab]$') APPLY(x -> x + 1)", "2\t3")
+    , ("COLUMNS('^[ab]$') EXCEPT(b)", "1")
+    , ("COLUMNS('^[ab]$') REPLACE(a+10 AS a)", "11\t2")
+    , ("COLUMNS(a,b) REPLACE(a+10 AS a) APPLY(x -> x*2)", "22\t4")
+    , ("t.COLUMNS(a,b) REPLACE(a*2 AS a) REPLACE(a+10 AS a)", "2\t2")
+    , ("concat(COLUMNS('^[ab]$') APPLY(toString)) AS joined", "12")
+    , ("* APPLY(x -> x+1)", "2\t3\t100")
+    ]
+
+matcherSQL :: ByteString -> ByteString
+matcherSQL projection =
+    BSC.unlines
+        [ "CREATE TABLE t(a UInt32, b UInt32, other UInt32) ENGINE=Memory;"
+        , "INSERT INTO t VALUES(1,2,99);"
+        , "CREATE TABLE noise(a UInt32) ENGINE=Memory;"
+        , "SELECT " <> projection <> " FROM t;"
+        ]
+
 clickhouseMergeModelTests :: TestTree
 clickhouseMergeModelTests =
     testGroup
@@ -154,6 +174,21 @@ clickhouseMergeModelTests =
                 (length [() | DefineTableOp _ <- factOps facts])
             assertBool "all matching source definitions and writes stay" (all (`IntSet.member` deps) [1 .. 7])
             assertEqual "no syntax fallback" 1 (graphBarrierActions graph)
+        , testCase "COLUMNS transformers keep their input and original projection" $
+            forM_ matcherCases \(projection, _) -> do
+                let sql = matcherSQL projection
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 4
+                assertBool "no parse fallback" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                let (kept, _) = relaxedBackwardSlice sql parsed graph 4
+                assertEqual "drop unrelated table" (IntSet.fromList [1, 2, 4]) kept
+        , testCase "COLUMNS does not accept direct or parenthesized aliases or modifiers after parentheses" $
+            forM_ ["COLUMNS(number) AS zz", "(COLUMNS(number)) AS zz", "(COLUMNS(number)) APPLY(toString)"] \projection -> do
+                parsed <-
+                    either
+                        (assertFailure . show)
+                        pure
+                        (parseFrontend (defaultParseOptions ClickHouse) ("SELECT " <> projection <> " FROM numbers(1);"))
+                assertBool "invalid matcher syntax" (any ((/= Nothing) . unitParseError) (parsedUnits parsed))
         , testCase "relation-valued function arguments retain the definitions and rows" $
             forM_ functionReadCases \(label, stmts, _) -> do
                 let sql = BSC.unlines stmts
@@ -1084,6 +1119,26 @@ clickhouseSemanticTests =
                 (_, _, _, sliceSql) <- parseAndSlice ClickHouse sql root
                 assertEqual (scenario <> " original") expected =<< execClickHouseOrFail sql
                 assertEqual (scenario <> " slice") expected =<< execClickHouseOrFail sliceSql
+        , testCase "COLUMNS replays non-star selectors and ordered projection transformers" $
+            forM_ matcherCases \(projection, expected) -> do
+                let sql = matcherSQL projection
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 4
+                let (_, cut) = relaxedBackwardSlice sql parsed graph 4
+                assertEqual "native" expected =<< execClickHouseOrFail sql
+                assertEqual "slice" expected =<< execClickHouseOrFail cut
+        , testCase "stored matcher expansion observes rows inserted after view declaration" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a UInt32, b UInt32, other UInt32) ENGINE=Memory;"
+                        , "CREATE VIEW v AS SELECT COLUMNS('^[ab]$') EXCEPT(b) FROM t;"
+                        , "INSERT INTO t VALUES(7,8,99);"
+                        , "SELECT * FROM v;"
+                        ]
+            (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 4
+            let (kept, cut) = relaxedBackwardSlice sql parsed graph 4
+            assertEqual "view and late insert" (IntSet.fromList [1 .. 4]) kept
+            assertEqual "native" "7" =<< execClickHouseOrFail sql
+            assertEqual "actual slice" "7" =<< execClickHouseOrFail cut
         , testCase "ClickHouse relation-valued function arguments preserve native values" $
             forM_ functionReadCases \(label, stmts, expected) -> do
                 let sql = BSC.unlines stmts

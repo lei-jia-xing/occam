@@ -106,7 +106,7 @@ import Occam.Frontend.Semantics.Builtin (
 import Occam.Frontend.Semantics.Expr (
     ProjectionStar (..),
     collectExprColParts,
-    duckDBSelector,
+    columnSelector,
     hasInputOrderObservingCall,
     hasSQLiteBareAggregateRow,
     hasSQLiteBareGroupedRow,
@@ -1912,8 +1912,7 @@ visitLocatedExpr (L sp expr) = do
             -- Selectors can read more than the adjacent explicit columns.
             -- Record the expansion here, then visit all operands below.
             _
-                | ctxDialect ctx == DuckDB
-                , Just star <- duckDBSelector expr ->
+                | Just star <- columnSelector (ctxDialect ctx) expr ->
                     recordStar ctx scopeIdx star
             AST.ExprQualifiedStar (L _ name)
                 | ctxDialect ctx == PostgreSQL ->

@@ -732,8 +732,8 @@ selectOutputColumns ctx sc = do
         hasPrefix = maybe False (isJust . AST.aliasPrefixColon . locValue) . AST.selectItemAlias . locValue
         itemIdent (L _ si) = case AST.selectItemAlias si of
             Just (L _ al)
-                | ctxDialect ctx == DuckDB
-                , isExpandingProjection DuckDB (locValue (AST.selectItemExpr si)) ->
+                | ctxDialect ctx `elem` [DuckDB, ClickHouse]
+                , isExpandingProjection (ctxDialect ctx) (locValue (AST.selectItemExpr si)) ->
                     Nothing
                 | isJust (AST.aliasPrefixColon al)
                 , not (knownScalarOutput (locValue (AST.selectItemExpr si))) ->

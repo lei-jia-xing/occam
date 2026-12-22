@@ -24,17 +24,19 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
-import Occam.Frontend.Context (unquoteNamePart)
+import Occam.Frontend.Context (clickHouseColumnMatcher, unquoteNamePart)
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Span (Located (..), mergeSpan)
 import Occam.Parser.Grammar (
+    ExprGrammar (..),
     GrammarProfile (..),
     GroupByModifierStyle (..),
     QueryGrammar (..),
     SelectIntoMode (..),
     SelectTrailingCommaRule (..),
+    StarModifierStyle (..),
     Support,
     isSupported,
  )
@@ -499,16 +501,28 @@ parseSelectItem = withLocated do
 parsePostfixSelectItem :: P SelectItem
 parsePostfixSelectItem = do
     expr <- parseExpr
+    style <- asksGrammar (exprStarModifiers . gramExpr)
+    let allowAlias = style /= StarModifierClickHouseExcept || not (matcherRoot (locValue expr))
     clickhouseFormat <- (&&) <$> allowSupport (qryFormat . gramQuery) <*> wordIsCurrent "FORMAT"
     if clickhouseFormat
         then pure (SelectItem expr Nothing False)
         else evalContT do
             onWord "AS" do
+                unless allowAlias (unexpectedHere "ClickHouse column matcher cannot have an alias")
                 alias <- parseAlias False
                 pure (SelectItem expr (Just alias) True)
             lift do
                 alias <- parseOptionalAlias False
+                when
+                    (not allowAlias && isJust alias)
+                    (unexpectedHere "ClickHouse column matcher cannot have an alias")
                 pure (SelectItem expr alias False)
+    where
+        matcherRoot (ExprCall (L _ fn)) = isJust (clickHouseColumnMatcher (locValue (functionName fn)))
+        matcherRoot (ExprWildcardModifier (L _ e) _ _ _) = matcherRoot e
+        matcherRoot (ExprWildcardApply (L _ e) _ _) = matcherRoot e
+        matcherRoot (ExprParen (L _ e)) = matcherRoot e
+        matcherRoot _ = False
 
 parseWindowDef :: P (Located WindowDef)
 parseWindowDef = withLocated (WindowDef <$> parseNamePart <*> (expectWordCI "AS" *> inParens parseWindowSpec))

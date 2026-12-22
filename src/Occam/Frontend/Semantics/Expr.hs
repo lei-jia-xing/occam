@@ -27,7 +27,7 @@ module Occam.Frontend.Semantics.Expr (
     ProjectionStar (..),
     projectionStar,
     selectStars,
-    duckDBSelector,
+    columnSelector,
     orderStars,
     isExpandingProjection,
     queryHasColumnsSelector,
@@ -45,6 +45,7 @@ import Occam.Frontend.Context (
     AnalysisContext (..),
     IdentifierClass (..),
     canonicalIdent,
+    clickHouseColumnMatcher,
     isColumnsSelectorName,
     isVariableIdent,
     unquoteNamePart,
@@ -659,6 +660,7 @@ projectionStar dialect = go
             AST.ExprStar -> Just StarAll
             AST.ExprQualifiedStar (L _ name) -> Just (StarQualified name)
             AST.ExprFieldStar _ -> Just StarComposite
+            e@AST.ExprCall {} | dialect == ClickHouse -> columnSelector ClickHouse e
             AST.ExprWildcardModifier (L _ inner) _ _ _ -> go inner
             AST.ExprWildcardApply (L _ inner) _ _ -> go inner
             AST.ExprParen (L _ inner) | dialect == DuckDB -> go inner
@@ -674,17 +676,20 @@ orderStars _ _ = []
 
 isExpandingProjection :: SQLDialect -> AST.Expr -> Bool
 isExpandingProjection dialect e =
-    isJust (projectionStar dialect e) || (dialect == DuckDB && exprHasColumnsSelector e)
+    isJust (projectionStar dialect e)
+        || (dialect `elem` [DuckDB, ClickHouse] && exprHasColumnsSelector dialect e)
 
 {- | DuckDB turns a pattern on a star into a column selector. Such a
 selector can occur below the clause root, e.g. either side of AND.
 Ordinary scalar LIKE has no star source.
 -}
-duckDBSelector :: AST.Expr -> Maybe ProjectionStar
-duckDBSelector (AST.ExprCall (L _ fn))
+columnSelector :: SQLDialect -> AST.Expr -> Maybe ProjectionStar
+columnSelector DuckDB (AST.ExprCall (L _ fn))
     | isColumnsSelectorName (locValue (AST.functionName fn)) = Just StarAll
-duckDBSelector (AST.ExprLike _ _ (L _ lhs) _ _) = projectionStar DuckDB lhs
-duckDBSelector _ = Nothing
+columnSelector DuckDB (AST.ExprLike _ _ (L _ lhs) _ _) = projectionStar DuckDB lhs
+columnSelector ClickHouse (AST.ExprCall (L _ fn)) =
+    fmap (maybe StarAll StarQualified) (clickHouseColumnMatcher (locValue (AST.functionName fn)))
+columnSelector _ _ = Nothing
 
 {- | A SQLite key can require an application-provided collation even
 inside a grouped term. Do not assume one is registered.
@@ -699,13 +704,15 @@ hasUnknownSQLiteKeyCollation expr =
         unknown AST.ExprCollate {} = True
         unknown _ = False
 
-exprHasColumnsSelector :: AST.Expr -> Bool
-exprHasColumnsSelector e =
-    isJust (duckDBSelector e)
-        || foldExprChildren (\child found -> found || exprHasColumnsSelector child) e False
+exprHasColumnsSelector :: SQLDialect -> AST.Expr -> Bool
+exprHasColumnsSelector dialect e =
+    isJust (columnSelector dialect e)
+        || foldExprChildren (\child found -> found || exprHasColumnsSelector dialect child) e False
 
-queryHasColumnsSelector :: AST.Query -> Bool
-queryHasColumnsSelector q = foldQueryExprs (\e found -> found || exprHasColumnsSelector e) q False
+queryHasColumnsSelector :: SQLDialect -> AST.Query -> Bool
+queryHasColumnsSelector dialect q =
+    dialect `elem` [DuckDB, ClickHouse]
+        && foldQueryExprs (\e found -> found || exprHasColumnsSelector dialect e) q False
 
 {- | Does a query use @t.*@ as part of a value expression, not merely as the
 root of a projection item? Such uses are not ordinary projection stars.
