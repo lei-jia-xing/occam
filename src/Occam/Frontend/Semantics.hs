@@ -276,6 +276,17 @@ analyzeStatement ctx stmt
                 | ctxDialect ctx == MariaDB
                 , any (\r -> relIsCte r && relSpan r `elem` vsMySQLTableAccess visitor) (vsRelations visitor)
                 ]
+            -- Even a nested ROWS EXAMINED clause affects the statement's
+            -- execution. Keep the input histories, including plan metadata.
+            examineBarriers =
+                [ Core.ScopedBarrier scope Core.MariaDBRowsExaminedBarrier Nothing
+                | vsMariaDBRowsExamined visitor
+                , not isPlainExplain
+                , let refs = dedupPreserve (map Core.readSource (visitorReads visitor [] Core.ReadData))
+                , scope <-
+                    [Core.GlobalScope | vsUnmodeledTableSource visitor || not (null (vsUnmodeledRelationSpans visitor))]
+                        ++ map Core.RelationScope refs
+                ]
             txCommitEffs = [Core.TxCommit False | implicitCommit ctx stmt]
             baseFacts =
                 Core.SemanticFacts
@@ -296,6 +307,7 @@ analyzeStatement ctx stmt
                             ++ indexBarriers
                             ++ cteModifierBarriers
                             ++ copyBarriers
+                            ++ examineBarriers
                     , Core.factReadsSessionConfig =
                         readsSessionConfig stmt || vsHasFunction visitor || vsSqliteLike visitor
                     }

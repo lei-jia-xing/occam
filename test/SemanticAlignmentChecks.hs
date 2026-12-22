@@ -8569,6 +8569,23 @@ mariadbSemanticTests srv =
         , mysqlMutationModifierTests MariaDB (Just srv)
         , mysqlFamilyNativeCascadeTriggerTests MariaDB srv
         , mysqlFamilyShowCreateReplay MariaDB srv
+        , testCase "MariaDB execution budget is not a second result limit" $ do
+            let setup = ["CREATE TABLE t(i INT);", "INSERT INTO t VALUES(2),(1),(3);"]
+            forM_
+                [ ("SELECT i FROM t ORDER BY i OFFSET 0 ROWS FETCH FIRST 1 ROW ONLY;", "1")
+                , ("SELECT i FROM t ORDER BY i LIMIT 2 ROWS EXAMINED 100;", "1\n2")
+                , ("SELECT i FROM t ORDER BY i LIMIT ROWS EXAMINED 100;", "1\n2\n3")
+                ,
+                    ( "SELECT i FROM (SELECT i FROM t LIMIT ROWS EXAMINED 0) d ORDER BY i LIMIT ROWS EXAMINED 100;"
+                    , "1\n2\n3"
+                    )
+                , ("SELECT i FROM (SELECT i FROM t LIMIT ROWS EXAMINED 100) d LIMIT ROWS EXAMINED 0;", "")
+                ]
+                \(query, expected) -> do
+                    let script = BSC.unlines (setup ++ [query])
+                    (_, _, _, cut) <- parseAndSlice MariaDB script 3
+                    assertEqual "native output" expected =<< execMysqlOrFail "MariaDB budget original" srv [] script
+                    assertEqual "sliced output" expected =<< execMysqlOrFail "MariaDB budget slice" srv [] cut
         , testCase "DROP TEMPORARY TABLE/SEQUENCE do not commit; CREATE TEMPORARY SEQUENCE commits" $ do
             let sqlDropTemp =
                     BSC.unlines

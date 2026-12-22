@@ -1466,18 +1466,19 @@ parseSqliteInTable = do
     pure
         ( L
             sp
-            ( Query
-                Nothing
-                (L sp (QueryBodySelect core))
-                Nothing
-                Nothing
-                Nothing
-                Nothing
-                Nothing
-                []
-                Nothing
-                Nothing
-            )
+            Query
+                { queryWith = Nothing
+                , queryBody = L sp (QueryBodySelect core)
+                , queryOrderBy = Nothing
+                , queryLimit = Nothing
+                , queryLimitBy = Nothing
+                , queryRowsExamined = Nothing
+                , queryOffset = Nothing
+                , queryFetch = Nothing
+                , queryFor = []
+                , querySettings = Nothing
+                , queryFormat = Nothing
+                }
         )
 
 parseExistsExpr :: P Expr

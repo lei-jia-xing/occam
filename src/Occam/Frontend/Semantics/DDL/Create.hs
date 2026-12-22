@@ -1129,6 +1129,7 @@ conditionQuery cond =
         , AST.queryOrderBy = Nothing
         , AST.queryLimit = Nothing
         , AST.queryLimitBy = Nothing
+        , AST.queryRowsExamined = Nothing
         , AST.queryOffset = Nothing
         , AST.queryFetch = Nothing
         , AST.queryFor = []

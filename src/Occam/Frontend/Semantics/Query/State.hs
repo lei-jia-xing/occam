@@ -85,6 +85,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsSqliteLike = False
         , vsObjectAliasCast = False
         , vsMariaDBRowCount = False
+        , vsMariaDBRowsExamined = False
         , vsIgnoredFunctionRoots = ignoredFnRoots
         , vsIgnoredRelationSpans = []
         , vsIgnoredUserVarSpans = ignoredVarSpans

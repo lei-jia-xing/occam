@@ -347,6 +347,7 @@ data BarrierReason
     | MariaDBSystemTimeHistoryBarrier
     | MariaDBDeleteHistoryBarrier
     | MariaDBRowCountBarrier
+    | MariaDBRowsExaminedBarrier
     | UnmodeledRelationSourceBarrier
     | UnmodeledMergeEngineSourcesBarrier
     deriving (Eq, Ord, Show, Generic)

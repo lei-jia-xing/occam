@@ -363,6 +363,7 @@ barrierReasonName reason = case reason of
     MariaDBSystemTimeHistoryBarrier -> "MariaDBSystemTimeHistoryBarrier"
     MariaDBDeleteHistoryBarrier -> "MariaDBDeleteHistoryBarrier"
     MariaDBRowCountBarrier -> "MariaDBRowCountBarrier"
+    MariaDBRowsExaminedBarrier -> "MariaDBRowsExaminedBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
     UnmodeledMergeEngineSourcesBarrier -> "UnmodeledMergeEngineSourcesBarrier"
 

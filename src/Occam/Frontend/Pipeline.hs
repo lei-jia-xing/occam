@@ -66,6 +66,11 @@ import Occam.Parser.Types (
  )
 import Occam.Parser.Validate (validateColumns)
 
+-- The budget applies to the whole statement. Do not emit syntax edits
+-- or script-wide column bundles that change which rows it examines.
+hasRowsExamined :: Core.SemanticFacts -> Bool
+hasRowsExamined = any ((== Core.MariaDBRowsExaminedBarrier) . Core.barrierReason) . Core.factBarriers
+
 -- | Intermediate parsed unit held until the script-wide @pureTableEnabled@ flag is known.
 data PendingUnit = PendingUnit
     { pendingStart :: !Int
@@ -108,7 +113,9 @@ parseFrontend options sql = do
     built <- buildUnits options profile sql hasLexError pureTableEnabled pending
     let units = map fst built
         rawColumns =
-            if parseColumnBundles options && not (parseSpanOnly options)
+            if parseColumnBundles options
+                && not (parseSpanOnly options)
+                && not (any (maybe False (hasRowsExamined . factSemantics) . unitFacts) units)
                 then assembleColumnsWith sql (map snd built)
                 else []
     columns <- validateColumns sql units rawColumns
@@ -276,6 +283,7 @@ buildUnits options profile sql hasLexError pureTableEnabled = go 0 1 []
                             statementEditPlan ctx stmt
                         | otherwise = StatementEditPlan [] False
                     edits
+                        | hasRowsExamined sem = []
                         | ctxDialect ctx == DuckDB && (ctxSyntaxEdits ctx || ctxColumnIR ctx) && hasCopyCte stmt = []
                         | otherwise =
                             statementEditCandidates plan
