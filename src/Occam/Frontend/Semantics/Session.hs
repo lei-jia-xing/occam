@@ -287,6 +287,11 @@ pragmaFacts ctx stmt baseFacts =
                     then (appendFactOps [metaOp] baseFacts, False)
                     else pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) (appendFactOps [metaOp] baseFacts)
             | ctxDialect ctx == SQLite
+            , sqlitePragmaQualifier stmt `elem` [Just [], Just [Core.Ident "main"]]
+            , Just field <- sqliteHeaderField name ->
+                let op = maybe Core.ReadSqliteMainHeaderOp (const Core.WriteSqliteMainHeaderOp) mValue
+                 in (appendFactOps [op field] baseFacts, False)
+            | ctxDialect ctx == SQLite
             , name == "foreign_keys"
             , isNothing (sqlitePragmaQualifier stmt) ->
                 pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
@@ -325,6 +330,12 @@ pragmaFacts ctx stmt baseFacts =
                 pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
     where
         mValue = AST.pragmaValue stmt
+
+sqliteHeaderField :: Text -> Maybe Core.SqliteHeaderField
+sqliteHeaderField = \case
+    "user_version" -> Just Core.SqliteUserVersion
+    "application_id" -> Just Core.SqliteApplicationId
+    _ -> Nothing
 
 -- CHECK enforcement is a connection flag, including when addressed through
 -- main or temp. Unlike database-header PRAGMAs, it survives ROLLBACK.

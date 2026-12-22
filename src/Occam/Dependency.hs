@@ -21,7 +21,7 @@ import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, isJust, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
@@ -92,6 +92,7 @@ import Occam.Dependency.State (
     Catalog (..),
     ConstraintIdentity (..),
     ConstraintKey (..),
+    DefinitionState (..),
     Eval (..),
     IndexKey (..),
     IndexState (..),
@@ -383,6 +384,7 @@ scanStatement capture priorState details (sid, facts) =
             ReadAttachedMetadataOp _ -> False
             ReadTypeOp _ -> False
             ReadCatalogOp -> False
+            ReadSqliteMainHeaderOp _ -> False
             ReadFieldOp _ -> False
             _ -> True
         isPreTxCommit = \case
@@ -456,6 +458,16 @@ processOp scan sid op =
         ReadAttachedMetadataOp _ -> pure ()
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
+        ReadSqliteMainHeaderOp field -> modify' \eval ->
+            let deps = case Map.lookup field (catalogSqliteMainHeaders (evalCatalog eval)) of
+                    Nothing -> Set.empty
+                    Just old -> Set.fromList (catMaybes [definitionStatement old, definitionRestoredBy old])
+             in addDeps deps eval
+        WriteSqliteMainHeaderOp field ->
+            modify' \eval ->
+                let catalog = evalCatalog eval
+                    headers = Map.insert field (DefinitionState (Just sid) Nothing) (catalogSqliteMainHeaders catalog)
+                 in eval {evalCatalog = catalog {catalogSqliteMainHeaders = headers}}
         ReadTypeOp typeRef -> processReadType sid typeRef
         CheckCatalogWriteOp target -> modify' (preserveCatalogWriteAccess scan sid target)
         WriteDataOp write -> processDataWrite scan sid write

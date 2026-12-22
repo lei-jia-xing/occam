@@ -4378,6 +4378,65 @@ sqliteSemanticTests =
                 (IntSet.isSubsetOf (IntSet.fromList [1, 3, 4, 5]) deps)
             assertBool "retains the existing external-schema fallback" (graphHasGlobalBarrier graph)
             assertEqual "attached index metadata replays" fullRows =<< execSqliteOrFail sliceSql
+        , testCase "SQLite main header pragmas preserve field and rollback provenance" $ do
+            forM_
+                [
+                    (
+                        [ "PRAGMA user_version=24;"
+                        , "PRAGMA application_id=35;"
+                        , "CREATE TEMP TABLE user_version(x);"
+                        , "PRAGMA user_version;"
+                        ]
+                    , 24
+                    )
+                , (["PRAGMA \"MaIn\".\"UsEr_VeRsIoN\"(12);", "PRAGMA main.user_version;"], 12)
+                ,
+                    (
+                        [ "PRAGMA application_id=35;"
+                        , "BEGIN;"
+                        , "PRAGMA application_id=42;"
+                        , "ROLLBACK;"
+                        , "PRAGMA application_id;"
+                        ]
+                    , 35
+                    )
+                ,
+                    (
+                        [ "PRAGMA user_version=1;"
+                        , "BEGIN;"
+                        , "PRAGMA user_version=25;"
+                        , "SAVEPOINT s;"
+                        , "PRAGMA user_version=26;"
+                        , "ROLLBACK TO s;"
+                        , "COMMIT;"
+                        , "PRAGMA user_version;"
+                        ]
+                    , 25
+                    )
+                , (["PRAGMA user_version=24;", "PRAGMA user_version=notanint;", "PRAGMA user_version;"], 0)
+                ]
+                \(stmts, result) -> do
+                    let sql = BSC.unlines stmts
+                    (_, graph, _, sliceSql) <- parseAndSlice SQLite sql (length stmts)
+                    assertBool "main-only scalar forms do not need a global fence" (not (graphHasGlobalBarrier graph))
+                    assertEqual "expected real SQLite value" [[Number result]] =<< execSqliteOrFail sql
+                    assertEqual "slice preserves header value" [[Number result]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite header reads keep only their producer, not EXPLAIN or unrelated state" $ do
+            let sql =
+                    BSC.unlines
+                        [ "PRAGMA user_version=24;"
+                        , "PRAGMA application_id=35;"
+                        , "CREATE TEMP TABLE user_version(x);"
+                        , "EXPLAIN PRAGMA user_version=33;"
+                        , "PRAGMA user_version;"
+                        ]
+            (_, _, deps, sliceSql) <- parseAndSlice SQLite sql 5
+            assertEqual "only the relevant setter and reader survive" (IntSet.fromList [1, 5]) deps
+            assertEqual "slice replays unchanged header" [[Number 24]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite non-main header pragmas remain unmodeled" $ do
+            forM_ ["PRAGMA temp.user_version=2;", "PRAGMA aux.application_id;", "PRAGMA schema_version;"] \sql -> do
+                (_, graph, _, _) <- parseAndSlice SQLite sql 1
+                assertBool "unsupported header keeps its fallback" (graphHasGlobalBarrier graph)
         , testCase "table metadata pragmas preserve SQLite schema and TEMP lookup in slices" $ do
             let tableSetup =
                     [ "CREATE TABLE Orders (id INT);"
