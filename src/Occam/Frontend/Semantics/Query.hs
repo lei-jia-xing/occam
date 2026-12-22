@@ -25,6 +25,7 @@ module Occam.Frontend.Semantics.Query (
     queryOutputColumns,
     queryOutputTypeBindings,
     classifyQueryReadMode,
+    provesConstantRowProjection,
     selectIntoDefinition,
     isMySqlUserVarSelectInto,
     extractViewLineage,

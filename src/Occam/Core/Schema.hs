@@ -446,6 +446,7 @@ data ViewDef = ViewDef
     , viewIfNotExists :: !Bool
     , viewOrReplace :: !Bool
     , viewCountsRows :: !Bool
+    , viewHasConstantRowProjection :: !Bool
     -- ^ An unconditional row count needs the relation, not every column.
     , viewColumnLineage :: ![ViewColumnLineage]
     , viewConditionColumns :: ![SourceColumn]

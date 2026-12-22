@@ -2,6 +2,7 @@
 module Occam.Frontend.Semantics.Query.Columns (
     bareResultQueryTail,
     classifyQueryReadMode,
+    provesConstantRowProjection,
     clickHouseAllColumn,
     completeExplicitBinaryOrder,
     isMySqlUserVarSelectInto,
@@ -909,19 +910,7 @@ selectItemNonStarExpr ctx si = do
 -- | Classify query inputs, excluding a view definition's target if present.
 classifyQueryReadMode :: AnalysisContext -> AST.Query -> VisitorState -> [ByteSpan] -> Core.ReadMode
 classifyQueryReadMode ctx query st excluded
-    | isJust (AST.queryWith query)
-        || isJust (AST.queryOrderBy query)
-        || isJust (AST.queryLimitBy query)
-        || isJust (AST.queryFetch query)
-        || not (null (AST.queryFor query))
-        || isJust (AST.querySettings query)
-        || isJust (AST.queryFormat query)
-        || vsUnmodeledTableSource st
-        || not (null (vsUnmodeledRelationSpans st))
-        || not (null (vsMySQLTableAccess st))
-        || not (null (vsMariaDBSystemTime st))
-        || length (filter ((`notElem` excluded) . relSpan) (vsRelations st)) /= 1 =
-        Core.ReadData
+    | complexReadContext query st excluded = Core.ReadData
     | AST.QueryBodySelect sc <- locValue (AST.queryBody query) =
         if isNothing (AST.queryLimit query)
             && isNothing (AST.queryOffset query)
@@ -933,31 +922,8 @@ classifyQueryReadMode ctx query st excluded
                     else Core.ReadData
     | otherwise = Core.ReadData
     where
-        isPlainSingleFrom sc = case AST.selectFrom sc of
-            Just (AST.FromClause [L _ tr]) -> null (AST.tableRefJoins tr) && isPlainTableRef tr
-            _ -> False
-
-        isBasePlainSelect sc =
-            isNothing (AST.selectInto sc)
-                && isNothing (AST.selectWhere sc)
-                && isNothing (AST.selectHaving sc)
-                && isNothing (AST.selectQualify sc)
-                && isNothing (AST.selectSample sc)
-                && AST.selectQuantifier sc == AST.SelectDefault
-                && isNothing (AST.selectPrewhere sc)
-                && null (AST.selectWindows sc)
-                && isNothing (AST.selectGrouping sc)
-
-        -- A syntactic literal can still have a column binding (e.g.
-        -- SQLite TRUE). Never discard a read recorded by the visitor.
-        plainRowProjection sc =
-            null (vsColumns st)
-                && isBasePlainSelect sc
-                && isPlainSingleFrom sc
-                && not (null (AST.selectItems sc))
-
         isUnconditionalRowCountSelect sc =
-            plainRowProjection sc && checkItems False (AST.selectItems sc)
+            plainRowProjection st sc && checkItems False (AST.selectItems sc)
             where
                 checkItems hasCount [] = hasCount
                 checkItems hasCount (L _ item : rest) = case selectItemNonStarExpr ctx item of
@@ -969,7 +935,7 @@ classifyQueryReadMode ctx query st excluded
 
         isPureExistenceSelectWithLimit sc =
             queryHasPositiveLimit query
-                && plainRowProjection sc
+                && plainRowProjection st sc
                 && all (maybe False isNonNullScalarLiteral . selectItemNonStarExpr ctx . locValue) (AST.selectItems sc)
 
         isPureExistenceExistsQuery sc =
@@ -991,6 +957,60 @@ classifyQueryReadMode ctx query st excluded
                         , AST.QueryBodySelect inner <- locValue (AST.queryBody subq) ->
                             isBasePlainSelect inner && isPlainSingleFrom inner
                     _ -> False
+
+{- | Positive evidence for column-free constant projections. This is only
+consumed by SQLite view lint, not by the reducer's query read modes.
+-}
+provesConstantRowProjection :: AnalysisContext -> AST.Query -> VisitorState -> [ByteSpan] -> Bool
+provesConstantRowProjection ctx query st excluded
+    | not (complexReadContext query st excluded)
+    , isNothing (AST.queryLimit query)
+    , isNothing (AST.queryOffset query)
+    , AST.QueryBodySelect sc <- locValue (AST.queryBody query) =
+        plainRowProjection st sc
+            && all (maybe False isNonNullScalarLiteral . selectItemNonStarExpr ctx . locValue) (AST.selectItems sc)
+    | otherwise = False
+
+complexReadContext :: AST.Query -> VisitorState -> [ByteSpan] -> Bool
+complexReadContext query st excluded =
+    isJust (AST.queryWith query)
+        || isJust (AST.queryOrderBy query)
+        || isJust (AST.queryLimitBy query)
+        || isJust (AST.queryFetch query)
+        || not (null (AST.queryFor query))
+        || isJust (AST.querySettings query)
+        || isJust (AST.queryFormat query)
+        || vsUnmodeledTableSource st
+        || not (null (vsUnmodeledRelationSpans st))
+        || not (null (vsMySQLTableAccess st))
+        || not (null (vsMariaDBSystemTime st))
+        || length (filter ((`notElem` excluded) . relSpan) (vsRelations st)) /= 1
+
+isPlainSingleFrom :: AST.SelectCore -> Bool
+isPlainSingleFrom sc = case AST.selectFrom sc of
+    Just (AST.FromClause [L _ tr]) -> null (AST.tableRefJoins tr) && isPlainTableRef tr
+    _ -> False
+
+isBasePlainSelect :: AST.SelectCore -> Bool
+isBasePlainSelect sc =
+    isNothing (AST.selectInto sc)
+        && isNothing (AST.selectWhere sc)
+        && isNothing (AST.selectHaving sc)
+        && isNothing (AST.selectQualify sc)
+        && isNothing (AST.selectSample sc)
+        && AST.selectQuantifier sc == AST.SelectDefault
+        && isNothing (AST.selectPrewhere sc)
+        && null (AST.selectWindows sc)
+        && isNothing (AST.selectGrouping sc)
+
+-- A syntactic literal can still have a column binding (e.g.
+-- SQLite TRUE). Never discard a read recorded by the visitor.
+plainRowProjection :: VisitorState -> AST.SelectCore -> Bool
+plainRowProjection st sc =
+    null (vsColumns st)
+        && isBasePlainSelect sc
+        && isPlainSingleFrom sc
+        && not (null (AST.selectItems sc))
 
 queryHasPositiveLimit :: AST.Query -> Bool
 queryHasPositiveLimit query =

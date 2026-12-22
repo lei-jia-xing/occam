@@ -777,7 +777,7 @@ collectLiveDependents session catalog ops =
             , Just cols <- mCols =
                 -- Empty readColumns also represents wildcard or unknown reads;
                 -- only the stored row-count proof makes this column-independent.
-                not (relKind rel == ViewRelation && relViewCountsRows rel)
+                not (relKind rel == ViewRelation && (relViewCountsRows rel || relViewHasConstantRowProjection rel))
                     && any
                         (viewReadMatches (storedViewSourceKeys session catalog viewKey rel) targetKeys cols)
                         (relSourceReads rel)

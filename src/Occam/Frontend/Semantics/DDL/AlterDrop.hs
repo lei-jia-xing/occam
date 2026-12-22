@@ -59,6 +59,7 @@ import Occam.Frontend.Semantics.Query (
     addUnmodeledBarriers,
     classifyQueryReadMode,
     extractViewLineage,
+    provesConstantRowProjection,
     queryOutputColumns,
     queryOutputTypeBindings,
     visitorFieldCandidates,
@@ -352,6 +353,8 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                         , Core.viewIfNotExists = False
                         , Core.viewOrReplace = True
                         , Core.viewCountsRows = classifyQueryReadMode ctx query visitor excluded == Core.ReadRowCount
+                        , Core.viewHasConstantRowProjection =
+                            ctxDialect ctx == SQLite && provesConstantRowProjection ctx query visitor excluded
                         , Core.viewColumnLineage = lineage
                         , Core.viewConditionColumns = condCols
                         }
