@@ -282,7 +282,12 @@ data OnCommitClause = OnCommitClause
 {- | Unlike a value expression, a sequence-backed default can change
 later allocations even when the affected rows no longer exist.
 -}
-data ColumnDefault = NoColumnDefault | ValueDefault | OwnedSequenceDefault | AutoIncrementDefault
+data ColumnDefault
+    = NoColumnDefault
+    | ValueDefault
+    | BoundSequenceDefault !NameRef
+    | OwnedSequenceDefault
+    | AutoIncrementDefault
     deriving (Eq, Show)
 
 {- | Directly known behavior of a stored column. No fact is inferred
@@ -743,7 +748,7 @@ data SequenceWrite = SequenceWrite
     deriving (Eq, Show)
 
 -- | Whether this path already models replacement of default lineage.
-data ColumnDefaultTracking = TrackDefaultChange | UntrackedDefaultChange
+data ColumnDefaultTracking = TrackDefaultChange | UntrackedDefaultChange | BindSequenceDefault !NameRef
     deriving (Eq, Show)
 
 data ColumnNullabilityChange = SetColumnNotNull | DropColumnNotNull

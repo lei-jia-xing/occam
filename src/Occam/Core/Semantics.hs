@@ -247,6 +247,8 @@ data CatalogOp
       -- metadata payload. Other facts still describe its reads and scope.
       CheckCatalogWriteOp !ObjectRef
     | WriteDataOp !DataWrite
+    | -- | Potential default evaluation on columns without a supplied value.
+      EvaluateDefaultsExcept !NameRef ![Ident]
     | PurgeMariaDBHistoryOp !NameRef ![ReadFact]
     | WriteSequenceOp !SequenceWrite
     | AlterTableOp !AlterTable

@@ -13,7 +13,7 @@ module Occam.Frontend.Semantics.DML (
 ) where
 
 import Control.Applicative ((<|>))
-import Data.List (unsnoc)
+import Data.List (transpose, unsnoc)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text.Encoding qualified as TE
@@ -268,6 +268,26 @@ mergeNestedWithWrites hasWith nested writes facts
     | hasWith = appendFactOps writes (mergeNested facts nested)
     | otherwise = mergeNested (appendFactOps writes facts) nested
 
+-- Values supplied by every row cannot evaluate their column defaults.
+-- For a positional DEFAULT the writable ordinal may be catalog-dependent;
+-- retain potential consumers without pretending to know that ordinal.
+duckInsertDefaults ::
+    AnalysisContext -> Core.NameRef -> AST.InsertStmt -> [Core.Ident] -> [Core.CatalogOp]
+duckInsertDefaults ctx target ins named
+    | ctxDialect ctx /= DuckDB = []
+    | otherwise = case AST.insertSource ins of
+        AST.InsertDefaultValues -> use []
+        AST.InsertValues _ rows -> case named of
+            [] -> [Core.EvaluateDefaultsExcept target [] | any (any isDefault) rows]
+            _ ->
+                use [col | (col, values) <- zip named (transpose rows), not (any isDefault values)]
+        AST.InsertQuery _ | not (null named) || isByName -> use named
+        _ -> []
+    where
+        use cols = [Core.EvaluateDefaultsExcept target cols]
+        isDefault = (== AST.ExprDefault) . locValue
+        isByName = (locValue <$> AST.insertColumnOrder ins) == Just AST.InsertByName
+
 -- | Extract INSERT write/read facts, conservative barriers, and nested DML facts.
 insertFacts ::
     (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
@@ -393,7 +413,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         ]
                     facts1 =
                         appendFactOps
-                            (insertEffects ++ updates)
+                            (insertEffects ++ duckInsertDefaults ctx target ins insertedColumns ++ updates)
                             (appendFactBarriers partitionBarriers (appendUnmodeledBarriers visitor excluded baseFacts))
                  in mergeNested facts1 nested
 
@@ -657,7 +677,23 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                             , Core.dataWriteOnly = AST.mergeOnly m
                             , Core.dataWriteOutput = returningOutput (AST.mergeReturning m)
                             }
-                    facts1 = appendFactOps [Core.WriteDataOp dw] (appendUnmodeledBarriers visitor [] baseFacts)
+                    defaultOps =
+                        [ Core.EvaluateDefaultsExcept target supplied
+                        | ctxDialect ctx == DuckDB
+                        , L _ clause <- AST.mergeClauses m
+                        , supplied <- case AST.mergeClauseAction clause of
+                            AST.MergeInsertDefaultValues -> [[]]
+                            AST.MergeInsert cols vals
+                                | not (null cols) ->
+                                    [ [ canonicalIdent ctx IdentColumn (locValue col)
+                                      | (col, val) <- zip cols vals
+                                      , locValue val /= AST.ExprDefault
+                                      ]
+                                    ]
+                                | any ((== AST.ExprDefault) . locValue) vals -> [[]]
+                            _ -> []
+                        ]
+                    facts1 = appendFactOps (Core.WriteDataOp dw : defaultOps) (appendUnmodeledBarriers visitor [] baseFacts)
                  in mergeNested facts1 nested
 
 returningOutput :: [a] -> Core.DmlOutput

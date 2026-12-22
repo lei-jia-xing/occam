@@ -25,6 +25,7 @@ module Occam.Dependency.Resolve (
     resolveViewSourceKeysIn,
     viewScope,
     resolveSequenceKeys,
+    boundDuckDBSequence,
     tableSequenceOwner,
     tableSchemaIndexKey,
     indexLookupPath,
@@ -655,6 +656,19 @@ tableSequenceOwner session catalog ref
     , Just _ <- Map.lookup key (catalogSequences catalog) >>= sequenceDefinition =
         Just key
     | otherwise = Nothing
+
+{- | A read can conservatively consider same-suffix catalog candidates when
+the exact search path has no match. An ownership edge (especially CASCADE)
+cannot. Use only the concrete DuckDB namespace path and a live generation.
+-}
+boundDuckDBSequence :: SessionState -> Catalog -> NameRef -> Maybe (SequenceKey, StatementId)
+boundDuckDBSequence session catalog ref = do
+    Just Core.DuckDBMain <- pure (sessDefaultRelationSchema session)
+    [key] <-
+        pure
+            (resolveNamespacedKeys True catalogSequences (\_ _ -> []) sequenceFallbackKey session catalog ref)
+    generation <- Map.lookup key (catalogSequences catalog) >>= sequenceDefinition
+    pure (key, generation)
 
 -- | Resolve all matching temporary and permanent sequence keys in the catalog.
 resolveSequenceKeys :: SessionState -> Catalog -> NameRef -> [SequenceKey]

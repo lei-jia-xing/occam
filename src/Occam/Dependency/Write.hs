@@ -17,6 +17,7 @@ module Occam.Dependency.Write (
     processTriggerEffect,
     processDmlEvent,
     processSequenceWrite,
+    processDefaultSequenceWrites,
     applyForeignKeys,
     applyChildChecks,
     applyParentActions,
@@ -133,7 +134,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationState (..),
     ScanState (scanCatalogChanges, scanTransactions),
-    SequenceKey (sequenceKeyTemp),
+    SequenceKey (..),
     SequenceState (..),
     SessionState (..),
     TriggerKey,
@@ -1129,6 +1130,27 @@ processDmlEvent sid event = do
 -- Sequences
 -- ----------------------------------------------------------------------------
 
+-- Resolve only the target at execution time; the default already names a
+-- concrete sequence generation. Use the ordinary nontransactional lineage.
+processDefaultSequenceWrites :: StatementId -> NameRef -> [Ident] -> State Eval ()
+processDefaultSequenceWrites sid target supplied = do
+    eval <- get
+    let catalog = evalCatalog eval
+        keys =
+            [ seqKey
+            | key <- resolveRelationKeys (evalSession eval) catalog target
+            , Just relation <- [lookupRelation catalog key]
+            , (column, bindings) <- Map.toList (relBoundDefaultSequences relation)
+            , column `notElem` supplied
+            , (seqKey, generation) <- Set.toList bindings
+            , (Map.lookup seqKey (catalogSequences catalog) >>= sequenceDefinition) == Just generation
+            ]
+    forM_ (Set.fromList keys) \key ->
+        writeResolvedSequence
+            sid
+            (SequenceWrite (NameRef (sequenceKeyName key) (sequenceKeyTemp key)) False)
+            key
+
 -- | Record one sequence write and whether it survives transaction rollback.
 recordSequenceWrite :: StatementId -> Bool -> SequenceState -> SequenceState
 recordSequenceWrite sid transactional state =
@@ -1145,27 +1167,12 @@ processSequenceWrite sid write = do
         catalog = evalCatalog eval
         keys = resolveSequenceKeys session catalog (sequenceWriteTarget write)
         transactional = sequenceWriteTransactional write
-        step key =
-            modify' $ \current ->
-                let existing = Map.lookup key (catalogSequences (evalCatalog current))
-                    state = fromMaybe (SequenceState Nothing Set.empty Set.empty Nothing transactional) existing
-                    nextState = recordSequenceWrite sid transactional state
-                    deps = sequenceAccessDeps session catalog (sequenceWriteTarget write) key ReadData
-                 in case existing >>= sequenceDefinition of
-                        Just _
-                            | Just barrier <- duckDBReadOnlyCatalogBarrier current (sequenceKeyTemp key) ->
-                                addBarrier barrier (addDeps deps current)
-                        _ ->
-                            current
-                                & addTouches (sequenceTouchKeys key)
-                                & addDeps deps
-                                & modifyCatalog (#catalogSequences %~ Map.insert key nextState)
     when
         (all (\key -> isNothing (Map.lookup key (catalogSequences catalog) >>= sequenceDefinition)) keys)
         $ modify' protectUnboundOwner
     case keys of
         _ : _ : _ -> modify' ambiguousMutation
-        _ -> Foldable.traverse_ step keys
+        _ -> Foldable.traverse_ (writeResolvedSequence sid write) keys
     when (not transactional && evalTransactionActive eval && null keys) $
         modify'
             ( addBarrier
@@ -1175,6 +1182,25 @@ processSequenceWrite sid write = do
                     (Just "nontransactional sequence values in a transaction")
                 )
             )
+
+-- Shared write after either immediate lookup or definition-time binding.
+writeResolvedSequence :: StatementId -> SequenceWrite -> SequenceKey -> State Eval ()
+writeResolvedSequence sid write key = modify' $ \current ->
+    let catalog = evalCatalog current
+        transactional = sequenceWriteTransactional write
+        existing = Map.lookup key (catalogSequences catalog)
+        state = fromMaybe (SequenceState Nothing Set.empty Set.empty Nothing transactional) existing
+        nextState = recordSequenceWrite sid transactional state
+        deps = sequenceAccessDeps (evalSession current) catalog (sequenceWriteTarget write) key ReadData
+     in case existing >>= sequenceDefinition of
+            Just _
+                | Just barrier <- duckDBReadOnlyCatalogBarrier current (sequenceKeyTemp key) ->
+                    addBarrier barrier (addDeps deps current)
+            _ ->
+                current
+                    & addTouches (sequenceTouchKeys key)
+                    & addDeps deps
+                    & modifyCatalog (#catalogSequences %~ Map.insert key nextState)
 
 -- Foreign keys
 referencingForeignKeys :: SessionState -> Catalog -> RelationKey -> [(ConstraintState, ForeignKey)]

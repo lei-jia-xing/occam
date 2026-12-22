@@ -40,6 +40,8 @@ module Occam.Dependency.Query (
     duckDBRetainedIndexDrops,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
+    duckDBBoundForeignKeyChildren,
+    duckDBSequenceDefaultOwners,
     duckDBHasOwnedForeignKeyColumn,
     duckDBUpdateOrderImpact,
     relationStatisticsDeps,
@@ -871,18 +873,35 @@ duckDBForeignKeyReleaseDeps session relation
         detachedKeyDeps relation (const True)
     | otherwise = Set.empty
 
+{- | DDL can drop live owner tables only for a proven binding to this
+sequence generation, not a conservative spelling-based read candidate.
+-}
+duckDBSequenceDefaultOwners ::
+    SessionState -> Catalog -> SequenceKey -> StatementId -> [RelationKey]
+duckDBSequenceDefaultOwners session catalog key generation
+    | sessDefaultRelationSchema session == Just DuckDBMain =
+        [ owner
+        | (owner, rel) <- Map.toList (catalogRelations catalog)
+        , any (Set.member (key, generation)) (relBoundDefaultSequences rel)
+        ]
+    | otherwise = []
+
 {- | Only a live external child with a fixed parent binding proves an
 obstructed DuckDB catalog replacement. Do not re-resolve a spelling
 under the current search path or treat a self-reference as an external edge.
 -}
 duckDBHasBoundForeignKeyChild :: SessionState -> Catalog -> RelationKey -> Bool
-duckDBHasBoundForeignKeyChild session catalog parent
+duckDBHasBoundForeignKeyChild session catalog = not . null . duckDBBoundForeignKeyChildren session catalog
+
+-- | External child tables with a proven live DuckDB foreign key to this generation.
+duckDBBoundForeignKeyChildren :: SessionState -> Catalog -> RelationKey -> [RelationKey]
+duckDBBoundForeignKeyChildren session catalog parent
     | Just DuckDBMain <- sessDefaultRelationSchema session
     , Just relation <- lookupRelation catalog parent
     , Just _ <- relDefinition relation
     , relKind relation == TableRelation =
-        any bindsParent (allForeignKeys catalog)
-    | otherwise = False
+        [constraintStateTable state | entry@(_, state, _) <- allForeignKeys catalog, bindsParent entry]
+    | otherwise = []
     where
         target = BoundParent (NameRef (relationKeyName parent) (relationKeyTemp parent))
         bindsParent (constraintKey, state, fk)
