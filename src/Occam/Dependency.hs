@@ -474,6 +474,7 @@ processOp scan sid op =
              in addDeps deps eval
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
+        RecordRoutineDDLOp -> pure ()
         ReadSqliteMainHeaderOp field -> modify' \eval ->
             let deps = case Map.lookup field (catalogSqliteMainHeaders (evalCatalog eval)) of
                     Nothing -> Set.empty

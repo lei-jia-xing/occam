@@ -540,6 +540,7 @@ opTargetNames = \case
     ReadAttachedMetadataOp _ -> []
     ReadTableCounterOp target -> [nameRefName target]
     ReadCatalogOp -> []
+    RecordRoutineDDLOp -> []
     ReadSqliteMainHeaderOp _ -> []
     WriteSqliteMainHeaderOp _ -> []
     ReadFieldOp _ -> []

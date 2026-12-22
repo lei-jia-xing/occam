@@ -1628,7 +1628,7 @@ visitTableFunction ctx fn = do
                 pure Nothing
             | Just explicitSystemCatalog <- duckCatalogFunction ctx fn -> do
                 if explicitSystemCatalog then ignored else unmodeled
-                modify' (\s -> s {vsReadsCatalogFunction = True})
+                modify' (\s -> s {vsReadsCatalogExpression = True})
                 pure Nothing
             | isTableGeneratorNameInCtx ctx fnName -> ignored $> Nothing
             | isExternalIOTableFuncInCtx ctx fnName
@@ -1739,6 +1739,27 @@ duckVariableLookupArg ctx fn
             _ -> Nothing
     | otherwise = Nothing
 
+-- This is a possible catalog observation, not proof that the builtin won
+-- overload resolution. Keep ordinary function/type effects for shadowing.
+postgresLiteralRegclassLookup :: AnalysisContext -> AST.Expr -> Bool
+postgresLiteralRegclassLookup ctx expr =
+    ctxDialect ctx == PostgreSQL && case expr of
+        AST.ExprCall (L _ fn)
+            | isUnmodifiedCall fn
+            , [L _ (AST.FunctionArgExpr arg)] <- AST.functionArgs fn ->
+                catalogName "to_regclass" (AST.nameParts (locValue (AST.functionName fn))) && literal arg
+        AST.ExprCast _ arg (L _ ty)
+            | null (AST.typeNameArgs ty)
+            , null (AST.typeNameSuffix ty)
+            , AST.typeNameArrayDims ty == 0 ->
+                catalogName "regclass" (AST.typeNameParts ty) && literal arg
+        _ -> False
+    where
+        catalogName name parts =
+            map (canonicalIdentText ctx IdentOther . locValue) parts `elem` [[name], ["pg_catalog", name]]
+        literal (L _ (AST.ExprLiteral (AST.Literal LitString _))) = True
+        literal _ = False
+
 visitLocatedExpr :: Located AST.Expr -> VisitM ()
 visitLocatedExpr (L sp expr) = do
     ctx <- gets vsContext
@@ -1747,6 +1768,11 @@ visitLocatedExpr (L sp expr) = do
         modify' (\s -> s {vsSequences = Just (recordSequenceExpr ctx sp expr seqSt)})
     roots <- gets vsIgnoredFunctionRoots
     let ignoredFn = inIgnoredFunctionRoot roots sp
+    when
+        ( postgresLiteralRegclassLookup ctx expr
+            && not (maybe False (\st -> inIgnoredFunctionRoot (seqIgnoredRoots st) sp) mSeq)
+        )
+        (modify' (\s -> s {vsReadsCatalogExpression = True}))
     case expr of
         AST.ExprCall (L _ fn)
             | not ignoredFn

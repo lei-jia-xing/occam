@@ -42,7 +42,7 @@ import Occam.Frontend.Context (
 import Occam.Frontend.Edits (StatementEditPlan (..), statementEditPlan)
 import Occam.Frontend.Lexer (LexError (..), SpannedToken)
 import Occam.Frontend.Parser (ParseError, configureSqlMode, parseSplitUnits)
-import Occam.Frontend.Semantics (statementSemantics)
+import Occam.Frontend.Semantics (isRoutineDDL, statementSemantics)
 import Occam.Frontend.Semantics.Nested (checkDuckDBCteOwners, checkPostgreSQLCteOwners, hasCopyCte)
 import Occam.Frontend.Span (
     ByteSpan (..),
@@ -333,22 +333,3 @@ mayChangeRoutineDefinitions :: AST.Statement -> Bool
 mayChangeRoutineDefinitions AST.StatementOpaqueExecutableComment = True
 mayChangeRoutineDefinitions AST.StatementOpaqueMySQLPipes = True
 mayChangeRoutineDefinitions stmt = isRoutineDDL stmt
-
-{- | True when a statement defines or drops a user-defined routine (function,
-procedure, or macro), disabling script-wide pure-builtin assumptions.
--}
-isRoutineDDL :: AST.Statement -> Bool
-isRoutineDDL = \case
-    AST.StatementCreate (L _ create) -> case locValue (AST.createObject create) of
-        AST.CreateFunctionObject _ -> True
-        AST.CreateProcedureObject _ -> True
-        AST.CreateMacroObject _ -> True
-        AST.CreateAggregateObject _ -> True
-        _ -> False
-    AST.StatementDrop (L _ dropStmt) -> case locValue (AST.dropObject dropStmt) of
-        AST.DropFunction -> True
-        AST.DropProcedure -> True
-        AST.DropMacro -> True
-        AST.DropAggregate -> True
-        _ -> False
-    _ -> False

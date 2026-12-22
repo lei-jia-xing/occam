@@ -62,6 +62,38 @@ tests =
             assertBool "preserves preamble comment" ("-- header comment" `BSC.isInfixOf` out)
             assertBool "excludes unrelated logs" (not ("logs" `BSC.isInfixOf` out))
             assertBool "excludes downstream view in backward mode" (not ("v_orders" `BSC.isInfixOf` out))
+        , testCase "PostgreSQL literal regclass lookups keep catalog history in the relaxed slice" $ do
+            let table = "CREATE TABLE t(i int);"
+                shadow =
+                    "CREATE FUNCTION public.to_regclass(text) RETURNS regclass LANGUAGE SQL AS $$SELECT NULL::pg_catalog.regclass$$;"
+                cases =
+                    [ ([table, "SELECT to_regclass('t') IS NOT NULL;"], [1, 2])
+                    , ([table, "SELECT 't'::pg_catalog.regclass::text;"], [1, 2])
+                    ,
+                        ( ["SET search_path TO public, pg_catalog;", shadow, table, "SELECT to_regclass('t') IS NULL;"]
+                        , [1, 2, 3, 4]
+                        )
+                    ,
+                        (
+                            [ table
+                            , "CREATE TABLE keep AS SELECT count(*) AS n FROM t;"
+                            , "DROP TABLE t;"
+                            , "SELECT pg_catalog.to_regclass('t') IS NULL AND n=0 FROM keep;"
+                            ]
+                        , [1, 2, 3, 4]
+                        )
+                    , ([table, "SELECT 5;"], [2])
+                    ]
+            forM_ cases $ \(statements, expected) -> do
+                let sql = BSC.unlines statements
+                parsed <- parseOrFail PostgreSQL sql
+                let units = parsedUnits parsed
+                    stmts = map unitStatement units
+                    session = parsedInitialSession parsed
+                    (graph, _, _, _) = analyzeStatementsForLint session units
+                    relaxed = buildRelaxedGraph session stmts graph
+                    (kept, _) = staticSliceSQL sql stmts relaxed SliceBackward (IntSet.singleton (length stmts))
+                assertEqual (BSC.unpack sql) expected (map (unStatementId . stmtId) kept)
         , testCase "forward object slice finds downstream views and queries" $ do
             let sql =
                     "CREATE TABLE users (id INT PRIMARY KEY);\n"
