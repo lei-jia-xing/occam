@@ -103,6 +103,7 @@ data Query = Query
     , queryOrderBy :: !(Maybe (Located QueryOrdering))
     , queryLimit :: !(Maybe (Located LimitClause))
     , queryLimitBy :: !(Maybe (Located LimitByClause))
+    , queryRowsExamined :: !(Maybe (Located Expr))
     , queryOffset :: !(Maybe (Located OffsetClause))
     , queryFetch :: !(Maybe (Located FetchClause))
     , queryFor :: ![Located ForClause]
@@ -171,6 +172,7 @@ queryLimitExpressions q =
         ++ foldMap (byInputs . locValue) (queryLimitBy q)
         ++ offsetInputs (queryOffset q)
         ++ maybeToList (queryFetch q >>= fetchCount . locValue)
+        ++ maybeToList (queryRowsExamined q)
     where
         limitInputs lim = limitFirst lim : maybeToList (limitSecond lim)
         offsetInputs off = maybeToList (offsetCount . locValue <$> off)

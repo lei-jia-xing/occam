@@ -133,6 +133,7 @@ data VisitorState = VisitorState
     , vsSqliteLike :: !Bool
     , vsObjectAliasCast :: !Bool
     , vsMariaDBRowCount :: !Bool
+    , vsMariaDBRowsExamined :: !Bool
     , vsIgnoredFunctionRoots :: ![ByteSpan]
     , vsIgnoredRelationSpans :: ![ByteSpan]
     , vsIgnoredUserVarSpans :: ![ByteSpan]

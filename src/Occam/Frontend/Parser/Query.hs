@@ -204,6 +204,7 @@ parseQueryRest context start mWith = do
             , queryOrderBy = queryTailOrder tailInfo
             , queryLimit = queryTailLimit tailInfo
             , queryLimitBy = queryTailLimitBy tailInfo
+            , queryRowsExamined = queryTailRowsExamined tailInfo
             , queryOffset = queryTailOffset tailInfo
             , queryFetch = queryTailFetch tailInfo
             , queryFor = queryTailFor tailInfo

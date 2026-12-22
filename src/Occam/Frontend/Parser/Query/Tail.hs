@@ -39,6 +39,7 @@ data QueryTailInfo = QueryTailInfo
     { queryTailOrder :: !(Maybe (Located QueryOrdering))
     , queryTailLimit :: !(Maybe (Located LimitClause))
     , queryTailLimitBy :: !(Maybe (Located LimitByClause))
+    , queryTailRowsExamined :: !(Maybe (Located Expr))
     , queryTailOffset :: !(Maybe (Located OffsetClause))
     , queryTailFetch :: !(Maybe (Located FetchClause))
     , queryTailFor :: ![Located ForClause]
@@ -77,7 +78,7 @@ parseQueryTail body = do
             throwParse ParseUnsupported (locSpan tok) "ORDER BY WITH FILL INTERPOLATE is not modeled"
     earlyLocks <- if style == TailPostgreSQL then parseLocks style else pure []
     fetchStyle <- asksGrammar (qryFetchStyle . gramQuery)
-    (limitClause, limitBy, offset, fetch) <- parsePagination style fetchStyle
+    (limitClause, limitBy, offset, fetch, examined) <- parsePagination style fetchStyle
     forM_ limitClause \(L _ lim) -> case limitMode lim of
         LimitWithTies sp -> checkLimitWithTies body order sp
         _ -> pure ()
@@ -97,7 +98,7 @@ parseQueryTail body = do
             requireSupport (qryFormat . gramQuery) (locSpan tok) "FORMAT clause" *> parseNamePart
         settings <- if isJust fmt && isNothing firstSettings then parseSettings else pure firstSettings
         pure (settings, fmt)
-    pure (QueryTailInfo order limitClause limitBy offset fetch locks settings format into)
+    pure (QueryTailInfo order limitClause limitBy examined offset fetch locks settings format into)
     where
         selectHasSuffixRollup (QueryBodySelect core) =
             Just GroupByWithRollup == (locValue <$> (selectGrouping core >>= groupByExpansion . locValue))
@@ -107,6 +108,7 @@ parseQueryTail body = do
         selectHasSuffixRollup (QueryBodyParen (L _ q)) =
             isNothing (queryOrderBy q)
                 && isNothing (queryLimit q)
+                && isNothing (queryRowsExamined q)
                 && isNothing (queryOffset q)
                 && isNothing (queryFetch q)
                 && null (queryFor q)
@@ -234,6 +236,7 @@ parsePagination ::
         , Maybe (Located LimitByClause)
         , Maybe (Located OffsetClause)
         , Maybe (Located FetchClause)
+        , Maybe (Located Expr)
         )
 parsePagination style fetchStyle
     | style == TailClickHouse = do
@@ -247,10 +250,10 @@ parsePagination style fetchStyle
                 globalLimit <- if isNothing fetch then whenWord "LIMIT" parseClickHouseGlobalLimit else pure Nothing
                 unless (isNothing globalLimit && isNothing fetch) rejectFetchAfterLimit
                 when (isJust fetch) rejectLimitAfterFetch
-                pure (fst <$> globalLimit, Just limitBy, globalLimit >>= snd, fetch)
+                pure (fst <$> globalLimit, Just limitBy, globalLimit >>= snd, fetch, Nothing)
             Just (Right (limitClause, offset)) -> do
                 rejectFetchAfterLimit
-                pure (Just limitClause, Nothing, offset, Nothing)
+                pure (Just limitClause, Nothing, offset, Nothing, Nothing)
             Nothing -> do
                 offset <- parseOffset style
                 fetch <- whenWordTok "FETCH" \tok -> do
@@ -258,24 +261,32 @@ parsePagination style fetchStyle
                         throwParse ParseUnexpectedToken (locSpan tok) "OFFSET requires ROW or ROWS before FETCH"
                     parseClickHouseFetch tok
                 when (isJust fetch || any (isJust . offsetRowKeyword . locValue) offset) rejectLimitAfterFetch
-                pure (Nothing, Nothing, offset, fetch)
+                pure (Nothing, Nothing, offset, fetch, Nothing)
+    | fetchStyle == FetchMariaDB = do
+        leadingOffset <-
+            parseOffsetWith parseMariaDBPaginationCount (const (Just . locSpan . fst <$> requireRows))
+        case leadingOffset of
+            Just _ -> do
+                fetch <- whenWordTok "FETCH" parseFetchClause
+                pure (Nothing, Nothing, leadingOffset, fetch, Nothing)
+            Nothing ->
+                whenWord "LIMIT" (parseMariaDBLimit style) >>= \case
+                    Just (limitClause, offset, examined) ->
+                        pure (limitClause, Nothing, offset, Nothing, examined)
+                    Nothing -> do
+                        fetch <- whenWordTok "FETCH" parseFetchClause
+                        pure (Nothing, Nothing, Nothing, fetch, Nothing)
     | otherwise = do
         let flexibleOffset = style `elem` [TailPostgreSQL, TailDuckDB]
-        firstOffset <-
-            if fetchStyle == FetchMariaDB
-                then parseOffsetWith parseMariaDBPaginationCount (const (Just . locSpan . fst <$> requireRows))
-                else if flexibleOffset then parseOffset style else pure Nothing
-        limitClause <-
-            if fetchStyle == FetchMariaDB && isJust firstOffset
-                then pure Nothing
-                else whenWord "LIMIT" (if style == TailDuckDB then parseDuckDBLimit else parseLimitClause)
+        firstOffset <- if flexibleOffset then parseOffset style else pure Nothing
+        limitClause <- whenWord "LIMIT" (if style == TailDuckDB then parseDuckDBLimit else parseLimitClause)
         fetch <- if isNothing limitClause then whenWordTok "FETCH" parseFetchClause else pure Nothing
         offset <- case firstOffset of
             Just _ -> pure firstOffset
             Nothing
                 | flexibleOffset -> parseOffset style
                 | otherwise -> parseOffsetAfterLimit style limitClause
-        pure (limitClause, Nothing, offset, fetch)
+        pure (limitClause, Nothing, offset, fetch, Nothing)
     where
         rejectFetchAfterLimit = void $ whenWordTok "FETCH" \tok ->
             throwParse ParseUnsupported (locSpan tok) "FETCH with a separate global LIMIT is not modeled"
@@ -335,6 +346,18 @@ parseOffsetWith parseCount parseRows = whenWordTok "OFFSET" \tok -> do
     expr <- parseCount
     rows <- parseRows expr
     locatedSpanning (locSpan tok) (OffsetClause expr rows)
+
+-- MariaDB's examination budget is not a row count. Keep the optional
+-- ordinary LIMIT separately and never manufacture one for a budget-only tail.
+parseMariaDBLimit ::
+    QueryTailStyle ->
+    P (Maybe (Located LimitClause), Maybe (Located OffsetClause), Maybe (Located Expr))
+parseMariaDBLimit style = do
+    budgetOnly <- (&&) <$> wordIsCurrent "ROWS" <*> wordIsAt 1 "EXAMINED"
+    ordinary <- if budgetOnly then pure Nothing else Just <$> parseLimitClause
+    offset <- parseOffsetAfterLimit style ordinary
+    examined <- whenWord "ROWS" (expectWordCI "EXAMINED" *> parseMariaDBPaginationCount)
+    pure (ordinary, offset, examined)
 
 -- | Parse LIMIT forms; comma form is gated to dialects that support offset,count.
 parseLimitClause :: P (Located LimitClause)

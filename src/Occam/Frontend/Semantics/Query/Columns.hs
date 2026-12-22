@@ -435,6 +435,7 @@ unpagedResultQueryTail query =
 ordinaryResultQueryTail :: AST.Query -> Bool
 ordinaryResultQueryTail query =
     isNothing (AST.queryLimitBy query)
+        && isNothing (AST.queryRowsExamined query)
         && null (AST.queryFor query)
         && isNothing (AST.querySettings query)
         && isNothing (AST.queryFormat query)
@@ -968,7 +969,8 @@ provesConstantRowProjection ctx query st excluded
 
 complexReadContext :: AST.Query -> VisitorState -> [ByteSpan] -> Bool
 complexReadContext query st excluded =
-    isJust (AST.queryWith query)
+    vsMariaDBRowsExamined st
+        || isJust (AST.queryWith query)
         || isJust (AST.queryOrderBy query)
         || isJust (AST.queryLimitBy query)
         || isJust (AST.queryFetch query)

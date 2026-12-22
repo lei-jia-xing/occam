@@ -42,6 +42,13 @@ tests =
         , testCase "chunked list edits carry comments and preserve Unicode and CRLF" testChunkedCommentsCrlf
         , testCase "clause edits use full clause boundaries" testClauseBoundaries
         , testCase "clause and scalar subquery edits cover parentheses" testParenthesesAndSubquery
+        , testCase "MariaDB nested ROWS EXAMINED suppresses edits even without semantics" $ do
+            let plain = "SELECT i + 1, 42 FROM (SELECT i FROM t) d ORDER BY i;"
+                capped = "SELECT i + 1, 42 FROM (SELECT i FROM t LIMIT ROWS EXAMINED 100) d ORDER BY i;"
+            (_, plainEdits) <- firstUnitEdits MariaDB False plain
+            (_, cappedEdits) <- firstUnitEdits MariaDB False capped
+            assertBool "control has shape-changing candidates" (not (null plainEdits))
+            assertEqual "nested budget protects all statement edits" [] cappedEdits
         , testCase "query lifting copies the inner source and preserves surrounding syntax"
             $ forM_
                 [ ("WITH c AS (SELECT 1 AS a) SELECT * FROM c;", L.promoteCteBody, "SELECT 1 AS a;")

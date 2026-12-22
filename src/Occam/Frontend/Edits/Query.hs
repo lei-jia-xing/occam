@@ -51,6 +51,7 @@ import Occam.Frontend.Edits.Core (
     protectIfPositionalJoin,
     separateDeletionTokens,
     sliceAbs,
+    suppressStatementEdits,
  )
 import Occam.Frontend.Edits.Expr (exprSpan, visitExpr, visitWindowSpec)
 import Occam.Frontend.Edits.Label (EditLabel)
@@ -126,6 +127,7 @@ queryEditPolicy ctx ti q =
 -- | Traverse an 'AST.Query', flagging direct 'AST.SelectCore' projections when @isTopProj@ is 'True'.
 visitQuery :: (Located AST.Statement -> EditM ()) -> Bool -> Located AST.Query -> EditM ()
 visitQuery visitStmt isTopProj (L qSp q) = do
+    when (isJust (AST.queryRowsExamined q)) suppressStatementEdits
     ctx <- askCtx
     ti <- askTokens
     let ByteSpan unitStart unitEnd = ctxUnitSpan ctx

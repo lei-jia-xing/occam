@@ -622,6 +622,33 @@ staticSliceAndLintTests =
                         (code, out, err) <- runOccamCLIWithStdin args (mconcat prefix <> showStmt)
                         assertEqual err ExitSuccess code
                         assertEqual ("slice for " ++ show prefix) (mconcat expected <> showStmt) out
+        , testCase "MariaDB examination budgets retain the actual input and pagination text" $ do
+            let def = "CREATE TABLE t(i INT);\n"
+                rows = "INSERT INTO t VALUES (2),(1);\n"
+                noise = "CREATE TABLE unrelated(i INT);\n"
+            forM_
+                [ "SELECT i FROM t ORDER BY i OFFSET 0 ROWS FETCH FIRST 1 ROW ONLY;\n"
+                , "SELECT i FROM t ORDER BY i LIMIT 2 ROWS EXAMINED 100;\n"
+                , "SELECT i FROM t ORDER BY i LIMIT ROWS EXAMINED 100;\n"
+                , "SELECT i FROM (SELECT i FROM t LIMIT ROWS EXAMINED 0) d ORDER BY i LIMIT ROWS EXAMINED 100;\n"
+                ]
+                \query -> do
+                    let sql = def <> noise <> rows <> query
+                    (code, cut, err) <-
+                        runOccamCLIWithStdin ["-d", "mariadb", "--slice", "backward", "--line", "4", "-"] sql
+                    assertEqual err ExitSuccess code
+                    assertEqual
+                        "retain source and selected tail, not unrelated per-table history"
+                        (def <> rows <> query)
+                        cut
+        , testCase "MariaDB tableless examination budget needs no global fallback" $ do
+            let query = "SELECT 42 LIMIT ROWS EXAMINED 100;\n"
+                script = "CREATE TABLE unrelated(i INT);\n" <> query
+            (code, cut, err) <-
+                runOccamCLIWithStdin ["-d", "mariadb", "--slice", "backward", "--line", "2", "-"] script
+            assertEqual err ExitSuccess code
+            assertEqual "no unrelated history" query cut
+            assertBool "no relaxed global warning" (not ("relaxed" `isInfixOf` err))
         , testCase "DuckDB backward slice preserves a dependency used only by the list step" $ do
             let setup = "CREATE TABLE steps(n INT);\nINSERT INTO steps VALUES (2);\n"
                 query = "SELECT [1,2,3][:-:(SELECT n FROM steps)];\n"

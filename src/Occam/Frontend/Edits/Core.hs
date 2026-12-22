@@ -23,6 +23,7 @@ module Occam.Frontend.Edits.Core (
     addRecursivePredicateSpans,
     markLastEditRecursiveIf,
     markPositionalJoin,
+    suppressStatementEdits,
     protectIfPositionalJoin,
 
     -- * List, chunk, clause, and type helpers
@@ -75,6 +76,7 @@ data EditEnv = EditEnv
     , editRecursivePreds :: ![(Int, Int)]
     -- ^ Absolute @(start, end)@ spans of predicates inside recursive CTE members.
     , editHasPositionalJoin :: !Bool
+    , editSuppressStatement :: !Bool
     , editPositionalRanges :: ![(Int, Int)]
     }
 
@@ -95,6 +97,7 @@ runEditM ctx action = StatementEditPlan (reverse candidates) (editHasPositionalJ
     where
         finalEnv = execState action initialEnv
         candidates
+            | editSuppressStatement finalEnv = []
             | editHasPositionalJoin finalEnv = filter outside (editAcc finalEnv)
             | otherwise = editAcc finalEnv
         outside edit =
@@ -108,6 +111,7 @@ runEditM ctx action = StatementEditPlan (reverse candidates) (editHasPositionalJ
                 , editAcc = []
                 , editRecursivePreds = []
                 , editHasPositionalJoin = False
+                , editSuppressStatement = False
                 , editPositionalRanges = []
                 }
 
@@ -116,6 +120,10 @@ when it occurs in a scalar subquery.
 -}
 markPositionalJoin :: EditM ()
 markPositionalJoin = modify' (\s -> s {editHasPositionalJoin = True})
+
+-- | A nested workload-sensitive clause rules out edits to the whole statement.
+suppressStatementEdits :: EditM ()
+suppressStatementEdits = modify' (\s -> s {editSuppressStatement = True})
 
 {- | Preserve CTE and settings spans of this statement if a positional join uses row
 order. We do not guess which containing CTEs contribute to a nested input.
@@ -173,6 +181,7 @@ plainSelect
         , queryOrderBy = Nothing
         , queryLimit = Nothing
         , queryLimitBy = Nothing
+        , queryRowsExamined = Nothing
         , queryOffset = Nothing
         , queryFetch = Nothing
         , queryFor = []

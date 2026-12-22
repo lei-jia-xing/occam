@@ -2364,6 +2364,7 @@ mysqlFamilyRollupTests =
             reject mariadbProfile ("(" <> core <> ") ORDER BY a;") ParseUnsupported "ORDER"
             forM_
                 [ "(" <> core <> " LIMIT 2) ORDER BY a;"
+                , "(" <> core <> " LIMIT ROWS EXAMINED 100) ORDER BY a;"
                 , "SELECT a,n FROM (" <> core <> ") AS q ORDER BY a;"
                 , core <> " UNION ALL SELECT 9,2 ORDER BY a;"
                 ]
@@ -4325,6 +4326,36 @@ reviewedRegressions =
                 ]
                 (assertRejected mariadbProfile)
             assertRejected mysqlProfile "SELECT i FROM t ORDER BY i OFFSET 1 ROWS FETCH FIRST ROW ONLY"
+        , testCase "MariaDB ROWS EXAMINED is an independent execution budget" $ do
+            forM_
+                [ ("LIMIT ROWS EXAMINED 100", False, False)
+                , ("LIMIT 2 ROWS EXAMINED 100", True, False)
+                , ("LIMIT 0,2 ROWS EXAMINED 100", True, False)
+                , ("LIMIT 2 OFFSET 0 ROWS EXAMINED 100", True, True)
+                ]
+                \(tailSql, hasLimit, hasOffset) -> do
+                    let sql = "SELECT i FROM t ORDER BY i " <> tailSql
+                    stmt <- parseSingle mariadbProfile sql
+                    case locValue stmt of
+                        StatementQuery (L _ q) -> do
+                            assertEqual "ordinary limit presence" hasLimit (isJust (queryLimit q))
+                            assertEqual "ordinary offset presence" hasOffset (isJust (queryOffset q))
+                            case queryRowsExamined q of
+                                Just bound -> assertSlice sql (locSpan bound) "100"
+                                Nothing -> assertFailure "missing execution budget"
+                        other -> assertFailure (show other)
+                    assertRejected mysqlProfile sql
+            _ <-
+                parseSingle
+                    mariadbProfile
+                    "SELECT * FROM (SELECT i FROM t LIMIT ROWS EXAMINED 0) d LIMIT ROWS EXAMINED 100"
+            forM_
+                [ "SELECT i FROM t LIMIT ROWS EXAMINED -1"
+                , "SELECT i FROM t LIMIT ROWS EXAMINED 1.0"
+                , "SELECT i FROM t LIMIT ROWS EXAMINED"
+                , "SELECT i FROM t LIMIT ROWS EXAMINED 1 FETCH FIRST 1 ROW ONLY"
+                ]
+                (assertRejected mariadbProfile)
         , testCase "ClickHouse GLOBAL IN records distinct subquery execution and keeps source spans" $ do
             forM_ [("GLOBAL IN", False), ("GLOBAL NOT IN", True)] \(op, negated) -> do
                 let predicateSql = "id " <> op <> " (SELECT id FROM allowed)"

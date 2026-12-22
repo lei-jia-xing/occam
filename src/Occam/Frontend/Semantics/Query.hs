@@ -737,6 +737,8 @@ visitWithCteBody cte = case locValue (AST.cteBody cte) of
 
 visitQuery :: AST.Query -> VisitM ()
 visitQuery q = do
+    when (isJust (AST.queryRowsExamined q)) $
+        modify' (\st -> st {vsMariaDBRowsExamined = True})
     parent <- currentAliasScope
     pending <- gets vsPendingDerivedLimits
     let (pAliasLim, pFactorLim, newPending) = case pending of
