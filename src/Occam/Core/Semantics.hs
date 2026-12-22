@@ -224,6 +224,12 @@ data CatalogOp
     | -- A file-backed SQLite ATTACH may fail or expose pre-existing objects.
       -- Record its alias provenance without declaring an empty schema.
       ObserveOpaqueAttachOp !Ident
+    | {- | Evidence for an explicit DuckDB catalog alias, not proof that
+      an ATTACH/DETACH succeeded or that a particular generation is live.
+      -}
+      ObserveDuckCatalogAlias !Ident
+    | ObserveDuckCatalogChoice
+    | ReadDuckCatalogChoice
     | AttachSchemaOp !Ident
     | DetachSchemaOp !Ident
     | ReadOp !ReadFact

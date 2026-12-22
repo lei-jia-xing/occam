@@ -401,14 +401,15 @@ preserveTransactionBoundaries before scan preEffects effects eval
 
 -- | Commit the top frame, applying its ON COMMIT actions and clearing tx overrides.
 commitFrame :: StatementId -> ScanState -> ScanState
-commitFrame _sid state =
+commitFrame sid state =
     case scanTransactions state of
         [] -> state
         frame : rest ->
             let catalog1 = applyOnCommit (frameExplicit frame) (frameId frame) (scanSession state) (scanCatalog state)
                 session1 = clearTransactionSession (scanSession state)
              in state
-                    { scanCatalog = catalog1
+                    { scanCatalog =
+                        if frameExplicit frame then markDuckAliasExit sid (frameCatalog frame) catalog1 else catalog1
                     , scanSession = session1
                     , scanTransactions = rest
                     }
@@ -505,6 +506,18 @@ applyOnCommit explicit transactionId session catalog
 -- Transactional rollback
 -- ----------------------------------------------------------------------------
 
+{- | Keep the observed event across rollback without claiming the attachment
+survived: alias operations can fail, and DETACH need not be undone. Only
+aliases changed inside the frame depend on this closing statement.
+-}
+markDuckAliasExit :: StatementId -> Catalog -> Catalog -> Catalog
+markDuckAliasExit sid snapshot current =
+    current {catalogDuckAliases = Map.mapWithKey mark (catalogDuckAliases current)}
+    where
+        mark alias evidence@(event, _)
+            | Just evidence == Map.lookup alias (catalogDuckAliases snapshot) = evidence
+            | otherwise = (event, Just sid)
+
 -- | Restore catalog contents from a snapshot while preserving non-transactional effects.
 restoreCatalog :: StatementId -> Catalog -> Catalog -> Catalog
 restoreCatalog sid snapshot current =
@@ -549,6 +562,7 @@ restoreCatalog sid snapshot current =
                 restoreStatisticsMap sid snapshot current
             , catalogSchemas =
                 restoreDefinitionMap sid (catalogSchemas snapshot) (catalogSchemas current)
+            , catalogDuckAliases = catalogDuckAliases (markDuckAliasExit sid snapshot current)
             , catalogSqliteMainHeaders =
                 restoreDefinitionMap sid (catalogSqliteMainHeaders snapshot) (catalogSqliteMainHeaders current)
             , catalogNextUnnamedConstraint =

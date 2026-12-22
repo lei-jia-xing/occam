@@ -439,6 +439,10 @@ data Catalog = Catalog
     , catalogDomains :: !(Map Name DomainState)
     , catalogStatistics :: !(Map Name StatisticsState)
     , catalogSchemas :: !(Map Name DefinitionState)
+    , catalogDuckAliases :: !(Map Ident (StatementId, Maybe StatementId))
+    {- ^ Latest observed alias operation and explicit transaction close,
+    deliberately distinct from the presence or identity of an attachment.
+    -}
     , catalogSqliteMainHeaders :: !(Map SqliteHeaderField DefinitionState)
     , catalogNextUnnamedConstraint :: !Int
     -- ^ Monotonic serial for naming unnamed constraints.
@@ -467,6 +471,7 @@ emptyCatalog =
         , catalogDomains = Map.empty
         , catalogStatistics = Map.empty
         , catalogSchemas = Map.empty
+        , catalogDuckAliases = Map.empty
         , catalogSqliteMainHeaders = Map.empty
         , catalogNextUnnamedConstraint = 0
         }

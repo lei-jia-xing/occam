@@ -94,6 +94,45 @@ tests =
                     relaxed = buildRelaxedGraph session stmts graph
                     (kept, _) = staticSliceSQL sql stmts relaxed SliceBackward (IntSet.singleton (length stmts))
                 assertEqual (BSC.unpack sql) expected (map (unStatementId . stmtId) kept)
+        , testCase "DuckDB qualified owners retain only their alias's attachment history" $ do
+            let attach = "ATTACH ':memory:' AS aux;"
+                create = "CREATE TABLE aux.main.t AS SELECT 71 AS i;"
+                observation = "SELECT i FROM aux.main.t;"
+                check statements expected = do
+                    let sql = BSC.unlines statements
+                    parsed <- parseOrFail DuckDB sql
+                    let units = parsedUnits parsed
+                        stmts = map unitStatement units
+                        session = parsedInitialSession parsed
+                        (graph, _, _, _) = analyzeStatementsForLint session units
+                        (kept, _) =
+                            staticSliceSQL
+                                sql
+                                stmts
+                                (buildRelaxedGraph session stmts graph)
+                                SliceBackward
+                                (IntSet.singleton (length statements))
+                    assertEqual "exact alias events" expected (map (unStatementId . stmtId) kept)
+            check ["ATTACH ':memory:' AS ignored;", attach, create, observation] [2, 3, 4]
+            check [attach, "BEGIN;", "DETACH aux;", "ROLLBACK;", attach, create, observation] [1 .. 7]
+            check [attach, "CREATE TABLE aux.t AS SELECT 71 AS i;", "SELECT i FROM aux.t;"] [1 .. 3]
+            check [attach, "BEGIN;", attach, "COMMIT;", create, observation] [1 .. 6]
+            check [attach, "USE aux;", "DETACH aux;", create, observation] [1 .. 5]
+            forM_ ["SET schema='aux.main';", "SET search_path='aux.main';"] $ \setter ->
+                check [attach, setter, "DETACH aux;", create, observation] [1 .. 5]
+            check
+                [ attach
+                , "SET search_path='aux.main';"
+                , "SET schema='missing.main';"
+                , "DETACH aux;"
+                , create
+                , observation
+                ]
+                [1 .. 6]
+            check ["ATTACH '/missing/db' AS aux (READ_ONLY);", attach, create, observation] [1 .. 4]
+            check
+                ["CREATE SCHEMA aux;", "CREATE TABLE aux.t AS SELECT 41 AS i;", "SELECT i FROM aux.t;"]
+                [1 .. 3]
         , testCase "forward object slice finds downstream views and queries" $ do
             let sql =
                     "CREATE TABLE users (id INT PRIMARY KEY);\n"

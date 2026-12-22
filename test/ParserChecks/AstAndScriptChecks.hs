@@ -4245,7 +4245,7 @@ dialectAstTests =
         , testCase "DuckDB ATTACH IF NOT EXISTS records the flag and alias" $ do
             stmt <- parseSingle duckdbProfile (BSC.pack "ATTACH IF NOT EXISTS 'file.db' AS file_db;")
             (alias, ifNotExists) <- case locValue stmt of
-                StatementAttach (L _ (AttachDatabase _ al ine)) -> pure (al, ine)
+                StatementAttach (L _ (AttachDatabase _ al ine _)) -> pure (al, ine)
                 other -> assertFailure ("expected ATTACH, got " <> show other)
             assertEqual "if-not-exists flag" True ifNotExists
             L _ part <- expectJust "expected an ATTACH alias" alias

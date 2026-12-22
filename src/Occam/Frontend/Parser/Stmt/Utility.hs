@@ -425,7 +425,14 @@ parseAttach = withLocated do
                         if requireAlias
                             then unexpectedHere "ATTACH requires AS alias in SQLite"
                             else pure Nothing
-            pure (AttachDatabase source alias ifNotExists)
+            access <-
+                if allowIfNotExists
+                    then
+                        peekTok >>= \case
+                            Just (L _ TokLParen) -> Just <$> inParens (withLocated (expectWordCI "READ_ONLY" $> AttachReadOnly))
+                            _ -> pure Nothing
+                    else pure Nothing
+            pure (AttachDatabase source alias ifNotExists access)
 
 parseAttachObjectKind :: P (Located ByteString)
 parseAttachObjectKind =
