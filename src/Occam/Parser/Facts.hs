@@ -222,6 +222,7 @@ readFactJson r =
                 | any observesAliasOrder witnesses -> "scan_order_if_predicate_peers"
                 | otherwise -> "scan_order_if_storage_predicate_peers"
             ReadPositionalInput -> "positional_input"
+            ReadSqliteTableCall -> "sqlite_table_call"
             ReadMySQLTableAccess -> "mysql_table_access"
             ReadMariaDBSystemTime -> "mariadb_system_time"
             ReadUniqueConflictKeys -> "unique_conflict_keys"

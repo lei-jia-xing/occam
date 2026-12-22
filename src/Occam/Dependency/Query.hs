@@ -1628,6 +1628,9 @@ readModeDataDeps session catalog current relation mode cols = case mode of
     ReadRowCount -> relCardinalityWrites relation
     ReadRowExistence -> relCardinalityWrites relation
     ReadPositionalInput -> allData
+    ReadSqliteTableCall
+        | Just _ <- relSqliteVirtualModule relation -> allData
+        | otherwise -> Set.empty
     ReadMySQLTableAccess -> allData
     ReadMariaDBSystemTime -> allData
     ReadUniqueConflictKeys -> conflictKeyWriteDeps session catalog current relation Set.empty

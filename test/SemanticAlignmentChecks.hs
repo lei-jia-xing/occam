@@ -36,13 +36,13 @@ import Occam.Core (
     DeleteScope (..),
     Ident (..),
     ReadFact (readColumns, readMode, readSource),
-    ReadMode (ReadData, ReadMariaDBSystemTime, ReadMySQLTableAccess, ReadSchema),
+    ReadMode (ReadData, ReadMariaDBSystemTime, ReadMySQLTableAccess, ReadSchema, ReadSqliteTableCall),
     RenameOp (..),
     ScopedBarrier (barrierReason, barrierScope),
     SemanticFacts (..),
     SequenceWrite (..),
     SessionEffect (SetSqliteRecursiveTriggers),
-    Statement (stmtRaw),
+    Statement (stmtId, stmtRaw),
     StatementId (..),
     TableDef (tableColumns, tableConstraints),
     TriggerBody (TriggerInline, TriggerOpaque),
@@ -79,7 +79,9 @@ import Occam.Parser (
     dialectProfile,
     dialectSemantics,
  )
+import Occam.Proposals (buildRelaxedGraph)
 import Occam.Slicer (backwardSliceFast)
+import Occam.StaticAnalysis (SliceDirection (SliceBackward), staticSliceSQL)
 import SemanticAlignmentChecks.ClickHouse qualified as ClickHouse
 import SemanticAlignmentChecks.SliceAssertions (parseAndSlice, singleUnitFacts)
 import Test.Tasty (TestTree, testGroup)
@@ -4302,8 +4304,8 @@ sqliteSemanticTests =
                 (parsed, graph, deps, sliceSql) <- parseAndSlice SQLite sql 5
                 facts <- singleUnitFacts parsed 5
                 assertEqual
-                    "records argument and callable name schema reads"
-                    [ReadSchema, ReadSchema]
+                    "records callable lookup and argument schema read"
+                    [ReadSqliteTableCall, ReadSchema]
                     [readMode r | ReadOp r <- factOps facts]
                 assertBool "does not add a global barrier" (not (graphHasGlobalBarrier graph))
                 assertBool
@@ -4370,8 +4372,8 @@ sqliteSemanticTests =
             (parsed, graph, deps, sliceSql) <- parseAndSlice SQLite sql 5
             facts <- singleUnitFacts parsed 5
             assertEqual
-                "emits schema reads for the target and callable"
-                [ReadSchema, ReadSchema]
+                "emits callable lookup and schema read for the target"
+                [ReadSqliteTableCall, ReadSchema]
                 [readMode r | ReadOp r <- factOps facts]
             assertBool
                 "keeps the attachment, table and index"
@@ -4414,6 +4416,37 @@ sqliteSemanticTests =
                 (_, graph, deps, _) <- parseAndSlice SQLite sql 2
                 assertBool "setting is scoped" (not (graphHasGlobalBarrier graph))
                 assertEqual "generated expression retains the setting" (IntSet.fromList [1, 2]) deps
+        , testCase "SQLite invoked FTS5 tables retain their own rows, including builtin-name collisions" $ do
+            forM_ [("docs", "docs"), ("docs", "main.docs"), ("json_each", "json_each")] \(name, source) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE VIRTUAL TABLE " <> name <> " USING fts5(body);"
+                            , "INSERT INTO " <> name <> " VALUES('useful phrase');"
+                            , "CREATE TABLE noise(x);"
+                            , "SELECT rowid FROM " <> source <> "('useful');"
+                            ]
+                (parsed, graph, _, _) <- parseAndSlice SQLite sql 4
+                let stmts = map unitStatement (parsedUnits parsed)
+                    relaxed = buildRelaxedGraph (parsedInitialSession parsed) stmts graph
+                    (kept, sliced) = staticSliceSQL sql stmts relaxed SliceBackward (IntSet.singleton 4)
+                assertEqual "only the virtual definition and producer" (map StatementId [1, 2, 4]) (map stmtId kept)
+                native <- execSqliteOrFail sql
+                assertEqual "original matches row 1" [[Number 1]] native
+                assertEqual "slice preserves the FTS5 match" native =<< execSqliteOrFail sliced
+        , testCase "SQLite invoking an ordinary view preserves its not-a-function error" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE content(x);"
+                        , "INSERT INTO content VALUES(9);"
+                        , "CREATE VIEW docs AS SELECT x FROM content;"
+                        , "SELECT * FROM docs('word');"
+                        ]
+            (_, _, deps, sliced) <- parseAndSlice SQLite sql 4
+            assertBool "the view still hides any eponymous function" (IntSet.member 3 deps)
+            forM_ [sql, sliced] $
+                executeSqliteCandidate >=> \case
+                    Left err -> assertBool ("expected not-a-function error: " <> show err) ("not a function" `T.isInfixOf` err)
+                    Right rows -> assertFailure ("expected SQLite to reject the ordinary view call, got " <> show rows)
         , testCase "SQLite main header pragmas preserve field and rollback provenance" $ do
             forM_
                 [
