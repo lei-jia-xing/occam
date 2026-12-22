@@ -1099,6 +1099,38 @@ duckdbNativeSliceChecks =
     testGroup
         "Execute DuckDB dependency slices"
         [ generatedNativeSliceChecks DuckDB
+        , testCase "DuckDB a bound default advances an already-observed sequence" $
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE noise(x INT);"
+                , "CREATE SEQUENCE seq START 4;"
+                , "CREATE TABLE t(i BIGINT DEFAULT nextval('seq'), j INT);"
+                , "INSERT INTO t(j) VALUES(3);"
+                , "INSERT INTO t(j) VALUES(7);"
+                , "SELECT currval('seq') AS answer;"
+                ]
+                "SELECT 5::BIGINT AS answer;"
+                [1]
+                [(4, "SELECT 4::BIGINT AS answer;"), (5, "SELECT 4::BIGINT AS answer;")]
+        , testCase "DuckDB a view survives its input's sequence cascade and binds the replacement" $
+            checkNativeSlice
+                DuckDB
+                [ "CREATE SEQUENCE seq;"
+                , "CREATE TABLE t(i INT PRIMARY KEY DEFAULT nextval('seq'));"
+                , "CREATE TABLE child(j INT PRIMARY KEY REFERENCES t(i));"
+                , "CREATE TABLE grand(k INT REFERENCES child(j));"
+                , "INSERT INTO t DEFAULT VALUES;"
+                , "INSERT INTO child VALUES(1);"
+                , "INSERT INTO grand VALUES(1);"
+                , "CREATE VIEW v AS SELECT COUNT(*) AS n FROM grand;"
+                , "DROP SEQUENCE seq CASCADE;"
+                , "CREATE TABLE grand(k INT);"
+                , "INSERT INTO grand VALUES(3),(7);"
+                , "SELECT n FROM v;"
+                ]
+                "SELECT 2::BIGINT AS n;"
+                []
+                [(11, "SELECT 0::BIGINT AS n;")]
         , testCase "DuckDB tied aggregate selections retain the source move" $
             checkNativeSlice
                 DuckDB

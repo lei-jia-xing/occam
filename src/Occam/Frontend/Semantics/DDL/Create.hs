@@ -109,6 +109,7 @@ import Occam.Frontend.Semantics.Query (
     visitorViewSources,
  )
 import Occam.Frontend.Semantics.Query.Columns (materializedOutputPeerFeatures)
+import Occam.Frontend.Semantics.Sequence (SequenceEffect (SeqWrite), sequenceExprEffect)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanStart)
 import Occam.Parser.Dialect (
     DialectProfile (..),
@@ -332,7 +333,10 @@ columnDefinition ctx col =
             AST.ColumnConstraintNotNull -> (True, hd, gen, refs, cons)
             AST.ColumnConstraintAutoIncrement
                 | ctxDialect ctx `elem` [MySQL, MariaDB] -> (nn, Core.AutoIncrementDefault, gen, refs, cons)
-            AST.ColumnConstraintDefault _
+            AST.ColumnConstraintDefault (L _ expr)
+                | ctxDialect ctx == DuckDB
+                , Just (SeqWrite ref) <- sequenceExprEffect ctx expr ->
+                    (nn, Core.BoundSequenceDefault ref, gen, refs, cons)
                 | hd == Core.AutoIncrementDefault -> acc
                 | otherwise -> (nn, Core.ValueDefault, gen, refs, cons)
             AST.ColumnConstraintGenerated _ _ -> (nn, Core.ValueDefault, True, refs, cons)

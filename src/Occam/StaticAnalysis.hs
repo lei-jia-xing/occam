@@ -552,6 +552,7 @@ opTargetNames = \case
     CheckCatalogWriteOp _ -> []
     WriteDataOp dw -> [nameRefName (dataWriteTarget dw)]
     PurgeMariaDBHistoryOp target _ -> [nameRefName target]
+    EvaluateDefaultsExcept _ _ -> []
     WriteSequenceOp sw -> [nameRefName (sequenceWriteTarget sw)]
     AlterTableOp at -> [nameRefName (alterTableTarget at)]
     AlterTypeOp at -> [alterTypeTarget at]

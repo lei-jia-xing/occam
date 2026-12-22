@@ -258,6 +258,7 @@ data RelationState = RelationState
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
     , relDefaultInputs :: !(Map Ident (Set Ident))
+    , relBoundDefaultSequences :: !(Map Ident (Set (SequenceKey, StatementId)))
     , relOwnedSequenceColumns :: !(Set Ident)
     -- ^ PostgreSQL ownership survives changing a column's default.
     , relSequenceDefaults :: !(Map Ident AllocationOwner)
@@ -443,6 +444,7 @@ data Catalog = Catalog
     {- ^ Latest observed alias operation and explicit transaction close,
     deliberately distinct from the presence or identity of an attachment.
     -}
+    , catalogSequenceDefaultReleases :: !(Map (SequenceKey, StatementId) (Set StatementId))
     , catalogSqliteMainHeaders :: !(Map SqliteHeaderField DefinitionState)
     , catalogNextUnnamedConstraint :: !Int
     -- ^ Monotonic serial for naming unnamed constraints.
@@ -472,6 +474,7 @@ emptyCatalog =
         , catalogStatistics = Map.empty
         , catalogSchemas = Map.empty
         , catalogDuckAliases = Map.empty
+        , catalogSequenceDefaultReleases = Map.empty
         , catalogSqliteMainHeaders = Map.empty
         , catalogNextUnnamedConstraint = 0
         }
@@ -495,6 +498,7 @@ newRelation kind =
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty
         , relDefaultInputs = Map.empty
+        , relBoundDefaultSequences = Map.empty
         , relOwnedSequenceColumns = Set.empty
         , relSequenceDefaults = Map.empty
         , relDataWrites = Set.empty
@@ -621,6 +625,9 @@ deleteSequence key catalog =
     catalog
         { catalogSequences = Map.delete key (catalogSequences catalog)
         , catalogSequenceFallbacks = Map.delete key (catalogSequenceFallbacks catalog)
+        , catalogSequenceDefaultReleases = case Map.lookup key (catalogSequences catalog) >>= sequenceDefinition of
+            Just gen -> Map.delete (key, gen) (catalogSequenceDefaultReleases catalog)
+            Nothing -> catalogSequenceDefaultReleases catalog
         }
 
 deleteType :: Name -> Catalog -> Catalog

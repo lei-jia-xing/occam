@@ -563,6 +563,7 @@ restoreCatalog sid snapshot current =
             , catalogSchemas =
                 restoreDefinitionMap sid (catalogSchemas snapshot) (catalogSchemas current)
             , catalogDuckAliases = catalogDuckAliases (markDuckAliasExit sid snapshot current)
+            , catalogSequenceDefaultReleases = catalogSequenceDefaultReleases snapshot
             , catalogSqliteMainHeaders =
                 restoreDefinitionMap sid (catalogSqliteMainHeaders snapshot) (catalogSqliteMainHeaders current)
             , catalogNextUnnamedConstraint =

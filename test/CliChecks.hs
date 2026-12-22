@@ -753,6 +753,62 @@ staticSliceAndLintTests =
             (readCode, readOut, readErr) <- run "4"
             assertEqual readErr ExitSuccess readCode
             assertBool "definition did not advance the sequence" (not ("CREATE TABLE" `isInfixOf` readOut))
+        , testCase "DuckDB observes a sequence consumed by an omitted or DEFAULT column" do
+            let seqDef = "CREATE SEQUENCE seq START 4;\n"
+                table = "CREATE TABLE t(i INT DEFAULT nextval('seq'),j INT);\n"
+                obs = "SELECT currval('seq');\n"
+                run tailSql =
+                    runOccamCLIWithStdin
+                        ["-d", "duckdb", "--slice", "backward", "--line", "4", "-"]
+                        (seqDef <> table <> tailSql <> obs)
+            forM_
+                [ ("INSERT INTO t(j) VALUES (7);\n", True)
+                , ("INSERT INTO t(i,j) VALUES (DEFAULT,7);\n", True)
+                , ("INSERT INTO t(i,j) VALUES (13,7);\n", False)
+                ,
+                    ( "MERGE INTO t USING (SELECT 7 AS j)s ON false WHEN NOT MATCHED THEN INSERT(j) VALUES(s.j);\n"
+                    , True
+                    )
+                ]
+                $ \(writer, expected) -> do
+                    (code, out, err) <- run writer
+                    assertEqual err ExitSuccess code
+                    assertEqual
+                        "consuming producer only"
+                        (seqDef <> (if expected then table <> writer else "") <> obs)
+                        out
+        , testCase "DuckDB sequence reuse retains the statement that detached each old default" do
+            forM_ ["ALTER TABLE t ALTER i DROP DEFAULT;", "CREATE OR REPLACE TABLE t(i INT);"] $ \release -> do
+                let sql =
+                        unlines
+                            [ "CREATE SEQUENCE seq START 4;"
+                            , "CREATE TABLE t(i INT DEFAULT nextval('seq'), j INT);"
+                            , "INSERT INTO t(j) VALUES(7);"
+                            , release
+                            , "DROP SEQUENCE seq;"
+                            , "CREATE SEQUENCE seq START 60;"
+                            , "INSERT INTO t DEFAULT VALUES;"
+                            , "SELECT currval('seq');"
+                            ]
+                (code, out, err) <-
+                    runOccamCLIWithStdin ["-d", "duckdb", "--slice", "backward", "--line", "8", "-"] sql
+                assertEqual err ExitSuccess code
+                assertContains "old object became droppable" release out
+                assertBool
+                    "the new sequence had no consumer"
+                    (not ("INSERT INTO t DEFAULT VALUES;" `isInfixOf` out))
+        , testCase "DuckDB cannot drop a sequence still bound by a column default" do
+            let sql =
+                    unlines
+                        [ "CREATE SEQUENCE seq;"
+                        , "CREATE TABLE t(i INT DEFAULT nextval('seq'));"
+                        , "DROP SEQUENCE seq;"
+                        , "SELECT currval('seq');"
+                        ]
+            (code, out, err) <-
+                runOccamCLIWithStdin ["-d", "duckdb", "--slice", "backward", "--line", "4", "-"] sql
+            assertEqual err ExitSuccess code
+            assertEqual "failed DROP retained with its bound table" sql out
         , testCase "--slice validates target presence, unresolved objects/lines, and flag conflicts" $ do
             (c0, o0, e0) <- runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "-"] "SELECT 1;"
             assertEqual e0 (ExitFailure 2) c0

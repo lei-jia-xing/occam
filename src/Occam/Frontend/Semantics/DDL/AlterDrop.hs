@@ -68,6 +68,7 @@ import Occam.Frontend.Semantics.Query (
     visitorViewReadEffects,
     visitorViewSources,
  )
+import Occam.Frontend.Semantics.Sequence (SequenceEffect (SeqWrite), sequenceExprEffect)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd)
 import Occam.Parser.Dialect (DialectProfile (..), NamespaceRule (..), SemanticsProfile (..))
 import Occam.Parser.Grammar (
@@ -500,6 +501,10 @@ alterChange ctx visitor table actionSpan renameRequirement action =
                     AST.AlterDropNotNull -> Core.ChangeColumnNullability Core.DropColumnNotNull
                     AST.AlterSetStatistics target -> Core.SetColumnStatistics target
                     AST.AlterAddIdentity {} | ctxDialect ctx == PostgreSQL -> Core.AddColumnIdentity
+                    AST.AlterSetDefault (L _ expr)
+                        | ctxDialect ctx == DuckDB
+                        , Just (SeqWrite ref) <- sequenceExprEffect ctx expr ->
+                            Core.ReplaceColumnDefault (Core.BindSequenceDefault ref)
                     AST.AlterSetDefault {} -> defaultChange
                     AST.AlterDropDefault -> defaultChange
                     _ -> Core.OtherColumnAlteration

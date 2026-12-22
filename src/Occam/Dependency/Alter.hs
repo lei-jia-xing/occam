@@ -65,12 +65,13 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
 import Occam.Dependency.Define (
+    bindDefaultSequence,
     boundTypeHasResultPeers,
     installColumnInputs,
     resolveTypeOrDomainDeps,
  )
 import Occam.Dependency.Drop (
-    detachRelationTypes,
+    detachRelationBindings,
     recordDroppedForeignKeys,
     recordDroppedViewBindings,
     removeRelationCascade,
@@ -693,7 +694,7 @@ alterRelationKey session sid only changes foreignKeyDeps key =
             released = relIndexes relation `Set.difference` relIndexes relation1
             catalog2 =
                 Foldable.foldl' (\cat idx -> releaseNamedObject session sid (OwnedIndex idx) cat) catalog1 released
-            catalog3 = detachRelationTypes session sid relation (Just relation2) catalog2
+            catalog3 = detachRelationBindings session sid relation (Just relation2) catalog2
             mark rel = rel {relSchemaWrites = Set.insert sid (relSchemaWrites rel)}
             withDescendantWrites = Set.foldl' (\cat child -> modifyRelation child mark cat) catalog3 descendants
             updated =
@@ -1080,7 +1081,7 @@ applyAddColumn session sid key (catalog, relation) addition =
                         columnStorageFeatures column ++ alterAliasPeerFeatures session catalog key alias
                     }
      in ( catalog1
-        , (installColumnInputs sid relation stored)
+        , (installColumnInputs session catalog sid relation stored)
             { relColumns = Set.insert (columnName column) (relColumns relation)
             , relConstraints = Set.union keys (relConstraints relation)
             }
@@ -1197,6 +1198,7 @@ applyDropColumn session key (catalog, relation) column cascade =
                 , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
                 , relDefaultInputs = Map.delete column (relDefaultInputs relation)
                 , relOwnedSequenceColumns = Set.delete column (relOwnedSequenceColumns relation)
+                , relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
                 , relSequenceDefaults = Map.delete column (relSequenceDefaults relation)
                 , relConstraints = relConstraints relation `Set.difference` Set.fromList removedConstraints
                 , relIndexes = relIndexes relation `Set.difference` Set.fromList removedIndexes
@@ -1421,7 +1423,7 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                     column
                     (storage ++ alterAliasPeerFeatures session catalog key alias)
                     withoutType
-            ReplaceColumnDefinition definition -> installColumnInputs sid withoutType definition
+            ReplaceColumnDefinition definition -> installColumnInputs session catalog sid withoutType definition
             AddColumnIdentity ->
                 relation
                     { relOwnedSequenceColumns = Set.insert column (relOwnedSequenceColumns relation)
@@ -1436,7 +1438,10 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                             then Map.delete column (relDefaultInputs relation)
                             else Map.insert column (Set.fromList refs) (relDefaultInputs relation)
                     }
-            ReplaceColumnDefault UntrackedDefaultChange -> relation
+            ReplaceColumnDefault (BindSequenceDefault ref) ->
+                relation {relBoundDefaultSequences = bindDefaultSequence session catalog column ref relation}
+            ReplaceColumnDefault UntrackedDefaultChange ->
+                relation {relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)}
             ChangeColumnNullability _ -> relation
             OtherColumnAlteration -> relation
         keepCounter owner@TableCounter {} = Just owner

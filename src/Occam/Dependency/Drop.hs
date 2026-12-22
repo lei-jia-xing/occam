@@ -10,7 +10,7 @@ module Occam.Dependency.Drop (
     recordDroppedViewBindings,
     recordViewTypeReleases,
     removeRelationCascade,
-    detachRelationTypes,
+    detachRelationBindings,
     duckDBSchemaHasKnownMembers,
     duckDBHasProvenTypeDependents,
 ) where
@@ -45,7 +45,7 @@ import Occam.Core.Schema (
  )
 import Occam.Core.Semantics (
     BarrierReason (UnknownDropBarrier),
-    BarrierScope (GlobalScope),
+    BarrierScope (GlobalScope, ObjectScope),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ObjectRef (..),
     ScopedBarrier (..),
@@ -68,7 +68,9 @@ import Occam.Dependency.Query (
     detachedRelationDeps,
     domainStateAllDeps,
     domainStateDeps,
+    duckDBBoundForeignKeyChildren,
     duckDBHasBoundForeignKeyChild,
+    duckDBSequenceDefaultOwners,
     exactReleasedObjectStillVacant,
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
@@ -82,6 +84,7 @@ import Occam.Dependency.Query (
     recordViewBindingReleases,
     relationAllDeps,
     relationConstraintDeps,
+    relationDefinitionDeps,
     relationTargetDeps,
     releaseGeneratedObjects,
     releaseNamedObject,
@@ -392,13 +395,13 @@ dropOne sid mode object = do
     case object of
         DropRelation reference TableRelation
             | Just _ <- tableSequenceOwner (evalSession before) (evalCatalog before) reference ->
-                dropSequence sid reference
+                dropSequence sid mode reference
         DropRelation reference _kind -> dropRelation sid mode reference
         DropIndex reference -> do
             dropIndex sid reference
             modify' (detachIndexForeignKeys mode (evalCatalog before))
         DropTrigger reference -> dropTrigger sid reference
-        DropSequence reference -> dropSequence sid reference
+        DropSequence reference -> dropSequence sid mode reference
         DropType name -> dropType sid mode name
         DropDomain name -> dropDomain sid mode name
         DropStatistics name -> dropStatistics name
@@ -593,7 +596,7 @@ finishRemovedRelations sid mode before after
                 -- Losing a child changes the surviving parent's routing and reads.
                 mark rel = rel {relSchemaWrites = Set.insert sid (relSchemaWrites rel)}
                 surviving = Foldable.foldl' (\cat parent -> modifyRelation parent mark cat) (evalCatalog current) affected
-                detached = detachRelationTypes session sid relation Nothing surviving
+                detached = detachRelationBindings session sid relation Nothing surviving
                 released = recordForeignKeyRemovals session sid key before detached
                 rowReleased = releaseRowType session sid key released
                 -- A snapshot can keep an index of an indirectly removed table.
@@ -869,8 +872,8 @@ dropTableOwned spec = do
                                 & addDeps deps
                                 & modifyCatalog (detach . ownedDelete spec key)
 
-dropSequence :: StatementId -> NameRef -> State Eval ()
-dropSequence sid reference =
+dropSequence :: StatementId -> DropMode -> NameRef -> State Eval ()
+dropSequence sid mode reference =
     modify' $ \eval ->
         let catalog = evalCatalog eval
             keys = resolveSequenceKeys (evalSession eval) catalog reference
@@ -881,19 +884,48 @@ dropSequence sid reference =
                     | Just _ <- Map.lookup key (catalogSequences catalog) >>= sequenceDefinition
                     , Just barrier <- duckDBReadOnlyCatalogBarrier eval (sequenceKeyTemp key) ->
                         addBarrier barrier eval
-                    | Map.member key (catalogSequences catalog) ->
-                        eval
-                            & addTouches (sequenceTouchKeys key)
-                            & addDeps (sequenceAccessDeps (evalSession eval) catalog reference key ReadData)
-                            & modifyCatalog (releaseNamedObject (evalSession eval) sid (OwnedSequence key) . deleteSequence key)
+                    | Just state <- Map.lookup key (catalogSequences catalog) ->
+                        let session = evalSession eval
+                            generation = sequenceDefinition state
+                            boundOwners = foldMap (duckDBSequenceDefaultOwners session catalog key) generation
+                            releaseDeps = generation >>= \gen -> Map.lookup (key, gen) (catalogSequenceDefaultReleases catalog)
+                            base =
+                                eval
+                                    & addDeps (fromMaybe Set.empty releaseDeps)
+                                    & addTouches (sequenceTouchKeys key)
+                                    & addDeps (sequenceAccessDeps session catalog reference key ReadData)
+                            dropIt = modifyCatalog (releaseNamedObject session sid (OwnedSequence key) . deleteSequence key)
+                         in case (mode, boundOwners) of
+                                (_, []) -> dropIt base
+                                (DropRestrict, _) ->
+                                    base
+                                        & addDeps (foldMap (relationDefinitionDeps catalog) boundOwners)
+                                        & addBarrier
+                                            ( ScopedBarrier
+                                                (ObjectScope (ObjectSequence reference))
+                                                UnknownDropBarrier
+                                                (Just "DuckDB DROP SEQUENCE has a bound column default")
+                                            )
+                                (DropCascade, _) ->
+                                    -- DuckDB removes the bound table and its foreign-key descendants,
+                                    -- but not ordinary views, which resolve their sources on use.
+                                    let group = reachableRelations (duckDBBoundForeignKeyChildren session catalog) boundOwners
+                                        mark cat owner = markResolutionChange session sid owner cat
+                                        remove cat = removeRelationGroup session DropCascade group (Set.foldl' mark cat group)
+                                     in base
+                                            & addDeps (foldMap (relationDefinitionDeps catalog) group)
+                                            & addTouches (concatMap relationTouchKeys (Set.toList group))
+                                            & modifyCatalog remove
+                                            & dropIt
                 _ -> eval
 
--- Only an actual detachment can free the type for DROP RESTRICT.
+-- Only a real detachment frees an object for DROP RESTRICT.
 -- A table drop removes all references; an ALTER may leave others.
-detachRelationTypes ::
+detachRelationBindings ::
     SessionState -> StatementId -> RelationState -> Maybe RelationState -> Catalog -> Catalog
-detachRelationTypes session sid before after catalog =
-    let removed refs = Set.difference (refs before) (foldMap refs after)
+detachRelationBindings session sid before after catalog =
+    let removed :: (Ord a) => (RelationState -> Set a) -> Set a
+        removed refs = Set.difference (refs before) (foldMap refs after)
         types rel = Set.unions [relTableTypes rel, possibleTypes rel, Foldable.fold (relColumnTypes rel)]
         domains rel = Set.unions [relTableDomains rel, possibleDomains rel, Foldable.fold (relColumnDomains rel)]
         -- Bound views have their own replacement path. A materialized query
@@ -906,7 +938,25 @@ detachRelationTypes session sid before after catalog =
             | viewSourcesBound session (relKind rel) = Set.empty
             | otherwise = snd (bound rel)
         bound = postgresBoundTypeCandidates session catalog
-     in detachTypeRefs session sid (removed types) (removed domains) catalog
+        -- A later DROP SEQUENCE RESTRICT must retain each column release,
+        -- even when several DEFAULT expressions bound the same sequence.
+        columnBindings rel =
+            Set.fromList
+                [ (col, binding)
+                | (col, refs) <- Map.toList (relBoundDefaultSequences rel)
+                , binding <- Set.toList refs
+                ]
+        releases = Foldable.foldl' mark (catalogSequenceDefaultReleases catalog) (removed columnBindings)
+        mark acc (_, binding@(key, gen))
+            | (Map.lookup key (catalogSequences catalog) >>= sequenceDefinition) == Just gen =
+                Map.insertWith Set.union binding (Set.singleton sid) acc
+            | otherwise = acc
+     in detachTypeRefs
+            session
+            sid
+            (removed types)
+            (removed domains)
+            catalog {catalogSequenceDefaultReleases = releases}
 
 {- | A removed or replaced bound view may have freed a type, a domain, or
 a relation's row type. A candidate appearing in the new query is not proof

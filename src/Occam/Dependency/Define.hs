@@ -4,6 +4,7 @@
 module Occam.Dependency.Define (
     tableConstraintValues,
     installColumnInputs,
+    bindDefaultSequence,
     resolvedSourceKeys,
     unresolvedSourceRefs,
     installInFreeSqliteSlot,
@@ -80,6 +81,7 @@ import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
+    ObjectRef (ObjectSequence),
     ScopedBarrier (..),
     SearchPathEntry (SearchPathCurrentUser),
     TriggerBody (..),
@@ -102,6 +104,7 @@ import Occam.Dependency.Barrier (
     typeTouchKeys,
  )
 import Occam.Dependency.Drop (
+    detachRelationBindings,
     duckDBHasProvenTypeDependents,
     duckDBSchemaHasKnownMembers,
     recordViewTypeReleases,
@@ -114,6 +117,7 @@ import Occam.Dependency.Query (
     domainStateDeps,
     duckDBHasBoundForeignKeyChild,
     duckDBReleaseSurvivesCatalogChanges,
+    duckDBSequenceDefaultOwners,
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
@@ -128,6 +132,7 @@ import Occam.Dependency.Query (
     recordViewBindingReleases,
     relationAllDeps,
     relationAndAncestors,
+    relationDefinitionDeps,
     relationObjectDeps,
     relationReadDeps,
     relationSlotDeps,
@@ -147,6 +152,7 @@ import Occam.Dependency.Query (
  )
 import Occam.Dependency.Resolve (
     CreationObject (..),
+    boundDuckDBSequence,
     canonicalSchemaName,
     creationCollision,
     creationFallbacks,
@@ -317,8 +323,9 @@ tableDefinitionDeps session catalog key definition existing =
 {- | A generated column follows its inputs on every change. A DEFAULT
 expression reads them only when the assignment asks for the default.
 -}
-installColumnInputs :: StatementId -> RelationState -> ColumnDef -> RelationState
-installColumnInputs sid relation column =
+installColumnInputs ::
+    SessionState -> Catalog -> StatementId -> RelationState -> ColumnDef -> RelationState
+installColumnInputs session catalog sid relation column =
     (setColumnStorageFeatures (columnName column) (columnStorageFeatures column) relation)
         { relGeneratedInputs = install (columnGenerated column) (relGeneratedInputs relation)
         , relDefaultInputs = install (not (columnGenerated column)) (relDefaultInputs relation)
@@ -326,6 +333,9 @@ installColumnInputs sid relation column =
             case columnDefault column of
                 OwnedSequenceDefault -> Set.insert (columnName column) (relOwnedSequenceColumns relation)
                 _ -> relOwnedSequenceColumns relation
+        , relBoundDefaultSequences = case columnDefault column of
+            BoundSequenceDefault ref -> bindDefaultSequence session catalog (columnName column) ref relation
+            _ -> Map.delete (columnName column) (relBoundDefaultSequences relation)
         , relSequenceDefaults =
             case columnDefault column of
                 OwnedSequenceDefault -> assignOwner (ColumnSequence sid (columnName column))
@@ -344,6 +354,20 @@ installColumnInputs sid relation column =
                 Map.insert (columnName column) (Set.fromList inputs)
             | otherwise = Map.delete (columnName column)
 
+-- Bind at definition time. An equally named sequence created later is a
+-- different object, and a later USE must not redirect the default.
+bindDefaultSequence ::
+    SessionState ->
+    Catalog ->
+    Ident ->
+    NameRef ->
+    RelationState ->
+    Map.Map Ident (Set (SequenceKey, StatementId))
+bindDefaultSequence session catalog column target relation =
+    Map.insert column owners (relBoundDefaultSequences relation)
+    where
+        owners = foldMap Set.singleton (boundDuckDBSequence session catalog target)
+
 -- | Build relation metadata before attaching normalized constraint keys.
 definedTableRelation ::
     StatementId ->
@@ -356,7 +380,11 @@ definedTableRelation ::
     Bool ->
     RelationState
 definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike =
-    (foldl' (installColumnInputs sid) (newRelation TableRelation) (tableColumns definition))
+    ( foldl'
+        (installColumnInputs session catalog sid)
+        (newRelation TableRelation)
+        (tableColumns definition)
+    )
         { relDefinition = Just sid
         , relCreationFallbacks =
             creationFallbacks session catalog (NameRef (tableName definition) (tableTemporary definition))
@@ -425,7 +453,13 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
             | sessDefaultRelationSchema session == Just PostgreSQLPublic = foldMap relPossibleTypes copies
             | otherwise = Set.empty
         released
-            | tableOrReplace definition = releaseRelationObjectNames session sid key catalog
+            | tableOrReplace definition =
+                let objectsFreed = releaseRelationObjectNames session sid key catalog
+                 in case lookupRelation catalog key of
+                        Just old
+                            | not (Map.null (relBoundDefaultSequences old)) ->
+                                detachRelationBindings session sid old Nothing objectsFreed
+                        _ -> objectsFreed
             | otherwise = catalog
         catalog1 = insertRelation key (newRelation TableRelation) (clearRelationObjects key released)
         declared = definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike
@@ -1569,6 +1603,14 @@ processDefineSequence sid definition =
             -- calls can also create a placeholder, not proof of existence.
             slot = RelationKey (sequenceKeyTemp key) (sequenceKeyName key)
             occupant = relationSlotDeps session catalog slot
+            replacementGeneration
+                | sequenceOrReplace definition = existing >>= sequenceDefinition
+                | otherwise = Nothing
+            replacementReleases =
+                foldMap
+                    (\gen -> Map.findWithDefault Set.empty (key, gen) (catalogSequenceDefaultReleases catalog))
+                    replacementGeneration
+            replacementOwners = foldMap (duckDBSequenceDefaultOwners session catalog key) replacementGeneration
             install
                 | Just barrier <- duckDBReadOnlyCatalogBarrier eval (sequenceKeyTemp key) = addBarrier barrier
                 | creationCollision SequenceObject session catalog ref (sequenceIfNotExists definition) =
@@ -1576,6 +1618,14 @@ processDefineSequence sid definition =
                 | sequenceIfNotExists definition
                 , isJust (existing >>= sequenceDefinition) || not (Set.null occupant) =
                     addDeps occupant
+                | not (null replacementOwners) =
+                    addBarrier
+                        ( ScopedBarrier
+                            (ObjectScope (ObjectSequence ref))
+                            UnknownDDLBarrier
+                            (Just "DuckDB cannot replace a sequence with a bound column default")
+                        )
+                        . addDeps (foldMap (relationDefinitionDeps catalog) replacementOwners)
                 | Just DuckDBMain <- sessDefaultRelationSchema session
                 , not (sequenceOrReplace definition)
                 , isJust (existing >>= sequenceDefinition)
@@ -1586,6 +1636,9 @@ processDefineSequence sid definition =
             remember cat =
                 cat
                     { catalogSequences = Map.insert key state (catalogSequences cat)
+                    , catalogSequenceDefaultReleases = case replacementGeneration of
+                        Just gen -> Map.delete (key, gen) (catalogSequenceDefaultReleases cat)
+                        Nothing -> catalogSequenceDefaultReleases cat
                     , catalogSequenceFallbacks =
                         if Set.null fallbacks
                             then catalogSequenceFallbacks cat
@@ -1596,6 +1649,7 @@ processDefineSequence sid definition =
                 & addDeps
                     ( Set.unions
                         [ existingDeps
+                        , replacementReleases
                         , objectSchemaDeps session catalog (sequenceKeyName key)
                         , fallbackSchemaDeps catalog fallbacks
                         , ownedReleaseDeps session catalog (OwnedSequence key)

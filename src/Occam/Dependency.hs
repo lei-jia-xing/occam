@@ -132,6 +132,7 @@ import Occam.Dependency.Transaction (
  )
 import Occam.Dependency.Write (
     processDataWrite,
+    processDefaultSequenceWrites,
     processHistoryPurge,
     processRead,
     processRefresh,
@@ -516,6 +517,7 @@ processOp scan sid op =
         CheckCatalogWriteOp target -> modify' (preserveCatalogWriteAccess scan sid target)
         WriteDataOp write -> processDataWrite scan sid write
         PurgeMariaDBHistoryOp target cutoffReads -> modify' (processHistoryPurge scan target cutoffReads)
+        EvaluateDefaultsExcept target supplied -> processDefaultSequenceWrites sid target supplied
         WriteSequenceOp write -> processSequenceWrite sid write
         AlterTableOp alter -> processAlterTable scan sid alter
         AlterTypeOp alter -> processAlterType sid alter
