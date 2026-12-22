@@ -42,6 +42,7 @@ import Data.Vector qualified as V
 import Occam.Core.Schema qualified as Core
 import Occam.Core.Semantics qualified as Core
 import Occam.Frontend.AST.DDL qualified as AST
+import Occam.Frontend.AST.DML qualified as AST
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
 import Occam.Frontend.AST.Statement qualified as AST
@@ -1499,7 +1500,53 @@ createRuleFacts analyzeStmt ctx visitor crRule baseFacts =
                             visitor
                             excluded
                             (Core.factBarriers baseFacts ++ [ruleTargetBarrier rawTable target] ++ actionBarriers)
-                 in appendFactOps ((targetRead : whereReads) ++ actionOps) (replaceFactBarriers barriers' baseFacts)
+                    slot =
+                        [ Core.ChangeRuleOp target (canonicalIdent ctx IdentOther name) (Core.SetRule (ruleAction ctx crRule))
+                        | [L _ name] <- [AST.nameParts (locValue (AST.createRuleName crRule))]
+                        ]
+                 in appendFactOps
+                        ((targetRead : whereReads) ++ actionOps ++ slot)
+                        (replaceFactBarriers barriers' baseFacts)
+
+{- | Recognize unconditional, slot-bound INSERT actions. Everything else
+retains its existing unknown-action barriers and possible earlier routes.
+-}
+ruleAction :: AnalysisContext -> AST.CreateRule -> Core.RuleAction
+ruleAction ctx rule
+    | Just _ <- event
+    , isNothing (AST.createRuleWhere rule)
+    , isNothing (AST.createRuleAction rule) =
+        Core.RuleNoAction
+    | Just (tag, qualifiers) <- event
+    , not (AST.createRuleInstead rule)
+    , isNothing (AST.createRuleWhere rule)
+    , Just (L _ (AST.StatementInsert (L _ ins))) <- AST.createRuleAction rule
+    , isNothing (AST.insertWith ins)
+    , null (AST.insertOnConflict ins)
+    , null (AST.insertReturning ins)
+    , AST.InsertValues _ rows <- AST.insertSource ins
+    , all (all (simpleValue qualifiers . locValue)) rows
+    , Just dst <- relationRef ctx (locValue (AST.insertTable ins)) =
+        Core.RuleAppend
+            tag
+            dst
+            [ canonicalIdent ctx IdentColumn col
+            | row <- rows
+            , L _ (AST.ExprColumn (L _ (AST.Name [_, L _ col]))) <- row
+            ]
+            (map (canonicalIdent ctx IdentColumn . locValue) (AST.insertColumns ins))
+    | otherwise = Core.RuleUnmodeled
+    where
+        event
+            | isEvent "INSERT" = Just (Core.TriggerInsert, [Core.Ident "new"])
+            | isEvent "DELETE" = Just (Core.TriggerDelete, [Core.Ident "old"])
+            | isEvent "UPDATE" = Just (Core.TriggerUpdate [], [Core.Ident "old", Core.Ident "new"])
+            | otherwise = Nothing
+        isEvent name = asciiEqCI name (locValue (AST.createRuleEvent rule))
+        simpleValue _ AST.ExprLiteral {} = True
+        simpleValue qualifiers (AST.ExprColumn (L _ (AST.Name [L _ qualifier, _]))) =
+            canonicalIdent ctx IdentOther qualifier `elem` qualifiers
+        simpleValue _ _ = False
 
 ruleTargetBarrier :: Text -> Core.NameRef -> Core.ScopedBarrier
 ruleTargetBarrier rawTable target =

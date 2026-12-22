@@ -25,6 +25,7 @@ module Occam.Dependency.State.Catalog (
     BarrierKey (..),
     -- Catalog state
     RelationState (..),
+    RuleRoutes (..),
     IndexState (..),
     TriggerState (..),
     SequenceState (..),
@@ -236,6 +237,12 @@ data BarrierKey
     | AnyUserVariableBarrierKey
     deriving (Eq, Ord, Show)
 
+-- | Possible append targets cannot by themselves prove that DROP fails.
+newtype RuleRoutes = RuleRoutes
+    { ruleMayAppend :: Set (TriggerEvent, (RelationKey, StatementId))
+    }
+    deriving (Eq, Show)
+
 -- | Tracked catalog metadata and defining statement IDs for a relation.
 data RelationState = RelationState
     { relKind :: !RelationKind
@@ -263,6 +270,7 @@ data RelationState = RelationState
     -- ^ PostgreSQL ownership survives changing a column's default.
     , relSequenceDefaults :: !(Map Ident AllocationOwner)
     -- ^ Current column to stable origin, independent of later renames.
+    , relRuleInserts :: !(Map Ident RuleRoutes)
     , relDataWrites :: !(Set StatementId)
     , relCardinalityWrites :: !(Set StatementId)
     , relScanOrderWrites :: !(Set StatementId)
@@ -501,6 +509,7 @@ newRelation kind =
         , relBoundDefaultSequences = Map.empty
         , relOwnedSequenceColumns = Set.empty
         , relSequenceDefaults = Map.empty
+        , relRuleInserts = Map.empty
         , relDataWrites = Set.empty
         , relCardinalityWrites = Set.empty
         , relScanOrderWrites = Set.empty

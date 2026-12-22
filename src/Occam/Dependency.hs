@@ -39,7 +39,7 @@ import Occam.Core.Schema (
     NameRef (..),
     ReadFact (ReadFact, readColumns, readSource),
     ReadMode (ReadSchema),
-    RelationKind (MaterializedViewRelation, ViewRelation),
+    RelationKind (MaterializedViewRelation, TableRelation, ViewRelation),
     RenameOp (..),
  )
 import Occam.Core.Semantics (
@@ -47,10 +47,13 @@ import Occam.Core.Semantics (
     BarrierScope (..),
     CatalogOp (..),
     DefaultRelationSchema (SQLiteMain),
+    RuleAction (..),
+    RuleMutation (..),
     ScopedBarrier (..),
     SemanticFacts (..),
     SessionInit,
     TxEffect (TxCommit),
+    postgresHistoryColumns,
  )
 import Occam.Core.Types (Statement (..), StatementId (..))
 import Occam.Dependency.Alter (
@@ -90,7 +93,7 @@ import Occam.Dependency.Query (
     storedViewSourceKeys,
  )
 import Occam.Dependency.Rename (processRename)
-import Occam.Dependency.Resolve (resolveRelationKeys)
+import Occam.Dependency.Resolve (resolvePostgresRelationAtDefinition, resolveRelationKeys)
 import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
     BarrierKey (..),
@@ -104,6 +107,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (DropOnly),
     RelationState (..),
+    RuleRoutes (..),
     ScanState (..),
     SessionState (..),
     TriggerKey (..),
@@ -116,7 +120,10 @@ import Occam.Dependency.State (
     initialEval,
     initialScanState,
     isTableCounter,
+    lookupRelation,
+    modifyRelation,
     nameLast,
+    recordExternalInputs,
     recordRelationNameEvent,
     recordWriteInputs,
     transactionActive,
@@ -448,6 +455,53 @@ processOps scan sid ops =
                     ops
          in ((), eval')
 
+{- | The possible firing history is monotone across unknown replacements.
+Do not use that history as proof that a restricted DROP cannot execute.
+-}
+changeRule :: StatementId -> NameRef -> Ident -> RuleMutation -> Eval -> Eval
+changeRule sid owner name mutation eval
+    | Just (key, _) <- boundTable owner =
+        let remembered = maybe eval (\(_, generation) -> recordExternalInputs key (Set.singleton generation) eval) binding
+         in remembered {evalCatalog = modifyRelation key update (evalCatalog remembered)}
+    | otherwise = eval
+    where
+        catalog = evalCatalog eval
+        boundTable ref = case resolvePostgresRelationAtDefinition (evalSession eval) catalog ref of
+            [key]
+                | Just rel <- lookupRelation catalog key
+                , relKind rel == TableRelation ->
+                    (key,) <$> relDefinition rel
+            _ -> Nothing
+        binding = case mutation of
+            SetRule (RuleAppend _ dst _ _) -> boundTable dst
+            _ -> Nothing
+        update rel =
+            let rules = relRuleInserts rel
+                changed = case mutation of
+                    RemoveRule -> Map.delete name rules
+                    SetRule action
+                        | RuleAppend _ _ inputs outputs <- action
+                        , Just (dst, _) <- binding
+                        , Just target <- lookupRelation catalog dst
+                        , invalidColumns rel (filter (`notElem` (Ident "ctid" : postgresHistoryColumns)) inputs)
+                            || invalidColumns target outputs ->
+                            rules
+                        | RuleAppend {} <- action, Nothing <- binding -> rules
+                        | otherwise ->
+                            let old = Map.lookup name rules
+                                may =
+                                    maybe Set.empty ruleMayAppend old <> case (action, binding) of
+                                        (RuleAppend tag _ _ _, Just target) -> Set.singleton (tag, target)
+                                        _ -> Set.empty
+                             in if Set.null may then rules else Map.insert name (RuleRoutes may) rules
+             in rel {relRuleInserts = changed, relSchemaWrites = Set.insert sid (relSchemaWrites rel)}
+        invalidColumns rel cols =
+            not (relFromQuery rel || relOpaqueLike rel)
+                && Set.null (relCreationFallbacks rel)
+                && Set.null (relInheritParents rel)
+                && Set.null (relPartitionParents rel)
+                && any (`Set.notMember` relColumns rel) cols
+
 processOp :: ScanState -> StatementId -> CatalogOp -> State Eval ()
 processOp scan sid op =
     case op of
@@ -455,6 +509,7 @@ processOp scan sid op =
         DefineViewOp definition -> processDefineView sid definition
         DefineIndexOp definition -> processDefineIndex scan sid definition
         DefineTriggerOp definition -> processDefineTrigger scan sid definition
+        ChangeRuleOp owner name mutation -> modify' (changeRule sid owner name mutation)
         DefineSequenceOp definition -> processDefineSequence sid definition
         DefineTypeOp definition -> processDefineType sid definition
         DefineDomainOp definition -> processDefineDomain sid definition

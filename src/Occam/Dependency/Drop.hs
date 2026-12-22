@@ -149,6 +149,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
+    RuleRoutes (..),
     ScanState,
     SequenceKey (..),
     SequenceState (..),
@@ -207,6 +208,18 @@ processDrop scan sid dropOp = do
             , any (wrongRelationKind session catalog) objects ->
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP relation target kind")))
+            | sessDefaultRelationSchema session == Just PostgreSQLPublic
+            , dropMode dropOp == DropRestrict
+            , let group = Set.fromList roots
+            , any (uncertainRuleDependency group) (Map.toList (catalogRelations catalog)) ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownDropBarrier
+                            (Just "possible PostgreSQL rewrite dependency before restricted DROP")
+                        )
+                    )
             | [DropRelation _ TableRelation] <- objects
             , [key] <- filter (`Map.member` catalogRelations catalog) roots
             , duckDBHasBoundForeignKeyChild session catalog key ->
@@ -246,6 +259,11 @@ processDrop scan sid dropOp = do
                 Foldable.traverse_ dropTarget objects
                 modify' (recordDroppedSqliteTriggerBindings sid catalog)
     where
+        uncertainRuleDependency targets (owner, relation) =
+            Set.notMember owner targets
+                && any
+                    (any (\(_, target) -> Set.member (fst target) targets) . ruleMayAppend)
+                    (relRuleInserts relation)
         dropTarget (DropRelation reference TableRelation)
             | dropImplicitDelete dropOp = dropSqliteTable sid reference
         dropTarget object = dropOne sid (dropMode dropOp) object
@@ -378,7 +396,20 @@ markResolutionChange session sid dropped catalog =
                 marked {relSchemaWrites = Set.insert sid (relSchemaWrites marked)}
             | otherwise = marked
             where
-                marked = markViewSourceRelease sid session catalog dropped key relation
+                releasedRules = Map.mapMaybe releaseRoute (relRuleInserts relation)
+                releaseRoute routes
+                    | Set.null remaining = Nothing
+                    | otherwise = Just (RuleRoutes remaining)
+                    where
+                        remaining = Set.filter ((/= dropped) . fst . snd) (ruleMayAppend routes)
+                beforeViews
+                    | releasedRules /= relRuleInserts relation =
+                        relation
+                            { relRuleInserts = releasedRules
+                            , relSchemaWrites = Set.insert sid (relSchemaWrites relation)
+                            }
+                    | otherwise = relation
+                marked = markViewSourceRelease sid session catalog dropped key beforeViews
 
 relationReleaseEvent :: SessionState -> StatementId -> Catalog -> RelationKey -> RelationNameEvent
 relationReleaseEvent session sid catalog key

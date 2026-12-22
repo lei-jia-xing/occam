@@ -528,6 +528,7 @@ opTargetNames = \case
     DefineTableOp td -> [tableName td]
     DefineViewOp vd -> [viewName vd]
     DefineIndexOp idx -> indexRefNames (indexRef idx) ++ [nameRefName (indexTable idx)]
+    ChangeRuleOp owner _ _ -> [nameRefName owner]
     DefineTriggerOp tr -> triggerRefNames (triggerRef tr) ++ [nameRefName (triggerTable tr)]
     DefineSequenceOp sd -> [sequenceName sd]
     DefineTypeOp td -> [typeName td]
