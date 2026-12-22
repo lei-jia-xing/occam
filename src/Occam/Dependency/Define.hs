@@ -1066,6 +1066,7 @@ processDefineView sid definition =
                     , relSourceReads = sourceReads
                     , relFieldCandidates = viewFieldCandidates definition
                     , relViewCountsRows = viewCountsRows definition
+                    , relViewHasConstantRowProjection = viewHasConstantRowProjection definition
                     , relColumnLineage = columnLineage
                     , relConditionColumns = conditionColumns
                     }

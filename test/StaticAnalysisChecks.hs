@@ -195,7 +195,7 @@ tests =
                         "ALTER DROP COLUMN reports referencing foreign key"
                         (any ((== DepForeignKey) . depObjKind) (findingDependents alterF))
                 _ -> assertFailure ("expected two destructive-ddl findings, got " ++ show destructive)
-        , testCase "SQLite lint distinguishes row-count views from column-dependent views" $ do
+        , testCase "SQLite lint distinguishes column-free views from column-dependent views" $ do
             let alter = "ALTER TABLE t DROP COLUMN b;"
             forM_
                 [ (SQLite, "COUNT(*) FROM t", alter, [])
@@ -204,18 +204,34 @@ tests =
                 , (SQLite, "COUNT(*) FROM t WHERE b IS NOT NULL", alter, ["main.v"])
                 , (SQLite, "COUNT(*) FILTER (WHERE b IS NOT NULL) FROM t", alter, ["main.v"])
                 , (SQLite, "* FROM t", alter, ["main.v"])
-                , (SQLite, "42 FROM t", alter, ["main.v"])
+                , (SQLite, "42 FROM t", alter, [])
+                , (SQLite, "42 AS b FROM t", alter, [])
+                , (SQLite, "42 FROM t", "DROP TABLE t;", ["main.v"])
+                , (SQLite, "42 FROM t ORDER BY b", alter, ["main.v"])
+                , (SQLite, "42 FROM t WHERE b > 0", alter, ["main.v"])
+                , (SQLite, "row_number() OVER (ORDER BY b) FROM t", alter, ["main.v"])
+                , (SQLite, "b FROM t", alter, ["main.v"])
+                , (SQLite, "a FROM t", alter, [])
+                , (SQLite, "random() FROM t", alter, ["main.v"])
+                , (SQLite, "WITH x AS (SELECT b FROM t) SELECT b FROM x", alter, ["main.v"])
+                , (SQLite, "TRUE FROM t", "ALTER TABLE t DROP COLUMN \"TRUE\";", ["main.v"])
+                , (PostgreSQL, "42 FROM t", alter, ["public.v"])
                 , (SQLite, "COUNT(*) FROM t", "DROP TABLE t;", ["main.v"])
                 , (SQLite, "COUNT(TRUE) FROM t", "ALTER TABLE t DROP COLUMN \"TRUE\";", ["main.v"])
                 , (PostgreSQL, "COUNT(*) FROM t", alter, ["public.v"])
                 ]
                 \(dialect, query, ddl, expected) -> do
-                    let sql = "CREATE TABLE t(a int, b int, \"TRUE\" int); CREATE VIEW v AS SELECT " <> query <> "; " <> ddl
+                    let body = if BSC.isPrefixOf "WITH " query then query else "SELECT " <> query
+                        sql = "CREATE TABLE t(a int, b int, \"TRUE\" int); CREATE VIEW v AS " <> body <> "; " <> ddl
                     parsed <- parseOrFail dialect sql
                     let units = parsedUnits parsed
                         initSess = parsedInitialSession parsed
                         (graph, _, commits, deps) = analyzeStatementsForLint initSess units
                         report = analyzeStaticRisks dialect initSess sql units graph commits deps
+                    assertEqual
+                        "the destructive DDL finding survives even without dependents"
+                        [if null expected then SeverityInfo else SeverityWarning]
+                        [findingSeverity f | f <- lintFindings report, findingCode f == "destructive-ddl"]
                     assertEqual
                         (show (dialect, query, ddl))
                         expected

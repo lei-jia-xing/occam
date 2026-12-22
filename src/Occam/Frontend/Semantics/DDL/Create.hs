@@ -95,6 +95,7 @@ import Occam.Frontend.Semantics.Query (
     addUnmodeledBarriers,
     classifyQueryReadMode,
     extractViewLineage,
+    provesConstantRowProjection,
     queryOutputColumns,
     queryOutputTypeBindings,
     runAnalysisVisitor,
@@ -887,6 +888,9 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewOrReplace = AST.createOrReplace createStmt
                         , Core.viewCountsRows = case AST.createViewBody cv of
                             AST.ViewBodyQuery (L _ q) -> classifyQueryReadMode ctx q visitor excluded == Core.ReadRowCount
+                            AST.ViewBodyOpaque _ -> False
+                        , Core.viewHasConstantRowProjection = case AST.createViewBody cv of
+                            AST.ViewBodyQuery (L _ q) -> ctxDialect ctx == SQLite && provesConstantRowProjection ctx q visitor excluded
                             AST.ViewBodyOpaque _ -> False
                         , Core.viewColumnLineage = lineage
                         , Core.viewConditionColumns = condCols

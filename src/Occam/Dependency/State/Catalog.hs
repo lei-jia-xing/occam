@@ -309,6 +309,7 @@ data RelationState = RelationState
     , relTableTypes :: !(Set Name)
     , relTableDomains :: !(Set Name)
     , relViewCountsRows :: !Bool
+    , relViewHasConstantRowProjection :: !Bool
     , relColumnLineage :: ![ViewColumnLineage]
     , relConditionColumns :: ![SourceColumn]
     , relFieldCandidates :: ![SourceColumn]
@@ -521,6 +522,7 @@ newRelation kind =
         , relTableTypes = Set.empty
         , relTableDomains = Set.empty
         , relViewCountsRows = False
+        , relViewHasConstantRowProjection = False
         , relColumnLineage = []
         , relConditionColumns = []
         , relFieldCandidates = []
