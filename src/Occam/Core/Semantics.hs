@@ -27,6 +27,7 @@ module Occam.Core.Semantics (
     dmlEventTarget,
     mapDmlTarget,
     CatalogOp (..),
+    SqliteHeaderField (..),
     SemanticFacts (..),
 ) where
 
@@ -205,6 +206,10 @@ data TriggerDef = TriggerDef
     }
     deriving (Eq, Show)
 
+-- | Writable SQLite database-header fields supported by the model.
+data SqliteHeaderField = SqliteUserVersion | SqliteApplicationId
+    deriving (Eq, Ord, Show)
+
 -- | DDL or schema catalog operation emitted by a single SQL statement.
 data CatalogOp
     = DefineTableOp !TableDef
@@ -221,6 +226,8 @@ data CatalogOp
     | ReadOp !ReadFact
     | ReadAttachedMetadataOp !NameRef
     | ReadCatalogOp
+    | ReadSqliteMainHeaderOp !SqliteHeaderField
+    | WriteSqliteMainHeaderOp !SqliteHeaderField
     | ReadFieldOp !SourceColumn
     | ReadTypeOp !TypeRefOp
     | -- Check the write's transaction access without interpreting its

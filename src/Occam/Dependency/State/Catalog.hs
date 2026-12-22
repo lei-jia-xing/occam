@@ -86,7 +86,7 @@ import Occam.Core.Schema (
     ViewColumnLineage (..),
     WriteKind (..),
  )
-import Occam.Core.Semantics (TriggerBody, TriggerEvent, TriggerTiming)
+import Occam.Core.Semantics (SqliteHeaderField, TriggerBody, TriggerEvent, TriggerTiming)
 import Occam.Core.Types (StatementId)
 import Optics.Core ((%~), (&))
 
@@ -435,6 +435,7 @@ data Catalog = Catalog
     , catalogDomains :: !(Map Name DomainState)
     , catalogStatistics :: !(Map Name StatisticsState)
     , catalogSchemas :: !(Map Name DefinitionState)
+    , catalogSqliteMainHeaders :: !(Map SqliteHeaderField DefinitionState)
     , catalogNextUnnamedConstraint :: !Int
     -- ^ Monotonic serial for naming unnamed constraints.
     }
@@ -462,6 +463,7 @@ emptyCatalog =
         , catalogDomains = Map.empty
         , catalogStatistics = Map.empty
         , catalogSchemas = Map.empty
+        , catalogSqliteMainHeaders = Map.empty
         , catalogNextUnnamedConstraint = 0
         }
 

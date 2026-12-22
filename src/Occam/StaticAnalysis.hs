@@ -539,6 +539,8 @@ opTargetNames = \case
     ReadOp _ -> []
     ReadAttachedMetadataOp _ -> []
     ReadCatalogOp -> []
+    ReadSqliteMainHeaderOp _ -> []
+    WriteSqliteMainHeaderOp _ -> []
     ReadFieldOp _ -> []
     ReadTypeOp _ -> []
     CheckCatalogWriteOp _ -> []

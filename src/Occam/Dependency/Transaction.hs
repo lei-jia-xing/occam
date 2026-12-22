@@ -549,6 +549,8 @@ restoreCatalog sid snapshot current =
                 restoreStatisticsMap sid snapshot current
             , catalogSchemas =
                 restoreDefinitionMap sid (catalogSchemas snapshot) (catalogSchemas current)
+            , catalogSqliteMainHeaders =
+                restoreDefinitionMap sid (catalogSqliteMainHeaders snapshot) (catalogSqliteMainHeaders current)
             , catalogNextUnnamedConstraint =
                 max
                     (catalogNextUnnamedConstraint snapshot)
@@ -862,10 +864,11 @@ definitionRestorePolicy =
 
 -- | Restore type/schema definition states from a transaction snapshot.
 restoreDefinitionMap ::
+    (Ord key) =>
     StatementId ->
-    Map Name DefinitionState ->
-    Map Name DefinitionState ->
-    Map Name DefinitionState
+    Map key DefinitionState ->
+    Map key DefinitionState ->
+    Map key DefinitionState
 restoreDefinitionMap = restoreMap definitionRestorePolicy
 
 -- | Clear the marker recording which statement restored a definition.
