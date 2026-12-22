@@ -311,6 +311,8 @@ data MergeClause = MergeClause
 -- | Action selected by a MERGE clause, including default-value insertion.
 data MergeAction
     = MergeUpdate ![Located Assignment]
+    | -- | Bound source output names, not synthetic assignments.
+      MergeUpdateByName ![NamePart]
     | MergeInsert ![Located NamePart] ![Located Expr]
     | MergeInsertDefaultValues
     | MergeDelete

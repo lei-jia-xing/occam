@@ -667,6 +667,7 @@ returningOutput _ = Core.DmlReturning
 mergeArm :: AnalysisContext -> AST.MergeAction -> Maybe (Core.MergeArm Core.Ident)
 mergeArm ctx = \case
     AST.MergeUpdate assigns -> Just (Core.MergeSets (assignmentColumns ctx assigns))
+    AST.MergeUpdateByName cols -> Just (Core.MergeSets (map (canonicalIdent ctx IdentColumn) cols))
     AST.MergeInsert cols _ -> Just (Core.MergeAdds (map (canonicalIdent ctx IdentColumn . locValue) cols))
     AST.MergeInsertDefaultValues -> Just (Core.MergeAdds [])
     AST.MergeDelete -> Just Core.MergeRemoves

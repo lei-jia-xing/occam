@@ -1208,6 +1208,18 @@ duckdbSemanticsTests =
             f3 <- parseSingleFacts DuckDB "SELECT * FROM read_csv('data.csv', delim = '|', nullstr = 'NA');"
             assertEqual "no barriers" [] (factBarriers f3)
             assertEqual "named options file" [plainRef [Ident "data.csv"]] (map readSource (readFacts f3))
+        , testCase "DuckDB implicit MERGE updates the derived source's effective names" do
+            forM_
+                [ ("(SELECT 7 AS j) s", ["j"])
+                , ("(SELECT 7 AS old, 9 AS i) s(J)", ["j", "i"])
+                , ("(SELECT 7 AS j, 9 AS j) s(i)", ["i", "j"])
+                ]
+                $ \(source, expected) -> do
+                    facts <-
+                        parseSingleFacts
+                            DuckDB
+                            ("MERGE INTO t USING " <> source <> " ON true WHEN MATCHED THEN UPDATE BY NAME;")
+                    assertEqual "target columns" [map Ident expected] (map dataWriteColumns (writeFacts facts))
         , testCase "DuckDB MERGE USING reads the written keys on both inputs" do
             facts <-
                 parseSingleFacts

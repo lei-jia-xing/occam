@@ -32,6 +32,7 @@ module Occam.Frontend.AST.Query (
     SelectQuantifier (..),
     MySQLSelectModifier (..),
     SelectItem (..),
+    writtenOutputName,
     GroupByClause (..),
     GroupByKeys (..),
     GroupByExpansion (..),
@@ -352,6 +353,16 @@ data SelectItem = SelectItem
     , selectItemAsWritten :: !Bool
     }
     deriving (Eq, Show)
+
+-- | Written alias or final column component, before any binder expansion.
+writtenOutputName :: SelectItem -> Maybe (Located NamePart)
+writtenOutputName item = case selectItemAlias item of
+    Just al -> Just (aliasName (locValue al))
+    Nothing -> case locValue (selectItemExpr item) of
+        ExprColumn (L _ (Name parts)) -> case reverse parts of
+            lastPart : _ -> Just lastPart
+            [] -> Nothing
+        _ -> Nothing
 
 {- | Explicit GROUP BY keys and any ClickHouse suffixes. Each suffix has its
 own span, even when TOTALS is written before the expansion.

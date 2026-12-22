@@ -423,6 +423,7 @@ visitMerge m = do
         traverse_ visitLocatedExpr (AST.mergeClauseCondition cl)
         case AST.mergeClauseAction cl of
             AST.MergeUpdate assigns -> traverse_ visitAssignment assigns
+            AST.MergeUpdateByName _ -> pure ()
             AST.MergeInsert _ exprs -> traverse_ visitLocatedExpr exprs
             AST.MergeInsertDefaultValues -> pure ()
             AST.MergeDelete -> pure ()
@@ -435,6 +436,7 @@ visitMerge m = do
     where
         matchedUpdate cl
             | AST.MergeUpdate _ <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
+            | AST.MergeUpdateByName _ <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
             | otherwise = False
 
 visitReturning ::

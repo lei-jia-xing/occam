@@ -174,6 +174,22 @@ cteBodyTests =
             assertRejected duckdbProfile "SELECT 20^@>2"
             assertRejected duckdbProfile "SELECT 'hello' ^ @ 'he'"
             assertRejected sqliteProfile "SELECT 'hello' ^@ 'he'"
+        , testCase "DuckDB implicit MERGE defers unknown or uniquified outputs" $ do
+            let merge src selector = "MERGE INTO t USING " <> src <> " ON true WHEN " <> selector <> " THEN UPDATE BY NAME"
+            forM_ ["src", "(SELECT * FROM src) s", "(SELECT 1 AS j, 2 AS J) s", "(SELECT 1 AS i, 2 AS j) s(j)"] $ \src ->
+                case parseScript duckdbProfile (merge src "MATCHED") of
+                    Left err -> assertEqual "unproven mapping, not invalid SQL" ParseUnsupported (parseErrorKind err)
+                    Right parsed -> assertFailure (show parsed)
+            forM_
+                [ "MATCHED BY SOURCE"
+                , "MATCHED BY TARGET"
+                , "NOT MATCHED"
+                , "NOT MATCHED BY SOURCE"
+                , "NOT MATCHED BY TARGET"
+                ]
+                $ \selector ->
+                    assertRejected duckdbProfile (merge "(SELECT 7 AS j) s" selector)
+            assertRejected postgresqlProfile (merge "(SELECT 7 AS j) s" "MATCHED")
         , testCase "DuckDB MERGE USING keys have their own syntax and spans" $ do
             let prefix = "MERGE INTO t USING s AS src "
                 suffix = " WHEN MATCHED THEN DELETE;"
@@ -1232,6 +1248,7 @@ postgresMergeActionTests =
         actionTag :: MergeAction -> String
         actionTag = \case
             MergeUpdate _ -> "UPDATE"
+            MergeUpdateByName _ -> "UPDATE BY NAME"
             MergeDelete -> "DELETE"
             MergeInsert _ _ -> "INSERT"
             MergeInsertDefaultValues -> "DEFAULT"
