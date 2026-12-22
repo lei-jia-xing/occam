@@ -25,6 +25,7 @@ module Occam.Frontend.Context (
     canonicalIdentText,
     isVariableIdent,
     isColumnsSelectorName,
+    clickHouseColumnMatcher,
     isUserVariableIdent,
     nameParts,
     namePartsWith,
@@ -343,6 +344,16 @@ isVariableIdent (AST.NamePart raw quoted) =
 isColumnsSelectorName :: AST.Name -> Bool
 isColumnsSelectorName (AST.Name [L _ (AST.NamePart raw False)]) = asciiEqCI "COLUMNS" raw
 isColumnsSelectorName _ = False
+
+{- | Only an unquoted COLUMNS keyword denotes a matcher. Its optional
+qualifier names a projection source, not a function namespace.
+-}
+clickHouseColumnMatcher :: AST.Name -> Maybe (Maybe AST.Name)
+clickHouseColumnMatcher (AST.Name parts) = case reverse parts of
+    L _ (AST.NamePart raw False) : rest
+        | asciiEqCI "COLUMNS" raw ->
+            Just (case rest of [] -> Nothing; _ -> Just (AST.Name (reverse rest)))
+    _ -> Nothing
 
 -- | True if @part@ is an unquoted user-defined variable (@@\@name@@, not @\@\@sys@ or bare @\@@).
 isUserVariableIdent :: AST.NamePart -> Bool

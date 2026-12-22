@@ -541,7 +541,7 @@ collectStmtStars profile rules = walkStmt Set.empty
                 compositeAcc =
                     ( []
                     , (projNestedQualifiedStarComposite projection && queryHasNestedQualifiedStar q)
-                        || (dialect == DuckDB && queryHasColumnsSelector q)
+                        || queryHasColumnsSelector dialect q
                     )
              in combineStar [withAcc, bodyAcc, orderAcc, limAcc, compositeAcc]
 

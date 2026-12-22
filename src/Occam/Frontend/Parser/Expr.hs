@@ -55,7 +55,7 @@ import Data.Vector qualified as V
 import Data.Word (Word8)
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
-import Occam.Frontend.Context (isColumnsSelectorName, unquoteNamePart)
+import Occam.Frontend.Context (clickHouseColumnMatcher, isColumnsSelectorName, unquoteNamePart)
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr.Operators
@@ -957,10 +957,24 @@ nameSuffix name = do
             _ <- advanceTok
             star <- advanceTok
             parseOptionalWildcardModifier (L (mergeSpan (locSpan name) (locSpan star)) (ExprQualifiedStar name))
-        (Just (L _ TokLParen), _) ->
-            tryParseSpecialScalarFunc exprCallbacks name
-                >>= maybe (rewrap ExprCall <$> parseFunctionCallTail name) pure
+        (Just (L _ TokLParen), _) -> do
+            style <- asksGrammar (exprStarModifiers . gramExpr)
+            if style == StarModifierClickHouseExcept && isJust (clickHouseColumnMatcher (locValue name))
+                then do
+                    call <- parseFunctionCallTail name
+                    case locValue call of
+                        FunctionCall _ [] False args [] Nothing Nothing [] Nothing Nothing Nothing
+                            | validMatcher args -> parseOptionalWildcardModifier (rewrap ExprCall call)
+                        _ -> unexpectedHere "expected a pattern string or column names in ClickHouse COLUMNS"
+                else
+                    tryParseSpecialScalarFunc exprCallbacks name
+                        >>= maybe (rewrap ExprCall <$> parseFunctionCallTail name) pure
         _ -> pure (L (locSpan name) (ExprColumn name))
+    where
+        validMatcher [L _ (FunctionArgExpr (L _ (ExprLiteral (Literal LitString _))))] = True
+        validMatcher args = not (null args) && all isColumnArg args
+        isColumnArg (L _ (FunctionArgExpr (L _ (ExprColumn _)))) = True
+        isColumnArg _ = False
 
 parseOptionalWildcardModifier :: Located Expr -> P (Located Expr)
 parseOptionalWildcardModifier baseExpr = do

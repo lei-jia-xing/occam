@@ -67,7 +67,7 @@ extractViewLineage ctx query mExplicitCols visitor excluded
         || (ctxDialect ctx == ClickHouse && AST.queryHasFetchOrRowOffset query)
         -- Even an explicit view column list can label just a prefix of a
         -- COLUMNS expansion. Zipping it to syntactic items is not sound.
-        || (ctxDialect ctx == DuckDB && queryHasColumnsSelector query)
+        || queryHasColumnsSelector (ctxDialect ctx) query
         || not (null (vsPositionalInputs visitor))
         || not (null (vsMySQLTableAccess visitor))
         || not (null (vsMariaDBSystemTime visitor)) =
