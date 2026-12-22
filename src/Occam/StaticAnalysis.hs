@@ -538,6 +538,7 @@ opTargetNames = \case
     DetachSchemaOp ident -> [Name [ident]]
     ReadOp _ -> []
     ReadAttachedMetadataOp _ -> []
+    ReadTableCounterOp target -> [nameRefName target]
     ReadCatalogOp -> []
     ReadSqliteMainHeaderOp _ -> []
     WriteSqliteMainHeaderOp _ -> []

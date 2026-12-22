@@ -582,7 +582,46 @@ staticSliceAndLintTests =
                     assertEqual "schema-only slice" (definition <> showStmt) out
             forM_ ["mysql", "mariadb"] $ \dialect -> do
                 check dialect "CREATE TABLE tracked (i INT);\n" "SHOW COLUMNS FROM tracked;\n"
+                check dialect "CREATE TABLE tracked (i INT);\n" "SHOW CREATE TABLE tracked;\n"
             check "clickhouse" "CREATE TABLE tracked (i Int32) ENGINE=Memory;\n" "show create table tracked;\n"
+        , testCase "MySQL-family SHOW CREATE TABLE retains only the matching counter history" $ do
+            forM_ ["mysql", "mariadb"] $ \dialect -> do
+                let def = "CREATE TABLE tracked (i INT AUTO_INCREMENT PRIMARY KEY);\n"
+                    first = "INSERT INTO tracked VALUES (100);\n"
+                    second = "INSERT INTO tracked VALUES (NULL);\n"
+                    ddl = "SHOW CREATE TABLE tracked;\n"
+                    noise = "CREATE TABLE other (i INT AUTO_INCREMENT PRIMARY KEY);\nINSERT INTO other VALUES (999);\n"
+                    sql = def <> first <> noise <> second <> ddl
+                (code, out, err) <-
+                    runOccamCLIWithStdin ["-d", dialect, "--slice", "backward", "--line", "6", "-"] sql
+                assertEqual err ExitSuccess code
+                assertEqual
+                    "retain table and counter history, not unrelated counters"
+                    (def <> first <> second <> ddl)
+                    out
+        , testCase "MySQL-family SHOW CREATE respects counter slots and schema-only targets" $ do
+            forM_ ["mysql", "mariadb"] $ \dialect -> do
+                let def = "CREATE TABLE tracked (i INT AUTO_INCREMENT PRIMARY KEY);\n"
+                    rows = "INSERT INTO tracked VALUES (100);\n"
+                    update = "UPDATE tracked SET i=200 WHERE i=100;\n"
+                    truncateSql = "TRUNCATE TABLE tracked;\n"
+                    alter = "ALTER TABLE tracked AUTO_INCREMENT=300;\n"
+                    showStmt = "SHOW CREATE TABLE tracked;\n"
+                    temp = "CREATE TEMPORARY TABLE tracked (i INT);\n"
+                    view = "CREATE VIEW tracked AS SELECT 42 AS i;\n"
+                forM_
+                    [ ([def, rows, update], [def, rows, update])
+                    , ([def, rows, truncateSql], [def, truncateSql])
+                    , ([def, rows, alter], [def, rows, alter])
+                    , ([def, rows, temp], [temp])
+                    , ([view], [view])
+                    , ([], [])
+                    ]
+                    \(prefix, expected) -> do
+                        let args = ["-d", dialect, "--slice", "backward", "--line", show (length prefix + 1), "-"]
+                        (code, out, err) <- runOccamCLIWithStdin args (mconcat prefix <> showStmt)
+                        assertEqual err ExitSuccess code
+                        assertEqual ("slice for " ++ show prefix) (mconcat expected <> showStmt) out
         , testCase "DuckDB backward slice preserves a dependency used only by the list step" $ do
             let setup = "CREATE TABLE steps(n INT);\nINSERT INTO steps VALUES (2);\n"
                 query = "SELECT [1,2,3][:-:(SELECT n FROM steps)];\n"

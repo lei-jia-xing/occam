@@ -8305,6 +8305,30 @@ mysqlRecomputedIndexTests server =
                         (IntSet.member (root - 3) deps)
                     forM_ server $ \srv -> forM_ [sql, cut] (assertEqual "valid row" "7" <=< execMysqlOrFail "computed index" srv [])
 
+mysqlFamilyShowCreateReplay :: SQLDialect -> MysqlServer -> TestTree
+mysqlFamilyShowCreateReplay dialect srv =
+    testCase "SHOW CREATE TABLE preserves native schema and AUTO_INCREMENT text" $ do
+        let ordinary = "CREATE TABLE tracked (i INT);"
+            counted = "CREATE TABLE tracked (i INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB;"
+            explicit = "INSERT INTO tracked VALUES (100);"
+            automatic = "INSERT INTO tracked VALUES (NULL);"
+            root = "SHOW CREATE TABLE tracked;"
+        forM_
+            [ ([ordinary, explicit], Nothing)
+            , ([counted, explicit, automatic], Just "AUTO_INCREMENT=102")
+            , ([counted, explicit, "ALTER TABLE tracked AUTO_INCREMENT=300;"], Just "AUTO_INCREMENT=300")
+            , ([counted, explicit, "TRUNCATE TABLE tracked;"], Nothing)
+            ]
+            \(prefix, expectedCounter) -> do
+                let script = BSC.unlines (prefix ++ [root])
+                (_, _, _, cut) <- parseAndSlice dialect script (length prefix + 1)
+                full <- execMysqlOrFail "SHOW CREATE original" srv [] script
+                forM_ expectedCounter \counter ->
+                    assertBool
+                        ("expected next counter " ++ T.unpack counter ++ " in " ++ T.unpack full)
+                        (counter `T.isInfixOf` full)
+                assertEqual "native SHOW bytes" full =<< execMysqlOrFail "SHOW CREATE slice" srv [] cut
+
 mysqlSemanticTests :: MysqlServer -> TestTree
 mysqlSemanticTests srv =
     testGroup
@@ -8316,6 +8340,7 @@ mysqlSemanticTests srv =
         , mysqlLikeTests MySQL (Just srv)
         , mysqlMutationModifierTests MySQL (Just srv)
         , mysqlFamilyNativeCascadeTriggerTests MySQL srv
+        , mysqlFamilyShowCreateReplay MySQL srv
         , testCase "DROP TEMPORARY TABLE does not implicitly commit whereas DROP TABLE commits" $ do
             let sqlNoCommit =
                     BSC.unlines
@@ -8448,6 +8473,7 @@ mariadbSemanticTests srv =
         , mysqlLikeTests MariaDB (Just srv)
         , mysqlMutationModifierTests MariaDB (Just srv)
         , mysqlFamilyNativeCascadeTriggerTests MariaDB srv
+        , mysqlFamilyShowCreateReplay MariaDB srv
         , testCase "DROP TEMPORARY TABLE/SEQUENCE do not commit; CREATE TEMPORARY SEQUENCE commits" $ do
             let sqlDropTemp =
                     BSC.unlines

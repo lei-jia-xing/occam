@@ -225,6 +225,7 @@ data CatalogOp
     | DetachSchemaOp !Ident
     | ReadOp !ReadFact
     | ReadAttachedMetadataOp !NameRef
+    | ReadTableCounterOp !NameRef
     | ReadCatalogOp
     | ReadSqliteMainHeaderOp !SqliteHeaderField
     | WriteSqliteMainHeaderOp !SqliteHeaderField
