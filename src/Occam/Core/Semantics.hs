@@ -22,6 +22,8 @@ module Occam.Core.Semantics (
     TriggerBody (..),
     TriggerEffect (..),
     TriggerCreateMode (..),
+    RuleMutation (..),
+    RuleAction (..),
     TriggerDef (..),
     mapTriggerBody,
     dmlEventTarget,
@@ -206,6 +208,16 @@ data TriggerDef = TriggerDef
     }
     deriving (Eq, Show)
 
+-- | Bound row-producing actions; an unknown replacement is not a deletion.
+data RuleAction
+    = RuleAppend !TriggerEvent !NameRef ![Ident] ![Ident]
+    | RuleNoAction
+    | RuleUnmodeled
+    deriving (Eq, Show)
+
+data RuleMutation = SetRule !RuleAction | RemoveRule
+    deriving (Eq, Show)
+
 -- | Writable SQLite database-header fields supported by the model.
 data SqliteHeaderField = SqliteUserVersion | SqliteApplicationId
     deriving (Eq, Ord, Show)
@@ -216,6 +228,7 @@ data CatalogOp
     | DefineViewOp !ViewDef
     | DefineIndexOp !IndexDef
     | DefineTriggerOp !TriggerDef
+    | ChangeRuleOp !NameRef !Ident !RuleMutation
     | DefineSequenceOp !SequenceDef
     | DefineTypeOp !TypeDef
     | DefineDomainOp !DomainDef

@@ -133,6 +133,7 @@ import Occam.Dependency.State (
     Eval (..),
     RelationKey (..),
     RelationState (..),
+    RuleRoutes (..),
     ScanState (scanCatalogChanges, scanTransactions),
     SequenceKey (..),
     SequenceState (..),
@@ -822,6 +823,20 @@ writeRelationWithOutput output sid key kind columns only = do
             when (any ((== ReplaceDuplicate) . snd) rules) $
                 writeRelationFrom (SqlWrite NoDmlOutput) sid key (DeleteWrite DeleteReplaceConflictRows) [] only
     writeRelationFrom (SqlWrite output) sid key kind columns only
+    case (sessDefaultRelationSchema session, lookupRelation catalog key, dmlTagFor kind columns) of
+        (Just PostgreSQLPublic, Just owner, tag) | tag /= TagMerge ->
+            forM_ (foldMap ruleMayAppend (relRuleInserts owner)) $ \(event, (target, gen)) ->
+                when (eventMatches tag event) $ do
+                    current <- get
+                    let appendKind = InsertWrite ConflictError
+                    when
+                        ( (lookupRelation (evalCatalog current) target >>= relDefinition) == Just gen
+                            && Set.notMember (target, writeSignature appendKind []) (evalVisitedWrites current)
+                        )
+                        $ do
+                            when (tag /= TagInsert) (modify' (addDeps (relationReadDeps session catalog key ReadData [] only)))
+                            writeRelation sid target appendKind [] False
+        _ -> pure ()
 
 -- | Referential actions write rows transitively, but need not fire SQL triggers.
 data WriteOrigin = SqlWrite !DmlOutput | ForeignKeyAction deriving (Eq)

@@ -133,6 +133,77 @@ tests =
             check
                 ["CREATE SCHEMA aux;", "CREATE TABLE aux.t AS SELECT 41 AS i;", "SELECT i FROM aux.t;"]
                 [1 .. 3]
+        , testCase "PostgreSQL rewrite rules retain their bound append and unsuccessful replacements" $ do
+            let tab = "CREATE TABLE t(i int);"
+                hist = "CREATE TABLE hist(i int);"
+                rule = "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO hist VALUES(NEW.i);"
+                ins = "INSERT INTO t VALUES(41);"
+                obs = "SELECT sum(i) FROM hist;"
+                remove = "DROP RULE r ON t;"
+                cases =
+                    [ ([tab, hist, rule, ins, obs], [1 .. 5])
+                    ,
+                        (
+                            [ tab
+                            , "CREATE TABLE hist(i oid);"
+                            , "CREATE RULE r AS ON DELETE TO t DO ALSO INSERT INTO hist VALUES (OLD.tableoid);"
+                            , ins
+                            , "DELETE FROM t;"
+                            , "SELECT count(*) FROM hist;"
+                            ]
+                        , [1 .. 6]
+                        )
+                    , ([tab, hist, ins, obs], [2, 4])
+                    , ([tab, hist, rule, ins, remove, "INSERT INTO t VALUES(7);", obs], [1, 2, 3, 4, 7])
+                    , ([tab, hist, rule, "BEGIN;", remove, "ROLLBACK;", ins, obs], [1 .. 8])
+                    ,
+                        ( [tab, hist, rule, "ALTER TABLE hist RENAME TO audit;", hist, ins, "SELECT sum(i) FROM audit;"]
+                        , [1, 2, 3, 4, 6, 7]
+                        )
+                    ,
+                        (
+                            [ tab
+                            , hist
+                            , rule
+                            , "CREATE OR REPLACE RULE r AS ON INSERT TO t DO ALSO INSERT INTO missing VALUES(NEW.i);"
+                            , ins
+                            , obs
+                            ]
+                        , [1 .. 6]
+                        )
+                    ,
+                        (
+                            [ tab
+                            , hist
+                            , rule
+                            , "CREATE OR REPLACE RULE r AS ON INSERT TO t DO ALSO INSERT INTO hist VALUES(NEW.nope);"
+                            , ins
+                            , obs
+                            ]
+                        , [1 .. 6]
+                        )
+                    ,
+                        (
+                            [ tab
+                            , hist
+                            , rule
+                            , "CREATE OR REPLACE RULE r AS ON INSERT TO t DO ALSO INSERT INTO hist(nope) VALUES(NEW.i);"
+                            , ins
+                            , obs
+                            ]
+                        , [1 .. 6]
+                        )
+                    ]
+            forM_ cases $ \(statements, expected) -> do
+                let sql = BSC.unlines statements
+                parsed <- parseOrFail PostgreSQL sql
+                let units = parsedUnits parsed
+                    stmts = map unitStatement units
+                    session = parsedInitialSession parsed
+                    (graph, _, _, _) = analyzeStatementsForLint session units
+                    relaxed = buildRelaxedGraph session stmts graph
+                    (kept, _) = staticSliceSQL sql stmts relaxed SliceBackward (IntSet.singleton (length stmts))
+                assertEqual (BSC.unpack sql) expected (map (unStatementId . stmtId) kept)
         , testCase "forward object slice finds downstream views and queries" $ do
             let sql =
                     "CREATE TABLE users (id INT PRIMARY KEY);\n"

@@ -98,6 +98,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
+    RuleRoutes (..),
     ScanState,
     SequenceKey (..),
     SequenceState (sequenceDefinition),
@@ -629,6 +630,8 @@ updateViewSources sid session resolutionCatalog oldKey newKey catalog =
     catalog {catalogRelations = Map.mapWithKey updateRelation (catalogRelations catalog)}
     where
         newReference = NameRef (relationKeyName newKey) (relationKeyTemp newKey)
+        moveTarget (k, gen) = (if k == oldKey then newKey else k, gen)
+        moveRule routes = RuleRoutes (Set.map (fmap moveTarget) (ruleMayAppend routes))
         updateSources srcs
             | Set.member oldKey srcs = Set.insert newKey (Set.delete oldKey srcs)
             | otherwise = srcs
@@ -637,7 +640,8 @@ updateViewSources sid session resolutionCatalog oldKey newKey catalog =
                 markViewSourceRelease sid session resolutionCatalog oldKey viewKey relation
             | otherwise =
                 relation
-                    { relSources = updateSources (relSources relation)
+                    { relRuleInserts = fmap moveRule (relRuleInserts relation)
+                    , relSources = updateSources (relSources relation)
                     , relUnresolvedSources = Set.map updateUnresolved (relUnresolvedSources relation)
                     , relSourceReads = map updateRead (relSourceReads relation)
                     , relColumnLineage = map updateLineage (relColumnLineage relation)

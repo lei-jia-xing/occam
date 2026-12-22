@@ -19,6 +19,7 @@ module Occam.Dependency.State (
     BarrierKey (..),
     -- Catalog state
     RelationState (..),
+    RuleRoutes (..),
     -- | State for one index definition, its owning relation, and key columns.
     IndexState (..),
     -- | State for a trigger definition, timing, events, and body.

@@ -90,7 +90,12 @@ dropFacts ctx stmt baseFacts = case locValue (AST.dropObject stmt) of
             case AST.dropOnTable stmt >>= relationRef ctx . locValue of
                 Just target ->
                     appendFactOps
-                        [Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)]
+                        ( Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)
+                            : [ Core.ChangeRuleOp target (canonicalIdent ctx IdentOther name) Core.RemoveRule
+                              | objKind == AST.DropRule
+                              , [L _ (AST.Name [L _ name])] <- [AST.dropNames stmt]
+                              ]
+                        )
                         ( appendFactBarriers
                             [ Core.ScopedBarrier
                                 (Core.RelationScope target)
