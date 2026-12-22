@@ -54,6 +54,7 @@ import Occam.Core.Schema (
     RefreshOp (..),
     RelationKind (..),
     SequenceWrite (..),
+    SqliteVirtualModule (..),
     TruncateBehavior (..),
     TruncateIdentity (..),
     UpdateScope (..),
@@ -867,6 +868,10 @@ applyRelationWrite origin sid key kind columns only = do
         oldRowDeps
             | null matching = Set.empty
             | otherwise = relationReadDeps session catalog key ReadData [] only
+        -- FTS5 control writes such as rebuild can consume the current backing rows.
+        backingDeps = case relSqliteVirtualModule relation of
+            Just (SqliteVirtualBacking _) -> relationReadDeps session catalog key ReadData [] only
+            _ -> Set.empty
         signature = writeSignature kind columns
         output = case origin of
             SqlWrite dmlOutput -> dmlOutput
@@ -901,7 +906,13 @@ applyRelationWrite origin sid key kind columns only = do
                 addTouches
                     (relationTouchKeys key)
                     ( addDeps
-                        (Set.unions [relationWriteDeps session catalog key kind columns, triggerInputDeps, orderReleaseDeps])
+                        ( Set.unions
+                            [ relationWriteDeps session catalog key kind columns
+                            , triggerInputDeps
+                            , orderReleaseDeps
+                            , backingDeps
+                            ]
+                        )
                         evalMarked
                     )
          in if suppressOriginal

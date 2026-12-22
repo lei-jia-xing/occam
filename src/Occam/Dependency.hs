@@ -83,7 +83,12 @@ import Occam.Dependency.Define (
  )
 import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.Enforcement (referencedParentColumns)
-import Occam.Dependency.Query (fieldReadDeps, sqliteTriggerValidationSources, storedViewSourceKeys)
+import Occam.Dependency.Query (
+    fieldReadDeps,
+    schemaAttachmentDeps,
+    sqliteTriggerValidationSources,
+    storedViewSourceKeys,
+ )
 import Occam.Dependency.Rename (processRename)
 import Occam.Dependency.Resolve (resolveRelationKeys)
 import Occam.Dependency.Session (applySessionEffects)
@@ -454,6 +459,13 @@ processOp scan sid op =
         DefineDomainOp definition -> processDefineDomain sid definition
         DefineStatisticsOp definition -> processDefineStatistics sid definition
         DefineSchemaOp definition -> processDefineSchema sid definition
+        ObserveOpaqueAttachOp schema -> modify' $ \current ->
+            let session = evalSession current
+                marked =
+                    current
+                        { evalSession = session {sessOpaqueAttachBy = Map.insert schema sid (sessOpaqueAttachBy session)}
+                        }
+             in addDeps (schemaAttachmentDeps session schema) marked
         AttachSchemaOp schema -> modify' (processAttachSchema sid schema)
         DetachSchemaOp schema -> modify' (processDetachSchema sid schema)
         ReadOp readFact -> modify' (`processRead` readFact)
@@ -553,14 +565,8 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
             Set.unions [baseDeps, touchDeps, configDeps, declaredDeps]
         objectDeps = evalDeps eval
         attachedSchemaDeps =
-            Set.fromList
-                [ depSid
-                | SchemaBarrierKey (Name [schema]) <- touchedKeys
-                , Just depSid <-
-                    [ Map.lookup schema (sessAttachedBy resolutionSession)
-                    , Map.lookup schema (sessDetachedBy resolutionSession)
-                    ]
-                ]
+            Set.unions
+                [schemaAttachmentDeps resolutionSession schema | SchemaBarrierKey (Name [schema]) <- touchedKeys]
         detachedShadowDeps =
             Set.fromList
                 [ detachSid

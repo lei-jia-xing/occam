@@ -3,6 +3,7 @@ module Occam.Dependency.Query (
     relationDefinitionDeps,
     relationNameDeps,
     relationTargetDeps,
+    schemaAttachmentDeps,
     sequenceAccessDeps,
     createReleaseDeps,
     renameReleaseDeps,
@@ -116,6 +117,7 @@ import Occam.Core.Schema (
     SourceColumn (..),
     SqliteRowLayout (..),
     SqliteTableStorage (..),
+    SqliteVirtualModule (..),
     TriggerRef (..),
     UpdateScope (..),
     ViewColumnLineage (..),
@@ -154,6 +156,7 @@ import Occam.Dependency.Resolve (
     tableSchemaIndexKey,
     tableTypePath,
     typeLookupPath,
+    vacantRelationRelease,
     viewScope,
     viewTypeLookupPath,
  )
@@ -181,8 +184,11 @@ import Occam.Dependency.State (
     SequenceKey (..),
     SequenceState (..),
     SessionState (
+        sessAttachedBy,
         sessDefaultRelationSchema,
+        sessDetachedBy,
         sessForeignKeyChecks,
+        sessOpaqueAttachBy,
         sessSequenceTables,
         sessTempSchema,
         sessViewSourceBinding
@@ -259,6 +265,16 @@ sequenceAccessDeps session catalog ref key mode = case Map.lookup key entries of
                 ]
 
 -- | DML and DDL targets use ordinary relation resolution.
+schemaAttachmentDeps :: SessionState -> Ident -> Set StatementId
+schemaAttachmentDeps session schema =
+    Set.fromList
+        ( catMaybes
+            [ Map.lookup schema (sessOpaqueAttachBy session)
+            , Map.lookup schema (sessAttachedBy session)
+            , Map.lookup schema (sessDetachedBy session)
+            ]
+        )
+
 relationTargetDeps :: SessionState -> Catalog -> RelationKey -> NameRef -> Set StatementId
 relationTargetDeps session = relationNameDeps (resolveRelationKeys session)
 
@@ -1491,9 +1507,25 @@ relationReadDepsIn parent session catalog key mode columns only =
                         viewTypeDeps session catalog enclosing current (relViewTypeNames relation)
                             `Set.union` nestedNameDeps enclosing current relation
                             `Set.union` viewReadDeps enclosing seen' current relation currentMode currentCols
+                    backingDeps = case relSqliteVirtualModule relation of
+                        Just (SqliteVirtualBacking ref)
+                            | currentMode /= ReadSchema ->
+                                Set.unions
+                                    ( backingAttachment ref
+                                        : [ Set.unions
+                                                [ relationTargetDeps session catalog target ref
+                                                , maybe Set.empty Set.singleton (vacantRelationRelease catalog target)
+                                                , go Nothing seen' target ReadData Nothing
+                                                ]
+                                          | target <- resolveRelationKeys session catalog ref
+                                          ]
+                                    )
+                        _ -> Set.empty
                     childDeps = childReadDeps seen' current currentMode currentCols
-                 in base `Set.union` dataDeps `Set.union` sourceDeps `Set.union` childDeps
+                 in Set.unions [base, dataDeps, sourceDeps, childDeps, backingDeps]
             | otherwise = Set.empty
+        backingAttachment (NameRef (Name [schema, _]) False) = schemaAttachmentDeps session schema
+        backingAttachment _ = Set.empty
         -- A rename or drop in the outer view's schema can expose a
         -- fallback even though a direct read of the temp view is unchanged.
         nestedNameDeps enclosing current relation

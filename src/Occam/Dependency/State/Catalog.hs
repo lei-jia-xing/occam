@@ -82,6 +82,7 @@ import Occam.Core.Schema (
     RelationKind (TableRelation),
     SourceColumn (..),
     SqliteTableStorage,
+    SqliteVirtualModule,
     TableRollbackPolicy (..),
     ViewColumnLineage (..),
     ViewReadEffect,
@@ -252,7 +253,7 @@ data RelationState = RelationState
     , relColumns :: !(Set Ident)
     , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
     , relSqliteStorage :: !(Maybe SqliteTableStorage)
-    , relSqliteVirtualModule :: !(Maybe Ident)
+    , relSqliteVirtualModule :: !(Maybe SqliteVirtualModule)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))

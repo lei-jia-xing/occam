@@ -50,8 +50,10 @@ import Occam.Frontend.Context (
     IdentifierClass (..),
     canonicalIdent,
     definitionName,
+    foldIdentText,
     indexOwnerRef,
     nameFromAST,
+    relationFromParts,
     relationRef,
     sliceSource,
     unitSource,
@@ -60,6 +62,7 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Lexer (
     LexResult (..),
+    LiteralKind (LitString),
     Token (..),
     WordToken (..),
     asciiEqCI,
@@ -1394,13 +1397,48 @@ virtualTableDefinition ctx cvt name temporary =
         , Core.tableInheritParents = []
         , Core.tableOnCommit = Nothing
         , Core.tableSqliteStorage = Nothing
-        , Core.tableSqliteVirtualModule =
-            case AST.nameParts (locValue (AST.createVirtualTableModule cvt)) of
-                [L _ part] | ctxDialect ctx == SQLite -> Just (Core.Ident (T.toLower (unquoteNamePart part)))
-                _ -> Nothing
+        , Core.tableSqliteVirtualModule = sqliteVirtualModule ctx cvt name temporary
         , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt
         , Core.tableOrReplace = False
         }
+
+-- SQLite passes module argv as text, not SQL relation references.
+sqliteVirtualModule ::
+    AnalysisContext -> AST.CreateVirtualTable -> Core.Name -> Bool -> Maybe Core.SqliteVirtualModule
+sqliteVirtualModule ctx cvt (Core.Name ownerName) temporary
+    | ctxDialect ctx /= SQLite = Nothing
+    | otherwise = Just (maybe Core.SqliteVirtualModule Core.SqliteVirtualBacking backing)
+    where
+        ownerSchema
+            | temporary = Core.Ident "temp"
+            | [schema, _] <- ownerName = schema
+            | otherwise = Core.Ident "main"
+        args = AST.createVirtualTableArgs cvt
+        backing = case AST.nameParts (locValue (AST.createVirtualTableModule cvt)) of
+            [L _ part] -> case T.toLower (unquoteNamePart part) of
+                "fts5" -> case [ name
+                               | L _ (AST.VirtualTableExpression (L _ (AST.ExprBinary AST.OpEq lhs rhs))) <- args
+                               , Just (Core.Ident "content") <- [argumentName lhs]
+                               , Just name <- [argumentName rhs]
+                               ] of
+                    [name] -> Just (qualified ownerSchema name)
+                    _ -> Nothing
+                "fts5vocab" -> case args of
+                    [target, _] -> qualified ownerSchema <$> argumentName target
+                    [schema, target, _] | temporary -> qualified <$> argumentName schema <*> argumentName target
+                    _ -> Nothing
+                _ -> Nothing
+            _ -> Nothing
+        qualified schema target = relationFromParts SQLite [schema, target]
+        argumentName :: Located a -> Maybe Core.Ident
+        argumentName (L sp _) =
+            let raw = unsafeSliceSource ctx sp
+                firstToken = locValue . fst <$> V.uncons (lexTokens (lexSQL (ctxProfile ctx) raw))
+                name = case firstToken of
+                    Just (TokWord word) | isJust (wordQuote word) -> unquoteNamePart (AST.NamePart (wordRaw word) True)
+                    Just (TokLiteral LitString value) -> unquoteNamePart (AST.NamePart value True)
+                    _ -> TE.decodeUtf8 raw
+             in if T.null name then Nothing else Just (foldIdentText (ctxIdentRules ctx) IdentRelation True name)
 
 virtualShadowTable :: Core.TableDef -> Core.NameRef -> Text -> Maybe Core.TableDef
 virtualShadowTable tbl target suffix = do

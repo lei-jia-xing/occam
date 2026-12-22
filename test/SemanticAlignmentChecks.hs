@@ -83,7 +83,11 @@ import Occam.Proposals (buildRelaxedGraph)
 import Occam.Slicer (backwardSliceFast)
 import Occam.StaticAnalysis (SliceDirection (SliceBackward), staticSliceSQL)
 import SemanticAlignmentChecks.ClickHouse qualified as ClickHouse
-import SemanticAlignmentChecks.SliceAssertions (parseAndSlice, singleUnitFacts)
+import SemanticAlignmentChecks.SliceAssertions (
+    parseAndSlice,
+    relaxedBackwardSlice,
+    singleUnitFacts,
+ )
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 import TestSupport (executeDuckDBFixture)
@@ -4440,6 +4444,90 @@ sqliteSemanticTests =
                 native <- execSqliteOrFail sql
                 assertEqual "original matches row 1" [[Number 1]] native
                 assertEqual "slice preserves the FTS5 match" native =<< execSqliteOrFail sliced
+        , testCase "SQLite FTS5 reads the current generation in the module database" $ do
+            let replay setup expected = do
+                    let sql = BSC.unlines setup
+                        root = length setup
+                    (parsed, graph, _, _) <- parseAndSlice SQLite sql root
+                    let (_, cut) = relaxedBackwardSlice sql parsed graph root
+                    assertEqual "native result" expected =<< execSqliteOrFail sql
+                    assertEqual "default slice replay" expected =<< execSqliteOrFail cut
+            replay
+                [ "CREATE VIRTUAL TABLE ft USING fts5(body,content='backing');"
+                , "CREATE TABLE backing(body);"
+                , "INSERT INTO backing VALUES('old');"
+                , "DROP TABLE backing;"
+                , "CREATE TABLE backing(body);"
+                , "INSERT INTO backing VALUES('new');"
+                , "CREATE TEMP TABLE backing(body);"
+                , "INSERT INTO temp.backing VALUES('hidden');"
+                , "SELECT body FROM ft;"
+                ]
+                [[String "new"]]
+            -- The embedded oracle restricts shadow-table creation for unusual identifiers.
+            forM_ [("123", "123"), ("a . b", "a . b"), ("'a'||'b'", "a")] \(arg, name) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE VIRTUAL TABLE [" <> name <> "] USING fts5(body);"
+                            , "INSERT INTO [" <> name <> "] VALUES('term');"
+                            , "CREATE VIRTUAL TABLE v USING fts5vocab(" <> arg <> ",row);"
+                            , "SELECT term FROM v;"
+                            ]
+                (parsed, graph, _, _) <- parseAndSlice SQLite sql 4
+                assertEqual
+                    "retain vocabulary data"
+                    (IntSet.fromList [1 .. 4])
+                    (fst (relaxedBackwardSlice sql parsed graph 4))
+            replay
+                [ "ATTACH ':memory:' AS aux;"
+                , "CREATE VIRTUAL TABLE aux.docs USING fts5(body);"
+                , "INSERT INTO aux.docs VALUES('attached');"
+                , "CREATE VIRTUAL TABLE temp.v USING fts5vocab(aux,docs,row);"
+                , "SELECT term FROM v;"
+                ]
+                [[String "attached"]]
+            replay
+                [ "CREATE TEMP TABLE backing(body);"
+                , "INSERT INTO temp.backing VALUES('temporary');"
+                , "CREATE VIRTUAL TABLE temp.ft USING fts5(body,content='backing');"
+                , "SELECT body FROM temp.ft;"
+                ]
+                [[String "temporary"]]
+            let externalSetup =
+                    [ "CREATE TABLE ft_content(body);"
+                    , "INSERT INTO ft_content VALUES('external');"
+                    , "CREATE VIRTUAL TABLE ft USING fts5(body,content='ft_content');"
+                    ]
+            replay (externalSetup ++ ["SELECT body FROM ft;"]) [[String "external"]]
+            replay (externalSetup ++ ["DROP TABLE ft;", "SELECT body FROM ft_content;"]) [[String "external"]]
+            let attachedOnly =
+                    BSC.unlines
+                        [ "ATTACH 'preseeded' AS aux;"
+                        , "CREATE VIRTUAL TABLE temp.v USING fts5vocab(aux,docs,row);"
+                        , "SELECT term FROM v;"
+                        ]
+            (parsed, graph, _, _) <- parseAndSlice SQLite attachedOnly 3
+            assertEqual
+                "attach still supplies the implicit module source"
+                (IntSet.fromList [1, 2, 3])
+                (fst (relaxedBackwardSlice attachedOnly parsed graph 3))
+        , testCase "SQLite FTS5 external-content match retains the release after rebuild" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE docs(body);"
+                        , "INSERT INTO docs VALUES('old');"
+                        , "CREATE VIRTUAL TABLE ft USING fts5(body,content='docs');"
+                        , "INSERT INTO ft(ft) VALUES('rebuild');"
+                        , "DROP TABLE docs;"
+                        , "SELECT body FROM ft('old');"
+                        ]
+            (parsed, graph, _, _) <- parseAndSlice SQLite sql 6
+            let (kept, cut) = relaxedBackwardSlice sql parsed graph 6
+            assertBool "retain DROP of the module backing" (IntSet.member 5 kept)
+            forM_ [sql, cut] $
+                executeSqliteCandidate >=> \case
+                    Left err -> assertBool ("expected missing docs: " <> show err) ("no such table" `T.isInfixOf` err)
+                    Right rows -> assertFailure ("expected missing FTS5 backing, got " <> show rows)
         , testCase "SQLite invoking an ordinary view preserves its not-a-function error" $ do
             let sql =
                     BSC.unlines
