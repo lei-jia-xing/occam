@@ -5,6 +5,7 @@ modular submodules under @Occam.Frontend.Semantics.*@.
 -}
 module Occam.Frontend.Semantics (
     statementSemantics,
+    isRoutineDDL,
     emptySemanticFacts,
 ) where
 
@@ -279,7 +280,8 @@ analyzeStatement ctx stmt
             baseFacts =
                 Core.SemanticFacts
                     { Core.factOps =
-                        seqOps
+                        [Core.RecordRoutineDDLOp | ctxDialect ctx == PostgreSQL && isRoutineDDL stmt]
+                            ++ seqOps
                             ++ [ Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)
                                | target <- dedupPreserve (tableDefaultSequenceBindings ctx stmt)
                                ]
@@ -349,7 +351,7 @@ analyzeStatement ctx stmt
                 AST.StatementQuery _ -> []
                 _ ->
                     [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "system catalog")
-                    | vsReadsCatalogFunction visitor
+                    | vsReadsCatalogExpression visitor
                         || any
                             (\use -> not (relIsCte use) && maybe False (catalogSource (ctxDialect ctx)) (relName use))
                             (vsRelations visitor)
@@ -950,7 +952,7 @@ queryFacts ctx visitor query baseFacts =
         -- Retain ordinary binding too: a user relation may shadow a catalog name.
         catalogReads =
             [ Core.ReadCatalogOp
-            | vsReadsCatalogFunction visitor || any (catalogSource (ctxDialect ctx) . Core.readSource) readFacts
+            | vsReadsCatalogExpression visitor || any (catalogSource (ctxDialect ctx) . Core.readSource) readFacts
             ]
         mIntoTable = case locValue (AST.queryBody query) of
             AST.QueryBodySelect sc | vsSelectIntoCount visitor == 1 -> selectIntoDefinition ctx query sc
@@ -1038,3 +1040,22 @@ createFacts ctx visitor deferredSequences cr baseFacts = case locValue (AST.crea
                             (Just (TE.decodeUtf8 (unitSource ctx)))
                        ]
             }
+
+{- | True when a statement defines or drops a user-defined routine (function,
+procedure, or macro), disabling script-wide pure-builtin assumptions.
+-}
+isRoutineDDL :: AST.Statement -> Bool
+isRoutineDDL = \case
+    AST.StatementCreate (L _ create) -> case locValue (AST.createObject create) of
+        AST.CreateFunctionObject _ -> True
+        AST.CreateProcedureObject _ -> True
+        AST.CreateMacroObject _ -> True
+        AST.CreateAggregateObject _ -> True
+        _ -> False
+    AST.StatementDrop (L _ dropStmt) -> case locValue (AST.dropObject dropStmt) of
+        AST.DropFunction -> True
+        AST.DropProcedure -> True
+        AST.DropMacro -> True
+        AST.DropAggregate -> True
+        _ -> False
+    _ -> False

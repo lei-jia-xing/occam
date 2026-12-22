@@ -227,6 +227,9 @@ data CatalogOp
     | ReadAttachedMetadataOp !NameRef
     | ReadTableCounterOp !NameRef
     | ReadCatalogOp
+    | -- An opaque routine CREATE/DROP is a catalog mutation even when its
+      -- global effect barrier is relaxed. No routine body is executed here.
+      RecordRoutineDDLOp
     | ReadSqliteMainHeaderOp !SqliteHeaderField
     | WriteSqliteMainHeaderOp !SqliteHeaderField
     | ReadFieldOp !SourceColumn
