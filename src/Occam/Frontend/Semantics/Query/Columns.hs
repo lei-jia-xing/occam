@@ -44,7 +44,6 @@ import Data.Maybe (
     fromMaybe,
     isJust,
     isNothing,
-    listToMaybe,
     mapMaybe,
     maybeToList,
  )
@@ -739,11 +738,7 @@ selectOutputColumns ctx sc = do
                 | isJust (AST.aliasPrefixColon al)
                 , not (knownScalarOutput (locValue (AST.selectItemExpr si))) ->
                     Nothing
-                | otherwise -> Just (canonicalIdent ctx IdentColumn (locValue (AST.aliasName al)))
-            Nothing -> case locValue (AST.selectItemExpr si) of
-                AST.ExprColumn (L _ (AST.Name parts)) ->
-                    canonicalIdent ctx IdentColumn . locValue <$> listToMaybe (reverse parts)
-                _ -> Nothing
+            _ -> canonicalIdent ctx IdentColumn . locValue <$> AST.writtenOutputName si
 
 -- COLUMNS, UNNEST, and expressions containing them can produce more
 -- than one output, even though the prefix spells only one name.

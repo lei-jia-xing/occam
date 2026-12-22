@@ -2462,6 +2462,13 @@ updateReturningTests dialect execute =
                      )
                    | dialect /= SQLite
                    ]
+                ++ [ ( "MERGE INTO t USING (SELECT j AS k,w AS p FROM s) src ON t.k=src.k WHEN MATCHED THEN UPDATE BY NAME RETURNING *;"
+                     , True
+                     , True
+                     , [1, 66, 88]
+                     )
+                   | dialect == DuckDB
+                   ]
                 ++ if joined
                     then
                         [ ("DELETE FROM t USING s WHERE k=j RETURNING WITH (OLD AS o) *;", True, True, [1, 9, 88, 1, 66])

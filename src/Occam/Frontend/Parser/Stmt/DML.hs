@@ -17,7 +17,7 @@ module Occam.Frontend.Parser.Stmt.DML (
     parseUse,
 ) where
 
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM_, guard, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Data.ByteString.Char8 qualified as BSC
@@ -30,11 +30,13 @@ import Occam.Frontend.AST.DML
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.AST.Statement (Statement (..))
+import Occam.Frontend.Context (unquoteNamePart)
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query
 import Occam.Frontend.Span (ByteSpan, Located (..), spanIsEmpty)
+import Occam.Parser.Dialect (CaseFolding (FoldAsciiLower), applyCaseFolding)
 import Occam.Parser.Grammar (
     AssignmentTargetStyle (..),
     DmlGrammar (..),
@@ -821,7 +823,7 @@ parseMergeFrom start mWith = do
         if usingKeys
             then whenWord "USING" (MergeUsing <$> parseMergeKeys) >>= maybe parseOn pure
             else parseOn
-    clauses <- parseMergeClauses
+    clauses <- parseMergeClauses (locValue source)
     (returningAliases, returning) <- parseOptionalReturning
     locatedSpanning
         start
@@ -853,17 +855,40 @@ parseMergeFrom start mWith = do
                     advanceTok $> L sp (NamePart raw True)
                 _ -> parseNamePart
 
-parseMergeClauses :: P [Located MergeClause]
-parseMergeClauses = (:) <$> parseMergeClause <*> manyWhile (wordIsCurrent "WHEN") parseMergeClause
+parseMergeClauses :: TableRef -> P [Located MergeClause]
+parseMergeClauses source = (:) <$> clause <*> manyWhile (wordIsCurrent "WHEN") clause
+    where
+        clause = parseMergeClause source
 
-parseMergeClause :: P (Located MergeClause)
-parseMergeClause = withLocated do
+-- A derived relation's column aliases replace a prefix of its output.
+-- DuckDB uniquifies repeated names; defer those instead of naming the wrong target.
+closedMergeOutput :: TableRef -> Maybe [Located NamePart]
+closedMergeOutput source = do
+    guard (null (tableRefJoins source) && isNothing (tableRefOrdinality source))
+    TableSourceSubquery (L _ query) <- pure (locValue (tableRefSource source))
+    QueryBodySelect core <- pure (locValue (queryBody query))
+    names <- traverse (scalarName . locValue) (selectItems core)
+    let aliases = maybe [] (aliasColumns . locValue) (tableRefAlias source)
+        output = aliases ++ drop (length aliases) names
+        keys = map (applyCaseFolding FoldAsciiLower . unquoteNamePart . locValue) output
+    guard (length aliases <= length names && HashSet.size (HashSet.fromList keys) == length keys)
+    pure output
+    where
+        scalarName item = case locValue (selectItemExpr item) of
+            ExprColumn _ -> writtenOutputName item
+            ExprLiteral _ -> writtenOutputName item
+            ExprBoolean _ -> writtenOutputName item
+            ExprNull -> writtenOutputName item
+            _ -> Nothing
+
+parseMergeClause :: TableRef -> P (Located MergeClause)
+parseMergeClause source = withLocated do
     _ <- expectWordCI "WHEN"
     restrictActions <- asksGrammar (dmlMergeRestrictActions . gramDml)
     matched <- isNothing <$> matchWordCI "NOT"
     _ <- expectWordCI "MATCHED"
-    bySource <-
-        fromMaybe False <$> whenWordTok "BY" \tok -> do
+    selector <-
+        whenWordTok "BY" \tok -> do
             when (restrictActions && matched) $
                 throwParse ParseUnexpectedToken (locSpan tok) "BY SOURCE/TARGET requires WHEN NOT MATCHED"
             evalContT do
@@ -873,14 +898,26 @@ parseMergeClause = withLocated do
     _ <- expectWordCI "THEN"
     -- MATCHED and NOT MATCHED BY SOURCE have a target row; NOT MATCHED
     -- (with optional BY TARGET) has no target row. DO NOTHING fits either.
-    let hasTarget = matched || bySource
+    let bySource = fromMaybe False selector
+        hasTarget = matched || bySource
         checkAction allowed tok message =
             when (restrictActions && not allowed) $
                 throwParse ParseUnexpectedToken (locSpan tok) message
     action <- evalContT do
         onWordTok "UPDATE" \tok -> do
             checkAction hasTarget tok "UPDATE requires MATCHED or NOT MATCHED BY SOURCE"
-            expectWordCI "SET" *> (MergeUpdate <$> parseAssignmentList)
+            byName <- asksGrammar (dmlMergeUpdateByName . gramDml)
+            implicit <- if byName then matchWordCI "BY" else pure Nothing
+            case implicit of
+                Just by -> do
+                    _ <- expectWordCI "NAME"
+                    unless (matched && isNothing selector) $
+                        throwParse ParseUnexpectedToken (locSpan by) "UPDATE BY NAME requires WHEN MATCHED"
+                    maybe
+                        (throwParse ParseUnsupported (locSpan by) "MERGE BY NAME needs distinct, known source columns")
+                        (pure . MergeUpdateByName . map locValue)
+                        (closedMergeOutput source)
+                Nothing -> expectWordCI "SET" *> (MergeUpdate <$> parseAssignmentList)
         onWordTok "INSERT" \tok -> do
             checkAction (not hasTarget) tok "INSERT requires NOT MATCHED BY TARGET"
             evalContT do

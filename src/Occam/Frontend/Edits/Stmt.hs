@@ -179,12 +179,17 @@ visitStatementAt isNested stmt = do
         AST.StatementMerge (L _ merge) -> do
             forM_ (AST.mergeWith merge) withClauseEdits
             forM_ (AST.mergeWith merge) (visitWithClause visitNestedStmt)
-            visitTableRef visitQ (AST.mergeSource merge)
+            -- Implicit assignments consume the derived source's complete projection.
+            let implicit (L _ clause) = case AST.mergeClauseAction clause of
+                    AST.MergeUpdateByName _ -> True
+                    _ -> False
+            unless (any implicit (AST.mergeClauses merge)) (visitTableRef visitQ (AST.mergeSource merge))
             traverse_ visitE (AST.mergeMatchExpression (AST.mergeMatch merge))
             forM_ (AST.mergeClauses merge) \(L _ mc) -> do
                 traverse_ visitE (AST.mergeClauseCondition mc)
                 case AST.mergeClauseAction mc of
                     AST.MergeUpdate assigns -> forM_ assigns (traverse_ visitE . AST.assignmentExpressions . locValue)
+                    AST.MergeUpdateByName _ -> pure ()
                     AST.MergeInsert _ vals -> mapM_ visitE vals
                     AST.MergeInsertDefaultValues -> pure ()
                     AST.MergeDelete -> pure ()
