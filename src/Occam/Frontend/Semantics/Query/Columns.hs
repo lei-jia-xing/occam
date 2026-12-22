@@ -1048,6 +1048,7 @@ selectIntoDefinition ctx query sc
                 , Core.tableInheritParents = []
                 , Core.tableOnCommit = Nothing
                 , Core.tableSqliteStorage = Nothing
+                , Core.tableSqliteVirtualModule = Nothing
                 , Core.tableIfNotExists = False
                 , Core.tableOrReplace = False
                 }

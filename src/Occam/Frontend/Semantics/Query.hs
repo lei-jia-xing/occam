@@ -1604,15 +1604,27 @@ visitTableFunction ctx fn = do
         ignored = modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
         -- A macro can shadow an unqualified catalog function.
         unmodeled = modify' (\s -> s {vsUnmodeledRelationSpans = fnNameSpan : vsUnmodeledRelationSpans s})
+    -- A named virtual table can hide even an eponymous built-in such as
+    -- json_each. Resolve the relation name before deciding which writes its
+    -- call needs; do not treat the function name as a physical table if a
+    -- lexical CTE hides it.
+    when (ctxDialect ctx == SQLite) $
+        forM_ (relationRef ctx fnName) \ref -> do
+            binding <-
+                if Core.nameRefTemp ref
+                    then pure LookupRelation
+                    else cteBindingAt (Core.nameParts (Core.nameRefName ref)) (spanStart fnNameSpan)
+            case binding of
+                LookupRelation ->
+                    modify'
+                        (\s -> s {vsMetadataReads = Core.ReadFact ref Core.ReadSqliteTableCall [] False : vsMetadataReads s})
+                _ -> pure ()
     case () of
         _
             | Just (target, knownSchema) <- sqliteMetadataFunctionTarget ctx fn -> do
                 if knownSchema then ignored else unmodeled
-                -- An ordinary relation with this name can hide the eponymous
-                -- virtual table. Keep its catalog definition if present.
-                let metadataReads =
-                        [Core.ReadFact ref Core.ReadSchema [] False | ref <- target : maybeToList (relationRef ctx fnName)]
-                modify' (\s -> s {vsMetadataReads = metadataReads ++ vsMetadataReads s})
+                modify'
+                    (\s -> s {vsMetadataReads = Core.ReadFact target Core.ReadSchema [] False : vsMetadataReads s})
                 pure Nothing
             | Just explicitSystemCatalog <- duckCatalogFunction ctx fn -> do
                 if explicitSystemCatalog then ignored else unmodeled

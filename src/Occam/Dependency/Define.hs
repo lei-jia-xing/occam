@@ -367,6 +367,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relPossibleTypes = inheritedTypes
         , relOpaqueLike = opaqueLike
         , relSqliteStorage = tableSqliteStorage definition
+        , relSqliteVirtualModule = tableSqliteVirtualModule definition
         , relSources = resolvedSourceKeys session catalog (tableSources definition)
         , relUnresolvedSources = unresolved
         , relSourceReads = tableSources definition

@@ -1,6 +1,7 @@
 -- | Visitor-state constructors and recording helpers for query analysis.
 module Occam.Frontend.Semantics.Query.State (
     currentAliasScope,
+    cteBindingAt,
     initialVisitorState,
     nextFactor,
     popCteScope,

@@ -423,6 +423,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableIfNotExists = AST.createTableIfNotExists ct
             , Core.tableOrReplace = AST.createOrReplace createStmt
             , Core.tableSqliteStorage = if ctxDialect ctx == SQLite then Just sqliteStorage else Nothing
+            , Core.tableSqliteVirtualModule = Nothing
             }
     where
         ctasColumns query =
@@ -1392,6 +1393,10 @@ virtualTableDefinition ctx cvt name temporary =
         , Core.tableInheritParents = []
         , Core.tableOnCommit = Nothing
         , Core.tableSqliteStorage = Nothing
+        , Core.tableSqliteVirtualModule =
+            case AST.nameParts (locValue (AST.createVirtualTableModule cvt)) of
+                [L _ part] | ctxDialect ctx == SQLite -> Just (Core.Ident (T.toLower (unquoteNamePart part)))
+                _ -> Nothing
         , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt
         , Core.tableOrReplace = False
         }
@@ -1402,6 +1407,7 @@ virtualShadowTable tbl target suffix = do
     pure
         tbl
             { Core.tableName = shadowName
+            , Core.tableSqliteVirtualModule = Nothing
             , Core.tableSources = [Core.ReadFact target Core.ReadSchema [] False]
             , Core.tablePartitionParent = Just target
             }

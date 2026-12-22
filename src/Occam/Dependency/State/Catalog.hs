@@ -251,6 +251,7 @@ data RelationState = RelationState
     , relColumns :: !(Set Ident)
     , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
     , relSqliteStorage :: !(Maybe SqliteTableStorage)
+    , relSqliteVirtualModule :: !(Maybe Ident)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
@@ -483,6 +484,7 @@ newRelation kind =
         , relColumns = Set.empty
         , relColumnStorageFeatures = Map.empty
         , relSqliteStorage = Nothing
+        , relSqliteVirtualModule = Nothing
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty
         , relDefaultInputs = Map.empty

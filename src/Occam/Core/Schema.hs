@@ -164,6 +164,8 @@ data ReadMode
     | -- | A bound stored value or output alias can make a row predicate order-sensitive.
       ReadScanOrderIfPredicateWitnesses ![PredicateOrderWitness]
     | ReadPositionalInput
+    | -- | SQLite first resolves an invoked table name, then checks whether it is callable.
+      ReadSqliteTableCall
     | ReadMySQLTableAccess
     | ReadMariaDBSystemTime
     | -- | All declared primary and unique keys can arbitrate a conflict.
@@ -354,6 +356,7 @@ data TableDef = TableDef
     , tableIfNotExists :: !Bool
     , tableOrReplace :: !Bool
     , tableSqliteStorage :: !(Maybe SqliteTableStorage)
+    , tableSqliteVirtualModule :: !(Maybe Ident)
     }
     deriving (Eq, Show)
 
