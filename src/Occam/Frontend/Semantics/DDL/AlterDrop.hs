@@ -552,6 +552,13 @@ alterChange ctx visitor table actionSpan renameRequirement action =
                 Just parent -> resolvedRelationOp (Core.DetachInheritOp (Core.PartitionLink parent table))
                 Nothing -> unknownAlter
         AST.AlterTableOption (L _ opt)
+            -- The option observes and changes this table's allocator,
+            -- but its numeric outcome is left to the engine.
+            | ctxDialect ctx `elem` [MySQL, MariaDB]
+            , [L _ part] <- AST.tableOptionName opt
+            , not (AST.namePartQuoted part)
+            , T.toUpper (unquoteNamePart part) == "AUTO_INCREMENT" ->
+                unknownRelationAlter
             | isSupported (tblOptMySQLCommon (tblOptions (gramTable (dialectGrammar (ctxProfile ctx)))))
             , map (T.toUpper . unquoteNamePart . locValue) (AST.tableOptionName opt)
                 `elem` [["ALGORITHM"], ["LOCK"]] ->

@@ -110,6 +110,7 @@ import Occam.Dependency.State (
     evalToState,
     initialEval,
     initialScanState,
+    isTableCounter,
     nameLast,
     recordRelationNameEvent,
     recordWriteInputs,
@@ -382,6 +383,7 @@ scanStatement capture priorState details (sid, facts) =
         mutates = \case
             ReadOp _ -> False
             ReadAttachedMetadataOp _ -> False
+            ReadTableCounterOp _ -> False
             ReadTypeOp _ -> False
             ReadCatalogOp -> False
             ReadSqliteMainHeaderOp _ -> False
@@ -456,6 +458,20 @@ processOp scan sid op =
         DetachSchemaOp schema -> modify' (processDetachSchema sid schema)
         ReadOp readFact -> modify' (`processRead` readFact)
         ReadAttachedMetadataOp _ -> pure ()
+        -- SHOW CREATE includes the next AUTO_INCREMENT value. Reuse
+        -- the allocator frontier; this is not a read of the table rows.
+        ReadTableCounterOp target -> modify' \eval ->
+            let catalog = evalCatalog eval
+                deps =
+                    Set.fromList
+                        [ writer
+                        | key <- resolveRelationKeys (evalSession eval) catalog target
+                        , Just relation <- [Map.lookup key (catalogRelations catalog)]
+                        , owner <- Map.elems (relSequenceDefaults relation)
+                        , isTableCounter owner
+                        , Just writer <- [Map.lookup owner (catalogOwnedSequenceWrites catalog)]
+                        ]
+             in addDeps deps eval
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
         ReadSqliteMainHeaderOp field -> modify' \eval ->
