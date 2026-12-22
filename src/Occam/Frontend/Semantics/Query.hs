@@ -1771,6 +1771,16 @@ visitLocatedExpr (L sp expr) = do
                 -- SQLite lowers MATCH to the application-overridable match() function.
                 modify' (\s -> s {vsHasFunction = True})
         _ -> pure ()
+    when (ctxDialect ctx == SQLite) $
+        case expr of
+            AST.ExprLike _ AST.LikeLike _ _ _ ->
+                modify' (\s -> s {vsSqliteLike = True})
+            AST.ExprCall (L _ fn)
+                | [L _ part] <- AST.nameParts (locValue (AST.functionName fn))
+                , canonicalIdentText ctx IdentOther part == "like"
+                , length (AST.functionArgs fn) `elem` [2, 3] ->
+                    modify' (\s -> s {vsSqliteLike = True})
+            _ -> pure ()
     ignoredVar <- gets (elem sp . vsIgnoredUserVarSpans)
     unless ignoredVar $
         case expr of

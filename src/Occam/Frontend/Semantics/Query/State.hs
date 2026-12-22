@@ -80,6 +80,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsMySQLTableAccess = []
         , vsMariaDBSystemTime = []
         , vsHasFunction = False
+        , vsSqliteLike = False
         , vsObjectAliasCast = False
         , vsMariaDBRowCount = False
         , vsIgnoredFunctionRoots = ignoredFnRoots

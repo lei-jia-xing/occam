@@ -308,6 +308,13 @@ pragmaFacts ctx stmt baseFacts =
                     (appendFactSession [Core.SetSqliteRecursiveTriggers (pragmaBool value)] baseFacts)
             | name `elem` ["recursive_triggers", "defer_foreign_keys"] && isNothing mValue ->
                 pragmaInertResult baseFacts
+            -- LIKE's override persists across rollback and changes
+            -- determinism metadata as well as case sensitivity.
+            | ctxDialect ctx == SQLite
+            , name == "case_sensitive_like"
+            , isJust (sqlitePragmaQualifier stmt)
+            , isJust mValue ->
+                (appendFactBarriers [sessionConfigBarrier name] baseFacts, False)
             | dialectId (ctxProfile ctx) == SQLite
             , sqliteScopedPragma ctx stmt name -> case mValue of
                 Nothing -> pragmaInertResult baseFacts
