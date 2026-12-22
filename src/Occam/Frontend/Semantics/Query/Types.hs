@@ -129,6 +129,7 @@ data VisitorState = VisitorState
     , vsMySQLTableAccess :: ![ByteSpan]
     , vsMariaDBSystemTime :: ![ByteSpan]
     , vsHasFunction :: !Bool
+    , vsSqliteLike :: !Bool
     , vsObjectAliasCast :: !Bool
     , vsMariaDBRowCount :: !Bool
     , vsIgnoredFunctionRoots :: ![ByteSpan]

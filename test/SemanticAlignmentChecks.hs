@@ -4378,6 +4378,42 @@ sqliteSemanticTests =
                 (IntSet.isSubsetOf (IntSet.fromList [1, 3, 4, 5]) deps)
             assertBool "retains the existing external-schema fallback" (graphHasGlobalBarrier graph)
             assertEqual "attached index metadata replays" fullRows =<< execSqliteOrFail sliceSql
+        , testCase "SQLite case_sensitive_like stays with operator and function consumers" $ do
+            forM_
+                [ (["PRAGMA case_sensitive_like=ON;", "SELECT 'a' LIKE 'A';"], 0)
+                , (["PRAGMA main.case_sensitive_like=ON;", "SELECT LiKe('A','a');"], 0)
+                , (["PRAGMA temp.case_sensitive_like=ON;", "SELECT like('A','a','!');"], 0)
+                , (["BEGIN;", "PRAGMA case_sensitive_like=ON;", "ROLLBACK;", "SELECT 'a' NOT LIKE 'A';"], 1)
+                ,
+                    ( ["PRAGMA case_sensitive_like=ON;", "PRAGMA case_sensitive_like=garbage;", "SELECT 'a' LIKE 'A';"]
+                    , 1
+                    )
+                ,
+                    (
+                        [ "PRAGMA ignore_check_constraints=ON;"
+                        , "CREATE TABLE t(x CHECK(x>0));"
+                        , "INSERT INTO t VALUES(-5);"
+                        , "SELECT x FROM t;"
+                        ]
+                    , -5
+                    )
+                ]
+                \(stmts, expected) -> do
+                    let sql = BSC.unlines stmts
+                    (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql (length stmts)
+                    assertBool "no global fallback on scoped pragma" (not (graphHasGlobalBarrier graph))
+                    assertBool
+                        "keeps the effective pragma"
+                        (IntSet.member (if length stmts == 2 || expected == (-5) then 1 else 2) deps)
+                    assertEqual "native reference" [[Number expected]] =<< execSqliteOrFail sql
+                    assertEqual "native slice replay" [[Number expected]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite CREATE TABLE LIKE expressions keep their determinism setting" $ do
+            forM_ ["x LIKE 'A'", "like('A',x)"] \expr -> do
+                let sql =
+                        BSC.unlines ["PRAGMA case_sensitive_like=OFF;", "CREATE TABLE t(x, y AS (" <> expr <> ") STORED);"]
+                (_, graph, deps, _) <- parseAndSlice SQLite sql 2
+                assertBool "setting is scoped" (not (graphHasGlobalBarrier graph))
+                assertEqual "generated expression retains the setting" (IntSet.fromList [1, 2]) deps
         , testCase "SQLite main header pragmas preserve field and rollback provenance" $ do
             forM_
                 [

@@ -294,7 +294,8 @@ analyzeStatement ctx stmt
                             ++ indexBarriers
                             ++ cteModifierBarriers
                             ++ copyBarriers
-                    , Core.factReadsSessionConfig = readsSessionConfig stmt || vsHasFunction visitor
+                    , Core.factReadsSessionConfig =
+                        readsSessionConfig stmt || vsHasFunction visitor || vsSqliteLike visitor
                     }
             deferredSequences = schemaOnlyMatView && not (null (seqReads seqState) && null (seqWrites seqState))
             (factsWithBody, inertPragma) = dispatchStatement ctx visitor deferredSequences stmt baseFacts
