@@ -94,7 +94,7 @@ import Occam.Dependency.Define (
  )
 import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.DuckMacro (defineMacro, dropMacro)
-import Occam.Dependency.Enforcement (referencedParentColumns)
+import Occam.Dependency.Enforcement (foreignKeyParentKeys, referencedParentColumns)
 import Occam.Dependency.Query (
     duckCatalogAliasDeps,
     fieldReadDeps,
@@ -1136,7 +1136,7 @@ collectLiveDependents session catalog ops =
                 [ LiveDependent DepForeignKey (fkDisplayName ck fk)
                 | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
                 , let owner = constraintKeyTable ck
-                , let parentKeys = Set.fromList (resolveRelationKeys session catalog (foreignKeyParent fk))
+                , let parentKeys = Set.fromList (foreignKeyParentKeys session catalog owner fk)
                 , let ownerAffected = Set.member owner targetKeys
                       affectedParents = Set.intersection parentKeys targetKeys
                 , case mCols of
