@@ -45,6 +45,7 @@ import Occam.Frontend.Parser.Stmt.Utility (
     parseCall,
     parseComment,
     parseCopy,
+    parseCursor,
     parseDeallocate,
     parseDescribe,
     parseDetach,
@@ -173,6 +174,10 @@ parseNoWithStatement = do
             , ("VACUUM", rewrap StatementVacuum <$> parseVacuum)
             , ("ATTACH", rewrap StatementAttach <$> parseAttach)
             , ("DETACH", rewrap StatementDetach <$> parseDetach)
+            , ("DECLARE", rewrap StatementCursor <$> parseCursor "DECLARE")
+            , ("FETCH", rewrap StatementCursor <$> parseCursor "FETCH")
+            , ("MOVE", rewrap StatementCursor <$> parseCursor "MOVE")
+            , ("CLOSE", rewrap StatementCursor <$> parseCursor "CLOSE")
             , ("PREPARE", rewrap StatementPrepare <$> parsePrepare)
             , ("EXECUTE", rewrap StatementExecute <$> parseExecute)
             , ("DEALLOCATE", rewrap StatementDeallocate <$> parseDeallocate)

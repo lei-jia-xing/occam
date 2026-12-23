@@ -17,6 +17,7 @@ module Occam.Frontend.Parser.Stmt.Utility (
     parseAttach,
     parseDetach,
     parsePrepare,
+    parseCursor,
     parseExecute,
     parseDeallocate,
     parseTruncate,
@@ -71,6 +72,51 @@ import Occam.Parser.Grammar (
     UtilityGrammar (..),
     VacuumStyle (..),
  )
+
+-- | Ordinary named portal forms; unsupported orientations stay unmodeled.
+parseCursor :: ByteString -> P (Located CursorStmt)
+parseCursor verb = withLocated do
+    tok <- expectWordCI verb
+    _ <- requireSupport (utilCursor . gramUtility) (locSpan tok) "cursor commands"
+    case verb of
+        "DECLARE" -> do
+            name <- parseNamePart
+            scroll <-
+                matchAnyWordCI ["NO", "SCROLL"] >>= \case
+                    Just (_, "NO") -> expectWordCI "SCROLL" $> CursorScrollForbidden
+                    Just _ -> pure CursorScrollAllowed
+                    Nothing -> pure CursorScrollDefault
+            _ <- expectWordCI "CURSOR"
+            hold <-
+                matchAnyWordCI ["WITH", "WITHOUT"] >>= \case
+                    Nothing -> pure False
+                    Just (_, option) -> expectWordCI "HOLD" $> (option == "WITH")
+            _ <- expectWordCI "FOR"
+            DeclareCursor name scroll hold <$> parseQuery
+        "CLOSE" -> do
+            every <- isJust <$> matchWordCI "ALL"
+            CloseCursor <$> if every then pure Nothing else Just <$> parseNamePart
+        _ -> do
+            direction <-
+                matchAnyWordCI ["NEXT", "PRIOR", "FIRST", "LAST", "ALL", "FORWARD", "BACKWARD"] >>= \case
+                    Just (_, "PRIOR") -> pure CursorPrior
+                    Just (_, "FIRST") -> pure CursorFirst
+                    Just (_, "LAST") -> pure CursorLast
+                    Just (_, "ALL") -> pure CursorAll
+                    Just (_, "FORWARD") -> CursorForward <$> count
+                    Just (_, "BACKWARD") -> CursorBackward <$> count
+                    _ -> pure CursorNext
+            _ <- matchAnyWordCI ["FROM", "IN"]
+            name <- parseNamePart
+            pure (if verb == "FETCH" then FetchCursor name direction else MoveCursor name direction)
+    where
+        count =
+            matchWordCI "ALL" >>= \case
+                Just _ -> pure (Just "ALL")
+                Nothing ->
+                    peekTok >>= \case
+                        Just (L _ (TokLiteral LitNumber bytes)) | BS.all (\b -> b >= 48 && b <= 57) bytes -> advanceTok $> Just bytes
+                        _ -> pure Nothing
 
 -- | Parse PostgreSQL @REFRESH MATERIALIZED VIEW@ and its concurrency/data flags.
 parseRefreshMaterializedView :: P (Located RefreshMaterializedViewStmt)

@@ -214,6 +214,7 @@ postgresqlGrammar =
                 , utilCopyQuery = Native
                 , utilAnalyze = ParseOnly
                 , utilVacuum = VacuumPgDuck
+                , utilCursor = Native
                 , utilPrepareStyle = PrepareAsStatement
                 , utilPrepareExecuteDeallocate = Native
                 , utilPrepareTypedParams = Native

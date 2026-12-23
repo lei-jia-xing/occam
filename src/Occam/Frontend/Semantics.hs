@@ -405,8 +405,16 @@ analyzeStatement ctx stmt
                         _ -> False
                     )
                     (Core.factOps factsWithBody)
+            -- Unresolved (possibly shadowed) calls are only observers; they
+            -- neither bind a sequence nor establish a write.
+            cursorObserverOps =
+                [ Core.ReadPossibleCursorSequenceEffectsOp
+                | ctxDialect ctx == PostgreSQL
+                , seqUnresolvedSequenceCall seqState || not (null (seqWrites seqState) && null (seqReads seqState))
+                ]
             dedupedOps =
                 connectionIdOps
+                    ++ cursorObserverOps
                     ++ fieldReads
                     ++ catalogReadsAtBinding
                     ++ dedupSequenceWrites (Core.factOps factsWithBody)
@@ -595,6 +603,13 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
         (useFacts ctx (L sp name) (observeChoice True), False)
     AST.StatementPragma (L _ pr) ->
         pragmaFacts ctx pr baseFacts
+    AST.StatementCursor _ ->
+        let barrier =
+                Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownStatementBarrier
+                    (Just "PostgreSQL deferred cursor operations")
+         in (appendFactOps [Core.CursorHistoryOp] (appendFactBarriers [barrier] baseFacts), False)
     AST.StatementTransaction (L _ tx) ->
         (transactionFacts ctx tx baseFacts, False)
     AST.StatementExplain _ ->

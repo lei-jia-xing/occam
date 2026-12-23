@@ -5,11 +5,12 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (fold)
 import Data.IntSet qualified as IntSet
+import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Occam.Core (ScopedBarrier (barrierDetail), Statement (stmtId), StatementId (..))
 import Occam.Dependency (DependentKind (..), analyzeStatementsForLint)
-import Occam.Facts (StatementUnit (unitStatement))
+import Occam.Facts (StatementUnit (unitParseError, unitStatement))
 import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, parseSQL)
 import Occam.Proposals (buildRelaxedGraph)
 import Occam.StaticAnalysis (
@@ -262,6 +263,117 @@ tests =
                     relaxed = buildRelaxedGraph session stmts graph
                     (kept, _) = staticSliceSQL sql stmts relaxed SliceBackward (IntSet.singleton (length stmts))
                 assertEqual (BSC.unpack sql) expected (map (unStatementId . stmtId) kept)
+        , testCase "other dialects reject the PostgreSQL named portal command grammar" $ do
+            forM_ [MySQL, MariaDB, DuckDB, SQLite, ClickHouse] $ \dialect ->
+                forM_ ["DECLARE c CURSOR FOR SELECT 1;", "FETCH FROM c;", "MOVE NEXT FROM c;", "CLOSE c;"] $ \sql -> do
+                    parsed <- parseOrFail dialect sql
+                    assertEqual
+                        (show dialect ++ ": " ++ BSC.unpack sql)
+                        [True]
+                        (map (isJust . unitParseError) (parsedUnits parsed))
+        , testCase "PostgreSQL SCROLL cursor retains MOVE across savepoint rollback" $ do
+            let sql =
+                    BSC.unlines
+                        [ "BEGIN;"
+                        , "DECLARE c SCROLL CURSOR FOR SELECT i FROM generate_series(1,3)i;"
+                        , "FETCH NEXT FROM c;"
+                        , "SAVEPOINT s;"
+                        , "MOVE NEXT FROM c;"
+                        , "ROLLBACK TO s;"
+                        , "FETCH NEXT FROM c;"
+                        ]
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                statements = map unitStatement units
+                session = parsedInitialSession parsed
+                (graph, _, _, _) = analyzeStatementsForLint session units
+                (kept, _) =
+                    staticSliceSQL
+                        sql
+                        statements
+                        (buildRelaxedGraph session statements graph)
+                        SliceBackward
+                        (IntSet.singleton 7)
+            assertEqual "recognized grammar" (replicate 7 Nothing) (map unitParseError units)
+            assertEqual "position survives rollback" [1 .. 7] (map (unStatementId . stmtId) kept)
+        , testCase "PostgreSQL cursor histories preserve held snapshots, savepoint positions and CLOSE" $ do
+            let cases =
+                    [
+                        [ "BEGIN;"
+                        , "DECLARE c CURSOR FOR SELECT 1;"
+                        , "SAVEPOINT s;"
+                        , "MOVE FORWARD 2 FROM c;"
+                        , "ROLLBACK TO s;"
+                        , "FETCH FROM c;"
+                        ]
+                    ,
+                        [ "BEGIN;"
+                        , "DECLARE c CURSOR WITH HOLD FOR SELECT 1;"
+                        , "COMMIT;"
+                        , "BEGIN;"
+                        , "SAVEPOINT s;"
+                        , "CLOSE c;"
+                        , "ROLLBACK TO s;"
+                        , "FETCH FROM c;"
+                        ]
+                    , ["BEGIN;", "SAVEPOINT s;", "DECLARE c CURSOR FOR SELECT 1;", "ROLLBACK TO s;", "FETCH FROM c;"]
+                    ,
+                        [ "CREATE TABLE t(i int);"
+                        , "INSERT INTO t VALUES(1);"
+                        , "BEGIN;"
+                        , "DECLARE c CURSOR WITH HOLD FOR SELECT i FROM t;"
+                        , "INSERT INTO t VALUES(2);"
+                        , "COMMIT;"
+                        , "FETCH ALL FROM c;"
+                        ]
+                    ]
+            forM_ cases $ \statements -> do
+                let sql = BSC.unlines ("SELECT 42;" : statements)
+                parsed <- parseOrFail PostgreSQL sql
+                let units = parsedUnits parsed
+                    stmts = map unitStatement units
+                    session = parsedInitialSession parsed
+                    (graph, _, _, _) = analyzeStatementsForLint session units
+                    relaxed = buildRelaxedGraph session stmts graph
+                    (kept, _) = staticSliceSQL sql stmts relaxed SliceBackward (IntSet.singleton (length stmts))
+                assertEqual (BSC.unpack sql) [2 .. length stmts] (map (unStatementId . stmtId) kept)
+        , testCase "FETCH, MOVE and WITH HOLD commit may evaluate a deferred cursor sequence" $ do
+            forM_ ["FETCH FROM c;", "MOVE FORWARD 1 FROM c;", "COMMIT;"] $ \action -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SEQUENCE s;"
+                            , "BEGIN;"
+                            , "DECLARE c CURSOR WITH HOLD FOR SELECT nextval('s') FROM generate_series(1,3);"
+                            , action
+                            , "SELECT currval('s');"
+                            ]
+                parsed <- parseOrFail PostgreSQL sql
+                let units = parsedUnits parsed
+                    stmts = map unitStatement units
+                    sess = parsedInitialSession parsed
+                    (graph, _, _, _) = analyzeStatementsForLint sess units
+                    (kept, _) = staticSliceSQL sql stmts (buildRelaxedGraph sess stmts graph) SliceBackward (IntSet.singleton 5)
+                assertEqual (BSC.unpack sql) [1 .. 5] (map (unStatementId . stmtId) kept)
+        , testCase "a deferred cursor view can consume a sequence without naming it at DECLARE" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SEQUENCE s;"
+                        , "CREATE VIEW v AS SELECT nextval('s') AS n;"
+                        , "BEGIN;"
+                        , "DECLARE c CURSOR FOR SELECT n FROM v;"
+                        , "FETCH NEXT FROM c;"
+                        , "SELECT currval('s');"
+                        ]
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                stmts = map unitStatement units
+                sess = parsedInitialSession parsed
+                (graph, _, _, _) = analyzeStatementsForLint sess units
+                (kept, _) = staticSliceSQL sql stmts (buildRelaxedGraph sess stmts graph) SliceBackward (IntSet.singleton 6)
+            assertEqual
+                "includes declaring and fetching from the stored view"
+                [1 .. 6]
+                (map (unStatementId . stmtId) kept)
         , testCase "forward object slice finds downstream views and queries" $ do
             let sql =
                     "CREATE TABLE users (id INT PRIMARY KEY);\n"

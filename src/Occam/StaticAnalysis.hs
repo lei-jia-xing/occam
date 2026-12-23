@@ -551,6 +551,8 @@ opTargetNames = \case
     ReadMySQLLastInsertIdOp -> []
     MaySetMySQLLastInsertIdOp -> []
     MayAllocateMySQLLastInsertIdOp target -> [nameRefName target]
+    CursorHistoryOp -> []
+    ReadPossibleCursorSequenceEffectsOp -> []
     ReadCatalogOp -> []
     RecordRoutineDDLOp -> []
     ReadSqliteHeaderOp _ _ -> []

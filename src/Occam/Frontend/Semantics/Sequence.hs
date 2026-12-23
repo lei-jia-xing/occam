@@ -59,6 +59,7 @@ data SequenceState = SequenceState
     { seqWrites :: ![Core.NameRef]
     , seqReads :: ![Core.NameRef]
     , seqUnknown :: !Bool
+    , seqUnresolvedSequenceCall :: !Bool
     , seqSeen :: !(Set Core.NameRef)
     , seqIgnoredRoots :: ![ByteSpan]
     }
@@ -71,6 +72,7 @@ initialSequenceState ignoredRoots =
         { seqWrites = []
         , seqReads = []
         , seqUnknown = False
+        , seqUnresolvedSequenceCall = False
         , seqSeen = Set.empty
         , seqIgnoredRoots = ignoredRoots
         }
@@ -205,7 +207,7 @@ recordSequenceExpr ctx sp expr st = case sequenceExprEffect ctx expr of
             boundSequenceName st {seqWrites = seqWrites st ++ [ref], seqSeen = Set.insert ref (seqSeen st)}
         | otherwise -> boundSequenceName st
     Just (SeqRead ref) -> boundSequenceName st {seqReads = seqReads st ++ [ref]}
-    Just SeqUnknown -> st {seqUnknown = True}
+    Just SeqUnknown -> st {seqUnknown = True, seqUnresolvedSequenceCall = True}
     Nothing -> case expr of
         AST.ExprCall (L _ fn) ->
             let isCount = isUnconditionalCountExpr ctx expr (ctxPureTableEnabled ctx)
