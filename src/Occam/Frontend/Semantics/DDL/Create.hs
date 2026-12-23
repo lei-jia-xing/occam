@@ -98,6 +98,7 @@ import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
     classifyQueryReadMode,
+    defaultMacroCalls,
     extractViewLineage,
     provesConstantRowProjection,
     queryOutputColumns,
@@ -110,7 +111,11 @@ import Occam.Frontend.Semantics.Query (
     visitorViewSources,
  )
 import Occam.Frontend.Semantics.Query.Columns (materializedOutputPeerFeatures)
-import Occam.Frontend.Semantics.Sequence (SequenceEffect (SeqWrite), sequenceExprEffect)
+import Occam.Frontend.Semantics.Sequence (
+    SequenceEffect (SeqWrite),
+    SequenceState (..),
+    sequenceExprEffect,
+ )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanStart)
 import Occam.Parser.Dialect (
     DialectProfile (..),
@@ -334,10 +339,11 @@ columnDefinition ctx col =
             AST.ColumnConstraintNotNull -> (True, hd, gen, refs, cons)
             AST.ColumnConstraintAutoIncrement
                 | ctxDialect ctx `elem` [MySQL, MariaDB] -> (nn, Core.AutoIncrementDefault, gen, refs, cons)
-            AST.ColumnConstraintDefault (L _ expr)
+            AST.ColumnConstraintDefault arg@(L _ expr)
                 | ctxDialect ctx == DuckDB
                 , Just (SeqWrite ref) <- sequenceExprEffect ctx expr ->
                     (nn, Core.BoundSequenceDefault ref, gen, refs, cons)
+                | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, refs, cons)
                 | hd == Core.AutoIncrementDefault -> acc
                 | otherwise -> (nn, Core.ValueDefault, gen, refs, cons)
             AST.ColumnConstraintGenerated _ _ -> (nn, Core.ValueDefault, True, refs, cons)
@@ -1361,12 +1367,22 @@ createMacroFacts ctx visitor create cm baseFacts =
         schemaReads = [fact {Core.readMode = Core.ReadSchema} | fact <- readFacts]
         barriers' = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts)
         kind = if AST.createMacroTable cm then Core.TableMacro else Core.ScalarMacro
+        sequenceReads =
+            [ Core.ReadFact ref Core.ReadData [] False
+            | state <- maybeToList (vsSequences visitor)
+            , ref <- seqReads state
+            ]
+        writes =
+            [ Core.SequenceWrite ref (semSequenceTransactional (dialectSemantics (ctxProfile ctx)))
+            | state <- maybeToList (vsSequences visitor)
+            , ref <- seqWrites state
+            ]
         definition =
             [ Core.DefineDuckMacroOp
                 (Core.DuckMacroRef kind (Core.NameRef name temporary))
-                (AST.createOrReplace create)
-                readFacts
+                (readFacts ++ sequenceReads)
                 (dedupPreserve (vsDuckMacroCalls visitor))
+                writes
             | ctxDialect ctx == DuckDB
             , Just (name, temporary) <-
                 [definitionName ctx (AST.createTemp create) (locValue (AST.createMacroName cm))]

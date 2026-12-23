@@ -33,7 +33,7 @@ duckdbSliceTests replay =
                 [[Number 6]]
             checkSlice (setup ++ [rate, scalar, tableCall]) [1, 2, 3, 5] [[Number 4]]
             checkSlice [inc, "CREATE TEMP MACRO inc(x) AS x+2;", call] [2, 3] [[Number 6]]
-            checkSlice [inc, "CREATE OR REPLACE MACRO inc(x) AS x+10;", call] [2, 3] [[Number 14]]
+            checkSlice [inc, "CREATE OR REPLACE MACRO inc(x) AS x+10;", call] [1, 2, 3] [[Number 14]]
             checkSlice
                 [inc, "CREATE MACRO m(x) AS inc(x);", "CREATE OR REPLACE MACRO inc(x) AS x+10;", "SELECT m(1);"]
                 [1 .. 4]
@@ -51,6 +51,69 @@ duckdbSliceTests replay =
                 $ \statements -> do
                     (_, graph, _, _) <- parseAndSlice DuckDB (BSC.unlines statements) (length statements)
                     assertBool "unresolved calls retain a barrier" (graphHasGlobalBarrier graph)
+        , testCase "a rejected replacement retains the old macro and its live input" do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE src(i INT);"
+                        , "CREATE MACRO val() AS (SELECT sum(i) FROM src);"
+                        , "CREATE OR REPLACE MACRO val() AS nonexistent_column;"
+                        , "INSERT INTO src VALUES (41);"
+                        , "SELECT val();"
+                        ]
+            (parsed, graph, _, _) <- parseAndSlice DuckDB sql 5
+            let (kept, _) = relaxedBackwardSlice sql parsed graph 5
+            assertEqual "an attempted replacement may fail at bind time" [1 .. 5] (IntSet.toList kept)
+        , testCase "a failed first CREATE does not occupy the macro slot" do
+            let sql = BSC.unlines ["CREATE MACRO f() AS missing_column;", "CREATE MACRO f() AS 41;", "SELECT f();"]
+            (parsed, graph, _, _) <- parseAndSlice DuckDB sql 3
+            assertEqual "the second body may be the only successful definition" [1 .. 3] $
+                IntSet.toList (fst (relaxedBackwardSlice sql parsed graph 3))
+        , testCase "macro sequence effects belong to the invocation, not the declaration" do
+            let seqStmt = "CREATE SEQUENCE s START 41;"
+                tick = "CREATE MACRO tick() AS nextval('s');"
+                nested = "CREATE MACRO nested() AS tick();"
+                obs = "SELECT currval('s');"
+                call = "CREATE TABLE observed AS SELECT tick() AS i;"
+            checkSlice [seqStmt, tick, call, nested, obs] [1, 2, 3, 5] [[Number 41]]
+            checkSlice
+                [seqStmt, tick, nested, "CREATE TABLE observed AS SELECT nested() AS i;", obs]
+                [1 .. 5]
+                [[Number 41]]
+        , testCase "a macro in a column DEFAULT writes only when the insert requests it" do
+            let seqStmt = "CREATE SEQUENCE s START 41;"
+                tick = "CREATE MACRO tick() AS nextval('s');"
+                obs = "SELECT currval('s');"
+            checkSlice
+                [seqStmt, tick, "CREATE TABLE t(i BIGINT DEFAULT tick());", "INSERT INTO t DEFAULT VALUES;", obs]
+                [1 .. 5]
+                [[Number 41]]
+            checkSlice
+                [ seqStmt
+                , tick
+                , "CREATE MACRO nested() AS tick();"
+                , "CREATE TABLE t(i BIGINT DEFAULT nested()+1);"
+                , "INSERT INTO t DEFAULT VALUES;"
+                , "INSERT INTO t(i) VALUES(2);"
+                , obs
+                ]
+                [1, 2, 3, 4, 5, 7]
+                [[Number 41]]
+        , testCase "ALTER SET DEFAULT defers the macro until an omitted value and DROP DEFAULT clears it" do
+            let setup =
+                    [ "CREATE SEQUENCE s START 41;"
+                    , "CREATE MACRO tick() AS nextval('s');"
+                    , "CREATE TABLE t(i BIGINT);"
+                    , "ALTER TABLE t ALTER COLUMN i SET DEFAULT tick();"
+                    ]
+                insert = "INSERT INTO t DEFAULT VALUES;"
+                obs = "SELECT currval('s');"
+            checkSlice (setup ++ [insert, obs]) [1 .. 6] [[Number 41]]
+            let sql = BSC.unlines (setup ++ [insert, "ALTER TABLE t ALTER COLUMN i DROP DEFAULT;", insert, obs])
+            (parsed, graph, _, _) <- parseAndSlice DuckDB sql 8
+            let (kept, _) = relaxedBackwardSlice sql parsed graph 8
+            assertBool
+                "only the first omitted value invokes tick"
+                (IntSet.member 5 kept && not (IntSet.member 7 kept))
         , testCase "macro lookups follow schema and transaction lifetimes" do
             let create = "CREATE MACRO inc(x) AS x + 1;"
                 call = "SELECT inc(4);"
@@ -150,6 +213,13 @@ duckdbSliceTests replay =
         , testCase "query_table binds only literal inputs, including quoted names and CTEs" do
             let setup = ["CREATE TABLE t(i INT);", "INSERT INTO t VALUES(5);", "CREATE TABLE unused(a INT);"]
                 run from = checkSlice (setup ++ ["SELECT * FROM " <> from <> ";"]) [1, 2, 4] [[Number 5]]
+            let schema = "CREATE SCHEMA system;"
+                ambiguous = "SELECT * FROM system.query_table('t');"
+                sql = BSC.unlines (setup ++ [schema, ambiguous])
+            (parsed, graph, _, _) <- parseAndSlice DuckDB sql 5
+            assertBool "a two-part function name needs the conflicting schema" $
+                IntSet.member 4 (fst (relaxedBackwardSlice sql parsed graph 5))
+            checkSlice (setup ++ [schema, "SELECT * FROM system.main.query_table('t');"]) [1, 2, 5] [[Number 5]]
             run "query_table('t')"
             run "system.main.query_table('memory.main.t')"
             checkSlice
@@ -175,8 +245,8 @@ duckdbSliceTests replay =
             checkSlice (setup ++ [shadow, call]) [4, 5] [[Number 9]]
             checkSlice (setup ++ [shadow, "SELECT * FROM system.main.query_table('t');"]) [1, 2, 5] [[Number 5]]
             checkSlice (setup ++ [shadow, "DROP MACRO TABLE query_table;", call]) [1, 2, 4, 5, 6] [[Number 5]]
-            (_, graph, _, _) <- parseAndSlice DuckDB "SELECT * FROM query_table('t' || '');" 1
-            assertBool "computed name stays opaque" (graphHasGlobalBarrier graph)
+            (_, computedGraph, _, _) <- parseAndSlice DuckDB "SELECT * FROM query_table('t' || '');" 1
+            assertBool "computed name stays opaque" (graphHasGlobalBarrier computedGraph)
         ]
     where
         checkSlice :: [ByteString] -> [Int] -> [[Value]] -> Assertion

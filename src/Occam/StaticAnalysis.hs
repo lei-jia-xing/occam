@@ -542,7 +542,7 @@ opTargetNames = \case
     ReadDuckCatalogChoice -> []
     DefineDuckMacroOp (DuckMacroRef _ ref) _ _ _ -> [nameRefName ref]
     DropDuckMacroOp (DuckMacroRef _ ref) -> [nameRefName ref]
-    CallDuckMacroOp _ -> []
+    CallDuckMacroOp _ _ -> []
     AttachSchemaOp ident -> [Name [ident]]
     DetachSchemaOp ident -> [Name [ident]]
     ReadOp _ -> []

@@ -170,8 +170,29 @@ analyzeStatement ctx stmt
                     | AST.CreateViewObject cv <- locValue (AST.createObject create) ->
                         createViewPopulation ctx cv == Just Core.ViewUnpopulated
                 _ -> False
+            macroDefinition = case stmt of
+                AST.StatementCreate (L _ create)
+                    | AST.CreateMacroObject _ <- locValue (AST.createObject create) -> ctxDialect ctx == DuckDB
+                _ -> False
+            macroMode = case stmt of
+                AST.StatementCreate (L _ create)
+                    | AST.CreateTableObject ct <- locValue (AST.createObject create)
+                    , isJust (AST.createTableAs ct)
+                    , AST.createTableWithData ct /= Just False ->
+                        Core.ReadData
+                    | AST.CreateViewObject cv <- locValue (AST.createObject create)
+                    , AST.createViewMaterialized cv && not schemaOnlyMatView ->
+                        Core.ReadData
+                    | otherwise -> Core.ReadSchema
+                -- SET DEFAULT binds the expression; ADD COLUMN may evaluate a
+                -- default for old rows, so do not classify ALTER as a whole.
+                AST.StatementAlter (L _ alt)
+                    | [AST.AlterAlterColumn _ (AST.AlterSetDefault _)] <- map locValue (AST.alterActions alt) ->
+                        Core.ReadSchema
+                AST.StatementExplain _ -> Core.ReadSchema
+                _ -> Core.ReadData
             needSharedSeqs = case stmt of
-                AST.StatementCreate _ -> schemaOnlyMatView
+                AST.StatementCreate _ -> schemaOnlyMatView || macroDefinition
                 AST.StatementQuery _ -> True
                 AST.StatementPivot _ -> True
                 AST.StatementInsert _ -> True
@@ -198,7 +219,7 @@ analyzeStatement ctx stmt
                 Nothing -> sequenceEffectsForStatement ctx stmt
             seqTransactional = semSequenceTransactional (dialectSemantics (ctxProfile ctx))
             seqOps
-                | schemaOnlyMatView =
+                | schemaOnlyMatView || macroDefinition =
                     [ Core.ReadOp (Core.ReadFact s Core.ReadSchema [] False)
                     | s <- dedupPreserve (seqReads seqState ++ seqWrites seqState)
                     ]
@@ -210,7 +231,7 @@ analyzeStatement ctx stmt
                            | s <- seqReads seqState
                            ]
             allowsDeferredCall = case stmt of
-                AST.StatementCreate _ -> schemaOnlyMatView
+                AST.StatementCreate _ -> schemaOnlyMatView || macroDefinition
                 AST.StatementQuery _ -> True
                 AST.StatementPivot _ -> True
                 AST.StatementInsert _ -> True
@@ -293,7 +314,7 @@ analyzeStatement ctx stmt
                 Core.SemanticFacts
                     { Core.factOps =
                         [Core.RecordRoutineDDLOp | ctxDialect ctx == PostgreSQL && isRoutineDDL stmt]
-                            ++ map Core.CallDuckMacroOp macroCalls
+                            ++ map (Core.CallDuckMacroOp macroMode) macroCalls
                             ++ seqOps
                             ++ [ Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)
                                | target <- dedupPreserve (tableDefaultSequenceBindings ctx stmt)

@@ -220,6 +220,8 @@ data AnalysisContext = AnalysisContext
     -- ^ Keep written column references in stored SQLite trigger reads, even alongside a whole-row read.
     , ctxDuckMacroNames :: !(Set (Core.DuckMacroKind, Core.Ident))
     -- ^ Candidate spellings only. The catalog resolves scope and lifetime.
+    , ctxDuckOnlyMacroDDL :: !Bool
+    -- ^ All parsed routine DDL consists of catalog-tracked DuckDB macros.
     , ctxPureTableEnabled :: !Bool
     -- ^ Whether pure built-in functions may lift routine fences; disabled script-wide on any routine DDL or parse error.
     }
@@ -249,6 +251,7 @@ makeAnalysisContext options source unitSpan tokens pureTableEnabled =
         , ctxSyntaxEdits = parseSyntaxEdits options
         , ctxSyntaxOnly = parseSyntaxOnly options
         , ctxDuckMacroNames = Set.empty
+        , ctxDuckOnlyMacroDDL = False
         , ctxPureTableEnabled = pureTableEnabled
         }
     where

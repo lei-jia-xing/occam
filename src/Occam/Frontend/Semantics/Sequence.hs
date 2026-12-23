@@ -154,8 +154,23 @@ sequenceExprEffect :: AnalysisContext -> AST.Expr -> Maybe SequenceEffect
 sequenceExprEffect ctx = \case
     AST.ExprCall (L _ fn)
         | ctxDialect ctx `elem` [PostgreSQL, DuckDB] ->
-            sequenceFunctionEffect (ctxDialect ctx) (ctxPureTableEnabled ctx) (ctxIdentRules ctx) fn
+            sequenceFunctionEffect
+                (ctxDialect ctx)
+                (ctxPureTableEnabled ctx || unshadowed fn)
+                (ctxIdentRules ctx)
+                fn
     _ -> Nothing
+    where
+        -- An unrelated macro does not hide a named sequence builtin. Keep
+        -- the existing conservative gate for unknown routine DDL and for
+        -- potentially shadowed names. A two-part qualifier is ambiguous.
+        unshadowed fn = case AST.nameParts (locValue (AST.functionName fn)) of
+            [L _ part] ->
+                ctxDuckOnlyMacroDDL ctx
+                    && Set.notMember
+                        (Core.ScalarMacro, Core.Ident (canonicalIdentText ctx IdentRelation part))
+                        (ctxDuckMacroNames ctx)
+            _ -> False
 
 {- | PostgreSQL OID alias input functions resolve object names at bind
 or evaluation time. The target need not appear anywhere in FROM.

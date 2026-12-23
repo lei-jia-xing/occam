@@ -58,6 +58,7 @@ import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
     classifyQueryReadMode,
+    defaultMacroCalls,
     extractViewLineage,
     provesConstantRowProjection,
     queryOutputColumns,
@@ -515,6 +516,9 @@ alterChange ctx visitor table actionSpan renameRequirement action =
                         | ctxDialect ctx == DuckDB
                         , Just (SeqWrite ref) <- sequenceExprEffect ctx expr ->
                             Core.ReplaceColumnDefault (Core.BindSequenceDefault ref)
+                    AST.AlterSetDefault arg
+                        | calls@(_ : _) <- defaultMacroCalls ctx arg ->
+                            Core.ReplaceColumnDefault (Core.BindMacroDefault calls)
                     AST.AlterSetDefault {} -> defaultChange
                     AST.AlterDropDefault -> defaultChange
                     _ -> Core.OtherColumnAlteration

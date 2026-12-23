@@ -306,6 +306,7 @@ buildUnits options profile sql hasLexError pureTableEnabled pending = go 0 1 [] 
                             (pureTableEnabled || (parseDialect options == DuckDB && macroDefinition rawStmt && macroOnly))
                         )
                             { ctxDuckMacroNames = macroNames
+                            , ctxDuckOnlyMacroDDL = parseDialect options == DuckDB && macroOnly
                             }
                     stmt = unwrapExplainAnalyze rawStmt
                     sem = statementSemantics ctx stmt

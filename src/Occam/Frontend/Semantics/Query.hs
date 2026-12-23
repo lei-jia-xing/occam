@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Query (
     TableSource (..),
     runAnalysisVisitor,
     visitorViewReadEffects,
+    defaultMacroCalls,
     visitorRelations,
     visitorFieldCandidates,
     visitorReads,
@@ -153,6 +154,14 @@ import Occam.Frontend.Semantics.Query.Lineage
 import Occam.Frontend.Semantics.Query.Relations
 import Occam.Frontend.Semantics.Query.State
 import Occam.Frontend.Semantics.Query.Types
+
+-- Reuse the normal expression visitor: calls inside casts, operators, and
+-- arguments are still part of the default bound for this one column.
+defaultMacroCalls :: AnalysisContext -> Located AST.Expr -> [Core.DuckMacroCall]
+defaultMacroCalls ctx expr
+    | ctxDialect ctx == DuckDB && not (Set.null (ctxDuckMacroNames ctx)) =
+        vsDuckMacroCalls (execState (visitLocatedExpr expr) (initialVisitorState ctx False [] [] Nothing))
+    | otherwise = []
 
 -- | Run the scoped AST visitor over a top-level statement.
 runAnalysisVisitor ::
@@ -1654,7 +1663,7 @@ recordMacroCall ref = modify' (\s -> s {vsDuckMacroCalls = ref : vsDuckMacroCall
 -- query_table accepts a literal name or a list of names. Never evaluate
 -- SQL to manufacture a name. Whitespace outside quotes is significant
 -- here, unlike search_path entries parsed by literalRelationName.
-duckQueryTable :: AnalysisContext -> AST.FunctionCall -> Maybe [Core.NameRef]
+duckQueryTable :: AnalysisContext -> AST.FunctionCall -> Maybe (Bool, [Core.NameRef])
 duckQueryTable ctx fn = do
     guard (ctxDialect ctx == DuckDB && isUnmodifiedCall fn)
     let name =
@@ -1667,11 +1676,12 @@ duckQueryTable ctx fn = do
                    , ["system", "main", "query_table"]
                    ]
         )
-    case map locValue (AST.functionArgs fn) of
+    targets <- case map locValue (AST.functionArgs fn) of
         [AST.FunctionArgExpr (L _ (AST.ExprArray xs))] -> names xs
         [AST.FunctionArgExpr (L _ (AST.ExprArray xs)), AST.FunctionArgExpr (L _ (AST.ExprBoolean _))] -> names xs
         [AST.FunctionArgExpr arg] -> pure <$> target arg
         _ -> Nothing
+    pure (name == ["system", "query_table"], targets)
     where
         names xs = guard (not (null xs)) >> traverse target xs
         target (L _ (AST.ExprLiteral lit@(AST.Literal LitString _))) = do
@@ -1714,7 +1724,10 @@ visitTableFunction ctx fn = do
                 _ -> pure ()
     case () of
         _
-            | Just targets <- duckQueryTable ctx fn -> do
+            | Just (needsNamespaceLookup, targets) <- duckQueryTable ctx fn -> do
+                -- system can name both the built-in catalog and a user schema.
+                -- A stored view must repeat this lookup at read time too.
+                when needsNamespaceLookup $ modify' (\s -> s {vsReadsLiveStorageCatalog = True})
                 let physical ref
                         | Core.nameRefTemp ref = pure True
                         | otherwise = do

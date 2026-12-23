@@ -83,6 +83,7 @@ import Occam.Core.Schema (
     OnCommitAction,
     ReadFact,
     RelationKind (TableRelation),
+    SequenceWrite,
     SourceColumn (..),
     SqliteTableStorage,
     SqliteVirtualModule,
@@ -100,6 +101,7 @@ data DuckMacroState = DuckMacroState
     { macroDefinition :: !StatementId
     , macroInputs :: ![ReadFact]
     , macroCalls :: ![DuckMacroCall]
+    , macroSequenceWrites :: ![SequenceWrite]
     , macroRestoredBy :: !(Maybe StatementId)
     }
     deriving (Eq, Show)
@@ -278,6 +280,8 @@ data RelationState = RelationState
     , relGeneratedInputs :: !(Map Ident (Set Ident))
     , relDefaultInputs :: !(Map Ident (Set Ident))
     , relBoundDefaultSequences :: !(Map Ident (Set (SequenceKey, StatementId)))
+    , relPossibleDefaultSequences :: !(Map Ident (Set (SequenceKey, StatementId)))
+    -- ^ Candidate macro effects at INSERT; not proof for DROP CASCADE.
     , relOwnedSequenceColumns :: !(Set Ident)
     -- ^ PostgreSQL ownership survives changing a column's default.
     , relSequenceDefaults :: !(Map Ident AllocationOwner)
@@ -520,6 +524,7 @@ newRelation kind =
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty
         , relDefaultInputs = Map.empty
+        , relPossibleDefaultSequences = Map.empty
         , relBoundDefaultSequences = Map.empty
         , relOwnedSequenceColumns = Set.empty
         , relSequenceDefaults = Map.empty

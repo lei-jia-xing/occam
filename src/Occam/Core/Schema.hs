@@ -70,6 +70,7 @@ module Occam.Core.Schema (
     TypeRefOp (..),
     ConflictAction (..),
     UpdateScope (..),
+    SqliteErrorPolicy (..),
     DeleteScope (..),
     TruncateBehavior (..),
     TruncateIdentity (..),
@@ -295,6 +296,7 @@ data ColumnDefault
     = NoColumnDefault
     | ValueDefault
     | BoundSequenceDefault !NameRef
+    | DuckMacroDefault ![DuckMacroCall]
     | OwnedSequenceDefault
     | AutoIncrementDefault
     deriving (Eq, Show)
@@ -537,12 +539,20 @@ data ConstraintRef = ConstraintRef
     deriving (Eq, Ord, Show, Generic)
     deriving anyclass (FromJSON, ToJSON)
 
+{- | SQLite error handling can undo a statement, keep its successful prefix,
+or undo its transaction. These distinguish requested behavior, not success.
+-}
+data SqliteErrorPolicy = SqliteAbort | SqliteFail | SqliteRollback
+    deriving (Eq, Ord, Show)
+
 -- | Scope and conflict behavior of an @UPDATE@ statement.
 data UpdateScope
     = UpdateAllRows
     | UpdateFilteredRows
     | -- | Rows can be skipped after evaluating SQLite constraints.
       UpdateSqliteIgnoreRows
+    | UpdateSqliteReplaceRows
+    | UpdateSqliteErrorRows !SqliteErrorPolicy
     | -- | SQLite UPSERT's DO UPDATE arm always uses ABORT.
       UpdateSqliteUpsertRows
     deriving (Eq, Ord, Show)
@@ -705,6 +715,8 @@ data ConflictAction
     | ConflictTargetlessIgnore
     | ConflictExplicitUpdate
     | ConflictExplicitError
+    | ConflictExplicitFail
+    | ConflictExplicitRollback
     deriving (Eq, Ord, Show)
 
 {- | Possible mutations, not a guessed choice of which MERGE arm runs.
@@ -773,7 +785,11 @@ data SequenceWrite = SequenceWrite
     deriving (Eq, Show)
 
 -- | Whether this path already models replacement of default lineage.
-data ColumnDefaultTracking = TrackDefaultChange | UntrackedDefaultChange | BindSequenceDefault !NameRef
+data ColumnDefaultTracking
+    = TrackDefaultChange
+    | UntrackedDefaultChange
+    | BindSequenceDefault !NameRef
+    | BindMacroDefault ![DuckMacroCall]
     deriving (Eq, Show)
 
 data ColumnNullabilityChange = SetColumnNotNull | DropColumnNotNull

@@ -66,6 +66,7 @@ import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
 import Occam.Dependency.Define (
     bindDefaultSequence,
+    bindMacroDefault,
     boundTypeHasResultPeers,
     installColumnInputs,
     resolveTypeOrDomainDeps,
@@ -1198,6 +1199,7 @@ applyDropColumn session key (catalog, relation) column cascade =
                 , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
                 , relDefaultInputs = Map.delete column (relDefaultInputs relation)
                 , relOwnedSequenceColumns = Set.delete column (relOwnedSequenceColumns relation)
+                , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
                 , relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
                 , relSequenceDefaults = Map.delete column (relSequenceDefaults relation)
                 , relConstraints = relConstraints relation `Set.difference` Set.fromList removedConstraints
@@ -1438,10 +1440,21 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                             then Map.delete column (relDefaultInputs relation)
                             else Map.insert column (Set.fromList refs) (relDefaultInputs relation)
                     }
+            ReplaceColumnDefault (BindMacroDefault calls) ->
+                relation
+                    { relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
+                    , relPossibleDefaultSequences = bindMacroDefault session catalog column calls relation
+                    }
             ReplaceColumnDefault (BindSequenceDefault ref) ->
-                relation {relBoundDefaultSequences = bindDefaultSequence session catalog column ref relation}
+                relation
+                    { relBoundDefaultSequences = bindDefaultSequence session catalog column ref relation
+                    , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
+                    }
             ReplaceColumnDefault UntrackedDefaultChange ->
-                relation {relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)}
+                relation
+                    { relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
+                    , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
+                    }
             ChangeColumnNullability _ -> relation
             OtherColumnAlteration -> relation
         keepCounter owner@TableCounter {} = Just owner

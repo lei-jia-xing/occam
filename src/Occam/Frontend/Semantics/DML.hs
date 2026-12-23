@@ -105,9 +105,9 @@ insertConflict ctx ins
         AST.InsertOrIgnore
             | ctxDialect ctx == SQLite -> Core.ConflictExplicitIgnore
             | otherwise -> Core.ConflictIgnore
-        AST.InsertOrRollback -> Core.ConflictExplicitError
+        AST.InsertOrRollback -> Core.ConflictExplicitRollback
         AST.InsertOrAbort -> Core.ConflictExplicitError
-        AST.InsertOrFail -> Core.ConflictExplicitError
+        AST.InsertOrFail -> Core.ConflictExplicitFail
     | ctxDialect ctx == SQLite && hasImplicitArbiter ins =
         if hasConflictUpdate ins then Core.ConflictExplicitUpdate else Core.ConflictTargetlessIgnore
     | hasConflictUpdate ins = Core.ConflictUpdate
@@ -393,17 +393,12 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                     -- source and conflict reads before either possible mutation.
                     -- Both effects retain the authored groups: a binding
                     -- rejection happens before the implicit deletion, too.
-                    insertEffects
-                        | ctxDialect ctx `elem` [SQLite, MySQL, MariaDB]
-                        , Core.dataWriteKind dw == Core.InsertWrite Core.ConflictReplace =
-                            [ Core.WriteDataOp
-                                dw
-                                    { Core.dataWriteKind = Core.DeleteWrite Core.DeleteReplaceConflictRows
-                                    , Core.dataWriteColumns = []
-                                    }
-                            , Core.WriteDataOp dw {Core.dataWriteReads = []}
-                            ]
-                        | otherwise = [Core.WriteDataOp dw]
+                    insertEffects =
+                        writeEffects
+                            ( ctxDialect ctx `elem` [SQLite, MySQL, MariaDB]
+                                && Core.dataWriteKind dw == Core.InsertWrite Core.ConflictReplace
+                            )
+                            dw
                     partitionBarriers =
                         [ Core.ScopedBarrier
                             Core.GlobalScope
@@ -422,6 +417,18 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
 isCteAt :: VisitorState -> ByteSpan -> Bool
 isCteAt visitor sp = any (\use -> relSpan use == sp && relIsCte use) (vsRelations visitor)
 
+-- Binding checks and input reads apply before either possible mutation.
+writeEffects :: Bool -> Core.DataWrite -> [Core.CatalogOp]
+writeEffects False dw = [Core.WriteDataOp dw]
+writeEffects True dw =
+    [ Core.WriteDataOp
+        dw
+            { Core.dataWriteKind = Core.DeleteWrite Core.DeleteReplaceConflictRows
+            , Core.dataWriteColumns = []
+            }
+    , Core.WriteDataOp dw {Core.dataWriteReads = []}
+    ]
+
 -- | Extract UPDATE writes per resolved target and attach source/read dependencies.
 updateFacts ::
     (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
@@ -433,8 +440,12 @@ updateFacts ::
     Core.SemanticFacts
 updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
     let sqliteIgnore = Just AST.UpdateOrIgnore == (locValue <$> AST.updateOrAction upd)
+        sqliteReplace = Just AST.UpdateOrReplace == (locValue <$> AST.updateOrAction upd)
         mysqlIgnore = any ((== AST.MutationIgnore) . locValue) (AST.updateModifiers upd)
-        maySkip = sqliteIgnore || mysqlIgnore
+        errorPolicy = case locValue <$> AST.updateOrAction upd of
+            Just (AST.UpdateOrError policy) -> Just policy
+            _ -> Nothing
+        maySkip = sqliteIgnore || mysqlIgnore || isJust errorPolicy
         fromList = maybe [] (fromSources ctx) (AST.updateFrom upd)
         targetItems = AST.fromItems (AST.updateTargets upd)
         mPrimary = listToMaybe targetItems >>= tableFactorSource ctx . locValue
@@ -473,14 +484,16 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
             _ ->
                 let targetSpans = [tsSpan src | (src, _, _, _, _) <- attributed]
                     isAll =
-                        not maySkip
+                        not (maySkip || sqliteReplace)
                             && isNothing (AST.dmlFilterWhere (AST.updateFilter upd))
                             && isNothing (AST.updateFrom upd)
                             && length targetItems == 1
                             && all (null . AST.tableRefJoins . locValue) targetItems
                             && isNothing (AST.updateLimit upd)
                     scope
+                        | sqliteReplace = Core.UpdateSqliteReplaceRows
                         | sqliteIgnore = Core.UpdateSqliteIgnoreRows
+                        | Just policy <- errorPolicy = Core.UpdateSqliteErrorRows policy
                         | isAll = Core.UpdateAllRows
                         | otherwise = Core.UpdateFilteredRows
                     readFacts = updateVisitorReads visitor excluded targetSpans isAll Core.ReadData
@@ -492,25 +505,30 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                          in [targetRow | maySkip, targetRow `notElem` readFacts]
                                 ++ [Core.ReadFact ref Core.ReadUniqueConflictKeys [] onlyFlag | mysqlIgnore]
                     writes =
-                        [ Core.WriteDataOp
-                            Core.DataWrite
-                                { Core.dataWriteTarget = ref
-                                , Core.dataWriteKind = Core.UpdateWrite scope
-                                , Core.dataWriteColumns = cols
-                                , Core.dataWriteUnqualifiedColumns = unqualCols
-                                , Core.dataWriteExplicitTargetGroups = [Core.ExplicitTargetColumns explicitColumns]
-                                , Core.dataWriteReads =
-                                    ignoreReads ref onlyFlag
-                                        ++ defaultReads ref (dedupPreserve writtenDefaults ++ dedupPreserve unqualifiedDefaults)
-                                        ++ readPartialAssignmentRoots ctx ref onlyFlag (AST.updateAssignments upd) readFacts
-                                , Core.dataWriteOnly = onlyFlag
-                                , Core.dataWriteOutput = returningOutput (AST.updateReturning upd)
-                                }
-                        | (src, _, cols, unqualCols, explicitColumns) <- attributed
-                        , let onlyFlag = tsOnly src
-                              (writtenDefaults, unqualifiedDefaults) = splitCols src defaults
-                        , Just ref <- [relationRef ctx (tsName src)]
-                        ]
+                        concat
+                            [ writeEffects sqliteReplace $
+                                Core.DataWrite
+                                    { Core.dataWriteTarget = ref
+                                    , Core.dataWriteKind = Core.UpdateWrite scope
+                                    , Core.dataWriteColumns = cols
+                                    , Core.dataWriteUnqualifiedColumns = unqualCols
+                                    , Core.dataWriteExplicitTargetGroups = [Core.ExplicitTargetColumns explicitColumns]
+                                    , Core.dataWriteReads =
+                                        [ Core.ReadFact ref Core.ReadScanOrder [] onlyFlag
+                                        | sqliteReplace || errorPolicy == Just Core.SqliteFail
+                                        ]
+                                            ++ [Core.ReadFact ref Core.ReadColumnDefaults [] onlyFlag | sqliteReplace]
+                                            ++ ignoreReads ref onlyFlag
+                                            ++ defaultReads ref (dedupPreserve writtenDefaults ++ dedupPreserve unqualifiedDefaults)
+                                            ++ readPartialAssignmentRoots ctx ref onlyFlag (AST.updateAssignments upd) readFacts
+                                    , Core.dataWriteOnly = onlyFlag
+                                    , Core.dataWriteOutput = returningOutput (AST.updateReturning upd)
+                                    }
+                            | (src, _, cols, unqualCols, explicitColumns) <- attributed
+                            , let onlyFlag = tsOnly src
+                                  (writtenDefaults, unqualifiedDefaults) = splitCols src defaults
+                            , Just ref <- [relationRef ctx (tsName src)]
+                            ]
                  in mergeNestedWithWrites
                         (isJust (AST.updateWith upd))
                         nested

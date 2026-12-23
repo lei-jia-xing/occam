@@ -158,6 +158,7 @@ deriving instance Data UpdateStmt
 deriving instance Data MutationModifier
 
 deriving instance Data UpdateOrAction
+deriving instance Data SqliteErrorPolicy
 deriving instance Data DeleteStmt
 deriving instance Data DeleteHistoryStmt
 deriving instance Data DmlFilter
@@ -254,8 +255,8 @@ deriving instance Data CopyOption
 deriving instance Data AnalyzeStmt
 deriving instance Data AnalyzeTable
 deriving instance Data VacuumStmt
-deriving instance Data AttachAccessMode
 deriving instance Data AttachStmt
+deriving instance Data AttachAccessMode
 deriving instance Data DetachStmt
 deriving instance Data PrepareStmt
 deriving instance Data PrepareSource

@@ -5,6 +5,7 @@ module Occam.Dependency.Define (
     tableConstraintValues,
     installColumnInputs,
     bindDefaultSequence,
+    bindMacroDefault,
     resolvedSourceKeys,
     unresolvedSourceRefs,
     installInFreeSqliteSlot,
@@ -40,6 +41,7 @@ import Occam.Core.Schema (
     ColumnStorageFeature (..),
     Constraint (..),
     DomainDef (..),
+    DuckMacroCall,
     ForeignKey (foreignKeyChildColumns, foreignKeyParent, foreignKeyParentColumns),
     Ident (..),
     IndexDef (..),
@@ -109,6 +111,7 @@ import Occam.Dependency.Drop (
     duckDBSchemaHasKnownMembers,
     recordViewTypeReleases,
  )
+import Occam.Dependency.DuckMacro (defaultSequenceCandidates)
 import Occam.Dependency.Query (
     childrenOf,
     constraintIndexDeps,
@@ -336,6 +339,9 @@ installColumnInputs session catalog sid relation column =
         , relBoundDefaultSequences = case columnDefault column of
             BoundSequenceDefault ref -> bindDefaultSequence session catalog (columnName column) ref relation
             _ -> Map.delete (columnName column) (relBoundDefaultSequences relation)
+        , relPossibleDefaultSequences = case columnDefault column of
+            DuckMacroDefault calls -> bindMacroDefault session catalog (columnName column) calls relation
+            _ -> Map.delete (columnName column) (relPossibleDefaultSequences relation)
         , relSequenceDefaults =
             case columnDefault column of
                 OwnedSequenceDefault -> assignOwner (ColumnSequence sid (columnName column))
@@ -353,6 +359,22 @@ installColumnInputs session catalog sid relation column =
             | active && (columnGenerated column || not (null inputs)) =
                 Map.insert (columnName column) (Set.fromList inputs)
             | otherwise = Map.delete (columnName column)
+
+-- Possible macro writes use the same generations as direct defaults,
+-- but do not assert that a failed replacement supplied a CASCADE owner.
+bindMacroDefault ::
+    SessionState ->
+    Catalog ->
+    Ident ->
+    [DuckMacroCall] ->
+    RelationState ->
+    Map.Map Ident (Set (SequenceKey, StatementId))
+bindMacroDefault session catalog column calls relation =
+    Map.insert column owners (relPossibleDefaultSequences relation)
+    where
+        owners =
+            Set.fromList
+                (mapMaybe (boundDuckDBSequence session catalog) (defaultSequenceCandidates session catalog calls))
 
 -- Bind at definition time. An equally named sequence created later is a
 -- different object, and a later USE must not redirect the default.

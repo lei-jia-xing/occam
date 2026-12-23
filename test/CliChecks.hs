@@ -509,6 +509,23 @@ staticSliceAndLintTests =
                     runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "--line", "4", "-"] sql
                 assertEqual err ExitSuccess code
                 assertEqual "keeps ARRAY input and original syntax" (setup <> query) (stripEnd out)
+        , testCase "SQLite possible transaction rollback explains a retained replay prefix" $ do
+            let sql =
+                    unlines
+                        [ "SELECT 42;"
+                        , "CREATE TABLE t(x UNIQUE);"
+                        , "BEGIN;"
+                        , "INSERT OR ROLLBACK INTO t VALUES(1),(1);"
+                        , "SELECT count(*) FROM t;"
+                        ]
+            forM_ [("1", False), ("5", True)] \(line, expected) -> do
+                (code, _, err) <-
+                    runOccamCLIWithStdin ["-d", "sqlite", "--slice", "backward", "--line", line, "-"] sql
+                assertEqual err ExitSuccess code
+                assertEqual
+                    "notice applies only to observations at or after the write"
+                    expected
+                    ("possible implicit SQLite transaction rollback" `isInfixOf` err)
         , testCase "PostgreSQL ARRAY subquery aggregate keeps separate query inputs" $ do
             let setup =
                     "CREATE TABLE outer_t(i int);\nINSERT INTO outer_t VALUES (2), (1);\n"

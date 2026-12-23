@@ -17,6 +17,7 @@ module Occam.Core.Semantics (
     ObjectRef (..),
     BarrierScope (..),
     ScopedBarrier (..),
+    possibleSqliteRollbackBarrier,
     TriggerTiming (..),
     TriggerEvent (..),
     TriggerBody (..),
@@ -56,6 +57,7 @@ import Occam.Core.Schema (
     NameRef,
     PartitionLink,
     ReadFact,
+    ReadMode,
     RefreshOp,
     RenameOp,
     RenameSourceRequirement,
@@ -236,9 +238,9 @@ data CatalogOp
     | DefineDomainOp !DomainDef
     | DefineStatisticsOp !StatisticsDef
     | DefineSchemaOp !SchemaDef
-    | DefineDuckMacroOp !DuckMacroRef !Bool ![ReadFact] ![DuckMacroCall]
+    | DefineDuckMacroOp !DuckMacroRef ![ReadFact] ![DuckMacroCall] ![SequenceWrite]
     | DropDuckMacroOp !DuckMacroRef
-    | CallDuckMacroOp !DuckMacroCall
+    | CallDuckMacroOp !ReadMode !DuckMacroCall
     | -- A file-backed SQLite ATTACH may fail or expose pre-existing objects.
       -- Record its alias provenance without declaring an empty schema.
       ObserveOpaqueAttachOp !Ident
@@ -415,6 +417,16 @@ data ScopedBarrier = ScopedBarrier
     }
     deriving (Eq, Ord, Show, Generic)
     deriving anyclass (FromJSON, ToJSON)
+
+-- | The graph cannot decide whether an explicitly requested transaction rollback ran.
+possibleSqliteRollbackBarrier :: ScopedBarrier
+possibleSqliteRollbackBarrier =
+    ScopedBarrier
+        TransactionStateScope
+        UnsupportedTransactionBarrier
+        ( Just
+            "possible implicit SQLite transaction rollback; preserving the replay prefix for later observations"
+        )
 
 -- | Complete static dependency facts extracted for one parsed SQL statement.
 data SemanticFacts = SemanticFacts

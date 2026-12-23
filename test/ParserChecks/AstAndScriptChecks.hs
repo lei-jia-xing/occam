@@ -3775,12 +3775,21 @@ sqliteUpdateIgnoreTests =
             assertBool "WITH retained" (isJust (updateWith upd))
             assertBool "FROM retained" (isJust (updateFrom upd))
             assertEqual "RETURNING retained" 1 (length (updateReturning upd))
+        , testCase "REPLACE has a distinct policy and action span" $ do
+            let sql = "UPDATE OR /* action */ REPLACE t SET x=1;"
+            L _ (StatementUpdate (L _ upd)) <- parseSingle sqliteProfile sql
+            L sp UpdateOrReplace <- expectJust "conflict modifier" (updateOrAction upd)
+            assertSlice sql sp "OR /* action */ REPLACE"
         , testCase "bare UPDATE and a quoted keyword target have no modifier" $ do
             L _ (StatementUpdate (L _ upd)) <- parseSingle sqliteProfile "UPDATE \"OR\" SET v=1;"
             assertEqual "no conflict modifier" Nothing (updateOrAction upd)
-        , testCase "known unmodeled actions and malformed OR have different diagnostics" $ do
-            forM_ ["ROLLBACK", "ABORT", "FAIL", "REPLACE"] \action ->
-                reject sqliteProfile ("UPDATE OR " <> action <> " t SET v=1;") ParseUnsupported action
+        , testCase "error policies retain distinct typed actions and spans" $ do
+            forM_ [("ROLLBACK", SqliteRollback), ("ABORT", SqliteAbort), ("FAIL", SqliteFail)] \(word, policy) -> do
+                let sql = "UPDATE OR " <> word <> " t SET v=1;"
+                L _ (StatementUpdate (L _ upd)) <- parseSingle sqliteProfile sql
+                L sp action <- expectJust "conflict modifier" (updateOrAction upd)
+                assertEqual "written policy" (UpdateOrError policy) action
+                assertSlice sql sp ("OR " <> word)
             reject sqliteProfile "UPDATE OR UNKNOWN t SET v=1;" ParseUnexpectedToken "UNKNOWN"
             reject sqliteProfile "UPDATE OR IGNORE t WHERE v=1;" ParseUnexpectedToken "WHERE"
         , testCase "the modifier does not change other dialects' UPDATE syntax" $ do

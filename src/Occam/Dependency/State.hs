@@ -313,6 +313,8 @@ data ScanState = ScanState
     , scanSchemaTouchersByLast :: !(Map Ident (Map Name (Set StatementId)))
     , scanSchemaTouchersEmpty :: !(Set StatementId)
     , scanCatalogChanges :: !(Set StatementId)
+    , scanUncertainRollbackTail :: !(Maybe StatementId)
+    -- ^ Until the run ends, elapsed effects may originate from either transaction outcome.
     , scanPriorStatements :: !(Set StatementId)
     }
 
@@ -333,6 +335,7 @@ initialScanState initSession =
                 , scanSchemaTouchersByLast = Map.empty
                 , scanSchemaTouchersEmpty = Set.empty
                 , scanCatalogChanges = Set.empty
+                , scanUncertainRollbackTail = Nothing
                 , scanPriorStatements = Set.empty
                 }
      in if sessAutocommit session
@@ -357,7 +360,8 @@ initialScanState initSession =
 
 -- | Per-statement dependency result and working copies of catalog/session state.
 data Eval = Eval
-    { evalPriorCatalogChanges :: !(Set StatementId)
+    { evalCurrentStatement :: !StatementId
+    , evalPriorCatalogChanges :: !(Set StatementId)
     -- ^ Shared scan frontier for a direct or deferred live catalog read.
     , evalDeps :: !(Set StatementId)
     , evalTouches :: !(Set BarrierKey)
@@ -383,9 +387,10 @@ data Eval = Eval
 
 -- | Initialize an empty evaluation accumulator from the current scan snapshot.
 initialEval :: StatementId -> ScanState -> Eval
-initialEval _ state =
+initialEval sid state =
     Eval
-        { evalPriorCatalogChanges = scanCatalogChanges state
+        { evalCurrentStatement = sid
+        , evalPriorCatalogChanges = scanCatalogChanges state
         , evalDeps = Set.empty
         , evalTouches = Set.empty
         , evalBarriers = []
