@@ -568,6 +568,8 @@ opTargetNames = \case
     PurgeMariaDBHistoryOp target _ -> [nameRefName target]
     EvaluateDefaultsExcept _ _ -> []
     WriteSequenceOp sw -> [nameRefName (sequenceWriteTarget sw)]
+    AdvanceMariaSequenceOp target -> [nameRefName target]
+    ReadMariaSequencePreviousOp target -> [nameRefName target]
     AlterTableOp at -> [nameRefName (alterTableTarget at)]
     AlterTypeOp at -> [alterTypeTarget at]
     AlterDomainOp ad -> [alterDomainTarget ad]

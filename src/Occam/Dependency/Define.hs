@@ -6,6 +6,7 @@ module Occam.Dependency.Define (
     installColumnInputs,
     bindDefaultSequence,
     bindMacroDefault,
+    bindLateMariaDefault,
     resolvedSourceKeys,
     unresolvedSourceRefs,
     installInFreeSqliteSlot,
@@ -177,6 +178,7 @@ import Occam.Dependency.Resolve (
     resolveViewSourceKeys,
     sequenceFallbackKey,
     tableSchemaIndexKey,
+    tableSequenceOwner,
     tableTypePath,
     vacantRelationRelease,
  )
@@ -186,6 +188,7 @@ import Occam.Dependency.State (
     Catalog (..),
     ColumnShape (..),
     ConstraintState (..),
+    DefaultSequenceBinding (..),
     DefinitionState (..),
     DomainState (..),
     Eval (..),
@@ -343,6 +346,7 @@ installColumnInputs session catalog sid relation column =
                 _ -> relOwnedSequenceColumns relation
         , relBoundDefaultSequences = case columnDefault column of
             BoundSequenceDefault ref -> bindDefaultSequence session catalog (columnName column) ref relation
+            LateMariaSequenceDefault ref -> bindLateMariaDefault session catalog (columnName column) ref relation
             _ -> Map.delete (columnName column) (relBoundDefaultSequences relation)
         , relPossibleDefaultSequences = case columnDefault column of
             DuckMacroDefault calls -> bindMacroDefault session catalog (columnName column) calls relation
@@ -373,13 +377,16 @@ bindMacroDefault ::
     Ident ->
     [DuckMacroCall] ->
     RelationState ->
-    Map.Map Ident (Set (SequenceKey, StatementId))
+    Map.Map Ident (Set DefaultSequenceBinding)
 bindMacroDefault session catalog column calls relation =
     Map.insert column owners (relPossibleDefaultSequences relation)
     where
         owners =
             Set.fromList
-                (mapMaybe (boundDuckDBSequence session catalog) (defaultSequenceCandidates session catalog calls))
+                ( mapMaybe
+                    (fmap (uncurry BoundSequenceSlot) . boundDuckDBSequence session catalog)
+                    (defaultSequenceCandidates session catalog calls)
+                )
 
 -- Bind at definition time. An equally named sequence created later is a
 -- different object, and a later USE must not redirect the default.
@@ -389,11 +396,38 @@ bindDefaultSequence ::
     Ident ->
     NameRef ->
     RelationState ->
-    Map.Map Ident (Set (SequenceKey, StatementId))
+    Map.Map Ident (Set DefaultSequenceBinding)
 bindDefaultSequence session catalog column target relation =
     Map.insert column owners (relBoundDefaultSequences relation)
     where
-        owners = foldMap Set.singleton (boundDuckDBSequence session catalog target)
+        owners =
+            foldMap
+                (\(key, origin) -> Set.singleton (BoundSequenceSlot key origin))
+                (boundDuckDBSequence session catalog target)
+
+-- MariaDB validates the sequence during definition, then stores the name
+-- in that definition's current database. A later execution rebinds that
+-- spelling, including a possible TEMP shadow and a new live generation.
+bindLateMariaDefault ::
+    SessionState ->
+    Catalog ->
+    Ident ->
+    NameRef ->
+    RelationState ->
+    Map.Map Ident (Set DefaultSequenceBinding)
+bindLateMariaDefault session catalog column target relation =
+    case tableSequenceOwner session catalog target of
+        Nothing -> existing
+        Just key ->
+            Map.insertWith
+                Set.union
+                column
+                (Set.singleton (LateMariaSequenceName (NameRef (sequenceKeyName key) False)))
+                existing
+    where
+        -- Even a bindable ALTER can fail for other reasons. Its possible
+        -- new target cannot prove that an existing default stopped firing.
+        existing = relBoundDefaultSequences relation
 
 -- | Build relation metadata before attaching normalized constraint keys.
 definedTableRelation ::
@@ -1624,11 +1658,13 @@ processDefineSequence sid definition =
                     existing
             state =
                 SequenceState
-                    (Just sid)
-                    Set.empty
-                    Set.empty
-                    Nothing
-                    (sequenceTransactional definition)
+                    { sequenceDefinition = Just sid
+                    , sequenceOrigin = Just sid
+                    , sequenceWrites = Set.empty
+                    , sequenceNonTxWrites = Set.empty
+                    , sequenceRestoredBy = Nothing
+                    , sequenceStateTransactional = sequenceTransactional definition
+                    }
             -- A skipped definition does not restart the sequence. Unbound
             -- calls can also create a placeholder, not proof of existence.
             slot = RelationKey (sequenceKeyTemp key) (sequenceKeyName key)
@@ -1656,6 +1692,15 @@ processDefineSequence sid definition =
                             (Just "DuckDB cannot replace a sequence with a bound column default")
                         )
                         . addDeps (foldMap (relationDefinitionDeps catalog) replacementOwners)
+                | sessSequenceTables session
+                , not (sequenceOrReplace definition)
+                , isJust (existing >>= sequenceDefinition) =
+                    addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownDDLBarrier
+                            (Just "MariaDB CREATE SEQUENCE name is already occupied")
+                        )
                 | Just DuckDBMain <- sessDefaultRelationSchema session
                 , not (sequenceOrReplace definition)
                 , isJust (existing >>= sequenceDefinition)

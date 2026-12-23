@@ -8,6 +8,7 @@ module Occam.Frontend.AST.Expr (
     partitionSelectionExpr,
     ParamKind (..),
     Expr (..),
+    SequenceValueKind (..),
     InSubqueryOrigin (..),
     KeyValueKind (..),
     subscriptExprs,
@@ -114,12 +115,16 @@ data InSubqueryOrigin
 data KeyValueKind = StructLiteral | MapLiteral
     deriving (Eq, Show)
 
+data SequenceValueKind = SequenceNext | SequencePrevious
+    deriving (Eq, Show)
+
 -- | Expression tree; spans cover the full expression text.
 data Expr
     = ExprLiteral !Literal
     | ExprNull
     | ExprBoolean !Bool
     | ExprColumn !(Located Name)
+    | ExprSequenceValue !SequenceValueKind !(Located Name)
     | ExprStar
     | ExprQualifiedStar !(Located Name)
     | ExprParam !ParamKind !ByteString

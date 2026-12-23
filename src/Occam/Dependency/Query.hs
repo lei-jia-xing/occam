@@ -174,6 +174,7 @@ import Occam.Dependency.State (
     ConstraintIdentity (..),
     ConstraintKey (..),
     ConstraintState (..),
+    DefaultSequenceBinding (..),
     DefinitionState (..),
     DomainState (..),
     Eval (
@@ -923,7 +924,7 @@ duckDBSequenceDefaultOwners session catalog key generation
     | sessDefaultRelationSchema session == Just DuckDBMain =
         [ owner
         | (owner, rel) <- Map.toList (catalogRelations catalog)
-        , any (Set.member (key, generation)) (relBoundDefaultSequences rel)
+        , any (Set.member (BoundSequenceSlot key generation)) (relBoundDefaultSequences rel)
         ]
     | otherwise = []
 

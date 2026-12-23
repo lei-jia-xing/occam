@@ -52,6 +52,7 @@ deriving instance Data ParamKind
 deriving instance Data Expr
 deriving instance Data InPlacement
 
+deriving instance Data SequenceValueKind
 deriving instance Data InSubqueryOrigin
 deriving instance Data KeyValueKind
 deriving instance Data IntervalModifier

@@ -294,6 +294,8 @@ data CatalogOp
       EvaluateDefaultsExcept !NameRef ![Ident]
     | PurgeMariaDBHistoryOp !NameRef ![ReadFact]
     | WriteSequenceOp !SequenceWrite
+    | AdvanceMariaSequenceOp !NameRef
+    | ReadMariaSequencePreviousOp !NameRef
     | AlterTableOp !AlterTable
     | AlterTypeOp !AlterTypeDef
     | AlterDomainOp !AlterDomainDef

@@ -32,6 +32,7 @@ module Occam.Dependency.State (
     RelationState (..),
     RuleRoutes (..),
     DuckMacroState (..),
+    DefaultSequenceBinding (..),
     -- | State for one index definition, its owning relation, and key columns.
     IndexState (..),
     -- | State for a trigger definition, timing, events, and body.

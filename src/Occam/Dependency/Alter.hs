@@ -66,6 +66,7 @@ import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
 import Occam.Dependency.Define (
     bindDefaultSequence,
+    bindLateMariaDefault,
     bindMacroDefault,
     boundTypeHasResultPeers,
     installColumnInputs,
@@ -134,6 +135,7 @@ import Occam.Dependency.State (
     ConstraintIdentity (..),
     ConstraintKey (..),
     ConstraintState (..),
+    DefaultSequenceBinding (..),
     DomainState (..),
     Eval (..),
     IndexKey (..),
@@ -1439,6 +1441,8 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                 relation
                     { relSequenceDefaults =
                         Map.update keepCounter column (relSequenceDefaults relation)
+                    , relBoundDefaultSequences =
+                        Map.update retainPossiblyActive column (relBoundDefaultSequences relation)
                     , relDefaultInputs =
                         if null refs
                             then Map.delete column (relDefaultInputs relation)
@@ -1454,6 +1458,8 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                     { relBoundDefaultSequences = bindDefaultSequence session catalog column ref relation
                     , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
                     }
+            ReplaceColumnDefault (BindLateMariaDefault ref) ->
+                relation {relBoundDefaultSequences = bindLateMariaDefault session catalog column ref relation}
             ReplaceColumnDefault UntrackedDefaultChange ->
                 relation
                     { relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
@@ -1461,6 +1467,15 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                     }
             ChangeColumnNullability _ -> relation
             OtherColumnAlteration -> relation
+        -- A replacement with no sequence can still fail, including a
+        -- literal outside the target's range. With no success witness a
+        -- later omitted-column INSERT may use the old MariaDB default.
+        -- This is possible provenance, not a predicted sequence advance.
+        retainPossiblyActive bindings =
+            let remaining = Set.filter isLateMaria bindings
+             in if Set.null remaining then Nothing else Just remaining
+        isLateMaria LateMariaSequenceName {} = True
+        isLateMaria BoundSequenceSlot {} = False
         keepCounter owner@TableCounter {} = Just owner
         keepCounter ColumnSequence {} = Nothing
         withoutType =

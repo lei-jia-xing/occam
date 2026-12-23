@@ -563,6 +563,25 @@ parseWordExpr endsHere minPrec sp raw
         case mOpen of
             Just (L _ TokLParen) -> withLocated parseTryCastExpr
             _ -> parseName >>= nameSuffix
+    | wordIn ["NEXT", "PREVIOUS", "NEXTVAL", "LASTVAL"] raw = do
+        enabled <- asksGrammar (exprMariaSequenceValue . gramExpr)
+        keyword <- (&&) <$> wordIsAt 1 "VALUE" <*> wordIsAt 2 "FOR"
+        call <- (== Just TokLParen) . fmap locValue <$> peekTokAt 1
+        let next = wordIn ["NEXT", "NEXTVAL"] raw
+            kind = if next then SequenceNext else SequencePrevious
+        if not enabled
+            then parseNameOrLambda
+            else
+                if keyword && wordIn ["NEXT", "PREVIOUS"] raw
+                    then withLocated do
+                        _ <- advanceTok
+                        _ <- expectWordCI "VALUE"
+                        _ <- expectWordCI "FOR"
+                        ExprSequenceValue kind <$> parseName
+                    else
+                        if call && wordIn ["NEXTVAL", "LASTVAL"] raw
+                            then withLocated (advanceTok *> (ExprSequenceValue kind <$> inParens parseName))
+                            else parseNameOrLambda
     | asciiEqCI "POSITION" raw = do
         mOpen <- peekTokAt 1
         case mOpen of

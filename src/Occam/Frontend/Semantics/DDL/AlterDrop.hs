@@ -69,7 +69,10 @@ import Occam.Frontend.Semantics.Query (
     visitorViewReadEffects,
     visitorViewSources,
  )
-import Occam.Frontend.Semantics.Sequence (SequenceEffect (SeqWrite), sequenceExprEffect)
+import Occam.Frontend.Semantics.Sequence (
+    SequenceEffect (SeqMariaNext, SeqWrite),
+    sequenceExprEffect,
+ )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd)
 import Occam.Parser.Dialect (DialectProfile (..), NamespaceRule (..), SemanticsProfile (..))
 import Occam.Parser.Grammar (
@@ -499,7 +502,12 @@ alterChange ctx visitor table actionSpan renameRequirement action =
         AST.AlterAlterColumn (L colSp colPart) colAct ->
             let col = canonicalIdent ctx IdentColumn colPart
                 refs = alterOpColumns ctx colAct
-                typeOps = alterOpTypeOps ctx table col colAct
+                typeOps =
+                    alterOpTypeOps ctx table col colAct
+                        ++ [ Core.ReadOp (Core.ReadFact ref Core.ReadSchema [] False)
+                           | AST.AlterSetDefault (L _ expr) <- [colAct]
+                           , Just (SeqMariaNext ref) <- [sequenceExprEffect ctx expr]
+                           ]
                 defaultChange
                     | ctxDialect ctx == DuckDB = Core.ReplaceColumnDefault Core.UntrackedDefaultChange
                     | ctxDialect ctx `elem` [MySQL, MariaDB, PostgreSQL] =
@@ -516,6 +524,9 @@ alterChange ctx visitor table actionSpan renameRequirement action =
                         | ctxDialect ctx == DuckDB
                         , Just (SeqWrite ref) <- sequenceExprEffect ctx expr ->
                             Core.ReplaceColumnDefault (Core.BindSequenceDefault ref)
+                        | ctxDialect ctx == MariaDB
+                        , Just (SeqMariaNext ref) <- sequenceExprEffect ctx expr ->
+                            Core.ReplaceColumnDefault (Core.BindLateMariaDefault ref)
                     AST.AlterSetDefault arg
                         | calls@(_ : _) <- defaultMacroCalls ctx arg ->
                             Core.ReplaceColumnDefault (Core.BindMacroDefault calls)
