@@ -6,7 +6,7 @@ module Occam.Dependency.State.DuckStoredHistory (
     advanceDuckStoredHistory,
 ) where
 
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (Ident)
@@ -41,10 +41,10 @@ advanceDuckStoredHistory sid events touched tx history =
                 )
         [] -> case history of
             Just (DuckStoredHistory aliases implicit checkpoint pending) ->
-                let targets = catMaybes (map snd events) ++ touched
+                let targets = mapMaybe snd events ++ touched
                     -- ROLLBACK can remove an unnamed attachment; subsequent
                     -- qualified observations must see that closing boundary.
-                    unknownDeps = Set.fromList [mount | Just mount <- [implicit], tx || not (null targets)]
+                    unknownDeps = Set.fromList [mount | tx || not (null targets), Just mount <- [implicit]]
                     nextImplicit = if tx then sid <$ implicit else implicit
                     changed = tx || not (Set.null unknownDeps) || any (`Set.member` aliases) targets
                  in if changed
