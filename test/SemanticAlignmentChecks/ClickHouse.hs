@@ -102,6 +102,25 @@ functionReadCases =
             ]
         , "1"
         )
+    ,
+        ( "schema lookup through stored view"
+        ,
+            [ "CREATE TABLE default.t(x UInt8) ENGINE=Memory;"
+            , "CREATE VIEW default.v AS SELECT hasColumnInTable('default','t','y') AS b;"
+            , "ALTER TABLE default.t ADD COLUMN y UInt16;"
+            , "SELECT b FROM default.v;"
+            ]
+        , "1"
+        )
+    ,
+        ( "functional membership of named Set"
+        ,
+            [ "CREATE TABLE default.lookup(k UInt8) ENGINE=Set;"
+            , "INSERT INTO default.lookup VALUES(1);"
+            , "SELECT in(1,default.lookup), notIn(1,default.lookup), globalIn(1,default.lookup), globalNotIn(1,default.lookup), nullIn(1,default.lookup), notNullIn(1,default.lookup), globalNullIn(1,default.lookup), globalNotNullIn(1,default.lookup);"
+            ]
+        , "1\t0\t1\t0\t1\t0\t1\t0"
+        )
     , ("Join lookup", joinSetup ++ ["SELECT joinGet('j','x',toUInt64(1));"], "one")
     ,
         ( "qualified Join lookup"
@@ -181,6 +200,16 @@ namedInCases =
         ( "nested GLOBAL"
         , basic ++ ["SELECT id FROM sales WHERE id GLOBAL IN ((allowed)) ORDER BY id;"]
         , "2"
+        )
+    ,
+        ( "CTE"
+        , basic ++ ["WITH allowed AS (SELECT 1 AS k) SELECT id FROM sales WHERE in(id,allowed) ORDER BY id;"]
+        , "1"
+        )
+    ,
+        ( "functional scalar column first"
+        , shadow ++ ["SELECT id FROM sales WHERE in(id,allowed) ORDER BY id;"]
+        , "1"
         )
     , ("parenthesized", basic ++ ["SELECT id FROM sales WHERE id IN (allowed) ORDER BY id;"], "2")
     ]
@@ -339,6 +368,16 @@ clickhouseMergeModelTests =
                 (parsed, graph, _, _) <- parseAndSlice ClickHouse sql (length stmts)
                 let (deps, _) = relaxedBackwardSlice sql parsed graph (length stmts)
                 assertEqual label (IntSet.fromList [1 .. length stmts]) deps
+        , testCase "literal column existence reads schema, not rows" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE default.t(x UInt8) ENGINE=Memory;"
+                        , "INSERT INTO default.t VALUES(7);"
+                        , "SELECT hasColumnInTable('default','t','x');"
+                        ]
+            (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 3
+            let (kept, _) = relaxedBackwardSlice sql parsed graph 3
+            assertEqual "row insertion is irrelevant" (IntSet.fromList [1, 3]) kept
         , testCase "Join storage uses configured table name folding, not function name folding" $
             forM_ [(Nothing, "DB.J"), (Just False, "db.j")] \(override, expected) -> do
                 let opts =
