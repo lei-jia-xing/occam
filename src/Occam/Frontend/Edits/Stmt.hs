@@ -184,7 +184,9 @@ visitStatementAt isNested stmt = do
                     AST.MergeUpdateByName _ -> True
                     AST.MergeInsertByName _ -> True
                     AST.MergeUpdateByPosition _ -> True
+                    AST.MergeUpdateFrom {} -> True
                     AST.MergeInsertByPosition _ -> True
+                    AST.MergeInsertFrom {} -> True
                     _ -> False
             unless (any implicit (AST.mergeClauses merge)) (visitTableRef visitQ (AST.mergeSource merge))
             traverse_ visitE (AST.mergeMatchExpression (AST.mergeMatch merge))
@@ -195,7 +197,9 @@ visitStatementAt isNested stmt = do
                     AST.MergeUpdateByName _ -> pure ()
                     AST.MergeInsertByName _ -> pure ()
                     AST.MergeUpdateByPosition _ -> pure ()
+                    AST.MergeUpdateFrom {} -> pure ()
                     AST.MergeInsertByPosition _ -> pure ()
+                    AST.MergeInsertFrom {} -> pure ()
                     AST.MergeInsert _ vals -> mapM_ visitE vals
                     AST.MergeInsertDefaultValues -> pure ()
                     AST.MergeDelete -> pure ()

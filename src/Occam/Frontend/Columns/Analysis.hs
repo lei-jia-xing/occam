@@ -197,6 +197,8 @@ analyzeColumnUnit source sem pp =
             ]
         positionalArm Core.MergeSetsPosition {} = True
         positionalArm Core.MergeAddsPosition {} = True
+        positionalArm Core.MergeSetsFrom {} = True
+        positionalArm Core.MergeAddsFrom {} = True
         positionalArm _ = False
         -- Only a unique outer write owns this statement's VALUES or SELECT
         -- spans. CTE writes and COPY FROM also consume the target's shape.
@@ -206,7 +208,17 @@ analyzeColumnUnit source sem pp =
             , let target = relationFromParts (dialectId (ppProfile pp)) parts
             , ([matched], others) <- partition (== target) insertTargets =
                 recoverInsert matched pp tokens ins : map unaligned others
-            | otherwise = map unaligned insertTargets
+            | otherwise = map unaligned (insertTargets ++ shapeInputs)
+        shapeInputs =
+            [ ref
+            | Core.WriteDataOp dw <- Core.factOps sem
+            , Core.MergeWrite arms <- [Core.dataWriteKind dw]
+            , arm <- arms
+            , Just ref <- case arm of
+                Core.MergeAddsFrom _ input -> [input]
+                Core.MergeSetsFrom _ input -> [input]
+                _ -> []
+            ]
         unaligned target = InsertColumns target Nothing [] Nothing ShapeExotic
         -- A whole-row dependency need not spell a wildcard: DuckDB's
         -- positional table aliases also depend on the input shape.

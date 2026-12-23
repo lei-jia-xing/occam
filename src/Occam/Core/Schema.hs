@@ -75,6 +75,7 @@ module Occam.Core.Schema (
     TruncateBehavior (..),
     TruncateIdentity (..),
     MergeArm (..),
+    InsertColumnOrder (..),
     mergeArmColumns,
     WriteKind (..),
     DataWrite (..),
@@ -719,6 +720,10 @@ data ConflictAction
     | ConflictExplicitRollback
     deriving (Eq, Ord, Show)
 
+-- | Binding order shared by DuckDB INSERT and implicit MERGE actions.
+data InsertColumnOrder = InsertByName | InsertByPosition
+    deriving (Eq, Show)
+
 {- | Possible mutations, not a guessed choice of which MERGE arm runs.
 Omitted insert columns (including DEFAULT VALUES) are still an insert.
 -}
@@ -727,6 +732,8 @@ data MergeArm col
     | MergeSets ![col]
     | MergeSetsPosition !Int
     | MergeAddsPosition !Int
+    | MergeAddsFrom !InsertColumnOrder !(Maybe NameRef)
+    | MergeSetsFrom !InsertColumnOrder !(Maybe NameRef)
     | MergeRemoves
     deriving (Eq, Show, Functor, Foldable)
 

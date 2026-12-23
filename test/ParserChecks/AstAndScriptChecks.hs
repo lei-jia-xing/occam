@@ -177,7 +177,10 @@ cteBodyTests =
             assertRejected sqliteProfile "SELECT 'hello' ^@ 'he'"
         , testCase "DuckDB implicit MERGE defers unknown or uniquified outputs" $ do
             let merge src selector = "MERGE INTO t USING " <> src <> " ON true WHEN " <> selector <> " THEN UPDATE BY NAME"
-            forM_ ["src", "(SELECT * FROM src) s", "(SELECT 1 AS j, 2 AS J) s", "(SELECT 1 AS i, 2 AS j) s(j)"] $ \src ->
+            forM_ ["src", "(SELECT * FROM src) s"] $ \src ->
+                parseSingle duckdbProfile (merge src "MATCHED")
+                    >>= validateStatementInvariants (merge src "MATCHED")
+            forM_ ["(SELECT 1 AS j, 2 AS J) s", "(SELECT 1 AS i, 2 AS j) s(j)"] $ \src ->
                 case parseScript duckdbProfile (merge src "MATCHED") of
                     Left err -> assertEqual "unproven mapping, not invalid SQL" ParseUnsupported (parseErrorKind err)
                     Right parsed -> assertFailure (show parsed)
@@ -1258,6 +1261,8 @@ postgresMergeActionTests =
         actionTag = \case
             MergeUpdate _ -> "UPDATE"
             MergeUpdateByName _ -> "UPDATE BY NAME"
+            MergeUpdateFrom _ -> "UPDATE FROM"
+            MergeInsertFrom _ -> "INSERT FROM"
             MergeInsertByName _ -> "INSERT BY NAME"
             MergeUpdateByPosition _ -> "UPDATE BY POSITION"
             MergeInsertByPosition _ -> "INSERT BY POSITION"

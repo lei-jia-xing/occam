@@ -431,6 +431,7 @@ visitMerge m = do
         implicitInsert cl = case AST.mergeClauseAction cl of
             AST.MergeInsertByName _ -> True
             AST.MergeInsertByPosition _ -> True
+            AST.MergeInsertFrom {} -> True
             _ -> False
         observesTarget =
             not (null (AST.mergeReturning m))
@@ -449,7 +450,9 @@ visitMerge m = do
             AST.MergeUpdateByName _ -> pure ()
             AST.MergeInsertByName _ -> pure ()
             AST.MergeUpdateByPosition _ -> pure ()
+            AST.MergeUpdateFrom {} -> pure ()
             AST.MergeInsertByPosition _ -> pure ()
+            AST.MergeInsertFrom {} -> pure ()
             AST.MergeInsert _ exprs -> traverse_ visitLocatedExpr exprs
             AST.MergeInsertDefaultValues -> pure ()
             AST.MergeDelete -> pure ()
@@ -464,6 +467,7 @@ visitMerge m = do
             | AST.MergeUpdate _ <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
             | AST.MergeUpdateByName _ <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
             | AST.MergeUpdateByPosition _ <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
+            | AST.MergeUpdateFrom {} <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
             | otherwise = False
 
 visitReturning ::
