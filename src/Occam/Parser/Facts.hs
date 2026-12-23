@@ -374,6 +374,7 @@ barrierReasonName reason = case reason of
     MariaDBDeleteHistoryBarrier -> "MariaDBDeleteHistoryBarrier"
     MariaDBRowCountBarrier -> "MariaDBRowCountBarrier"
     MariaDBRowsExaminedBarrier -> "MariaDBRowsExaminedBarrier"
+    MariaDBAnonymousBlockBarrier -> "MariaDBAnonymousBlockBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
     UnmodeledMergeEngineSourcesBarrier -> "UnmodeledMergeEngineSourcesBarrier"
 

@@ -78,6 +78,7 @@ data Statement
     = StatementDelimiter !(Located ByteString)
     | StatementOpaqueExecutableComment
     | StatementOpaqueMySQLPipes
+    | StatementMariaDBAnonymousBlock
     | StatementQuery !(Located Query)
     | StatementInsert !(Located InsertStmt)
     | StatementUpdate !(Located UpdateStmt)

@@ -639,6 +639,39 @@ staticSliceAndLintTests =
                         (code, out, err) <- runOccamCLIWithStdin args (mconcat prefix <> showStmt)
                         assertEqual err ExitSuccess code
                         assertEqual ("slice for " ++ show prefix) (mconcat expected <> showStmt) out
+        , testCase "MariaDB anonymous blocks replay their inputs and possible effects in the CLI slice" $ do
+            let check dialect statements expected = do
+                    let args = ["-d", dialect, "--slice", "backward", "--line", show (length statements), "-"]
+                    (code, cut, err) <- runOccamCLIWithStdin args (unlines statements)
+                    assertEqual err ExitSuccess code
+                    assertEqual (show statements) (unlines expected) cut
+                initial = "SET @caught=0;"
+                reader = "SELECT @caught;"
+                assign = "BEGIN NOT ATOMIC SET @caught=1; END;"
+                handler =
+                    "BEGIN NOT ATOMIC DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @caught=1; "
+                        <> "SIGNAL SQLSTATE '45000'; END;"
+                table = "CREATE TABLE t(i INT);"
+            forM_
+                [ [initial, handler, reader]
+                , [initial, assign, reader]
+                , [table, "BEGIN NOT ATOMIC INSERT INTO t VALUES(5); END;", "SELECT i FROM t;"]
+                ,
+                    [ table
+                    , "INSERT INTO t VALUES(41);"
+                    , "begin /* block */ not atomic SELECT i INTO @v FROM t; end;"
+                    , "SELECT @v;"
+                    ]
+                ]
+                \script -> check "mariadb" script script
+            forM_
+                [ ["BEGIN;", "COMMIT;"]
+                , ["BEGIN WORK;", "COMMIT;"]
+                , ["CREATE PROCEDURE p() BEGIN SET @caught=1; END;"]
+                , ["SELECT 'BEGIN NOT ATOMIC';"]
+                ]
+                \control -> check "mariadb" (table : control ++ ["SELECT 7;"]) ["SELECT 7;"]
+            check "mysql" [table, assign, "SELECT 7;"] ["SELECT 7;"]
         , testCase "MariaDB examination budgets retain the actual input and pagination text" $ do
             let def = "CREATE TABLE t(i INT);\n"
                 rows = "INSERT INTO t VALUES (2),(1);\n"

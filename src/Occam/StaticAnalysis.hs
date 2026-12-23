@@ -60,7 +60,7 @@ import Occam.Core.Schema (
     nameText,
  )
 import Occam.Core.Semantics (
-    BarrierReason (UnknownDDLBarrier, UnknownStatementBarrier),
+    BarrierReason (MariaDBAnonymousBlockBarrier, UnknownDDLBarrier, UnknownStatementBarrier),
     CatalogOp (..),
     ScopedBarrier (barrierReason),
     SemanticFacts (factBarriers, factOps),
@@ -336,6 +336,7 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
         isUnmodeled = \case
             UnknownStatementBarrier -> True
             UnknownDDLBarrier -> True
+            MariaDBAnonymousBlockBarrier -> True
             _ -> False
 
         stmtList = map unitStatement units

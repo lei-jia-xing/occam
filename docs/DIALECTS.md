@@ -828,6 +828,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   the place of an update to an existing key.
   Unrelated child columns are not inputs to the TRUNCATE check.
 - **PostgreSQL TRUNCATE**: `RESTART IDENTITY` retains the existing table and cascade writes and adds an explicit ordering barrier for the unmodeled owned-sequence reset. The analyzer does not guess the name of a generated sequence or treat the reset as a nontransactional `nextval` write. Default and explicit `CONTINUE IDENTITY` do not add this barrier.
+- **MariaDB anonymous blocks** execute at the point where they appear.
+  For a top-level `BEGIN NOT ATOMIC ... END` the static slice keeps the
+  preceding statements and the block through any later observation.
+  The body stays opaque, including handler decisions and possible session
+  or table changes. Ordinary transaction openers and stored definitions
+  keep their own semantics.
 - **MariaDB system-time reads**: a written `FOR SYSTEM_TIME` selector
   retains earlier relation history, including overwritten values and
   histories reached through ordinary views. Temporal expressions contribute

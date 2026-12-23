@@ -270,6 +270,7 @@ visitStatementAt isNested stmt = do
         AST.StatementDelimiter _ -> pure ()
         AST.StatementOpaqueExecutableComment -> pure ()
         AST.StatementOpaqueMySQLPipes -> pure ()
+        AST.StatementMariaDBAnonymousBlock -> pure ()
         AST.StatementDrop _ -> pure ()
         AST.StatementReset _ -> pure ()
         AST.StatementLockTables _ -> pure ()
