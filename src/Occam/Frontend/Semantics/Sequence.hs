@@ -307,7 +307,7 @@ visitExprSeq ctx sp expr st0 =
                  in maybe st2 (\(L s3 e3) -> visitExprSeq ctx s3 e3 st2) mEsc
             AST.ExprQuantified _ _ (L s1 e1) (L s2 e2) -> visitExprSeq ctx s2 e2 (visitExprSeq ctx s1 e1 st1)
             AST.ExprArray xs -> foldl' (\acc (L sx ex) -> visitExprSeq ctx sx ex acc) st1 xs
-            AST.ExprStruct pairs ->
+            AST.ExprKeyValues _ pairs ->
                 foldl'
                     (\acc (L sk ek, L sv ev) -> visitExprSeq ctx sv ev (visitExprSeq ctx sk ek acc))
                     st1

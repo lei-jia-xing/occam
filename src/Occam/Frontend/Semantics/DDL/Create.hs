@@ -1346,14 +1346,32 @@ unknownStatementBarrier ctx =
         Core.UnknownStatementBarrier
         (Just (TE.decodeUtf8 (unitSource ctx)))
 
--- | Retain macro-body reads and barriers for relation sources the visitor cannot model.
+-- The catalog checks the body at creation and expands it against live
+-- rows and nested macros at each call.
 createMacroFacts ::
-    AnalysisContext -> VisitorState -> AST.CreateMacro -> Core.SemanticFacts -> Core.SemanticFacts
-createMacroFacts _ctx visitor cm baseFacts =
+    AnalysisContext ->
+    VisitorState ->
+    AST.CreateStmt ->
+    AST.CreateMacro ->
+    Core.SemanticFacts ->
+    Core.SemanticFacts
+createMacroFacts ctx visitor create cm baseFacts =
     let excluded = [locSpan (AST.createMacroName cm)]
         readFacts = visitorReads visitor excluded Core.ReadData
+        schemaReads = [fact {Core.readMode = Core.ReadSchema} | fact <- readFacts]
         barriers' = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts)
-     in appendFactOps (map Core.ReadOp readFacts) (replaceFactBarriers barriers' baseFacts)
+        kind = if AST.createMacroTable cm then Core.TableMacro else Core.ScalarMacro
+        definition =
+            [ Core.DefineDuckMacroOp
+                (Core.DuckMacroRef kind (Core.NameRef name temporary))
+                (AST.createOrReplace create)
+                readFacts
+                (dedupPreserve (vsDuckMacroCalls visitor))
+            | ctxDialect ctx == DuckDB
+            , Just (name, temporary) <-
+                [definitionName ctx (AST.createTemp create) (locValue (AST.createMacroName cm))]
+            ]
+     in appendFactOps (map Core.ReadOp schemaReads ++ definition) (replaceFactBarriers barriers' baseFacts)
 
 -- | Model a virtual table and known SQLite shadow tables, fencing its backing relation.
 createVirtualTableFacts ::

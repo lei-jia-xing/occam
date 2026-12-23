@@ -786,7 +786,7 @@ foldExprChildren step expr st = case expr of
          in maybe s1 (flip step s1 . locValue) mEsc
     AST.ExprQuantified _ _ (L _ l) (L _ r) -> step r (step l st)
     AST.ExprArray xs -> foldl' (\a (L _ x) -> step x a) st xs
-    AST.ExprStruct pairs -> foldl' (\a (L _ k, L _ v) -> step v (step k a)) st pairs
+    AST.ExprKeyValues _ pairs -> foldl' (\a (L _ k, L _ v) -> step v (step k a)) st pairs
     AST.ExprTuple xs -> foldl' (\a (L _ x) -> step x a) st xs
     AST.ExprSubquery (L _ q) -> foldQueryExprs step q st
     AST.ExprArrayQuery (L _ q) -> foldQueryExprs step q st

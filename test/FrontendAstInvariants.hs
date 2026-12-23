@@ -51,6 +51,7 @@ deriving instance Data Literal
 deriving instance Data ParamKind
 deriving instance Data Expr
 deriving instance Data InSubqueryOrigin
+deriving instance Data KeyValueKind
 deriving instance Data IntervalModifier
 deriving instance Data UnaryOp
 deriving instance Data BinaryOp
@@ -253,6 +254,7 @@ deriving instance Data CopyOption
 deriving instance Data AnalyzeStmt
 deriving instance Data AnalyzeTable
 deriving instance Data VacuumStmt
+deriving instance Data AttachAccessMode
 deriving instance Data AttachStmt
 deriving instance Data DetachStmt
 deriving instance Data PrepareStmt

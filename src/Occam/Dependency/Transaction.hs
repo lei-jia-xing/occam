@@ -81,6 +81,7 @@ import Occam.Dependency.State (
     ConstraintState (..),
     DefinitionState (..),
     DomainState (..),
+    DuckMacroState (..),
     Eval (..),
     IndexKey,
     IndexState (..),
@@ -562,6 +563,16 @@ restoreCatalog sid snapshot current =
                 restoreStatisticsMap sid snapshot current
             , catalogSchemas =
                 restoreDefinitionMap sid (catalogSchemas snapshot) (catalogSchemas current)
+            , catalogDuckMacros =
+                Map.mapWithKey
+                    ( \kind entries ->
+                        restoreMap
+                            macroRestorePolicy
+                            sid
+                            entries
+                            (Map.findWithDefault Map.empty kind (catalogDuckMacros current))
+                    )
+                    (catalogDuckMacros snapshot)
             , catalogDuckAliases = catalogDuckAliases (markDuckAliasExit sid snapshot current)
             , catalogSequenceDefaultReleases = catalogSequenceDefaultReleases snapshot
             , catalogSqliteMainHeaders =
@@ -866,6 +877,16 @@ constraintTransactionalIn catalog state =
 -- | Clear the marker recording which statement restored a constraint.
 stripConstraintRestored :: ConstraintState -> ConstraintState
 stripConstraintRestored state = state {constraintRestoredBy = Nothing}
+
+macroRestorePolicy :: RestorePolicy DuckMacroState
+macroRestorePolicy =
+    RestorePolicy
+        { policyMark = \sid macro -> macro {macroRestoredBy = Just sid}
+        , policyStrip = \macro -> macro {macroRestoredBy = Nothing}
+        , policyKeepsBoth = \_ _ -> False
+        , policyKeepsSnapshot = const False
+        , policyKeepsCurrent = const False
+        }
 
 definitionRestorePolicy :: RestorePolicy DefinitionState
 definitionRestorePolicy =

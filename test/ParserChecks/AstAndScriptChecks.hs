@@ -33,6 +33,7 @@ import Occam.Parser.Dialect (
 import Occam.Parser.Grammar (
     ExprGrammar (..),
     GrammarProfile (..),
+    InRhsStyle (..),
     QueryGrammar (..),
     SelectIntoMode (..),
  )
@@ -1444,7 +1445,7 @@ clickhouseTypedParameterTests =
         , testCase "DuckDB structs and other dialects keep their brace alternatives" $ do
             L _ expr <- singleSelectExpr duckdbProfile "SELECT {'k': 7}"
             case expr of
-                ExprStruct [_] -> pure ()
+                ExprKeyValues StructLiteral [_] -> pure ()
                 other -> assertFailure (show other)
             forM_ [postgresqlProfile, mysqlProfile, mariadbProfile, sqliteProfile] $ \profile ->
                 rejected profile ParseUnsupported "SELECT {x:UInt8}" "{"
@@ -4371,10 +4372,23 @@ reviewedRegressions =
             let grammar = dialectGrammar clickhouseProfile
                 both =
                     clickhouseProfile
-                        { dialectGrammar = grammar {gramExpr = (gramExpr grammar) {exprSqliteInTable = True}}
+                        { dialectGrammar = grammar {gramExpr = (gramExpr grammar) {exprInRhsStyle = InSqliteTable}}
                         }
             _ <- parseSingle both "SELECT id IN allowed"
             assertRejected both "SELECT id GLOBAL IN allowed"
+        , testCase "IN expression operands keep their original operator and binding power" do
+            let sql = "SELECT 2 NOT IN MAP {2:'x'} AND ok"
+            expression <- singleSelectExpr duckdbProfile sql
+            case locValue expression of
+                ExprBinary
+                    OpAnd
+                    (L predicateSpan (ExprBinary (OpInExpression True) _ (L rhs (ExprKeyValues MapLiteral [_]))))
+                    _ -> do
+                        assertSlice sql predicateSpan "2 NOT IN MAP {2:'x'}"
+                        assertSlice sql rhs "MAP {2:'x'}"
+                other -> assertFailure (show other)
+            assertRejected duckdbProfile "SELECT id GLOBAL IN allowed"
+            assertRejected duckdbProfile "SELECT id IN"
         , testCase "SQLite table RHS for IN preserves its original bytes" $ do
             let predSql = "x NOT IN main.[Allowed Values]"
             predicate <- singleSelectExpr sqliteProfile ("SELECT " <> predSql)
@@ -4938,7 +4952,7 @@ grammarGapTests =
             stmt <- parseSingleChecked duckdbProfile "SELECT {'a': 1, 'b': 2}, {}, TRY_CAST(col AS INT) FROM t"
             core <- expectSelect stmt
             case map (locValue . selectItemExpr . locValue) (selectItems core) of
-                [ExprStruct fields, ExprStruct [], ExprCast CastTryFunction _ _] ->
+                [ExprKeyValues StructLiteral fields, ExprKeyValues StructLiteral [], ExprCast CastTryFunction _ _] ->
                     assertEqual "struct field count" 2 (length fields)
                 other -> assertFailure ("unexpected DuckDB projections: " <> show other)
             assertRejected postgresqlProfile "SELECT {'a': 1}"

@@ -47,6 +47,8 @@ import Occam.Core.Schema (
     DmlEvent (..),
     DomainDef,
     DropOp,
+    DuckMacroCall,
+    DuckMacroRef,
     Ident (..),
     IndexDef,
     IndexRef,
@@ -234,6 +236,9 @@ data CatalogOp
     | DefineDomainOp !DomainDef
     | DefineStatisticsOp !StatisticsDef
     | DefineSchemaOp !SchemaDef
+    | DefineDuckMacroOp !DuckMacroRef !Bool ![ReadFact] ![DuckMacroCall]
+    | DropDuckMacroOp !DuckMacroRef
+    | CallDuckMacroOp !DuckMacroCall
     | -- A file-backed SQLite ATTACH may fail or expose pre-existing objects.
       -- Record its alias provenance without declaring an empty schema.
       ObserveOpaqueAttachOp !Ident

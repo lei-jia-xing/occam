@@ -11,7 +11,7 @@ module Occam.Dependency.Schema (
 ) where
 
 import Data.Map.Strict qualified as Map
-import Occam.Core.Schema (Name (..))
+import Occam.Core.Schema (DuckMacroKind, Name (..))
 import Occam.Dependency.State (
     Catalog (..),
     IndexKey (..),
@@ -24,6 +24,7 @@ import Occam.Dependency.State (
 data SchemaContents = SchemaContents
     { contentsRelations :: ![RelationKey]
     , contentsSequences :: ![SequenceKey]
+    , contentsMacros :: ![(DuckMacroKind, RelationKey)]
     , contentsIndexes :: ![IndexKey]
     , contentsTriggers :: ![TriggerKey]
     , contentsTypes :: ![Name]
@@ -39,6 +40,12 @@ schemaContents catalog schema =
         { contentsRelations =
             [ key
             | key <- Map.keys (catalogRelations catalog)
+            , relationInSchema schema key
+            ]
+        , contentsMacros =
+            [ (kind, key)
+            | (kind, entries) <- Map.toList (catalogDuckMacros catalog)
+            , key <- Map.keys entries
             , relationInSchema schema key
             ]
         , contentsSequences =
@@ -81,6 +88,7 @@ schemaContentsEmpty :: SchemaContents -> Bool
 schemaContentsEmpty contents =
     null (contentsRelations contents)
         && null (contentsSequences contents)
+        && null (contentsMacros contents)
         && null (contentsIndexes contents)
         && null (contentsTriggers contents)
         && null (contentsTypes contents)

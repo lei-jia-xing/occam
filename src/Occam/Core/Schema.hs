@@ -5,6 +5,7 @@ module Occam.Core.Schema (
     Name (..),
     NameRef (..),
     nameText,
+    nameLast,
     namePartsText,
     ReadMode (..),
     PredicateOrderWitness (..),
@@ -44,6 +45,9 @@ module Occam.Core.Schema (
     ViewColumnLineage (..),
     ViewDef (..),
     ViewReadEffect (..),
+    DuckMacroKind (..),
+    DuckMacroRef (..),
+    DuckMacroCall (..),
     MaterializedViewPopulation (..),
     populationReadMode,
     IndexRef (..),
@@ -98,6 +102,7 @@ module Occam.Core.Schema (
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..))
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (toList)
+import Data.List (unsnoc)
 import Data.Set (Set)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -114,6 +119,10 @@ lowerIdent = T.toLower . identText
 -- | Qualified SQL object name consisting of one or more schema\/object 'Ident' parts.
 newtype Name = Name {nameParts :: [Ident]}
     deriving (Eq, Ord, Show)
+
+-- | Unqualified spelling of an object name.
+nameLast :: Name -> Maybe Ident
+nameLast (Name parts) = snd <$> unsnoc parts
 
 -- | Format a 'Name' as a dot-separated string (e.g. @"schema.table"@).
 nameText :: Name -> Text
@@ -439,8 +448,24 @@ populationReadMode :: MaterializedViewPopulation -> ReadMode
 populationReadMode ViewPopulated = ReadData
 populationReadMode ViewUnpopulated = ReadSchema
 
+-- Scalar and table macros have separate DuckDB namespaces.
+data DuckMacroKind = ScalarMacro | TableMacro
+    deriving (Eq, Ord, Show)
+
+data DuckMacroRef = DuckMacroRef !DuckMacroKind !NameRef
+    deriving (Eq, Ord, Show)
+
+{- | Known builtin inputs when no visible macro shadows the call.
+Nothing leaves an unresolved call opaque.
+-}
+data DuckMacroCall = DuckMacroCall !DuckMacroRef !(Maybe [NameRef])
+    deriving (Eq, Ord, Show)
+
 -- | Effects evaluated on each read of an ordinary (not materialized) view.
-data ViewReadEffect = SamplePhysicalOrder | ObserveLiveCatalog
+data ViewReadEffect
+    = SamplePhysicalOrder
+    | ObserveLiveCatalog
+    | ExpandDuckMacro !DuckMacroCall
     deriving (Eq, Ord, Show)
 
 -- | Normalized view or materialized-view metadata including sources and output lineage.

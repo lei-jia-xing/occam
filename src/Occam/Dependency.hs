@@ -85,6 +85,7 @@ import Occam.Dependency.Define (
     processReadType,
  )
 import Occam.Dependency.Drop (processDrop)
+import Occam.Dependency.DuckMacro (callMacro, defineMacro, dropMacro)
 import Occam.Dependency.Enforcement (referencedParentColumns)
 import Occam.Dependency.Query (
     fieldReadDeps,
@@ -395,6 +396,7 @@ scanStatement capture priorState details (sid, facts) =
             | otherwise = scanCatalogChanges priorState
         mutates = \case
             ReadOp _ -> False
+            CallDuckMacroOp _ -> False
             ReadAttachedMetadataOp _ -> False
             ReadTableCounterOp _ -> False
             ReadTypeOp _ -> False
@@ -515,6 +517,9 @@ processOp scan sid op =
         DefineDomainOp definition -> processDefineDomain sid definition
         DefineStatisticsOp definition -> processDefineStatistics sid definition
         DefineSchemaOp definition -> processDefineSchema sid definition
+        DefineDuckMacroOp ref replace inputs calls -> modify' (defineMacro sid ref replace inputs calls)
+        DropDuckMacroOp ref -> modify' (dropMacro sid ref)
+        CallDuckMacroOp call -> modify' (callMacro processRead call)
         ObserveOpaqueAttachOp schema -> modify' $ \current ->
             let session = evalSession current
                 marked =

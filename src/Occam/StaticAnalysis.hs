@@ -39,6 +39,7 @@ import Occam.Core.Schema (
     DomainDef (domainName),
     DropObject (..),
     DropOp (dropObjects),
+    DuckMacroRef (..),
     Ident (identText),
     IndexDef (indexRef, indexTable),
     IndexRef (..),
@@ -539,6 +540,9 @@ opTargetNames = \case
     ObserveDuckCatalogAlias _ -> []
     ObserveDuckCatalogChoice -> []
     ReadDuckCatalogChoice -> []
+    DefineDuckMacroOp (DuckMacroRef _ ref) _ _ _ -> [nameRefName ref]
+    DropDuckMacroOp (DuckMacroRef _ ref) -> [nameRefName ref]
+    CallDuckMacroOp _ -> []
     AttachSchemaOp ident -> [Name [ident]]
     DetachSchemaOp ident -> [Name [ident]]
     ReadOp _ -> []

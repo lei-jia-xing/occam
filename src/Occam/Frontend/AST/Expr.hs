@@ -9,6 +9,7 @@ module Occam.Frontend.AST.Expr (
     ParamKind (..),
     Expr (..),
     InSubqueryOrigin (..),
+    KeyValueKind (..),
     subscriptExprs,
     IntervalModifier (..),
     UnaryOp (..),
@@ -109,6 +110,9 @@ data InSubqueryOrigin
       InSubqueryGlobalWritten
     deriving (Eq, Show)
 
+data KeyValueKind = StructLiteral | MapLiteral
+    deriving (Eq, Show)
+
 -- | Expression tree; spans cover the full expression text.
 data Expr
     = ExprLiteral !Literal
@@ -155,7 +159,7 @@ data Expr
         !(Located Expr)
     | ExprArray ![Located Expr]
     | ExprArrayQuery !(Located Query)
-    | ExprStruct ![(Located Expr, Located Expr)]
+    | ExprKeyValues !KeyValueKind ![(Located Expr, Located Expr)]
     | ExprBareKeyword !(Located ByteString)
     | ExprTuple ![Located Expr]
     | ExprSubquery !(Located Query)
@@ -209,6 +213,7 @@ data BinaryOp
     | OpIntDiv
     | OpSoundsLike
     | OpMemberOf
+    | OpInExpression !Bool
     | OpMod
     | OpPow
     | OpConcat

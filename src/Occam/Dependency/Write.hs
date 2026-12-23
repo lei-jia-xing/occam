@@ -88,6 +88,7 @@ import Occam.Dependency.Barrier (
     touchersForBarrier,
     triggerTouchKeys,
  )
+import Occam.Dependency.DuckMacro (callMacro)
 import Occam.Dependency.Query (
     allForeignKeys,
     childrenOf,
@@ -560,14 +561,13 @@ processReadWith enclosing resolveRelKeys eval readFact =
                 (`Map.member` catalogSequences catalog)
                 (resolveSequenceKeys session catalog (readSource readFact))
         viewEffects = liveViewReadEffects enclosing session catalog (readMode readFact) relationKeys
-     in eval
-            & (if Set.member ObserveLiveCatalog viewEffects then addDeps (evalPriorCatalogChanges eval) else id)
+        applyEffect current = \case
+            ObserveLiveCatalog -> addDeps (evalPriorCatalogChanges current) current
+            SamplePhysicalOrder -> addBarrier (ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing) current
+            ExpandDuckMacro call -> callMacro processRead call current
+     in Foldable.foldl' applyEffect eval viewEffects
             & applyRelationReads enclosing (resolveRelKeys session) session catalog readFact relationKeys
             & applySequenceReads catalog readFact sequenceKeys
-            & addReadBarriers
-                [ ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing
-                | Set.member SamplePhysicalOrder viewEffects
-                ]
             & addReadBarriers (historySensitiveInputBarriers enclosing session catalog readFact relationKeys)
             & addReadBarriers (unresolvedReadBarriers session catalog readFact relationKeys)
             & addReadBarriers

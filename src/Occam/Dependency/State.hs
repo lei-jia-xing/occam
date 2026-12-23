@@ -20,6 +20,7 @@ module Occam.Dependency.State (
     -- Catalog state
     RelationState (..),
     RuleRoutes (..),
+    DuckMacroState (..),
     -- | State for one index definition, its owning relation, and key columns.
     IndexState (..),
     -- | State for a trigger definition, timing, events, and body.
@@ -67,6 +68,7 @@ module Occam.Dependency.State (
     recordCopiedInputs,
     recordExternalInputs,
     recordWriteInputs,
+    rememberInputs,
     addTouch,
     addTouches,
     addBarrier,
@@ -127,6 +129,7 @@ import GHC.Generics (Generic)
 import Occam.Core.Schema (
     ConflictAction,
     DataWrite,
+    DuckMacroCall,
     Ident (..),
     Name (..),
  )
@@ -362,6 +365,7 @@ data Eval = Eval
     , evalCatalog :: !Catalog
     , evalSession :: !SessionState
     , evalSessionTouched :: !Bool
+    , evalVisitedDuckMacros :: !(Set DuckMacroCall)
     , evalVisitedTriggers :: !(Set (TriggerKey, Maybe ConflictAction))
     , evalVisitedWrites :: !(Set (RelationKey, WriteSignature))
     , evalCapturedCascades :: !(Maybe [DataWrite])
@@ -397,6 +401,7 @@ initialEval _ state =
         , evalTransactionBoundary = if active then transactionOpener state else scanLastTransactionExit state
         , evalDuckDBClosedTransactions = scanDuckDBClosedTransactions state
         , evalSessionTouched = False
+        , evalVisitedDuckMacros = Set.empty
         }
     where
         active = transactionActive state

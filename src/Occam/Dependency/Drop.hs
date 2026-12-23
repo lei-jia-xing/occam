@@ -142,6 +142,7 @@ import Occam.Dependency.State (
     ConstraintState (..),
     DefinitionState (..),
     DomainState (..),
+    DuckMacroState (..),
     Eval (..),
     IndexKey (..),
     IndexState (..),
@@ -1362,6 +1363,7 @@ dropSchema sid mode name =
                                 (flip (releaseNamedObject session sid))
                                 removed
                                 ( map OwnedSequence (contentsSequences contents)
+                                    ++ map (uncurry OwnedDuckMacro) (contentsMacros contents)
                                     ++ map OwnedIndex (contentsIndexes contents)
                                     ++ map OwnedTrigger (contentsTriggers contents)
                                     ++ map OwnedSchema (contentsSchemas contents)
@@ -1420,6 +1422,7 @@ duckDBSchemaHasKnownMembers :: Catalog -> Name -> SchemaContents -> Bool
 duckDBSchemaHasKnownMembers catalog schema contents =
     any knownRelation (contentsRelations contents)
         || any knownSequence (contentsSequences contents)
+        || any (exactOwner . relationKeyName . snd) (contentsMacros contents)
         || any knownType (contentsTypes contents)
     where
         -- A prefix match also includes objects from a different catalog
@@ -1476,6 +1479,7 @@ schemaVacancyDeps catalog schema =
                     OwnedType key -> schemaContains schema key
                     OwnedRowType key -> schemaContains schema key
                     OwnedSchema key -> schemaContains schema key
+                    OwnedDuckMacro _ key -> relationInSchema schema key
                     OwnedIndex key -> indexKeyInSchema schema key
                     OwnedTrigger key -> triggerKeyInSchema schema key
                ]
@@ -1564,6 +1568,11 @@ schemaContentsDeps session catalog contents =
         , Just relation <- [lookupRelation catalog relationKey]
         ]
         `Set.union` Set.unions
+            [ definitionDeps (Just (macroDefinition state)) (macroRestoredBy state)
+            | (kind, key) <- contentsMacros contents
+            , Just state <- [Map.lookup kind (catalogDuckMacros catalog) >>= Map.lookup key]
+            ]
+        `Set.union` Set.unions
             [ definitionDeps (sequenceDefinition state) (sequenceRestoredBy state)
                 `Set.union` sequenceWrites state
             | sequenceKey <- contentsSequences contents
@@ -1630,7 +1639,10 @@ removeSchemaCascadeWith mSid session contents catalog =
                 (\cat domainName -> cascadeDropItem session mSid (Right domainName) cat)
                 catalog6
                 (contentsDomains contents)
+        removeMacro entries (kind, key) = Map.adjust (Map.delete key) kind entries
      in catalog7
+            & #catalogDuckMacros
+            %~ (\macros -> Foldable.foldl' removeMacro macros (contentsMacros contents))
             & #catalogTypes
             %~ deleteDefinitions (contentsTypes contents)
             & #catalogDomains

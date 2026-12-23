@@ -230,6 +230,7 @@ analyzeStatement ctx stmt
                     (Just "unmodeled routine or deferred expression effects")
                 | seqUnknown seqState || deferredFn
                 ]
+            macroCalls = dedupPreserve (vsDuckMacroCalls visitor)
             objectBarriers =
                 [ Core.ScopedBarrier
                     Core.GlobalScope
@@ -292,6 +293,7 @@ analyzeStatement ctx stmt
                 Core.SemanticFacts
                     { Core.factOps =
                         [Core.RecordRoutineDDLOp | ctxDialect ctx == PostgreSQL && isRoutineDDL stmt]
+                            ++ map Core.CallDuckMacroOp macroCalls
                             ++ seqOps
                             ++ [ Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)
                                | target <- dedupPreserve (tableDefaultSequenceBindings ctx stmt)
@@ -1092,7 +1094,7 @@ createFacts ctx visitor deferredSequences cr baseFacts = case locValue (AST.crea
                 baseFacts
         | otherwise -> createSchemaFacts ctx cr cs baseFacts
     AST.CreateDatabaseObject db -> createDatabaseFacts ctx cr db baseFacts
-    AST.CreateMacroObject cm -> createMacroFacts ctx visitor cm baseFacts
+    AST.CreateMacroObject cm -> createMacroFacts ctx visitor cr cm baseFacts
     AST.CreateVirtualTableObject cvt -> createVirtualTableFacts ctx visitor cvt baseFacts
     AST.CreateRuleObject crRule -> createRuleFacts analyzeStatement ctx visitor crRule baseFacts
     AST.CreatePolicyObject cp -> createPolicyFacts ctx visitor cp baseFacts
@@ -1125,6 +1127,7 @@ isRoutineDDL = \case
         AST.DropFunction -> True
         AST.DropProcedure -> True
         AST.DropMacro -> True
+        AST.DropTableMacro -> True
         AST.DropAggregate -> True
         _ -> False
     _ -> False

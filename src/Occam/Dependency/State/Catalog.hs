@@ -26,6 +26,7 @@ module Occam.Dependency.State.Catalog (
     -- Catalog state
     RelationState (..),
     RuleRoutes (..),
+    DuckMacroState (..),
     IndexState (..),
     TriggerState (..),
     SequenceState (..),
@@ -60,7 +61,6 @@ module Occam.Dependency.State.Catalog (
     nameLast,
 ) where
 
-import Data.List (unsnoc)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
@@ -72,6 +72,8 @@ import Occam.Core.Schema (
     ColumnStorageFeature,
     Constraint (..),
     DeleteScope,
+    DuckMacroCall,
+    DuckMacroKind,
     ForeignKey,
     Ident,
     IndexShape,
@@ -88,10 +90,19 @@ import Occam.Core.Schema (
     ViewColumnLineage (..),
     ViewReadEffect,
     WriteKind (..),
+    nameLast,
  )
 import Occam.Core.Semantics (SqliteHeaderField, TriggerBody, TriggerEvent, TriggerTiming)
 import Occam.Core.Types (StatementId)
 import Optics.Core ((%~), (&))
+
+data DuckMacroState = DuckMacroState
+    { macroDefinition :: !StatementId
+    , macroInputs :: ![ReadFact]
+    , macroCalls :: ![DuckMacroCall]
+    , macroRestoredBy :: !(Maybe StatementId)
+    }
+    deriving (Eq, Show)
 
 -- | Canonical key identifying a relation alongside whether it lives in a temporary namespace.
 data RelationKey = RelationKey
@@ -120,6 +131,7 @@ data OwnedKey
     | OwnedTrigger !TriggerKey
     | OwnedSequence !SequenceKey
     | OwnedSchema !Name
+    | OwnedDuckMacro !DuckMacroKind !RelationKey
     | OwnedType !Name
     | OwnedRowType !Name
     deriving (Eq, Ord, Show)
@@ -448,6 +460,7 @@ data Catalog = Catalog
     , catalogDomains :: !(Map Name DomainState)
     , catalogStatistics :: !(Map Name StatisticsState)
     , catalogSchemas :: !(Map Name DefinitionState)
+    , catalogDuckMacros :: !(Map DuckMacroKind (Map RelationKey DuckMacroState))
     , catalogDuckAliases :: !(Map Ident (StatementId, Maybe StatementId))
     {- ^ Latest observed alias operation and explicit transaction close,
     deliberately distinct from the presence or identity of an attachment.
@@ -481,6 +494,7 @@ emptyCatalog =
         , catalogDomains = Map.empty
         , catalogStatistics = Map.empty
         , catalogSchemas = Map.empty
+        , catalogDuckMacros = Map.empty
         , catalogDuckAliases = Map.empty
         , catalogSequenceDefaultReleases = Map.empty
         , catalogSqliteMainHeaders = Map.empty
@@ -736,6 +750,3 @@ nameSuffix :: Name -> Name -> Bool
 nameSuffix (Name requested) (Name stored) =
     length requested <= length stored
         && drop (length stored - length requested) stored == requested
-
-nameLast :: Name -> Maybe Ident
-nameLast (Name parts) = snd <$> unsnoc parts
