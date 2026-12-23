@@ -666,6 +666,53 @@ staticSliceAndLintTests =
             assertEqual err ExitSuccess code
             assertEqual "no unrelated history" query cut
             assertBool "no relaxed global warning" (not ("relaxed" `isInfixOf` err))
+        , testCase
+            "MySQL-family LAST_INSERT_ID keeps possible connection producers without widening ordinary reads"
+            $ do
+                let check dialect prefix root retained = do
+                        let input = mconcat prefix <> root
+                            args = ["-d", dialect, "--slice", "backward", "--line", show (length prefix + 1), "-"]
+                        (code, cut, err) <- runOccamCLIWithStdin args input
+                        assertEqual err ExitSuccess code
+                        forM_ retained \source -> assertContains "keeps a possible producer" source cut
+                        pure cut
+                    table = "CREATE TABLE tracked(i INT AUTO_INCREMENT PRIMARY KEY);\n"
+                    insertId = "INSERT INTO tracked VALUES(NULL);\n"
+                    plain = "CREATE TABLE noise(i INT);\n"
+                    insertNoise = "INSERT INTO noise VALUES (7);\n"
+                    setter = "SELECT LAST_INSERT_ID(71);\n"
+                    reader = "SELECT LAST_INSERT_ID();\n"
+                    variable = "SELECT @@SESSION.last_insert_id;\n"
+                    assigned = "SET SESSION last_insert_id=78;\n"
+                    assignedAlias = "SET @@session.last_insert_id=79;\n"
+                    noRows = "INSERT INTO tracked SELECT 0 FROM tracked WHERE FALSE;\n"
+                    explicit = "INSERT INTO tracked VALUES(100);\n"
+                    conditional = "SELECT IF(FALSE, LAST_INSERT_ID(83), 0);\n"
+                forM_ ["mysql", "mariadb"] \dialect -> do
+                    simple <- check dialect [table, plain, insertNoise, insertId] reader [table, insertId]
+                    assertEqual "unrelated plain table writes stay absent" (table <> insertId <> reader) simple
+                    alias <- check dialect [table, insertId] variable [table, insertId]
+                    assertEqual
+                        "system-variable getter observes the same producer"
+                        (table <> insertId <> variable)
+                        alias
+                    _ <-
+                        check dialect [assigned, assignedAlias, conditional] reader [assigned, assignedAlias, conditional]
+                    let identity = "SET SESSION identity=80;\n"
+                    _ <- check dialect [identity] reader [identity]
+                    _ <- check dialect [setter] "SELECT @@identity;\n" [setter]
+                    _ <-
+                        check
+                            dialect
+                            [setter, table, "START TRANSACTION;\n", insertId, "ROLLBACK;\n", explicit, noRows, conditional]
+                            reader
+                            [setter, table, insertId, explicit, noRows, conditional]
+                    let allocCTAS = "CREATE TABLE q(i INT AUTO_INCREMENT PRIMARY KEY) SELECT NULL AS i;\n"
+                        setterCTAS = "CREATE TABLE r AS SELECT LAST_INSERT_ID(92) AS i;\n"
+                    _ <- check dialect [allocCTAS, setterCTAS] reader [allocCTAS, setterCTAS]
+                    _ <- check dialect [setter] "CREATE TABLE q AS SELECT LAST_INSERT_ID() AS i;\n" [setter]
+                    ordinary <- check dialect [table, insertId, setter] "SELECT 42;\n" []
+                    assertEqual "ordinary read does not observe connection ID" "SELECT 42;\n" ordinary
         , testCase "DuckDB backward slice preserves a dependency used only by the list step" $ do
             let setup = "CREATE TABLE steps(n INT);\nINSERT INTO steps VALUES (2);\n"
                 query = "SELECT [1,2,3][:-:(SELECT n FROM steps)];\n"

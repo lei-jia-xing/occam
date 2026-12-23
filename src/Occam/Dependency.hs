@@ -440,6 +440,9 @@ scanStatement capture priorState details (sid, facts) =
             CallDuckMacroOp _ _ -> False
             ReadAttachedMetadataOp _ -> False
             ReadTableCounterOp _ -> False
+            ReadMySQLLastInsertIdOp -> False
+            MaySetMySQLLastInsertIdOp -> False
+            MayAllocateMySQLLastInsertIdOp _ -> False
             ReadTypeOp _ -> False
             ReadCatalogOp -> False
             ReadSqliteMainHeaderOp _ -> False
@@ -586,6 +589,22 @@ processOp scan sid op =
                         , Just writer <- [Map.lookup owner (catalogOwnedSequenceWrites catalog)]
                         ]
              in addDeps deps eval
+        -- Keep all potential producers: an INSERT may generate no ID,
+        -- and a setter expression may never execute.
+        ReadMySQLLastInsertIdOp ->
+            modify' (addDeps (touchersForBarrier scan LastInsertIdHistoryKey))
+        MaySetMySQLLastInsertIdOp ->
+            modify' (addTouch LastInsertIdHistoryKey)
+        MayAllocateMySQLLastInsertIdOp target -> modify' \eval ->
+            let catalog = evalCatalog eval
+                keys = resolveRelationKeys (evalSession eval) catalog target
+                mayAllocate key = case Map.lookup key (catalogRelations catalog) of
+                    Nothing -> True
+                    Just rel ->
+                        relKind rel /= TableRelation
+                            || relOpaqueLike rel
+                            || any isTableCounter (Map.elems (relSequenceDefaults rel))
+             in if null keys || any mayAllocate keys then addTouch LastInsertIdHistoryKey eval else eval
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
         RecordRoutineDDLOp -> pure ()

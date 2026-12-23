@@ -11,6 +11,8 @@ module Occam.Frontend.Semantics.Pure (
     decodeStringLiteral,
     exprBool,
     exprValue,
+    parseSysVarName,
+    mysqlLastInsertIdVariable,
     pragmaBool,
     pragmaSessionValue,
     dedupPreserve,
@@ -24,11 +26,11 @@ module Occam.Frontend.Semantics.Pure (
     hasPostgreSQLPartialConflict,
 ) where
 
-import Control.Monad (guard)
+import Control.Monad (guard, zipWithM)
 import Data.ByteString qualified as BS
 import Data.Char (isAsciiUpper, isDigit, toLower)
 import Data.Foldable qualified as Foldable
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -45,6 +47,7 @@ import Occam.Frontend.Context (
     canonicalIdent,
     foldIdentText,
     nameFromAST,
+    splitIdentifierList,
     unquoteLiteral,
     unquoteNamePart,
     unsafeSliceSource,
@@ -514,3 +517,24 @@ typeNameCoreRefs ctx tn
         dedupPreserve
             . mapMaybe (nameFromAST ctx IdentRelation . AST.Name . AST.typeNameParts)
             $ collectAstTypeNames tn
+
+parseSysVarName :: AnalysisContext -> BS.ByteString -> Maybe Core.Name
+parseSysVarName ctx raw = do
+    parts <- splitIdentifierList '.' (TE.decodeUtf8 raw)
+    let n = length parts
+        foldOne idx part =
+            let cls = if idx + 1 < n then IdentRelation else IdentOther
+                trimmed = T.strip part
+             in case T.stripPrefix "`" trimmed >>= T.stripSuffix "`" of
+                    Just inner -> Just (foldIdentText (ctxIdentRules ctx) cls True inner)
+                    Nothing -> Just (foldIdentText (ctxIdentRules ctx) cls False trimmed)
+    Core.Name <$> zipWithM foldOne [0 ..] parts
+
+mysqlLastInsertIdVariable :: Core.Name -> Bool
+mysqlLastInsertIdVariable (Core.Name parts) =
+    case map (T.toLower . Core.identText) parts of
+        [name] -> slotName (fromMaybe name (T.stripPrefix "@@" name))
+        [scope, name] | scope `elem` ["@@session", "@@local"] -> slotName name
+        _ -> False
+    where
+        slotName name = name `elem` ["last_insert_id", "identity"]

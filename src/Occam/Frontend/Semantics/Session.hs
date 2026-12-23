@@ -8,7 +8,7 @@ module Occam.Frontend.Semantics.Session (
     pgCatalogSetConfigFacts,
 ) where
 
-import Control.Monad (guard, zipWithM)
+import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isAlpha, isAlphaNum, isAscii)
@@ -51,6 +51,8 @@ import Occam.Frontend.Semantics.Pure (
     decodeStringLiteral,
     exprBool,
     exprValue,
+    mysqlLastInsertIdVariable,
+    parseSysVarName,
     pragmaBool,
     pragmaSessionValue,
  )
@@ -530,7 +532,19 @@ setFacts ::
     Core.SemanticFacts ->
     Core.SemanticFacts
 setFacts analyzeStmt ctx visitor stmt baseFacts =
-    let statementFacts = assembleSetFacts visitor (setStatementEffects ctx stmt) baseFacts
+    let isSetter =
+            ctxDialect ctx `elem` [MySQL, MariaDB]
+                && AST.setScope stmt /= AST.SetScopeGlobal
+                && any (isLastInsertIdTarget . AST.setItemTarget . locValue) (AST.setItems stmt)
+        isLastInsertIdTarget = \case
+            AST.SetTargetName (L _ name) ->
+                maybe False mysqlLastInsertIdVariable (nameFromAST ctx IdentOther name)
+            AST.SetTargetSysVar (L _ raw) ->
+                maybe False mysqlLastInsertIdVariable (parseSysVarName ctx raw)
+            _ -> False
+        statementFacts =
+            assembleSetFacts visitor (setStatementEffects ctx stmt) $
+                appendFactOps [Core.MaySetMySQLLastInsertIdOp | isSetter] baseFacts
         nested = analyzeNested analyzeStmt ctx False (AST.StatementSet (L (ByteSpan 0 0) stmt))
      in mergeNested statementFacts nested
 
@@ -863,18 +877,6 @@ setBooleanAtScope name setScope enabled label mkEffect =
                     (Just ("SET " <> label <> " with an unmodeled scope or qualifier"))
                 ]
         Just effScope -> sessionEffects [mkEffect effScope enabled]
-
-parseSysVarName :: AnalysisContext -> ByteString -> Maybe Core.Name
-parseSysVarName ctx raw = do
-    parts <- splitIdentifierList '.' (TE.decodeUtf8 raw)
-    let n = length parts
-        foldOne idx part =
-            let cls = if idx + 1 < n then IdentRelation else IdentOther
-                trimmed = T.strip part
-             in case T.stripPrefix "`" trimmed >>= T.stripSuffix "`" of
-                    Just inner -> Just (foldIdentText (ctxIdentRules ctx) cls True inner)
-                    Nothing -> Just (foldIdentText (ctxIdentRules ctx) cls False trimmed)
-    Core.Name <$> zipWithM foldOne [0 ..] parts
 
 searchPathValue :: AnalysisContext -> [AST.Expr] -> Maybe Core.SearchPathValue
 searchPathValue ctx = \case
