@@ -34,6 +34,7 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Lexer (asciiUpperBS)
 import Occam.Frontend.Lexer.Token (QuoteKind (QuoteUnicodeDouble), Token (TokWord), WordToken (..))
+import Occam.Frontend.Semantics.Builtin (catalogSource)
 import Occam.Frontend.Semantics.DDL (
     alterFacts,
     analyzeFacts,
@@ -79,6 +80,7 @@ import Occam.Frontend.Semantics.Query (
     selectIntoDefinition,
     visitorFieldCandidates,
     visitorReads,
+    visitorReadsCatalog,
     visitorTypeNames,
  )
 import Occam.Frontend.Semantics.Sequence (
@@ -374,19 +376,13 @@ analyzeStatement ctx stmt
                 | hasUnmodeledSession
                 ]
             userVarBarriers =
-                [ Core.ScopedBarrier
-                    (Core.UserVariableScope varName)
-                    Core.UnsupportedExpressionBarrier
-                    (Just ("user variable " <> Core.identText varName))
+                [ Core.userVariableReadBarrier (Just varName)
                 | varName <- vsUserVars visitor
                 , not
                     (any (\b -> Core.barrierScope b == Core.UserVariableScope varName) (Core.factBarriers factsWithBody))
                 ]
             unknownUserVarBarriers =
-                [ Core.ScopedBarrier
-                    Core.AnyUserVariableScope
-                    Core.UnsupportedExpressionBarrier
-                    (Just "DuckDB session variable lookup")
+                [ Core.userVariableReadBarrier Nothing
                 | vsUnknownUserVarRead visitor
                 ]
             visitorTypeOps =
@@ -471,49 +467,6 @@ analyzeStatement ctx stmt
                     ++ sqliteSequenceBarriers
                 )
                 factsWithBody {Core.factOps = dedupedOps}
-
--- A catalog row can represent an unrelated definition or mutation. A
--- normal read of the spelling "sqlite_schema" has no edge to that DDL.
--- Check the source, not an alias, and only after lexical CTE resolution.
-catalogSource :: SQLDialect -> Core.NameRef -> Bool
-catalogSource dialect ref =
-    case reverse (Core.namePartsText (Core.nameRefName ref)) of
-        table : schema : _ -> case dialect of
-            SQLite -> sqliteCatalog table
-            PostgreSQL -> schema `elem` ["pg_catalog", "information_schema"]
-            DuckDB -> schema `elem` ["pg_catalog", "information_schema"] || (schema == "main" && duckCatalog table)
-            MySQL -> T.toLower schema == "information_schema"
-            MariaDB -> T.toLower schema == "information_schema"
-            ClickHouse -> schema `elem` ["system", "information_schema", "INFORMATION_SCHEMA"]
-        [table] -> case dialect of
-            SQLite -> sqliteCatalog table
-            PostgreSQL -> not (Core.nameRefTemp ref) && pgCatalog table
-            DuckDB -> pgCatalog table || duckCatalog table
-            _ -> False
-        [] -> False
-    where
-        sqliteNames t = t `elem` ["sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"]
-        sqliteCatalog t =
-            sqliteNames t
-                || t
-                    `elem` ["pragma_table_list", "pragma_database_list", "sqlite_stat1", "sqlite_stat4"]
-        duckCatalog t = sqliteNames t || Set.member t duckViews
-        pgCatalog t = Set.member t pgRelations
-
-duckViews :: Set.Set T.Text
-duckViews =
-    Set.fromList $
-        T.words
-            "duckdb_columns duckdb_constraints duckdb_databases duckdb_indexes \
-            \duckdb_logs duckdb_schemas duckdb_tables duckdb_types duckdb_views"
-
-pgRelations :: Set.Set T.Text
-pgRelations =
-    Set.fromList $
-        T.words
-            "pg_class pg_attribute pg_attrdef pg_constraint pg_index pg_indexes \
-            \pg_namespace pg_type pg_views pg_tables pg_matviews pg_sequence \
-            \pg_sequences pg_proc pg_trigger pg_inherits pg_enum pg_depend pg_rewrite pg_description"
 
 -- SQLite maintains this relation implicitly for AUTOINCREMENT tables.
 -- https://www.sqlite.org/autoinc.html
@@ -1156,7 +1109,7 @@ queryFacts ctx visitor query baseFacts =
         -- Retain ordinary binding too: a user relation may shadow a catalog name.
         catalogReads =
             [ Core.ReadCatalogOp
-            | vsReadsCatalogExpression visitor || any (catalogSource (ctxDialect ctx) . Core.readSource) readFacts
+            | visitorReadsCatalog visitor readFacts
             ]
         mIntoTable = case locValue (AST.queryBody query) of
             AST.QueryBodySelect sc | vsSelectIntoCount visitor == 1 -> selectIntoDefinition ctx query sc

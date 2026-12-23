@@ -145,6 +145,7 @@ import Occam.Core.Schema (
     DuckMacroCall,
     Ident (..),
     Name (..),
+    ReadMode,
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
@@ -416,7 +417,7 @@ data Eval = Eval
     , evalCatalog :: !Catalog
     , evalSession :: !SessionState
     , evalSessionTouched :: !Bool
-    , evalVisitedDuckMacros :: !(Set DuckMacroCall)
+    , evalVisitedDuckMacros :: !(Set (ReadMode, DuckMacroCall))
     , evalVisitedTriggers :: !(Set (TriggerKey, Maybe ConflictAction))
     , evalVisitedWrites :: !(Set (RelationKey, WriteSignature))
     , evalCapturedCascades :: !(Maybe [DataWrite])

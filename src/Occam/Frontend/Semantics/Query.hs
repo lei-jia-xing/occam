@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Query (
     TableSource (..),
     runAnalysisVisitor,
     visitorViewReadEffects,
+    visitorReadsCatalog,
     defaultMacroCalls,
     visitorRelations,
     visitorFieldCandidates,
@@ -99,6 +100,7 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Lexer (LiteralKind (LitNumber, LitString))
 import Occam.Frontend.Semantics.Builtin (
+    catalogSource,
     isExternalIOTableFuncInCtx,
     isNiladicBuiltinName,
     isPureDeterministicCallInCtx,
@@ -1634,13 +1636,26 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
 
 -- Stored ordinary views execute these observations at read time rather than
 -- freezing the catalog or physical order when the definition is bound.
-visitorViewReadEffects :: VisitorState -> Set.Set Core.ViewReadEffect
-visitorViewReadEffects visitor =
+visitorViewReadEffects :: VisitorState -> [Core.ReadFact] -> Set.Set Core.ViewReadEffect
+visitorViewReadEffects visitor sources =
     Set.fromList
         ( [Core.SamplePhysicalOrder | vsDuckDBTableSample visitor]
-            ++ [Core.ObserveLiveCatalog | vsReadsLiveStorageCatalog visitor]
+            ++ [ Core.ObserveLiveCatalog
+               | vsReadsLiveStorageCatalog visitor
+                    || (ctxDialect (vsContext visitor) == DuckDB && visitorReadsCatalog visitor sources)
+               ]
             ++ map Core.ExpandDuckMacro (vsDuckMacroCalls visitor)
+            ++ [ Core.ReadDuckVariable name
+               | ctxDialect (vsContext visitor) == DuckDB
+               , name <- map Just (vsUserVars visitor) ++ [Nothing | vsUnknownUserVarRead visitor]
+               ]
         )
+
+-- The caller has excluded the definition target and lexical names from these inputs.
+visitorReadsCatalog :: VisitorState -> [Core.ReadFact] -> Bool
+visitorReadsCatalog visitor sources =
+    vsReadsCatalogExpression visitor
+        || any (catalogSource (ctxDialect (vsContext visitor)) . Core.readSource) sources
 
 -- Keep the same conservative catalog-read dependency as information_schema
 -- without reclassifying unrelated table functions or matching aliases.
@@ -1659,6 +1674,9 @@ duckCatalogFunction ctx fn
                , "duckdb_types"
                , "duckdb_sequences"
                , "duckdb_schemas"
+               , "duckdb_indexes"
+               , "duckdb_constraints"
+               , "duckdb_functions"
                ] =
         case qualifiers of
             [] -> Just False
@@ -1724,18 +1742,37 @@ duckQueryTable ctx fn = do
     targets <- case map locValue (AST.functionArgs fn) of
         [AST.FunctionArgExpr (L _ (AST.ExprArray xs))] -> names xs
         [AST.FunctionArgExpr (L _ (AST.ExprArray xs)), AST.FunctionArgExpr (L _ (AST.ExprBoolean _))] -> names xs
-        [AST.FunctionArgExpr arg] -> pure <$> target arg
+        [AST.FunctionArgExpr arg] -> pure <$> duckLiteralTable ctx arg
         _ -> Nothing
     pure (name == ["system", "query_table"], targets)
     where
-        names xs = guard (not (null xs)) >> traverse target xs
-        target (L _ (AST.ExprLiteral lit@(AST.Literal LitString _))) = do
-            txt <- decodeStringLiteral lit
-            parts <- splitIdentifierList '.' txt
-            guard (length parts <= 3 && all (\p -> T.strip p == p && not (T.any (== '\0') p)) parts)
-            Core.Name identifiers <- literalRelationName (ctxIdentRules ctx) txt
-            pure (relationFromParts DuckDB identifiers)
-        target _ = Nothing
+        names xs = guard (not (null xs)) >> traverse (duckLiteralTable ctx) xs
+
+duckLiteralTable :: AnalysisContext -> Located AST.Expr -> Maybe Core.NameRef
+duckLiteralTable ctx (L _ (AST.ExprLiteral lit@(AST.Literal LitString _))) = do
+    txt <- decodeStringLiteral lit
+    parts <- splitIdentifierList '.' txt
+    guard (length parts <= 3 && all (\p -> T.strip p == p && not (T.any (== '\0') p)) parts)
+    Core.Name identifiers <- literalRelationName (ctxIdentRules ctx) txt
+    pure (relationFromParts DuckDB identifiers)
+duckLiteralTable _ _ = Nothing
+
+duckTableInfo :: AnalysisContext -> AST.FunctionCall -> Maybe (Bool, Core.NameRef)
+duckTableInfo ctx fn = do
+    guard (ctxDialect ctx == DuckDB && isUnmodifiedCall fn)
+    let parts =
+            map (canonicalIdentText ctx IdentOther . locValue) (AST.nameParts (locValue (AST.functionName fn)))
+    guard
+        ( parts
+            `elem` [ ["pragma_table_info"]
+                   , ["main", "pragma_table_info"]
+                   , ["system", "pragma_table_info"]
+                   , ["system", "main", "pragma_table_info"]
+                   ]
+        )
+    [L _ (AST.FunctionArgExpr arg)] <- pure (AST.functionArgs fn)
+    target <- duckLiteralTable ctx arg
+    pure (parts == ["system", "pragma_table_info"], target)
 
 visitTableFunction :: AnalysisContext -> AST.FunctionCall -> VisitM (Maybe [Text])
 visitTableFunction ctx fn = do
@@ -1790,6 +1827,16 @@ visitTableFunction ctx fn = do
                 pure Nothing
             | Just ref <- macro ->
                 recordMacroCall (Core.DuckMacroCall ref Nothing) >> ignored $> Nothing
+            | Just (needsNamespaceLookup, target) <- duckTableInfo ctx fn -> do
+                ignored
+                modify'
+                    ( \s ->
+                        s
+                            { vsImplicitRelationReads = Core.ReadFact target Core.ReadSchema [] False : vsImplicitRelationReads s
+                            , vsReadsLiveStorageCatalog = vsReadsLiveStorageCatalog s || needsNamespaceLookup
+                            }
+                    )
+                pure Nothing
             | Just (target, knownSchema) <- sqliteMetadataFunctionTarget ctx fn -> do
                 if knownSchema then ignored else unmodeled
                 modify'

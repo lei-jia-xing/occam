@@ -370,7 +370,7 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                         , Core.viewTypeReferences =
                             if ctxDialect ctx `elem` [DuckDB, PostgreSQL] then visitorTypeNames visitor else []
                         , Core.viewOutputTypeReferences = queryOutputTypeBindings ctx cols query
-                        , Core.viewReadEffects = visitorViewReadEffects visitor
+                        , Core.viewReadEffects = visitorViewReadEffects visitor sources
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewFieldCandidates = visitorFieldCandidates visitor excluded

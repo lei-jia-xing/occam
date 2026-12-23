@@ -927,7 +927,7 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewOutputTypeReferences = case AST.createViewBody cv of
                             AST.ViewBodyQuery (L _ query) -> queryOutputTypeBindings ctx cols query
                             AST.ViewBodyOpaque _ -> []
-                        , Core.viewReadEffects = visitorViewReadEffects visitor
+                        , Core.viewReadEffects = visitorViewReadEffects visitor sources
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewFieldCandidates = visitorFieldCandidates visitor excluded
@@ -1442,7 +1442,7 @@ createMacroFacts ctx visitor create cm baseFacts =
             [ Core.DefineDuckMacroOp
                 (Core.DuckMacroRef kind (Core.NameRef name temporary))
                 (readFacts ++ sequenceReads)
-                (dedupPreserve (vsDuckMacroCalls visitor))
+                (visitorViewReadEffects visitor readFacts)
                 writes
             | ctxDialect ctx == DuckDB
             , Just (name, temporary) <-

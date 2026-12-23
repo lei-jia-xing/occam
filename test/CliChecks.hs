@@ -781,6 +781,51 @@ staticSliceAndLintTests =
                     assertEqual qualifiedErr ExitSuccess qualifiedCode
                     assertContains "keeps the qualified variable assignment" "SET VARIABLE tenant" qualifiedOut
                     assertBool "does not preserve a different slot" (not ("VARIABLE other" `isInfixOf` qualifiedOut))
+        , testCase "DuckDB rebinds stored variable reads for values and schema" $ do
+            let body = "SELECT getvariable('x') AS k;"
+                late = "SET VARIABLE x='abc';"
+                check defs query = do
+                    let sql = ["SET VARIABLE x=2;"] ++ defs ++ ["SET VARIABLE unrelated=7;", late, query]
+                    (code, out, err) <-
+                        runOccamCLIWithStdin
+                            ["-d", "duckdb", "--slice", "backward", "--line", show (length sql), "-"]
+                            (unlines sql)
+                    assertEqual err ExitSuccess code
+                    assertContains "binds variable at use, not just at definition" late out
+                    assertBool "only that variable slot is needed" (not ("VARIABLE unrelated" `isInfixOf` out))
+            check ["CREATE VIEW v AS " <> body] "DESCRIBE v;"
+            check ["CREATE VIEW v AS " <> body, "CREATE VIEW w AS SELECT * FROM v;"] "SELECT * FROM w;"
+            check ["CREATE MACRO m() AS getvariable('x');", "CREATE VIEW v AS SELECT m() AS k;"] "DESCRIBE v;"
+            check ["CREATE MACRO m() AS TABLE " <> body] "SELECT k FROM m();"
+        , testCase "DuckDB distinguishes live catalog views from a single table schema lookup" $ do
+            let check rows wanted omitted = do
+                    (code, out, err) <-
+                        runOccamCLIWithStdin
+                            ["-d", "duckdb", "--slice", "backward", "--line", show (length rows), "-"]
+                            (unlines rows)
+                    assertEqual err ExitSuccess code
+                    forM_ wanted (\row -> assertContains "keeps observed DDL" row out)
+                    forM_ omitted (\row -> assertBool ("unrelated: " <> row) (not (row `isInfixOf` out)))
+                ddl = "CREATE TABLE target(i INT);"
+                alter = "ALTER TABLE target ADD COLUMN j INT;"
+                insert = "INSERT INTO target(i) VALUES(42);"
+            forM_ ["system.main.duckdb_tables()", "information_schema.tables"] $ \source ->
+                check
+                    ["CREATE VIEW v AS SELECT count(*) n FROM " <> source <> ";", ddl, "SELECT n FROM v;"]
+                    [ddl]
+                    []
+            check
+                [ "CREATE MACRO duckdb_tables() AS TABLE SELECT 'mine' AS table_name;"
+                , "CREATE VIEW v AS SELECT table_name FROM duckdb_tables();"
+                , ddl
+                , "SELECT * FROM v;"
+                ]
+                []
+                [ddl]
+            check
+                [ddl, alter, insert, "SELECT name FROM system.main.pragma_table_info('target');"]
+                [ddl, alter]
+                [insert]
         , testCase "DuckDB catalog table functions retain the DDL their result can observe" $ do
             let ddl = "CREATE TABLE audit_t(a INT);\n"
                 run source =
@@ -792,6 +837,9 @@ staticSliceAndLintTests =
                 , "main.duckdb_columns()"
                 , "system.duckdb_tables()"
                 , "system.main.duckdb_tables()"
+                , "system.main.duckdb_indexes()"
+                , "system.main.duckdb_constraints()"
+                , "system.main.duckdb_functions()"
                 ]
                 $ \source -> do
                     (code, out, err) <- run source
