@@ -7,6 +7,7 @@ module Occam.Proposals (
     GroupProposalPlan (..),
     isNoncontiguousIn,
     buildRelaxedGraph,
+    relaxableGlobalBarrier,
     extractDeletionProposalPlan,
     extractDeletionProposalPlanWithExtraTx,
     extractTransactionGroups,
@@ -46,9 +47,10 @@ import Occam.Core.Schema (
     nameText,
  )
 import Occam.Core.Semantics (
+    BarrierReason (MariaDBAnonymousBlockBarrier),
     BarrierScope (GlobalScope),
     CatalogOp (..),
-    ScopedBarrier (barrierScope),
+    ScopedBarrier (barrierReason, barrierScope),
     SemanticFacts (..),
     SessionInit,
     TriggerDef (triggerTable),
@@ -105,14 +107,19 @@ isNoncontiguousIn statements removed =
             , IntSet.member (unStatementId (stmtId stmt)) removed
             ]
 
-{- | Build a relaxed dependency graph by removing global barriers.
-Used solely to propose candidate deletions that remain oracle-gated.
+{- | Executing an opaque block can read and change arbitrary session and
+table state. Retain the global replay chain even for static CLI slices.
 -}
+relaxableGlobalBarrier :: ScopedBarrier -> Bool
+relaxableGlobalBarrier b =
+    barrierScope b == GlobalScope && barrierReason b /= MariaDBAnonymousBlockBarrier
+
+-- | Relax global barriers for static slicing and oracle-gated proposals.
 buildRelaxedGraph :: SessionInit -> [Statement] -> DependencyGraph -> DependencyGraph
 buildRelaxedGraph initialSession statements graph =
     buildGraph
         initialSession
-        [ (stmtId stmt, facts {factBarriers = filter ((/= GlobalScope) . barrierScope) (factBarriers facts)})
+        [ (stmtId stmt, facts {factBarriers = filter (not . relaxableGlobalBarrier) (factBarriers facts)})
         | stmt <- statements
         , Just facts <- [Map.lookup (stmtId stmt) (graphFacts graph)]
         ]

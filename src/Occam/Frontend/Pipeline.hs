@@ -384,4 +384,5 @@ statementCannotProduceResult = \case
 mayChangeRoutineDefinitions :: AST.Statement -> Bool
 mayChangeRoutineDefinitions AST.StatementOpaqueExecutableComment = True
 mayChangeRoutineDefinitions AST.StatementOpaqueMySQLPipes = True
+mayChangeRoutineDefinitions AST.StatementMariaDBAnonymousBlock = True
 mayChangeRoutineDefinitions stmt = isRoutineDDL stmt

@@ -25,11 +25,13 @@ import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Occam.Frontend.AST
 import Occam.Frontend.Lexer (
+    Keyword (KwAtomic, KwBegin, KwEnd, KwNot),
     LexError (..),
     SpannedToken,
     Token (..),
     asciiUpperBS,
     isExecutableCommentToken,
+    isKeywordToken,
     isTriviaToken,
     isWhitespaceToken,
     lexSQLStrict,
@@ -78,6 +80,14 @@ parseUnitStatement profile unit
     | Just lexErr <- splitUnitLexError unit = Left (lexErrorToParseError lexErr)
     | Just delimiter <- splitUnitDelimiterDirective unit =
         Right (Just (L (splitUnitSpan unit) (StatementDelimiter delimiter)))
+    -- The splitter owns nesting. Only the complete, top-level MariaDB
+    -- envelope executes here, even if its body contains opaque syntax.
+    | dialectId profile == MariaDB
+    , keywordAt 0 KwBegin
+    , keywordAt 1 KwNot
+    , keywordAt 2 KwAtomic
+    , keywordAt (V.length tokens - 1) KwEnd =
+        Right (Just (L (splitUnitSpan unit) StatementMariaDBAnonymousBlock))
     | V.any (isExecutableCommentToken . locValue) (splitUnitTokens unit) =
         Right (Just (L (splitUnitSpan unit) StatementOpaqueExecutableComment))
     | MySQLSymbolicOperators PipesModeUnknown <- symbolicOperators profile
@@ -87,6 +97,7 @@ parseUnitStatement profile unit
     | otherwise = Just <$> runUnitParser profile tokens (spanEnd (splitUnitSpan unit))
     where
         tokens = statementTokens (splitUnitTokens unit)
+        keywordAt i kw = maybe False (isKeywordToken kw . locValue) (tokens V.!? i)
 
 {- | Lex, split, and parse every SQL statement in @sql@ under @profile@.
 Recognized client delimiter directives are consumed by the splitter.
@@ -166,6 +177,7 @@ afterStatement profile old = \case
     Right (Just (L _ stmt)) -> case stmt of
         StatementOpaqueExecutableComment -> PipesModeUnknown
         StatementOpaqueMySQLPipes -> PipesModeUnknown
+        StatementMariaDBAnonymousBlock -> PipesModeUnknown
         StatementCall _ -> PipesModeUnknown
         StatementExecute _ -> PipesModeUnknown
         StatementSet (L _ st) -> foldl' (afterSet profile (setScope st)) old (setItems st)

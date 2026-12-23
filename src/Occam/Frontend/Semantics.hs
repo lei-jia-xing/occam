@@ -137,6 +137,15 @@ statementSemantics _ AST.StatementOpaqueMySQLPipes =
                 (Just "cannot determine the SQL mode of MySQL-family '||'")
             ]
         }
+statementSemantics _ AST.StatementMariaDBAnonymousBlock =
+    emptySemanticFacts
+        { Core.factBarriers =
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.MariaDBAnonymousBlockBarrier
+                (Just "unmodeled executable BEGIN NOT ATOMIC block")
+            ]
+        }
 statementSemantics ctx rawStmt
     | ctxSyntaxOnly ctx && not (ctxColumnIR ctx) = emptySemanticFacts
     | ctxDialect ctx == PostgreSQL

@@ -328,6 +328,7 @@ barrierIsGlobalSchemaMutation facts = any check (Core.factBarriers facts)
                 Core.SyntaxErrorBarrier -> True
                 Core.ExecutableCommentBarrier -> True
                 Core.UnknownMySQLPipesModeBarrier -> True
+                Core.MariaDBAnonymousBlockBarrier -> True
                 Core.UnknownDDLBarrier -> True
                 Core.UnknownAlterBarrier -> True
                 Core.UnknownDropBarrier -> True

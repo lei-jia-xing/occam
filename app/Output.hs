@@ -70,7 +70,7 @@ import Occam.Parser (
     parseSQL,
     parserErrorMessage,
  )
-import Occam.Proposals (buildRelaxedGraph)
+import Occam.Proposals (buildRelaxedGraph, relaxableGlobalBarrier)
 import Occam.Reducer (
     ReductionConfig (..),
     columnModeName,
@@ -467,7 +467,7 @@ sliceStaticSQL logger dialect inputFile direction lineNums objects outPath = do
             length
                 [ ()
                 | bs <- Map.elems barriers
-                , any (\b -> barrierScope b == GlobalScope) bs
+                , any relaxableGlobalBarrier bs
                 ]
     lineRoots <- case lineNums of
         [] -> pure IntSet.empty

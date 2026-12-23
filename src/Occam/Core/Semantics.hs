@@ -417,6 +417,7 @@ data BarrierReason
     | MariaDBDeleteHistoryBarrier
     | MariaDBRowCountBarrier
     | MariaDBRowsExaminedBarrier
+    | MariaDBAnonymousBlockBarrier
     | UnmodeledRelationSourceBarrier
     | UnmodeledMergeEngineSourcesBarrier
     deriving (Eq, Ord, Show, Generic)
