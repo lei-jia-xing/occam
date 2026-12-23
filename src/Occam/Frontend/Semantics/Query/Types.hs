@@ -134,12 +134,15 @@ data VisitorState = VisitorState
     , vsSqliteLike :: !Bool
     , vsObjectAliasCast :: !Bool
     , vsMariaDBRowCount :: !Bool
+    , vsMariaDBFoundRows :: !Bool
+    , vsMySQLWarningCount :: !Bool
     , vsMariaDBRowsExamined :: !Bool
     , vsReadsLastInsertId :: !Bool
     , vsMaySetLastInsertId :: !Bool
     , vsIgnoredFunctionRoots :: ![ByteSpan]
     , vsIgnoredRelationSpans :: ![ByteSpan]
     , vsIgnoredUserVarSpans :: ![ByteSpan]
+    , vsHasQuery :: !Bool
     , vsSelectIntoCount :: !Int
     , vsColumns :: ![([Text], Int)]
     , vsNiladicColumns :: ![(Text, Int)]

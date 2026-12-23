@@ -357,7 +357,9 @@ data ScanState = ScanState
     , scanCatalogChanges :: !(Set StatementId)
     , scanUncertainRollbackTail :: !(Maybe StatementId)
     -- ^ Until the run ends, elapsed effects may originate from either transaction outcome.
-    , scanSqliteHeaderCheckpoint :: !(Maybe StatementId)
+    , scanReplayCheckpoint :: !(Maybe StatementId)
+    , scanLastStatus :: !(Maybe StatementId)
+    , scanFoundRowsProducer :: !(Maybe StatementId)
     , scanPriorStatements :: !(Set StatementId)
     }
 
@@ -381,7 +383,9 @@ initialScanState initSession =
                 , scanLastCursorEvent = Nothing
                 , scanCatalogChanges = Set.empty
                 , scanUncertainRollbackTail = Nothing
-                , scanSqliteHeaderCheckpoint = Nothing
+                , scanReplayCheckpoint = Nothing
+                , scanLastStatus = Nothing
+                , scanFoundRowsProducer = Nothing
                 , scanPriorStatements = Set.empty
                 }
      in if sessAutocommit session
@@ -410,7 +414,7 @@ data Eval = Eval
     { evalCurrentStatement :: !StatementId
     , evalPriorCatalogChanges :: !(Set StatementId)
     -- ^ Shared scan frontier for a direct or deferred live catalog read.
-    , evalSqliteHeaderNeedsPrefix :: !Bool
+    , evalNeedsReplayPrefix :: !Bool
     , evalDeps :: !(Set StatementId)
     , evalTouches :: !(Set BarrierKey)
     , evalBarriers :: ![ScopedBarrier]
@@ -440,7 +444,7 @@ initialEval sid state =
     Eval
         { evalCurrentStatement = sid
         , evalPriorCatalogChanges = scanCatalogChanges state
-        , evalSqliteHeaderNeedsPrefix = False
+        , evalNeedsReplayPrefix = False
         , evalDeps = Set.empty
         , evalTouches = Set.empty
         , evalBarriers = []

@@ -58,7 +58,7 @@ import Occam.Frontend.Parser.DDL (
     parseOptionalOnClusterName,
  )
 import Occam.Frontend.Parser.Expr
-import Occam.Frontend.Parser.Query (parsePivot, parseQuery)
+import Occam.Frontend.Parser.Query (parseLimitClause, parsePivot, parseQuery)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanIsEmpty, spanStart)
 import Occam.Parser.Grammar (
     AttachDetachStyle (..),
@@ -720,27 +720,41 @@ parseShow :: P (Located ShowStmt)
 parseShow = withLocated do
     tok <- expectWordCI "SHOW"
     _ <- requireSupport (utilShow . gramUtility) (locSpan tok) "SHOW"
-    isCreate <- wordIsCurrent "CREATE"
-    (subject, initTarget) <-
-        if isCreate
-            then do
-                kw <- parseNamePart
-                obj <- parseNamePart
-                target <- Just <$> parseName
-                pure ([kw, obj], target)
-            else do
-                subj <- manyWhile isSubjectWord parseNamePart
-                when (null subj) (unexpectedHere "expected subject after SHOW")
-                pure (subj, Nothing)
-    target <- case initTarget of
-        Just t -> pure (Just t)
-        Nothing -> evalContT do
-            onWords ["FROM", "IN"] \_ _ -> Just <$> parseName
-            pure Nothing
-    likeExpr <- whenWord "LIKE" parseExpr
-    whereExpr <- whenWord "WHERE" parseExpr
-    pure (ShowStmt subject target likeExpr whereExpr)
+    diagnostics <- allowSupport (utilShowDiagnostics . gramUtility)
+    currentHeadWord >>= \case
+        Just w | diagnostics && asciiEqCI "COUNT" w -> do
+            _ <- advanceTok
+            _ <- inParens (expectTok TokStar)
+            message <- currentHeadWord
+            unless (maybe False isMessage message) $
+                unexpectedHere "expected WARNINGS or ERRORS after SHOW COUNT(*)"
+            diagnostic . ShowMessageCount <$> parseNamePart
+        Just w | diagnostics && isMessage w -> do
+            noun <- parseNamePart
+            limit <- whenWord "LIMIT" parseLimitClause
+            pure (diagnostic (ShowMessages noun limit))
+        _ -> do
+            isCreate <- wordIsCurrent "CREATE"
+            (subject, target) <-
+                if isCreate
+                    then do
+                        kw <- parseNamePart
+                        obj <- parseNamePart
+                        target <- Just <$> parseName
+                        pure ([kw, obj], target)
+                    else do
+                        subj <- manyWhile isSubjectWord parseNamePart
+                        when (null subj) (unexpectedHere "expected subject after SHOW")
+                        target <- evalContT do
+                            onWords ["FROM", "IN"] \_ _ -> Just <$> parseName
+                            pure Nothing
+                        pure (subj, target)
+            likeExpr <- whenWord "LIKE" parseExpr
+            whereExpr <- whenWord "WHERE" parseExpr
+            pure (ShowStmt (ShowWords subject) target likeExpr whereExpr)
     where
+        isMessage = wordIn ["WARNINGS", "ERRORS"]
+        diagnostic subject = ShowStmt subject Nothing Nothing Nothing
         isSubjectWord =
             maybe False (not . wordIn ["FROM", "IN", "LIKE", "WHERE"]) <$> currentHeadWord
 

@@ -226,7 +226,7 @@ pgCatalogSetConfigFacts ctx = \case
         , AST.ExprLiteral valLit <- valExpr
         , Just valText <- decodeStringLiteral valLit
         , Just localFlag <- exprBool localExpr ->
-            let base = Core.SemanticFacts [] [] [] [] [] False
+            let base = Core.emptySemanticFacts
              in case keyText of
                     "search_path" -> do
                         path <- pgSetConfigSearchPath ctx valText

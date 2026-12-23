@@ -189,7 +189,7 @@ plainSelect
         , queryFormat = Nothing
         }
         | quantifier `elem` [AST.SelectDefault, AST.SelectAll]
-        , all ((/= AST.MySQLSelectStraightJoin) . locValue) modifiers =
+        , all ((== AST.MySQLSelectAll) . locValue) modifiers =
             Just core
 plainSelect _ = Nothing
 

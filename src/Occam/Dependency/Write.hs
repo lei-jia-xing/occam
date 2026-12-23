@@ -617,7 +617,7 @@ finishRead session relationKeys sequenceKeys readFact eval
             | readMode readFact /= ReadSchema
             , Just (_, field) <- sqliteEponymousHeaderField session (readSource readFact)
             , Set.member field (sessSqlitePossibleAliasedHeaders session) =
-                eval {evalSqliteHeaderNeedsPrefix = True}
+                eval {evalNeedsReplayPrefix = True}
             | otherwise = eval
         headerDeps
             | readMode readFact == ReadSchema = Set.empty
@@ -654,7 +654,7 @@ processReadWith enclosing resolveRelKeys eval readFact =
             , isJust (sessSqliteTempStoreChange session)
             , isJust (sqliteEponymousHeaderField session ref)
                 || sqlitePageSource session ref =
-                eval {evalSqliteHeaderNeedsPrefix = True}
+                eval {evalNeedsReplayPrefix = True}
             | otherwise = eval
      in Foldable.foldl' (replayStoredReadEffect (readMode readFact)) observed viewEffects
             & applyRelationReads enclosing (resolveRelKeys session) session catalog readFact relationKeys

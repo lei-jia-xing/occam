@@ -440,9 +440,11 @@ visitSelectCore visitStmt isTopProj bodySp core = do
     case AST.selectMySQLModifiers core of
         [] -> distinctEdits bodyStart core
         modifiers ->
-            -- Never erase an interleaved STRAIGHT_JOIN or comment. Removing
+            -- Never erase an interleaved execution option or comment. Removing
             -- one of several duplicate-policy keywords would be a no-op.
-            case filter ((/= AST.MySQLSelectStraightJoin) . locValue) modifiers of
+            case filter
+                ((`elem` [AST.MySQLSelectAll, AST.MySQLSelectDistinct, AST.MySQLSelectDistinctRow]) . locValue)
+                modifiers of
                 [L sp _] ->
                     let (s, e) = absTuple ctx sp
                      in addClauseEdit SafeClause s e "" L.removeDistinct

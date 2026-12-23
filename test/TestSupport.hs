@@ -15,7 +15,7 @@ import Data.Aeson (Value)
 import Data.ByteString (ByteString)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
-import Occam.Core (SemanticFacts (..))
+import Occam.Core (emptySemanticFacts)
 import Occam.Oracle (OracleObservation (..), OracleObservationDetails)
 import Occam.Oracle.DuckDB (executeDuckDBCandidateTimeout)
 import Occam.Parser (
@@ -38,9 +38,6 @@ duckDBFixtureTimeoutMicros = 2000000
 
 executeDuckDBFixture :: ByteString -> IO (Either Text [[Value]])
 executeDuckDBFixture = executeDuckDBCandidateTimeout duckDBFixtureTimeoutMicros
-
-emptySemanticFacts :: SemanticFacts
-emptySemanticFacts = SemanticFacts [] [] [] [] [] False
 
 -- | Create a path that does not exist yet and clean it up afterwards.
 withSentinelPath :: (FilePath -> IO a) -> IO a

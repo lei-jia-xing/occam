@@ -47,6 +47,7 @@ module Occam.Frontend.AST.Statement (
     OptimizeColumnSet (..),
     OptimizeExclusion (..),
     ShowStmt (..),
+    ShowSubject (..),
     RefreshMaterializedViewStmt (..),
     CommentTargetKind (..),
     CommentStmt (..),
@@ -457,9 +458,16 @@ data OptimizeExclusion = OptimizeExclusion
     }
     deriving (Eq, Show)
 
+-- | MySQL-family diagnostics have their own COUNT(*) and LIMIT syntax.
+data ShowSubject
+    = ShowWords ![Located NamePart]
+    | ShowMessages !(Located NamePart) !(Maybe (Located LimitClause))
+    | ShowMessageCount !(Located NamePart)
+    deriving (Eq, Show)
+
 -- | SHOW subject and optional target, LIKE, and WHERE.
 data ShowStmt = ShowStmt
-    { showSubject :: ![Located NamePart]
+    { showSubject :: !ShowSubject
     , showTarget :: !(Maybe (Located Name))
     , showLike :: !(Maybe (Located Expr))
     , showWhere :: !(Maybe (Located Expr))

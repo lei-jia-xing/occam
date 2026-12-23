@@ -828,6 +828,7 @@ data UtilityGrammar = UtilityGrammar
     , utilRenameTable :: !Support
     , utilOptimizeStyle :: !OptimizeStyle
     , utilShow :: !Support
+    , utilShowDiagnostics :: !Support
     , utilClickHouseOnCluster :: !Support
     , utilCommentOn :: !Support
     , utilDo :: !DoStyle
@@ -1395,6 +1396,7 @@ defaultBaseGrammar =
                 , utilRenameTable = Unsupported
                 , utilOptimizeStyle = OptimizeUnsupported
                 , utilShow = Unsupported
+                , utilShowDiagnostics = Unsupported
                 , utilClickHouseOnCluster = Unsupported
                 , utilCommentOn = Unsupported
                 , utilDo = DoNone
