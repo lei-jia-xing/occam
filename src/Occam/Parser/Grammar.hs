@@ -532,6 +532,7 @@ data QueryGrammar = QueryGrammar
     , qryFromFinal :: !Support
     , qryTableSampleStyle :: !TableSampleStyle
     , qryUsingSample :: !Support
+    , qryFromUnpivot :: !Support
     , qryPrefixAliasReserved :: !(Maybe (Set ByteString))
     , qryLateral :: !LateralStyle
     , qryTableFunctions :: !TableValuedFuncPolicy
@@ -1252,6 +1253,7 @@ defaultBaseGrammar =
                 , qryFromFinal = Unsupported
                 , qryTableSampleStyle = TableSampleNone
                 , qryUsingSample = Unsupported
+                , qryFromUnpivot = Unsupported
                 , qryPrefixAliasReserved = Nothing
                 , qryLateral = LateralUnsupported
                 , qryTableFunctions = TVFAny

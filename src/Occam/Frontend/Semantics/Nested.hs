@@ -380,6 +380,13 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot Nothing (0 :: Int)
             AST.TableSourceSpecialFunc _ exprs -> collectLocatedExprs depth exprs acc
             AST.TableSourceParens fc -> collectFrom depth fc acc
             AST.TableSourceLateral (L _ inner) -> collectTableSource depth acc inner
+            AST.TableSourceSimplifiedPivot (L _ p) ->
+                collectLocatedExprs
+                    depth
+                    (AST.pivotExpressions p)
+                    (collectTableRef depth (locValue (AST.pivotSource p)) acc)
+            AST.TableSourceFixedPivot (L _ inner) _ spec -> collectLocatedExprs depth [AST.fixedPivotAggregate spec] (collectTableSource depth acc inner)
+            AST.TableSourceUnpivot (L _ inner) _ _ -> collectTableSource depth acc inner
 
         collectSample depth smp =
             collectLocatedExprs depth (AST.tableSampleExpressions smp)

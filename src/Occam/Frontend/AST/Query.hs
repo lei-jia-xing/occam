@@ -43,6 +43,8 @@ module Occam.Frontend.AST.Query (
     selectGroupBy,
     FromClause (..),
     TableRef (..),
+    UnpivotSpec (..),
+    FixedPivotSpec (..),
     tableRefHasMySQLModifiers,
     SqliteIndexHint (..),
     MySQLIndexHint (..),
@@ -54,6 +56,8 @@ module Occam.Frontend.AST.Query (
     SystemTimePoint (..),
     SystemTimeUnit (..),
     tableRefSystemTimeExpressions,
+    PivotStmt (..),
+    pivotExpressions,
     TableSource (..),
     RowsFromItem (..),
     FunctionRecordColumn (..),
@@ -524,7 +528,24 @@ tableRefSystemTimeExpressions tr = case locValue <$> tableRefSystemTime tr of
     where
         value = systemTimeExpr . locValue
 
--- | Table name, subquery, VALUES, function call, parenthesized FROM, or LATERAL.
+-- | Shared syntax for standalone and parenthesized DuckDB PIVOT/UNPIVOT.
+data PivotStmt = PivotStmt
+    { pivotIsUnpivot :: !Bool
+    , pivotSource :: !(Located TableRef)
+    , pivotOn :: ![Located Expr]
+    , pivotIn :: ![Located Expr]
+    , pivotUsing :: ![Located SelectItem]
+    , pivotGroupBy :: ![Located Expr]
+    , pivotIntoName :: !(Maybe (Located NamePart))
+    , pivotIntoValue :: !(Maybe (Located NamePart))
+    }
+    deriving (Eq, Show)
+
+-- | Expressions evaluated by either spelling context of a simplified transform.
+pivotExpressions :: PivotStmt -> [Located Expr]
+pivotExpressions p = pivotOn p ++ pivotIn p ++ map (selectItemExpr . locValue) (pivotUsing p) ++ pivotGroupBy p
+
+-- | A relation or row-producing expression in FROM.
 data TableSource
     = TableSourceName !(Located Name)
     | TableSourceSubquery !(Located Query)
@@ -534,6 +555,32 @@ data TableSource
     | TableSourceSpecialFunc !(Located Name) ![Located Expr]
     | TableSourceParens !FromClause
     | TableSourceLateral !(Located TableSource)
+    | TableSourceFixedPivot !(Located TableSource) !(Maybe (Located Alias)) !FixedPivotSpec
+    | TableSourceSimplifiedPivot !(Located PivotStmt)
+    | TableSourceUnpivot !(Located TableSource) !(Maybe (Located Alias)) !UnpivotSpec
+    deriving (Eq, Show)
+
+{- | The single-value, explicitly named form of standard UNPIVOT. The original
+input scope is separate from the output. Names in the selection are allowed
+to repeat (each occurrence emits a row); consumed columns disappear once.
+-}
+data UnpivotSpec = UnpivotSpec
+    { unpivotIncludeNulls :: !Bool
+    , unpivotValueName :: !(Located NamePart)
+    , unpivotLabelName :: !(Located NamePart)
+    , unpivotSelections :: ![(Located NamePart, Maybe (Located NamePart))]
+    , unpivotOutputNames :: !(Maybe [NamePart])
+    }
+    deriving (Eq, Show)
+
+-- | Single aggregate and fixed literal keys in standard PIVOT.
+data FixedPivotSpec = FixedPivotSpec
+    { fixedPivotAggregate :: !(Located Expr)
+    , fixedPivotAggregateAlias :: !(Maybe (Located NamePart))
+    , fixedPivotKey :: !(Located NamePart)
+    , fixedPivotEntries :: ![(Located Expr, Maybe (Located NamePart))]
+    , fixedPivotOutputs :: !(Maybe [NamePart])
+    }
     deriving (Eq, Show)
 
 -- | One child of PostgreSQL ROWS FROM, optionally declaring its RECORD result.
@@ -627,6 +674,8 @@ tableSourceCarriesRowsFrom :: TableSource -> Bool
 tableSourceCarriesRowsFrom = \case
     TableSourceRowsFrom _ -> True
     TableSourceLateral (L _ inner) -> tableSourceCarriesRowsFrom inner
+    TableSourceUnpivot (L _ inner) _ _ -> tableSourceCarriesRowsFrom inner
+    TableSourceFixedPivot (L _ inner) _ _ -> tableSourceCarriesRowsFrom inner
     TableSourceParens (FromClause refs) -> any (refCarriesRowsFrom . locValue) refs
     _ -> False
 
@@ -670,6 +719,8 @@ tableRefContainsSpecialMatch ref =
         sourceContainsSpecialMatch = \case
             TableSourceParens (FromClause refs) -> any (tableRefContainsSpecialMatch . locValue) refs
             TableSourceLateral (L _ inner) -> sourceContainsSpecialMatch inner
+            TableSourceUnpivot (L _ inner) _ _ -> sourceContainsSpecialMatch inner
+            TableSourceFixedPivot (L _ inner) _ _ -> sourceContainsSpecialMatch inner
             _ -> False
 
 {- | A positional join changes the pairing across its FROM block, including any
@@ -686,6 +737,8 @@ fromUsesPositionalJoin (FromClause refs) = any table refs
         source (L _ src) = case src of
             TableSourceParens fc -> fromUsesPositionalJoin fc
             TableSourceLateral inner -> source inner
+            TableSourceUnpivot inner _ _ -> source inner
+            TableSourceFixedPivot inner _ _ -> source inner
             _ -> False
 
 -- | ARRAY JOIN expression and optional output name.

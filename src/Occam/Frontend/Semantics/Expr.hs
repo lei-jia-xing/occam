@@ -910,6 +910,13 @@ foldQueryExprs step q st0 =
             AST.TableSourceSpecialFunc _ exprs -> foldl' (\acc (L _ e) -> step e acc) a exprs
             AST.TableSourceParens fc -> foldFrom a fc
             AST.TableSourceLateral (L _ inner) -> foldTableSource a inner
+            AST.TableSourceSimplifiedPivot (L _ p) ->
+                foldl'
+                    (flip (step . locValue))
+                    (foldTableRef a (locValue (AST.pivotSource p)))
+                    (AST.pivotExpressions p)
+            AST.TableSourceFixedPivot (L _ inner) _ spec -> step (locValue (AST.fixedPivotAggregate spec)) (foldTableSource a inner)
+            AST.TableSourceUnpivot (L _ inner) _ _ -> foldTableSource a inner
         foldSample a smp =
             foldl' (\acc (L _ expr) -> step expr acc) a (AST.tableSampleExpressions smp)
         foldJoin a (L _ j) =

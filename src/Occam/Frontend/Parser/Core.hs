@@ -749,6 +749,8 @@ tokenStartsBareAliasP mt = case mt of
             util <- asksGrammar gramUtility
             case upper of
                 "INDEXED" | isSupported (qryIndexedBy qry) -> not <$> wordIsAt 1 "BY"
+                "PIVOT" | isSupported (qryFromUnpivot qry) -> pure False
+                "UNPIVOT" | isSupported (qryFromUnpivot qry) -> pure False
                 "POSITIONAL" | isSupported (qryJoinPositional qry) -> not <$> wordIsAt 1 "JOIN"
                 "TABLESAMPLE" | qryTableSampleStyle qry `elem` [TableSamplePostgreSQL, TableSampleDuckDB] -> pure False
                 "ASOF" -> pure (not (isSupported (qryJoinAsof qry)))

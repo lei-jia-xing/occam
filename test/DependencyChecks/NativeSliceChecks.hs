@@ -1168,6 +1168,17 @@ duckdbNativeSliceChecks =
                 "SELECT 2::BIGINT AS n;"
                 []
                 [(11, "SELECT 0::BIGINT AS n;")]
+        , testCase "DuckDB standard UNPIVOT retains named input reads, null policy and slot order" $
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE noise(x INT);"
+                , "CREATE TABLE src(id INT,x INT,y INT);"
+                , "INSERT INTO src VALUES(10,1,NULL),(20,2,3);"
+                , "SELECT i,label,num FROM (SELECT id,x,y FROM src) a UNPIVOT INCLUDE NULLS (v FOR k IN (y AS why,x AS ex)) u(i,label,num) ORDER BY i,label;"
+                ]
+                "SELECT * FROM (VALUES (10,'ex',1),(10,'why',NULL),(20,'ex',2),(20,'why',3)) u(i,label,num) ORDER BY i,label;"
+                [1]
+                [(3, "SELECT 0 AS i,'' AS label,0 AS num WHERE false;")]
         , testCase "DuckDB tied aggregate selections retain the source move" $
             checkNativeSlice
                 DuckDB

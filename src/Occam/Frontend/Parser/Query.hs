@@ -11,6 +11,7 @@ Upstream docs & tag-pinned sources:
 module Occam.Frontend.Parser.Query (
     parseQuery,
     parseQueryIn,
+    parsePivot,
     parseQueryRest,
     parseOptionalWith,
     parseFromClause,
@@ -37,6 +38,7 @@ import Occam.Frontend.AST.Statement
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
+import Occam.Frontend.Parser.Query.Output (closedTransformOutput, closedUnpivotOutput)
 import Occam.Frontend.Parser.Query.Select (
     parsePrefixAlias,
     parseProjection,
@@ -76,6 +78,7 @@ import Occam.Parser.Grammar (
     SetOperationStyle (..),
     TableSampleStyle (..),
     TableValuedFuncPolicy (..),
+    UtilityGrammar (..),
     ValuesRowStyle (..),
     isSupported,
  )
@@ -441,15 +444,99 @@ parseTableRefWithJoins context allowJoins = withLocated do
             | wordIn ["SEMI", "ANTI"] raw ->
                 throwParse ParseUnexpectedToken (locSpan (aliasName a)) "quote SEMI/ANTI when used as a table alias"
         _ -> pure ()
+    unpivot <- allowSupport (qryFromUnpivot . gramQuery)
+    transformed <-
+        if unpivot && context == QueryTableRef
+            then whenWordTok "UNPIVOT" \tok -> do
+                let reject =
+                        throwParse
+                            ParseUnsupported
+                            (locSpan tok)
+                            "unsupported UNPIVOT input modifier"
+                when
+                    (onlyFlag || isJust prefix || isJust (sample1 <|> sample2 <|> sample3) || isJust ordinality)
+                    reject
+                include <- isJust <$> whenWordTok "INCLUDE" (const (expectWordCI "NULLS"))
+                unless include $ void (whenWordTok "EXCLUDE" (const (expectWordCI "NULLS")))
+                (value, label, sels) <- inParens do
+                    value <- parseNamePart
+                    _ <- expectWordCI "FOR"
+                    label <- parseNamePart
+                    _ <- expectWordCI "IN"
+                    sels <- parseParenList do
+                        name <- parseNamePart
+                        labelAlias <- whenWordTok "AS" (const parseNamePart)
+                        pure (name, labelAlias)
+                    pure (value, label, sels)
+                transformSpan <- locSpan <$> locatedSpanning (locSpan source) ()
+                outer <- parseOptionalAlias True
+                let output = fmap (map locValue) (closedUnpivotOutput source alias (map fst sels) label value outer)
+                pure
+                    ( L transformSpan (TableSourceUnpivot source alias (UnpivotSpec include value label sels output))
+                    , outer
+                    )
+            else pure Nothing
+    pivot <-
+        if unpivot && context == QueryTableRef && isNothing transformed
+            then whenWordTok "PIVOT" \tok -> do
+                let reject :: P a
+                    reject =
+                        throwParse
+                            ParseUnsupported
+                            (locSpan tok)
+                            "PIVOT needs a single SUM column and fixed literal keys"
+                when
+                    (onlyFlag || isJust prefix || isJust (sample1 <|> sample2 <|> sample3) || isJust ordinality)
+                    reject
+                (agg, aggAlias, col, key, entries) <- inParens do
+                    aggregate <- parseExpr
+                    input <- case locValue aggregate of
+                        ExprCall (L _ fn)
+                            | Name [L _ (NamePart raw False)] <- locValue (functionName fn)
+                            , asciiEqCI "sum" raw
+                            , [L _ (FunctionArgExpr (L _ (ExprColumn (L _ (Name [c])))))] <- functionArgs fn
+                            , not (functionDistinct fn)
+                            , null (functionParamArgs fn)
+                            , null (functionOrderBy fn)
+                            , null (functionWithinGroup fn)
+                            , isNothing (functionOver fn)
+                            , isNothing (functionFilter fn)
+                            , isNothing (functionSeparator fn)
+                            , isNothing (functionLimit fn)
+                            , isNothing (functionNullTreatment fn) ->
+                                pure c
+                        _ -> reject
+                    aggAlias <- whenWordTok "AS" (const parseNamePart)
+                    _ <- expectWordCI "FOR"
+                    key <- parseNamePart
+                    _ <- expectWordCI "IN"
+                    entries <- parseParenList do
+                        value <- parseExpr
+                        al <- whenWordTok "AS" (const parseNamePart)
+                        case locValue value of
+                            ExprLiteral {} -> pure (value, al)
+                            _ -> reject
+                    pure (aggregate, aggAlias, input, key, entries)
+                sp <- locSpan <$> locatedSpanning (locSpan source) ()
+                outer <- parseOptionalAlias True
+                let output = do
+                        -- DuckDB supplies unwritten labels; do not reconstruct value display names.
+                        Nothing <- pure aggAlias
+                        labels <- traverse snd entries
+                        map locValue <$> closedTransformOutput source alias [col, key] labels outer
+                pure
+                    (L sp (TableSourceFixedPivot source alias (FixedPivotSpec agg aggAlias key entries output)), outer)
+            else pure Nothing
+    let (finalSource, finalAlias) = fromMaybe (source, alias) (transformed <|> pivot)
     joins <- if allowJoins then manyWhile isJoinStart (parseJoinClause context) else pure []
     pure
         TableRef
             { tableRefOnly = onlyFlag
-            , tableRefSource = source
+            , tableRefSource = finalSource
             , tableRefIncludeDescendants = includeDescendants
             , tableRefOrdinality = ordinality
             , tableRefRowsFromDefinition = rowsFromDef
-            , tableRefAlias = alias
+            , tableRefAlias = finalAlias
             , tableRefFinal = finalFlag
             , tableRefSample = sample1 <|> sample2 <|> sample3
             , tableRefIndexHint = indexHint
@@ -570,6 +657,31 @@ parseJoinClause context = withLocated do
             JoinPaste -> False
             JoinArray _ -> False
 
+-- | Parse DuckDB @PIVOT@ or @UNPIVOT@ into its structural clause fields.
+parsePivot :: P (Located PivotStmt)
+parsePivot = withLocated do
+    (headSpan, isUnpivot) <-
+        matchAnyWordCI ["PIVOT", "UNPIVOT"]
+            >>= maybe
+                (unexpectedHere "expected PIVOT or UNPIVOT")
+                (\(L sp _, word) -> pure (sp, asciiEqCI "UNPIVOT" word))
+    _ <-
+        requireSupport (utilPivotUnpivot . gramUtility) headSpan (if isUnpivot then "UNPIVOT" else "PIVOT")
+    source <- parseTableRef
+    _ <- expectWordCI "ON"
+    onExprs <- parseCommaSeparated (parseExprPrec precOther)
+    if isUnpivot
+        then do
+            expectWordsCI ["INTO", "NAME"]
+            intoName <- parseNamePart
+            _ <- expectWordCI "VALUE"
+            PivotStmt True source onExprs [] [] [] (Just intoName) . Just <$> parseNamePart
+        else do
+            inValues <- fromMaybe [] <$> whenWord "IN" (parseParenList parseExpr)
+            using <- fromMaybe [] <$> whenWord "USING" (parseCommaSeparated parseSelectItem)
+            groupBy <- fromMaybe [] <$> whenWord "GROUP" (expectWordCI "BY" *> parseCommaSeparated parseExpr)
+            pure (PivotStmt False source onExprs inValues using groupBy Nothing Nothing)
+
 parseTableSource :: TableRefContext -> P (Located TableSource)
 parseTableSource context = evalContT do
     onWordTok "LATERAL" \tok -> do
@@ -588,12 +700,17 @@ parseTableSourceBase context mode =
     peekTok >>= \case
         Just (L _ TokLParen) -> withLocated $ inParens do
             isQuery <- queryStartsAt 0
-            if isQuery
-                then TableSourceSubquery <$> inSubqueryP (parseQueryIn WrappedOperand)
-                else do
-                    when requiresQueryOrFunction $
-                        unexpectedHere "expected a query inside parentheses after LATERAL"
-                    TableSourceParens <$> parseFromClauseIn context
+            pivot <- (||) <$> wordIsCurrent "PIVOT" <*> wordIsCurrent "UNPIVOT"
+            supported <- allowSupport (utilPivotUnpivot . gramUtility)
+            case () of
+                _
+                    | isQuery -> TableSourceSubquery <$> inSubqueryP (parseQueryIn WrappedOperand)
+                    | pivot && supported && context == QueryTableRef ->
+                        TableSourceSimplifiedPivot <$> inSubqueryP parsePivot
+                    | otherwise -> do
+                        when requiresQueryOrFunction $
+                            unexpectedHere "expected a query inside parentheses after LATERAL"
+                        TableSourceParens <$> parseFromClauseIn context
         Just (L tokSp (TokWord wt)) -> parseWordTableSource tokSp wt
         _ -> rejectDynamicNameAt 0 *> unexpectedHere "expected a table name or subquery"
     where

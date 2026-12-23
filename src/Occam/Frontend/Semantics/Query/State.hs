@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Query.State (
     recordAlias,
     recordAliasOpt,
     recordAliasTarget,
+    recordOpaqueNamedAlias,
     recordNamedRelation,
     recordRelationUse,
     recordRelationWith,
@@ -131,7 +132,13 @@ recordAlias alias = recordAliasTarget alias . maybe AliasOpaque AliasRelation
 recordAliasTarget :: AST.Alias -> AliasTarget -> VisitM ()
 recordAliasTarget alias target = do
     ctx <- gets vsContext
-    let name = canonicalIdentText ctx IdentRelation (locValue (AST.aliasName alias))
+    installAliasName (canonicalIdentText ctx IdentRelation (locValue (AST.aliasName alias))) target
+
+recordOpaqueNamedAlias :: Text -> VisitM ()
+recordOpaqueNamedAlias name = installAliasName name AliasOpaque
+
+installAliasName :: Text -> AliasTarget -> VisitM ()
+installAliasName name target = do
     scopeIdx <- currentAliasScope
     modify' \s ->
         case Seq.lookup scopeIdx (vsAliases s) of

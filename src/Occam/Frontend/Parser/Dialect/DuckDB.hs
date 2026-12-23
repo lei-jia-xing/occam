@@ -84,6 +84,7 @@ duckdbGrammar =
                 , qryTrailingComma = TrailingCommaAlways
                 , qryTableSampleStyle = TableSampleDuckDB
                 , qryUsingSample = Native
+                , qryFromUnpivot = Native
                 , qryPrefixAliasReserved = Just duckdbNonColumnIdentifiers
                 , qryTableFunctionOrdinality = Native
                 , qryLateral = LateralOrdinarySource

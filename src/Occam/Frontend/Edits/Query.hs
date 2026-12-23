@@ -748,6 +748,10 @@ visitTableRef visitQ (L _ tr) = do
             AST.TableSourceSpecialFunc _ exprs -> mapM_ (visitExpr visitQ) exprs
             AST.TableSourceParens (AST.FromClause items) -> mapM_ (visitTableRef visitQ) items
             AST.TableSourceLateral inner -> visitTableSource inner
+            -- The named UNPIVOT slots consume the original projection.
+            AST.TableSourceUnpivot {} -> pure ()
+            AST.TableSourceSimplifiedPivot {} -> pure ()
+            AST.TableSourceFixedPivot {} -> pure ()
 
         -- Visit arguments but never offer a list edit that deletes a function
         -- from the positional ROWS FROM group or reassigns its output columns.
@@ -864,6 +868,11 @@ collectRecursivePredicateSpans ctx ti ctes =
                 any (`tableRefRefsAny` targets) items
             AST.TableSourceSubquery q -> queryRefsAny q targets
             AST.TableSourceLateral inner -> tableSourceRefsAny inner targets
+            AST.TableSourceUnpivot inner _ _ -> tableSourceRefsAny inner targets
+            AST.TableSourceSimplifiedPivot (L _ p) ->
+                tableRefRefsAny (AST.pivotSource p) targets
+                    || any (exprRefsAny targets . locValue) (AST.pivotExpressions p)
+            AST.TableSourceFixedPivot inner _ _ -> tableSourceRefsAny inner targets
             AST.TableSourceSpecialFunc _ exprs -> any (exprRefsAny targets . locValue) exprs
             _ -> False
         exprRefsAny targets = \case

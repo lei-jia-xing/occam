@@ -58,7 +58,7 @@ import Occam.Frontend.Parser.DDL (
     parseOptionalOnClusterName,
  )
 import Occam.Frontend.Parser.Expr
-import Occam.Frontend.Parser.Query (parseQuery, parseSelectItem, parseTableRef)
+import Occam.Frontend.Parser.Query (parsePivot, parseQuery)
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanIsEmpty, spanStart)
 import Occam.Parser.Grammar (
     AttachDetachStyle (..),
@@ -599,31 +599,6 @@ parseTruncate = withLocated do
             (tblName, isOnly) <-
                 parseRelationExprIfSupported (utilTruncateOnly . gramUtility) (qryFromDescendantStar . gramQuery)
             pure (TruncateTarget isOnly tblName)
-
--- | Parse DuckDB @PIVOT@ or @UNPIVOT@ into its structural clause fields.
-parsePivot :: P (Located PivotStmt)
-parsePivot = withLocated do
-    (headSpan, isUnpivot) <-
-        matchAnyWordCI ["PIVOT", "UNPIVOT"]
-            >>= maybe
-                (unexpectedHere "expected PIVOT or UNPIVOT")
-                (\(L sp _, word) -> pure (sp, asciiEqCI "UNPIVOT" word))
-    _ <-
-        requireSupport (utilPivotUnpivot . gramUtility) headSpan (if isUnpivot then "UNPIVOT" else "PIVOT")
-    source <- parseTableRef
-    _ <- expectWordCI "ON"
-    onExprs <- parseCommaSeparated (parseExprPrec precOther)
-    if isUnpivot
-        then do
-            expectWordsCI ["INTO", "NAME"]
-            intoName <- parseNamePart
-            _ <- expectWordCI "VALUE"
-            PivotStmt True source onExprs [] [] [] (Just intoName) . Just <$> parseNamePart
-        else do
-            inValues <- fromMaybe [] <$> whenWord "IN" (parseParenList parseExpr)
-            using <- fromMaybe [] <$> whenWord "USING" (parseCommaSeparated parseSelectItem)
-            groupBy <- fromMaybe [] <$> whenWord "GROUP" (expectWordCI "BY" *> parseCommaSeparated parseExpr)
-            pure (PivotStmt False source onExprs inValues using groupBy Nothing Nothing)
 
 -- | Parse PostgreSQL @NOTIFY@ channel and optional payload.
 parseNotify :: P (Located NotifyStmt)

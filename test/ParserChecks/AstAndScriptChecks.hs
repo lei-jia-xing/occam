@@ -175,6 +175,52 @@ cteBodyTests =
             assertRejected duckdbProfile "SELECT 20^@>2"
             assertRejected duckdbProfile "SELECT 'hello' ^ @ 'he'"
             assertRejected sqliteProfile "SELECT 'hello' ^@ 'he'"
+        , testCase "DuckDB fixed PIVOT keeps implicit group slots before IN labels" $ do
+            let sql = "SELECT * FROM (SELECT 'a' AS k,1 AS v,4 AS z) s PIVOT(sum(v) FOR k IN ('a' AS x, 'b' AS y))"
+            ref <- expectSingleFromRef =<< parseSelect duckdbProfile sql
+            case locValue (tableRefSource ref) of
+                TableSourceFixedPivot _ _ spec ->
+                    assertEqual
+                        "group then fixed keys"
+                        (Just ["z", "x", "y"])
+                        (fmap (map namePartRaw) (fixedPivotOutputs spec))
+                other -> assertFailure (show other)
+        , testCase "DuckDB standard UNPIVOT binds explicit input slots before outer aliases" $ do
+            let source = "(VALUES (10,1,NULL),(20,2,3)) a(id,x,y) UNPIVOT INCLUDE NULLS (v FOR k IN (y AS why,x AS ex))"
+                sql = "SELECT * FROM " <> source <> " u(i,label,num)"
+            anonymous <-
+                expectSingleFromRef
+                    =<< parseSelect
+                        duckdbProfile
+                        "SELECT * FROM (VALUES (1,2),(3,4)) t(a,b) UNPIVOT (v FOR k IN (a AS aa, b AS bb))"
+            assertEqual "no invented written alias" Nothing (tableRefAlias anonymous)
+            ref <- expectSingleFromRef =<< parseSelect duckdbProfile sql
+            case tableRefSource ref of
+                L sp (TableSourceUnpivot _ _ spec) -> do
+                    assertSlice sql sp source
+                    assertBool "NULL members are included" (unpivotIncludeNulls spec)
+                    assertEqual
+                        "output is not the original source"
+                        (Just ["i", "label", "num"])
+                        (fmap (map namePartRaw) (unpivotOutputNames spec))
+                    assertEqual
+                        "written selection order"
+                        ["y", "x"]
+                        (map (namePartRaw . locValue . fst) (unpivotSelections spec))
+                other -> assertFailure (show other)
+            forM_
+                [ "SELECT * FROM t UNPIVOT (v FOR k IN (x,y)) u"
+                , "SELECT * FROM (VALUES (1,2,3)) a(id,x,y) UNPIVOT (v FOR k IN (x,y)) u(i)"
+                , "SELECT * FROM (VALUES (1,2)) a(k,x) UNPIVOT (v FOR k IN (x)) u"
+                , "SELECT * FROM (VALUES (1,2)) a(x,y) UNPIVOT (v FOR k IN (z)) u"
+                ]
+                ( \q -> do
+                    bound <- expectSingleFromRef =<< parseSelect duckdbProfile q
+                    case locValue (tableRefSource bound) of
+                        TableSourceUnpivot _ _ spec -> assertEqual "unresolved names are never synthesized" Nothing (unpivotOutputNames spec)
+                        other -> assertFailure (show other)
+                )
+            assertRejected sqliteProfile sql
         , testCase "DuckDB implicit MERGE defers unknown or uniquified outputs" $ do
             let merge src selector = "MERGE INTO t USING " <> src <> " ON true WHEN " <> selector <> " THEN UPDATE BY NAME"
             forM_ ["src", "(SELECT * FROM src) s"] $ \src ->
