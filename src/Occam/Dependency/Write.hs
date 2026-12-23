@@ -147,7 +147,8 @@ import Occam.Dependency.State (
     Eval (..),
     RelationKey (..),
     RelationState (..),
-    RuleRoutes (..),
+    RuleEffect (..),
+    RuleRoute (..),
     ScanState (scanCatalogChanges, scanTransactions),
     SequenceKey (..),
     SequenceState (..),
@@ -1013,17 +1014,29 @@ writeRelationWithOutput output sid key kind columns only = do
     writeRelationFrom (SqlWrite output) sid key kind columns only
     case (sessDefaultRelationSchema session, lookupRelation catalog key, dmlTagFor kind columns) of
         (Just PostgreSQLPublic, Just owner, tag) | tag /= TagMerge ->
-            forM_ (foldMap ruleMayAppend (relRuleInserts owner)) $ \(event, (target, gen)) ->
-                when (eventMatches tag event) $ do
+            forM_ (Set.unions (Map.elems (relRuleRoutes owner))) $ \route ->
+                when (eventMatches tag (ruleEvent route)) $ do
                     current <- get
-                    let appendKind = InsertWrite ConflictError
-                    when
-                        ( (lookupRelation (evalCatalog current) target >>= relDefinition) == Just gen
-                            && Set.notMember (target, writeSignature appendKind []) (evalVisitedWrites current)
-                        )
-                        $ do
-                            when (tag /= TagInsert) (modify' (addDeps (relationReadDeps session catalog key ReadData [] only)))
-                            writeRelation sid target appendKind [] False
+                    let live (k, gen) = (lookupRelation catalog k >>= relDefinition) == Just gen
+                        target = fst (ruleDestination route)
+                        -- A rule predicate can skip the action. Even an
+                        -- unqualified DELETE cannot kill the old frontier.
+                        action = case ruleEffect route of
+                            RuleInsert -> InsertWrite ConflictError
+                            RuleUpdate -> UpdateWrite UpdateFilteredRows
+                            RuleDelete -> DeleteWrite DeleteFilteredRows
+                        readRows source = relationReadDeps session catalog source ReadData [] False
+                        inputs
+                            | ruleHasUnboundSource route || not (all live (ruleSources route)) = evalPriorCatalogChanges current
+                            | otherwise = foldMap (readRows . fst) (ruleSources route)
+                    when (live (ruleDestination route)) $ do
+                        -- Two actions may reach the same destination with
+                        -- different sources. Always record both sets of reads.
+                        modify' (addDeps inputs)
+                        when (tag /= TagInsert) (modify' (addDeps (relationReadDeps session catalog key ReadData [] only)))
+                        when (ruleEffect route /= RuleInsert) (modify' (addDeps (readRows target)))
+                        unless (Set.member (target, writeSignature action []) (evalVisitedWrites current)) $
+                            writeRelation sid target action [] False
         _ -> pure ()
 
 -- | Referential actions write rows transitively, but need not fire SQL triggers.

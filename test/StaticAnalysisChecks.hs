@@ -429,13 +429,18 @@ tests =
             check
                 ["CREATE SCHEMA aux;", "CREATE TABLE aux.t AS SELECT 41 AS i;", "SELECT i FROM aux.t;"]
                 [1 .. 3]
-        , testCase "PostgreSQL rewrite rules retain their bound append and unsuccessful replacements" $ do
+        , testCase "PostgreSQL rewrite rules retain firing statements and bound action inputs" $ do
             let tab = "CREATE TABLE t(i int);"
                 hist = "CREATE TABLE hist(i int);"
                 rule = "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO hist VALUES(NEW.i);"
                 ins = "INSERT INTO t VALUES(41);"
                 obs = "SELECT sum(i) FROM hist;"
                 remove = "DROP RULE r ON t;"
+                routed body =
+                    let rows = ["CREATE TABLE unrelated(i int);", tab, hist] ++ body ++ [obs]
+                     in (rows, [2 .. length rows])
+                onInsert action = "CREATE RULE r AS ON INSERT TO t " <> action <> ";"
+                lookupRule = onInsert "DO INSTEAD INSERT INTO hist SELECT NEW.i+x.i FROM lookup x"
                 cases =
                     [ ([tab, hist, rule, ins, obs], [1 .. 5])
                     ,
@@ -490,7 +495,54 @@ tests =
                         , [1 .. 6]
                         )
                     ]
-            forM_ cases $ \(statements, expected) -> do
+                insertActions =
+                    [ routed [onInsert action, ins]
+                    | action <-
+                        [ "DO INSTEAD INSERT INTO hist VALUES(NEW.i)"
+                        , "WHERE NEW.i > 0 DO ALSO INSERT INTO hist VALUES(NEW.i)"
+                        , "WHERE NEW.i < 0 DO ALSO INSERT INTO hist VALUES(NEW.i)"
+                        , "DO INSTEAD INSERT INTO hist VALUES(NEW.i+1)"
+                        ]
+                    ]
+                mutations =
+                    [ routed ["INSERT INTO hist VALUES(0);", onInsert action, ins]
+                    | action <-
+                        [ "DO INSTEAD UPDATE hist SET i=NEW.i"
+                        , "WHERE NEW.i > 0 DO ALSO DELETE FROM hist WHERE i=0"
+                        , "WHERE NEW.i < 0 DO ALSO DELETE FROM hist"
+                        ]
+                    ]
+                routes =
+                    [ routed ["CREATE TABLE lookup(i int);", lookupRule, "INSERT INTO lookup VALUES(1);", ins]
+                    , routed
+                        [ "CREATE TABLE lookup(i int);"
+                        , "CREATE TABLE second(i int);"
+                        , lookupRule
+                        , "CREATE RULE other AS ON INSERT TO t DO ALSO INSERT INTO hist SELECT NEW.i+x.i FROM second x;"
+                        , "INSERT INTO lookup VALUES(1);"
+                        , "INSERT INTO second VALUES(2);"
+                        , ins
+                        ]
+                    , routed
+                        [ "CREATE TABLE lookup(i int);"
+                        , lookupRule
+                        , "ALTER TABLE lookup RENAME TO moved;"
+                        , "INSERT INTO moved VALUES(1);"
+                        , ins
+                        ]
+                    , routed
+                        [ "CREATE VIEW v AS SELECT * FROM t;"
+                        , "CREATE RULE r AS ON INSERT TO v DO INSTEAD INSERT INTO hist VALUES(NEW.i);"
+                        , "INSERT INTO v VALUES(41);"
+                        ]
+                    , routed
+                        [ "CREATE TABLE mid(i int);"
+                        , onInsert "DO INSTEAD INSERT INTO mid VALUES(NEW.i)"
+                        , "CREATE RULE r AS ON INSERT TO mid DO INSTEAD INSERT INTO hist VALUES(NEW.i);"
+                        , ins
+                        ]
+                    ]
+            forM_ (cases ++ insertActions ++ mutations ++ routes) $ \(statements, expected) -> do
                 let sql = BSC.unlines statements
                 parsed <- parseOrFail PostgreSQL sql
                 let units = parsedUnits parsed
@@ -499,6 +551,7 @@ tests =
                     (graph, _, _, _) = analyzeStatementsForLint session units
                     relaxed = buildRelaxedGraph session stmts graph
                     (kept, _) = staticSliceSQL sql stmts relaxed SliceBackward (IntSet.singleton (length stmts))
+                assertEqual (BSC.unpack sql) (replicate (length statements) Nothing) (map unitParseError units)
                 assertEqual (BSC.unpack sql) expected (map (unStatementId . stmtId) kept)
         , testCase "other dialects reject the PostgreSQL named portal command grammar" $ do
             forM_ [MySQL, MariaDB, DuckDB, SQLite, ClickHouse] $ \dialect ->

@@ -422,6 +422,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   not infer result widths or cardinalities. A directly joined group keeps
   `USING` keys and conservatively retains the rows used for `NATURAL`
   matching. The editor does not delete individual functions from the group.
+- **PostgreSQL INSERT rules**. A typed ALSO or INSTEAD action on a table
+  or view may insert, update or delete rows. The analyzer binds action
+  relations at rule creation and retains their current data when the
+  rule fires, including inputs of INSERT … SELECT and subsequent rules.
+  Conditional actions preserve possible earlier rows. The analyzer does
+  not decide predicates or infer that an INSTEAD action always runs.
 - **PostgreSQL composite rows**: a bare relation or alias can read the entire row. Keep the same-named column candidate too. Within `RETURNING`, `OLD` and `NEW` (or their `WITH` aliases) refer to row images of the write target; a conflicting source binding hides a default name.
 - **Single-target UPDATE**: Unqualified SET columns belong to the written table, even if a FROM source has the same column. Do not reject a column because a CTAS or inherited table has an incomplete tracked shape. Reserve catalog-based assignment attribution for dialects with multi-table UPDATE.
 - **PostgreSQL partial assignments**: the root column is read and written for

@@ -30,7 +30,9 @@ module Occam.Dependency.State (
     duckDBWritableOrder,
     duckDBOutputOrder,
     RelationState (..),
-    RuleRoutes (..),
+    RuleRoute (..),
+    RuleEffect (..),
+    ruleBindings,
     DuckMacroState (..),
     DefaultSequenceBinding (..),
     -- | State for one index definition, its owning relation, and key columns.

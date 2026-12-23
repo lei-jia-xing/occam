@@ -1592,61 +1592,69 @@ createRuleFacts analyzeStmt ctx visitor crRule baseFacts =
             Nothing -> appendFactBarriers [unknownStatementBarrier ctx] baseFacts
             Just target ->
                 let targetRead = Core.ReadOp (Core.ReadFact target Core.ReadSchema whereCols False)
-                    whereReads = map Core.ReadOp (visitorReads visitor excluded Core.ReadData)
+                    whereReads = visitorReads visitor excluded Core.ReadData
+                    actionFacts = case AST.createRuleAction crRule of
+                        Just (L _ AST.StatementNotify {}) -> Nothing
+                        statement -> analyzeStmt ctx . locValue <$> statement
+                    action = ruleAction ctx crRule whereReads actionFacts
+                    predicateRead r = case action of
+                        Core.RuleWrite {} -> Core.ReadOp r {Core.readMode = Core.ReadSchema}
+                        _ -> Core.ReadOp r
                     (actionOps, actionBarriers) =
-                        ruleActionEffects analyzeStmt ctx rawTable target (AST.createRuleAction crRule)
+                        ruleActionEffects rawTable target actionFacts
                     barriers' =
                         addUnmodeledBarriers
                             visitor
                             excluded
                             (Core.factBarriers baseFacts ++ [ruleTargetBarrier rawTable target] ++ actionBarriers)
                     slot =
-                        [ Core.ChangeRuleOp target (canonicalIdent ctx IdentOther name) (Core.SetRule (ruleAction ctx crRule))
+                        [ Core.ChangeRuleOp target (canonicalIdent ctx IdentOther name) (Core.SetRule action)
                         | [L _ name] <- [AST.nameParts (locValue (AST.createRuleName crRule))]
                         ]
                  in appendFactOps
-                        ((targetRead : whereReads) ++ actionOps ++ slot)
+                        ((targetRead : map predicateRead whereReads) ++ actionOps ++ slot)
                         (replaceFactBarriers barriers' baseFacts)
 
-{- | Recognize unconditional, slot-bound INSERT actions. Everything else
-retains its existing unknown-action barriers and possible earlier routes.
--}
-ruleAction :: AnalysisContext -> AST.CreateRule -> Core.RuleAction
-ruleAction ctx rule
+-- Bind the action's object names at definition. The WHERE predicate and
+-- the action read live data only if the rule fires. Both ALSO and INSTEAD
+-- can write the destination, even when their predicates are conditional.
+ruleAction ::
+    AnalysisContext -> AST.CreateRule -> [Core.ReadFact] -> Maybe Core.SemanticFacts -> Core.RuleAction
+ruleAction ctx rule predicateReads actionFacts
     | Just _ <- event
     , isNothing (AST.createRuleWhere rule)
     , isNothing (AST.createRuleAction rule) =
         Core.RuleNoAction
-    | Just (tag, qualifiers) <- event
-    , not (AST.createRuleInstead rule)
-    , isNothing (AST.createRuleWhere rule)
-    , Just (L _ (AST.StatementInsert (L _ ins))) <- AST.createRuleAction rule
-    , isNothing (AST.insertWith ins)
-    , null (AST.insertOnConflict ins)
-    , null (AST.insertReturning ins)
-    , AST.InsertValues _ rows <- AST.insertSource ins
-    , all (all (simpleValue qualifiers . locValue)) rows
-    , Just dst <- relationRef ctx (locValue (AST.insertTable ins)) =
-        Core.RuleAppend
-            tag
-            dst
-            [ canonicalIdent ctx IdentColumn col
-            | row <- rows
-            , L _ (AST.ExprColumn (L _ (AST.Name [_, L _ col]))) <- row
-            ]
-            (map (canonicalIdent ctx IdentColumn . locValue) (AST.insertColumns ins))
+    | Just tag <- event
+    , Just (L _ statement) <- AST.createRuleAction rule
+    , supported tag statement
+    , Just facts <- actionFacts
+    , [write] <- [w | Core.WriteDataOp w <- Core.factOps facts] =
+        let inputs = predicateReads ++ [r | Core.ReadOp r <- Core.factOps facts] ++ Core.dataWriteReads write
+         in Core.RuleWrite tag write {Core.dataWriteReads = inputs} (rowColumns statement)
     | otherwise = Core.RuleUnmodeled
     where
         event
-            | isEvent "INSERT" = Just (Core.TriggerInsert, [Core.Ident "new"])
-            | isEvent "DELETE" = Just (Core.TriggerDelete, [Core.Ident "old"])
-            | isEvent "UPDATE" = Just (Core.TriggerUpdate [], [Core.Ident "old", Core.Ident "new"])
+            | isEvent "INSERT" = Just Core.TriggerInsert
+            | isEvent "DELETE" = Just Core.TriggerDelete
+            | isEvent "UPDATE" = Just (Core.TriggerUpdate [])
             | otherwise = Nothing
         isEvent name = asciiEqCI name (locValue (AST.createRuleEvent rule))
-        simpleValue _ AST.ExprLiteral {} = True
-        simpleValue qualifiers (AST.ExprColumn (L _ (AST.Name [L _ qualifier, _]))) =
-            canonicalIdent ctx IdentOther qualifier `elem` qualifiers
-        simpleValue _ _ = False
+        supported _ (AST.StatementInsert (L _ ins)) =
+            isNothing (AST.insertWith ins) && null (AST.insertOnConflict ins) && null (AST.insertReturning ins)
+        supported Core.TriggerInsert (AST.StatementUpdate (L _ upd)) =
+            isNothing (AST.updateWith upd) && null (AST.updateReturning upd)
+        supported Core.TriggerInsert (AST.StatementDelete (L _ del)) =
+            isNothing (AST.deleteWith del) && null (AST.deleteReturning del)
+        supported _ _ = False
+        rowColumns (AST.StatementInsert (L _ ins))
+            | AST.InsertValues _ rows <- AST.insertSource ins =
+                [ canonicalIdent ctx IdentColumn col
+                | row <- rows
+                , L _ (AST.ExprColumn (L _ (AST.Name [L _ qualifier, L _ col]))) <- row
+                , canonicalIdent ctx IdentOther qualifier `elem` [Core.Ident "old", Core.Ident "new"]
+                ]
+        rowColumns _ = []
 
 ruleTargetBarrier :: Text -> Core.NameRef -> Core.ScopedBarrier
 ruleTargetBarrier rawTable target =
@@ -1656,18 +1664,11 @@ ruleTargetBarrier rawTable target =
         (Just ("CREATE RULE on " <> rawTable))
 
 ruleActionEffects ::
-    (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
-    AnalysisContext ->
-    Text ->
-    Core.NameRef ->
-    Maybe (Located AST.Statement) ->
-    ([Core.CatalogOp], [Core.ScopedBarrier])
-ruleActionEffects analyzeStmt ctx rawTable target = \case
+    Text -> Core.NameRef -> Maybe Core.SemanticFacts -> ([Core.CatalogOp], [Core.ScopedBarrier])
+ruleActionEffects rawTable target = \case
     Nothing -> ([], [])
-    Just (L _ (AST.StatementNotify _)) -> ([], [])
-    Just (L _ actStmt) ->
-        let facts = analyzeStmt ctx actStmt
-            otherRefs = dedupPreserve (concatMap (filter (/= target) . opRelationRefs) (Core.factOps facts))
+    Just facts ->
+        let otherRefs = dedupPreserve (concatMap (filter (/= target) . opRelationRefs) (Core.factOps facts))
             extraReadOps =
                 [ Core.ReadOp (Core.ReadFact ref Core.ReadSchema [] False)
                 | ref <- otherRefs

@@ -36,7 +36,9 @@ module Occam.Dependency.State.Catalog (
     duckDBWritableOrder,
     duckDBOutputOrder,
     RelationState (..),
-    RuleRoutes (..),
+    RuleRoute (..),
+    RuleEffect (..),
+    ruleBindings,
     DuckMacroState (..),
     DefaultSequenceBinding (..),
     IndexState (..),
@@ -339,11 +341,22 @@ data BarrierKey
     | MariaSequencePreviousKey !SequenceKey !StatementId
     deriving (Eq, Ord, Show)
 
--- | Possible append targets cannot by themselves prove that DROP fails.
-newtype RuleRoutes = RuleRoutes
-    { ruleMayAppend :: Set (TriggerEvent, (RelationKey, StatementId))
+-- | A conditional action can affect rows without replacing all of them.
+data RuleEffect = RuleInsert | RuleUpdate | RuleDelete
+    deriving (Eq, Ord, Show)
+
+-- | Relations bind at CREATE RULE, but their data is read at firing.
+data RuleRoute = RuleRoute
+    { ruleEvent :: !TriggerEvent
+    , ruleEffect :: !RuleEffect
+    , ruleDestination :: !(RelationKey, StatementId)
+    , ruleSources :: !(Set (RelationKey, StatementId))
+    , ruleHasUnboundSource :: !Bool
     }
-    deriving (Eq, Show)
+    deriving (Eq, Ord, Show)
+
+ruleBindings :: RuleRoute -> Set (RelationKey, StatementId)
+ruleBindings route = Set.insert (ruleDestination route) (ruleSources route)
 
 -- | Tracked catalog metadata and defining statement IDs for a relation.
 data RelationState = RelationState
@@ -375,7 +388,7 @@ data RelationState = RelationState
     -- ^ PostgreSQL ownership survives changing a column's default.
     , relSequenceDefaults :: !(Map Ident AllocationOwner)
     -- ^ Current column to stable origin, independent of later renames.
-    , relRuleInserts :: !(Map Ident RuleRoutes)
+    , relRuleRoutes :: !(Map Ident (Set RuleRoute))
     , relDataWrites :: !(Set StatementId)
     , relCardinalityWrites :: !(Set StatementId)
     , relScanOrderWrites :: !(Set StatementId)
@@ -659,7 +672,7 @@ newRelation kind =
         , relBoundDefaultSequences = Map.empty
         , relOwnedSequenceColumns = Set.empty
         , relSequenceDefaults = Map.empty
-        , relRuleInserts = Map.empty
+        , relRuleRoutes = Map.empty
         , relDataWrites = Set.empty
         , relCardinalityWrites = Set.empty
         , relScanOrderWrites = Set.empty
