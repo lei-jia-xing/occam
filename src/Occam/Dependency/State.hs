@@ -331,6 +331,7 @@ data ScanState = ScanState
     , scanTouchers :: !(Map BarrierKey (Set StatementId))
     , scanSchemaTouchersByLast :: !(Map Ident (Map Name (Set StatementId)))
     , scanSchemaTouchersEmpty :: !(Set StatementId)
+    , scanLastCursorEvent :: !(Maybe StatementId)
     , scanCatalogChanges :: !(Set StatementId)
     , scanUncertainRollbackTail :: !(Maybe StatementId)
     -- ^ Until the run ends, elapsed effects may originate from either transaction outcome.
@@ -354,6 +355,7 @@ initialScanState initSession =
                 , scanTouchers = Map.empty
                 , scanSchemaTouchersByLast = Map.empty
                 , scanSchemaTouchersEmpty = Set.empty
+                , scanLastCursorEvent = Nothing
                 , scanCatalogChanges = Set.empty
                 , scanUncertainRollbackTail = Nothing
                 , scanSqliteHeaderCheckpoint = Nothing

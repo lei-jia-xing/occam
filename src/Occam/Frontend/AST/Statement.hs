@@ -2,6 +2,9 @@
 module Occam.Frontend.AST.Statement (
     Statement (..),
     NotifyStmt (..),
+    CursorStmt (..),
+    CursorDirection (..),
+    CursorScroll (..),
     PragmaStmt (..),
     PragmaValue (..),
     SetStmt (..),
@@ -98,6 +101,7 @@ data Statement
     | StatementVacuum !(Located VacuumStmt)
     | StatementAttach !(Located AttachStmt)
     | StatementDetach !(Located DetachStmt)
+    | StatementCursor !(Located CursorStmt)
     | StatementPrepare !(Located PrepareStmt)
     | StatementExecute !(Located ExecuteStmt)
     | StatementDeallocate !(Located DeallocateStmt)
@@ -117,6 +121,28 @@ data Statement
     | StatementSystem !(Located OpaqueBody)
     | StatementExchange !(Located ExchangeStmt)
     | StatementExists !(Located ExistsObjStmt)
+    deriving (Eq, Show)
+
+-- | PostgreSQL named portal operation; the query is bound at declaration.
+data CursorStmt
+    = DeclareCursor !(Located NamePart) !CursorScroll !Bool !(Located Query)
+    | FetchCursor !(Located NamePart) !CursorDirection
+    | MoveCursor !(Located NamePart) !CursorDirection
+    | CloseCursor !(Maybe (Located NamePart))
+    deriving (Eq, Show)
+
+-- | Omitting the clause leaves scrollability to the query plan.
+data CursorScroll = CursorScrollDefault | CursorScrollAllowed | CursorScrollForbidden
+    deriving (Eq, Show)
+
+data CursorDirection
+    = CursorNext
+    | CursorPrior
+    | CursorFirst
+    | CursorLast
+    | CursorAll
+    | CursorForward !(Maybe ByteString)
+    | CursorBackward !(Maybe ByteString)
     deriving (Eq, Show)
 
 -- | PostgreSQL notification channel and optional payload expression.

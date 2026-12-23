@@ -140,6 +140,9 @@ deriving instance Data LockWait
 deriving instance Data WindowDef
 deriving instance Data SettingItem
 deriving instance Data Statement
+deriving instance Data CursorStmt
+deriving instance Data CursorScroll
+deriving instance Data CursorDirection
 deriving instance Data NotifyStmt
 deriving instance Data InsertStmt
 deriving instance Data InsertColumnOrder

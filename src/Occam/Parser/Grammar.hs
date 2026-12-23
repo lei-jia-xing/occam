@@ -809,6 +809,7 @@ data UtilityGrammar = UtilityGrammar
     , utilAnalyze :: !Support
     , utilVacuum :: !VacuumStyle
     , utilAttachDetach :: !AttachDetachStyle
+    , utilCursor :: !Support
     , utilPrepareStyle :: !PrepareStyle
     , utilPrepareExecuteDeallocate :: !Support
     , utilPrepareTypedParams :: !Support
@@ -1372,6 +1373,7 @@ defaultBaseGrammar =
                 , utilAnalyze = Unsupported
                 , utilVacuum = VacuumNone
                 , utilAttachDetach = AttachDetachNone
+                , utilCursor = Unsupported
                 , utilPrepareStyle = PrepareNone
                 , utilPrepareExecuteDeallocate = Unsupported
                 , utilPrepareTypedParams = Unsupported

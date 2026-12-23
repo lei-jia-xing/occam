@@ -207,6 +207,9 @@ visitStatementAt isNested stmt = do
         AST.StatementCopy (L _ cp) -> case AST.copySource cp of
             AST.CopySourceQuery q -> visitQ q
             AST.CopySourceTable _ _ -> pure ()
+        AST.StatementCursor (L _ c) -> case c of
+            AST.DeclareCursor _ _ _ query -> visitQ query
+            _ -> pure ()
         AST.StatementPrepare (L _ pr) -> case AST.prepareSource pr of
             AST.PrepareStatement inner -> visitNestedStmt inner
             AST.PrepareExpression e -> visitE e

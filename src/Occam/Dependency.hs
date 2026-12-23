@@ -439,6 +439,8 @@ scanStatement capture priorState details (sid, facts) =
                     { scanCatalogChanges = changes
                     , scanUncertainRollbackTail = if isJust uncertainBefore || uncertainNow then Just sid else Nothing
                     , scanSqliteHeaderCheckpoint = if needsPrefix then Just sid else scanSqliteHeaderCheckpoint state7
+                    , scanLastCursorEvent =
+                        if CursorHistoryOp `elem` effectiveOps then Just sid else scanLastCursorEvent state7
                     }
         -- Catalogs can expose data (row counts, sequence state), not
         -- just definitions. Include rollback and session visibility
@@ -461,6 +463,7 @@ scanStatement capture priorState details (sid, facts) =
             ReadCatalogOp -> False
             ReadSqliteHeaderOp _ _ -> False
             ReadSqliteTempStoreOp -> False
+            ReadPossibleCursorSequenceEffectsOp -> False
             ReadFieldOp _ -> False
             _ -> True
         isPreTxCommit = \case
@@ -563,6 +566,11 @@ changeRule sid owner name mutation eval
                 && Set.null (relPartitionParents rel)
                 && any (`Set.notMember` relColumns rel) cols
 
+cursorHistoryDeps :: ScanState -> Set StatementId
+cursorHistoryDeps scan = case scanLastCursorEvent scan of
+    Nothing -> scanCatalogChanges scan
+    Just prev -> Set.insert prev (snd (Set.split prev (scanCatalogChanges scan)))
+
 processOp :: ScanState -> StatementId -> CatalogOp -> State Eval ()
 processOp scan sid op =
     case op of
@@ -622,6 +630,13 @@ processOp scan sid op =
              in if null keys || any mayAllocate keys then addTouch LastInsertIdHistoryKey eval else eval
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
+        CursorHistoryOp -> modify' (addDeps (cursorHistoryDeps scan))
+        -- A view or function can hide a sequence write in the portal query.
+        -- No previously observed cursor makes this a no-op. Do not claim to
+        -- know which portal is live or that its query necessarily ran.
+        ReadPossibleCursorSequenceEffectsOp
+            | isJust (scanLastCursorEvent scan) -> modify' (addDeps (cursorHistoryDeps scan))
+            | otherwise -> pure ()
         RecordRoutineDDLOp -> pure ()
         ObserveDuckCatalogChoice -> modify' \eval ->
             let session = evalSession eval

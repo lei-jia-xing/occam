@@ -269,6 +269,9 @@ data CatalogOp
     | ReadMySQLLastInsertIdOp
     | MaySetMySQLLastInsertIdOp
     | MayAllocateMySQLLastInsertIdOp !NameRef
+    | -- Portal events may consume a deferred result, change position or close a portal.
+      CursorHistoryOp
+    | ReadPossibleCursorSequenceEffectsOp
     | ReadCatalogOp
     | -- An opaque routine CREATE/DROP is a catalog mutation even when its
       -- global effect barrier is relaxed. No routine body is executed here.
