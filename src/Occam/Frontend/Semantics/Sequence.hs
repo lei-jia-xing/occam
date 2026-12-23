@@ -31,6 +31,7 @@ import Occam.Frontend.Context (
     canonicalIdentText,
     literalRelationName,
     relationFromParts,
+    relationRef,
     unquoteNamePart,
  )
 import Occam.Frontend.Semantics.Builtin (
@@ -51,6 +52,8 @@ import Occam.Parser.Types (SQLDialect (..))
 data SequenceEffect
     = SeqWrite !Core.NameRef
     | SeqRead !Core.NameRef
+    | SeqMariaNext !Core.NameRef
+    | SeqMariaPrevious !Core.NameRef
     | SeqUnknown
     deriving (Eq, Show)
 
@@ -60,6 +63,8 @@ data SequenceState = SequenceState
     , seqReads :: ![Core.NameRef]
     , seqUnknown :: !Bool
     , seqUnresolvedSequenceCall :: !Bool
+    , seqMariaNext :: ![Core.NameRef]
+    , seqMariaPrevious :: ![Core.NameRef]
     , seqSeen :: !(Set Core.NameRef)
     , seqIgnoredRoots :: ![ByteSpan]
     }
@@ -73,6 +78,8 @@ initialSequenceState ignoredRoots =
         , seqReads = []
         , seqUnknown = False
         , seqUnresolvedSequenceCall = False
+        , seqMariaNext = []
+        , seqMariaPrevious = []
         , seqSeen = Set.empty
         , seqIgnoredRoots = ignoredRoots
         }
@@ -154,6 +161,11 @@ sequenceFunctionEffect dialect pureEnabled rules fn = do
 -- | Classify an expression as a PostgreSQL or DuckDB sequence effect if applicable.
 sequenceExprEffect :: AnalysisContext -> AST.Expr -> Maybe SequenceEffect
 sequenceExprEffect ctx = \case
+    AST.ExprSequenceValue kind (L _ name)
+        | ctxDialect ctx == MariaDB ->
+            fmap
+                (case kind of AST.SequenceNext -> SeqMariaNext; AST.SequencePrevious -> SeqMariaPrevious)
+                (relationRef ctx name)
     AST.ExprCall (L _ fn)
         | ctxDialect ctx `elem` [PostgreSQL, DuckDB] ->
             sequenceFunctionEffect
@@ -161,6 +173,13 @@ sequenceExprEffect ctx = \case
                 (ctxPureTableEnabled ctx || unshadowed fn)
                 (ctxIdentRules ctx)
                 fn
+        | ctxDialect ctx == MariaDB
+        , isUnmodifiedCall fn
+        , [L _ (AST.NamePart raw False)] <- AST.nameParts (locValue (AST.functionName fn))
+        , T.toLower (TE.decodeUtf8 raw) == "setval"
+        , L _ (AST.FunctionArgExpr (L _ (AST.ExprColumn (L _ name)))) : rest <- AST.functionArgs fn
+        , length rest `elem` [1, 2, 3] ->
+            SeqWrite <$> relationRef ctx name
     _ -> Nothing
     where
         -- An unrelated macro does not hide a named sequence builtin. Keep
@@ -207,6 +226,8 @@ recordSequenceExpr ctx sp expr st = case sequenceExprEffect ctx expr of
             boundSequenceName st {seqWrites = seqWrites st ++ [ref], seqSeen = Set.insert ref (seqSeen st)}
         | otherwise -> boundSequenceName st
     Just (SeqRead ref) -> boundSequenceName st {seqReads = seqReads st ++ [ref]}
+    Just (SeqMariaNext ref) -> st {seqMariaNext = ref : seqMariaNext st}
+    Just (SeqMariaPrevious ref) -> st {seqMariaPrevious = ref : seqMariaPrevious st}
     Just SeqUnknown -> st {seqUnknown = True, seqUnresolvedSequenceCall = True}
     Nothing -> case expr of
         AST.ExprCall (L _ fn) ->
@@ -259,15 +280,15 @@ sequenceEffectsForStatement ctx stmt = case stmt of
             AST.AlterAddColumn _ cols _ -> foldl' (visitColDefaults ctx) st cols
             _ -> st
 
--- DuckDB binds sequence names in column defaults at CREATE time, but
--- evaluates the expressions only when rows need their defaults.
+-- Both engines require the sequence when defining a DEFAULT, without
+-- advancing it until a row evaluates that expression.
 tableDefaultSequenceBindings :: AnalysisContext -> AST.Statement -> [Core.NameRef]
 tableDefaultSequenceBindings ctx (AST.StatementCreate (L _ create))
-    | ctxDialect ctx == DuckDB
+    | ctxDialect ctx `elem` [DuckDB, MariaDB]
     , AST.CreateTableObject ct <- locValue (AST.createObject create) =
         let defs = [col | L _ (AST.TableElementColumn col) <- AST.createTableElements ct]
             bindings = foldl' (visitColDefaults ctx) (initialSequenceState []) defs
-         in seqReads bindings ++ seqWrites bindings
+         in seqReads bindings ++ seqWrites bindings ++ seqMariaNext bindings
 tableDefaultSequenceBindings _ _ = []
 
 visitColDefaults :: AnalysisContext -> SequenceState -> Located AST.ColumnDef -> SequenceState

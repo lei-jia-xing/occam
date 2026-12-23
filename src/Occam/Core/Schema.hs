@@ -298,6 +298,7 @@ data ColumnDefault
     | ValueDefault
     | BoundSequenceDefault !NameRef
     | DuckMacroDefault ![DuckMacroCall]
+    | LateMariaSequenceDefault !NameRef
     | OwnedSequenceDefault
     | AutoIncrementDefault
     deriving (Eq, Show)
@@ -802,6 +803,7 @@ data ColumnDefaultTracking
     | UntrackedDefaultChange
     | BindSequenceDefault !NameRef
     | BindMacroDefault ![DuckMacroCall]
+    | BindLateMariaDefault !NameRef
     deriving (Eq, Show)
 
 data ColumnNullabilityChange = SetColumnNotNull | DropColumnNotNull

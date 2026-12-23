@@ -718,6 +718,7 @@ data ExprGrammar = ExprGrammar
     , exprPositionIn :: !Support
     , exprPositionMinCommaArgs :: !(Maybe Int)
     , exprPositionInAllowCompare :: !Bool
+    , exprMariaSequenceValue :: !Bool
     , exprWithinGroup :: !Support
     , exprWithinGroupRequireOver :: !Bool
     , exprAggregateFilter :: !Support
@@ -1335,6 +1336,7 @@ defaultBaseGrammar =
                 , exprPositionIn = Unsupported
                 , exprPositionMinCommaArgs = Nothing
                 , exprPositionInAllowCompare = False
+                , exprMariaSequenceValue = False
                 , exprWithinGroup = Unsupported
                 , exprWithinGroupRequireOver = False
                 , exprAggregateFilter = Unsupported

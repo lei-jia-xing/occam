@@ -18,6 +18,7 @@ module Occam.Dependency.Write (
     processTriggerEffect,
     processDmlEvent,
     processSequenceWrite,
+    processMariaSequenceUse,
     processDefaultSequenceWrites,
     applyForeignKeys,
     applyChildChecks,
@@ -137,6 +138,7 @@ import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (..),
     ConstraintState (..),
+    DefaultSequenceBinding (..),
     Eval (..),
     RelationKey (..),
     RelationState (..),
@@ -158,6 +160,7 @@ import Occam.Dependency.State (
     duckDBReadOnlyCatalogBarrier,
     duckDBReadOnlyRelationBarrier,
     duckDBWritableOrder,
+    effectiveNamespacePrefix,
     hasDeclaredColumn,
     insertRelation,
     isTableCounter,
@@ -706,7 +709,7 @@ processDataWrite scan sid write
                     write {dataWriteKind = MergeWrite bound, dataWriteColumns = mergeArmColumns bound}
             defaults bound =
                 forM_ (zip arms bound) \case
-                    (MergeAddsFrom {}, MergeAdds names) -> processDefaultSequenceWrites sid target names
+                    (MergeAddsFrom {}, MergeAdds names) -> processDefaultSequenceWrites scan sid target names
                     _ -> pure ()
         case resolved of
             Just bound -> process bound >> defaults bound
@@ -1283,27 +1286,43 @@ processDmlEvent sid event = do
 -- Sequences
 -- ----------------------------------------------------------------------------
 
--- Resolve only the target at execution time; the default already names a
--- concrete sequence generation. Use the ordinary nontransactional lineage.
-processDefaultSequenceWrites :: StatementId -> NameRef -> [Ident] -> State Eval ()
-processDefaultSequenceWrites sid target supplied = do
+-- Resolve the table at execution; the default binding describes how its
+-- dialect finds the sequence. For MariaDB this is a may-write dependency:
+-- a previous default may survive a failed ALTER; the graph does not assert
+-- that the INSERT actually advanced it.
+processDefaultSequenceWrites :: ScanState -> StatementId -> NameRef -> [Ident] -> State Eval ()
+processDefaultSequenceWrites scan sid target supplied = do
     eval <- get
     let catalog = evalCatalog eval
         keys =
-            [ seqKey
+            [ binding
             | key <- resolveRelationKeys (evalSession eval) catalog target
             , Just relation <- [lookupRelation catalog key]
             , defaults <- [relBoundDefaultSequences relation, relPossibleDefaultSequences relation]
             , (column, bindings) <- Map.toList defaults
             , column `notElem` supplied
-            , (seqKey, generation) <- Set.toList bindings
-            , (Map.lookup seqKey (catalogSequences catalog) >>= sequenceDefinition) == Just generation
+            , binding <- Set.toList bindings
             ]
-    forM_ (Set.fromList keys) \key ->
-        writeResolvedSequence
-            sid
-            (SequenceWrite (NameRef (sequenceKeyName key) (sequenceKeyTemp key)) False)
-            key
+    forM_ (Set.fromList keys) \case
+        BoundSequenceSlot key generation ->
+            when ((Map.lookup key (catalogSequences catalog) >>= sequenceDefinition) == Just generation) $
+                writeResolvedSequence
+                    sid
+                    (SequenceWrite (NameRef (sequenceKeyName key) (sequenceKeyTemp key)) False)
+                    key
+        LateMariaSequenceName name
+            | [_] <- nameParts (nameRefName name)
+            , not (null (effectiveNamespacePrefix (evalSession eval))) ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnsupportedExpressionBarrier
+                            (Just "MariaDB default's original database is unknown")
+                        )
+                    )
+            | otherwise ->
+                processMariaSequenceUse scan sid True name
 
 -- | Record one sequence write and whether it survives transaction rollback.
 recordSequenceWrite :: StatementId -> Bool -> SequenceState -> SequenceState
@@ -1319,7 +1338,11 @@ processSequenceWrite sid write = do
     eval <- get
     let session = evalSession eval
         catalog = evalCatalog eval
-        keys = resolveSequenceKeys session catalog (sequenceWriteTarget write)
+        target = sequenceWriteTarget write
+        keys =
+            if sessSequenceTables session
+                then maybeToList (tableSequenceOwner session catalog target)
+                else resolveSequenceKeys session catalog target
         transactional = sequenceWriteTransactional write
     when
         (all (\key -> isNothing (Map.lookup key (catalogSequences catalog) >>= sequenceDefinition)) keys)
@@ -1337,13 +1360,37 @@ processSequenceWrite sid write = do
                 )
             )
 
+-- An advance may publish a previous value, whereas SETVAL and direct writes
+-- to the backing sequence never use this connection-history slot.
+processMariaSequenceUse :: ScanState -> StatementId -> Bool -> NameRef -> State Eval ()
+processMariaSequenceUse scan sid advance target = do
+    initial <- get
+    let session = evalSession initial
+        catalog = evalCatalog initial
+        binding = do
+            key <- tableSequenceOwner session catalog target
+            origin <- Map.lookup key (catalogSequences catalog) >>= sequenceOrigin
+            pure (key, MariaSequencePreviousKey key origin)
+    modify' (`processRead` ReadFact target ReadSchema [] False)
+    case binding of
+        Just (key, history)
+            | advance -> do
+                writeResolvedSequence sid (SequenceWrite target False) key
+                modify' (addTouches [history])
+            | otherwise -> modify' (addDeps (touchersForBarrier scan history))
+        Nothing ->
+            modify'
+                ( addBarrier
+                    (ScopedBarrier GlobalScope UnsupportedExpressionBarrier (Just "unbound MariaDB sequence value"))
+                )
+
 -- Shared write after either immediate lookup or definition-time binding.
 writeResolvedSequence :: StatementId -> SequenceWrite -> SequenceKey -> State Eval ()
 writeResolvedSequence sid write key = modify' $ \current ->
     let catalog = evalCatalog current
         transactional = sequenceWriteTransactional write
         existing = Map.lookup key (catalogSequences catalog)
-        state = fromMaybe (SequenceState Nothing Set.empty Set.empty Nothing transactional) existing
+        state = fromMaybe (SequenceState Nothing Nothing Set.empty Set.empty Nothing transactional) existing
         nextState = recordSequenceWrite sid transactional state
         deps = sequenceAccessDeps (evalSession current) catalog (sequenceWriteTarget write) key ReadData
      in case existing >>= sequenceDefinition of

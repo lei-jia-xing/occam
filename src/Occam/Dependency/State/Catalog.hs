@@ -38,6 +38,7 @@ module Occam.Dependency.State.Catalog (
     RelationState (..),
     RuleRoutes (..),
     DuckMacroState (..),
+    DefaultSequenceBinding (..),
     IndexState (..),
     TriggerState (..),
     SequenceState (..),
@@ -332,6 +333,7 @@ data BarrierKey
     | UserVariableBarrierKey !Ident
     | AnyUserVariableBarrierKey
     | LastInsertIdHistoryKey
+    | MariaSequencePreviousKey !SequenceKey !StatementId
     deriving (Eq, Ord, Show)
 
 -- | Possible append targets cannot by themselves prove that DROP fails.
@@ -362,8 +364,8 @@ data RelationState = RelationState
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
     , relDefaultInputs :: !(Map Ident (Set Ident))
-    , relBoundDefaultSequences :: !(Map Ident (Set (SequenceKey, StatementId)))
-    , relPossibleDefaultSequences :: !(Map Ident (Set (SequenceKey, StatementId)))
+    , relBoundDefaultSequences :: !(Map Ident (Set DefaultSequenceBinding))
+    , relPossibleDefaultSequences :: !(Map Ident (Set DefaultSequenceBinding))
     -- ^ Candidate macro effects at INSERT; not proof for DROP CASCADE.
     , relOwnedSequenceColumns :: !(Set Ident)
     -- ^ PostgreSQL ownership survives changing a column's default.
@@ -452,8 +454,16 @@ data TriggerState = TriggerState
     }
     deriving (Eq, Show)
 
+-- | Default target lifetime differs between the supported engines.
+data DefaultSequenceBinding
+    = BoundSequenceSlot !SequenceKey !StatementId
+    | LateMariaSequenceName !NameRef
+    deriving (Eq, Ord, Show, Generic)
+
 data SequenceState = SequenceState
     { sequenceDefinition :: !(Maybe StatementId)
+    , sequenceOrigin :: !(Maybe StatementId)
+    -- ^ The creating statement, not the latest rename or DDL frontier.
     , sequenceWrites :: !(Set StatementId)
     , sequenceNonTxWrites :: !(Set StatementId)
     , sequenceRestoredBy :: !(Maybe StatementId)

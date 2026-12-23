@@ -191,8 +191,13 @@ analyzeStatement ctx stmt
                         Core.ReadSchema
                 AST.StatementExplain _ -> Core.ReadSchema
                 _ -> Core.ReadData
+            mariaStoredView =
+                ctxDialect ctx == MariaDB && case stmt of
+                    AST.StatementCreate (L _ create)
+                        | AST.CreateViewObject {} <- locValue (AST.createObject create) -> True
+                    _ -> False
             needSharedSeqs = case stmt of
-                AST.StatementCreate _ -> schemaOnlyMatView || macroDefinition
+                AST.StatementCreate _ -> schemaOnlyMatView || macroDefinition || mariaStoredView
                 AST.StatementExecute _ -> ctxDialect ctx == DuckDB
                 AST.StatementQuery _ -> True
                 AST.StatementPivot _ -> True
@@ -220,9 +225,11 @@ analyzeStatement ctx stmt
                 Nothing -> sequenceEffectsForStatement ctx stmt
             seqTransactional = semSequenceTransactional (dialectSemantics (ctxProfile ctx))
             seqOps
-                | schemaOnlyMatView || macroDefinition =
+                | schemaOnlyMatView || macroDefinition || mariaStoredView =
                     [ Core.ReadOp (Core.ReadFact s Core.ReadSchema [] False)
-                    | s <- dedupPreserve (seqReads seqState ++ seqWrites seqState)
+                    | s <-
+                        dedupPreserve
+                            (seqReads seqState ++ seqWrites seqState ++ seqMariaNext seqState ++ seqMariaPrevious seqState)
                     ]
                 | otherwise =
                     [ Core.WriteSequenceOp (Core.SequenceWrite s seqTransactional)
@@ -231,6 +238,8 @@ analyzeStatement ctx stmt
                         ++ [ Core.ReadOp (Core.ReadFact s Core.ReadData [] False)
                            | s <- seqReads seqState
                            ]
+                        ++ map Core.AdvanceMariaSequenceOp (dedupPreserve (seqMariaNext seqState))
+                        ++ map Core.ReadMariaSequencePreviousOp (dedupPreserve (seqMariaPrevious seqState))
             allowsDeferredCall = case stmt of
                 AST.StatementCreate _ -> schemaOnlyMatView || macroDefinition
                 AST.StatementExecute _ -> ctxDialect ctx == DuckDB
@@ -251,7 +260,11 @@ analyzeStatement ctx stmt
                     Core.GlobalScope
                     Core.UnknownStatementBarrier
                     (Just "unmodeled routine or deferred expression effects")
-                | seqUnknown seqState || deferredFn
+                | seqUnknown seqState
+                    || deferredFn
+                    || ( mariaStoredView
+                            && not (null (seqWrites seqState ++ seqMariaNext seqState ++ seqMariaPrevious seqState))
+                       )
                 ]
             macroCalls = dedupPreserve (vsDuckMacroCalls visitor)
             objectBarriers =

@@ -271,14 +271,14 @@ mergeNestedWithWrites hasWith nested writes facts
 -- Values supplied by every row cannot evaluate their column defaults.
 -- For a positional DEFAULT the writable ordinal may be catalog-dependent;
 -- retain potential consumers without pretending to know that ordinal.
-duckInsertDefaults ::
+sequenceInsertDefaults ::
     AnalysisContext -> Core.NameRef -> AST.InsertStmt -> [Core.Ident] -> [Core.CatalogOp]
-duckInsertDefaults ctx target ins named
-    | ctxDialect ctx /= DuckDB = []
+sequenceInsertDefaults ctx target ins named
+    | ctxDialect ctx `notElem` [DuckDB, MariaDB] = []
     | otherwise = case AST.insertSource ins of
         AST.InsertDefaultValues -> use []
         AST.InsertValues _ rows -> case named of
-            [] -> [Core.EvaluateDefaultsExcept target [] | any (any isDefault) rows]
+            [] -> [Core.EvaluateDefaultsExcept target [] | any (\row -> null row || any isDefault row) rows]
             _ ->
                 use [col | (col, values) <- zip named (transpose rows), not (any isDefault values)]
         AST.InsertQuery _ | not (null named) || isByName -> use named
@@ -408,7 +408,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         ]
                     facts1 =
                         appendFactOps
-                            (insertEffects ++ duckInsertDefaults ctx target ins insertedColumns ++ updates)
+                            (insertEffects ++ sequenceInsertDefaults ctx target ins insertedColumns ++ updates)
                             (appendFactBarriers partitionBarriers (appendUnmodeledBarriers visitor excluded baseFacts))
                  in mergeNested facts1 nested
 

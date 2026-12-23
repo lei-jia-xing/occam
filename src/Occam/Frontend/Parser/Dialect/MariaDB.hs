@@ -73,7 +73,8 @@ mariadbGrammar =
                 }
         , gramExpr =
             (gramExpr mysqlFamilyGrammar)
-                { exprWithinGroup = Native
+                { exprMariaSequenceValue = True
+                , exprWithinGroup = Native
                 , exprWithinGroupRequireOver = True
                 , exprOverRestrictedFuncs =
                     OverFuncRestricted

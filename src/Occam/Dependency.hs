@@ -154,6 +154,7 @@ import Occam.Dependency.Write (
     processDefaultSequenceWrites,
     processHistoryPurge,
     processMacroCall,
+    processMariaSequenceUse,
     processRead,
     processRefresh,
     processSequenceWrite,
@@ -461,6 +462,7 @@ scanStatement capture priorState details (sid, facts) =
             ReadMySQLLastInsertIdOp -> False
             MaySetMySQLLastInsertIdOp -> False
             MayAllocateMySQLLastInsertIdOp _ -> False
+            ReadMariaSequencePreviousOp _ -> False
             ReadTypeOp _ -> False
             ReadCatalogOp -> False
             ReadSqliteHeaderOp _ _ -> False
@@ -698,8 +700,10 @@ processOp scan sid op =
         CheckCatalogWriteOp target -> modify' (preserveCatalogWriteAccess scan sid target)
         WriteDataOp write -> processDataWrite scan sid write
         PurgeMariaDBHistoryOp target cutoffReads -> modify' (processHistoryPurge scan target cutoffReads)
-        EvaluateDefaultsExcept target supplied -> processDefaultSequenceWrites sid target supplied
+        EvaluateDefaultsExcept target supplied -> processDefaultSequenceWrites scan sid target supplied
         WriteSequenceOp write -> processSequenceWrite sid write
+        AdvanceMariaSequenceOp target -> processMariaSequenceUse scan sid True target
+        ReadMariaSequencePreviousOp target -> processMariaSequenceUse scan sid False target
         AlterTableOp alter -> processAlterTable scan sid alter
         AlterTypeOp alter -> processAlterType sid alter
         AlterDomainOp alter -> processAlterDomain sid alter

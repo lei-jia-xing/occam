@@ -140,6 +140,7 @@ import Occam.Dependency.State (
     Catalog (..),
     ConstraintKey,
     ConstraintState (..),
+    DefaultSequenceBinding (..),
     DefinitionState (..),
     DomainState (..),
     DuckMacroState (..),
@@ -977,7 +978,8 @@ detachRelationBindings session sid before after catalog =
             Set.fromList
                 [ (col, binding)
                 | (col, refs) <- Map.toList (relBoundDefaultSequences rel)
-                , binding <- Set.toList refs
+                , BoundSequenceSlot key gen <- Set.toList refs
+                , let binding = (key, gen)
                 ]
         releases = Foldable.foldl' mark (catalogSequenceDefaultReleases catalog) (removed columnBindings)
         mark acc (_, binding@(key, gen))

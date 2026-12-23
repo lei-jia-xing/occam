@@ -325,6 +325,7 @@ visitExpr visitQuery expr@(L sp node) = do
     let src = ctxSource ctx
         edits = dialectEdit (ctxProfile ctx)
     case node of
+        AST.ExprSequenceValue {} -> pure ()
         AST.ExprUnary AST.UnaryNot (L _ (AST.ExprExists q)) -> do
             forM_ (exprSpan ctx ti expr) \(start, end) ->
                 addExprEdit AggressiveExpr start end "0" L.simplifyExists

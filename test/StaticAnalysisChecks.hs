@@ -8,13 +8,22 @@ import Data.IntSet qualified as IntSet
 import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Occam.Core (ScopedBarrier (barrierDetail), Statement (stmtId), StatementId (..))
+import Occam.Core (
+    CatalogOp (AdvanceMariaSequenceOp, ReadMariaSequencePreviousOp),
+    ScopedBarrier (barrierDetail),
+    SemanticFacts (factOps),
+    Statement (stmtId),
+    StatementId (..),
+ )
 import Occam.Dependency (
     DependencyGraph (graphEdgeCount),
     DependentKind (..),
     analyzeStatementsForLint,
  )
-import Occam.Facts (StatementUnit (unitParseError, unitStatement))
+import Occam.Facts (
+    StatementFacts (factSemantics),
+    StatementUnit (unitFacts, unitParseError, unitStatement),
+ )
 import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, parseSQL)
 import Occam.Proposals (buildRelaxedGraph)
 import Occam.StaticAnalysis (
@@ -223,6 +232,59 @@ tests =
             assertBool
                 "definition chain still reaches first and latest events"
                 (all (\i -> StatementId i `elem` map stmtId kept) [1, 2 * n - 1, 2 * n])
+        , testCase "MariaDB sequence spellings do not acquire MariaDB effects in other dialects" $ do
+            let mariaEffect = \case
+                    AdvanceMariaSequenceOp {} -> True
+                    ReadMariaSequencePreviousOp {} -> True
+                    _ -> False
+            forM_ [MariaDB, MySQL, PostgreSQL, DuckDB, SQLite, ClickHouse] \dialect ->
+                forM_ ["NEXT VALUE FOR s", "PREVIOUS VALUE FOR s", "NEXTVAL(s)", "LASTVAL(s)"] \expr -> do
+                    parsed <- parseOrFail dialect ("SELECT " <> expr <> ";")
+                    let ops = concatMap (maybe [] (factOps . factSemantics) . unitFacts) (parsedUnits parsed)
+                    assertEqual (show dialect <> ": " <> BSC.unpack expr) (dialect == MariaDB) (any mariaEffect ops)
+        , testCase "MariaDB previous sequence value follows NEXT and executed defaults only" $ do
+            let def = "CREATE SEQUENCE s START WITH 70 CACHE 1;"
+                unrelated = "CREATE TABLE noise(i INT);"
+                advance = "SELECT NEXT VALUE FOR s;"
+                lastValue = "SELECT LASTVAL(s);"
+                table = "CREATE TABLE t(i BIGINT DEFAULT NEXT VALUE FOR s);"
+                insertDefault = "INSERT INTO t VALUES ();"
+                slice statements = do
+                    let sql = BSC.unlines statements
+                    parsed <- parseOrFail MariaDB sql
+                    let units = parsedUnits parsed
+                        stmts = map unitStatement units
+                        session = parsedInitialSession parsed
+                        (graph, _, _, _) = analyzeStatementsForLint session units
+                        (kept, _) =
+                            staticSliceSQL
+                                sql
+                                stmts
+                                (buildRelaxedGraph session stmts graph)
+                                SliceBackward
+                                (IntSet.singleton (length stmts))
+                    assertEqual
+                        "frontend parses every statement"
+                        (replicate (length statements) Nothing)
+                        (map unitParseError units)
+                    pure (map (unStatementId . stmtId) kept)
+                check statements expected = assertEqual (BSC.unpack (BSC.unlines statements)) expected =<< slice statements
+            check [def, unrelated, advance, "SELECT SETVAL(s,99);", lastValue] [1, 3, 5]
+            check [def, unrelated, table, insertDefault, lastValue] [1, 3, 4, 5]
+            check [def, unrelated, table, "INSERT INTO t VALUES (17);", lastValue] [1, 5]
+            check [def, "CREATE VIEW v AS SELECT NEXT VALUE FOR s AS i;", lastValue] [1, 3]
+            let failedAlter = "ALTER TABLE t ALTER i SET DEFAULT NEXT VALUE FOR missing;"
+            stillUsesOld <- slice [def, table, failedAlter, insertDefault, lastValue]
+            assertBool "a failing ALTER may leave the previous default active" (4 `elem` stillUsesOld)
+            let afterDefault expr = slice [def, table, "ALTER TABLE t ALTER i SET DEFAULT " <> expr <> ";", insertDefault, lastValue]
+            missingColumn <- afterDefault "missing_column"
+            assertBool "a rejected default column leaves the old NEXT active" (4 `elem` missingColumn)
+            forM_ ["(i+1)", "(LAST_INSERT_ID())", "9999999999999999999999999999999999999999999", "'invalid'"] \invalid -> do
+                retained <- afterDefault invalid
+                assertBool "a failed expression or conversion leaves the old default possible" (4 `elem` retained)
+            explicit <-
+                slice [def, table, "ALTER TABLE t ALTER i SET DEFAULT 17;", "INSERT INTO t VALUES (17);", lastValue]
+            assertBool "an explicit value cannot invoke the old default" (4 `notElem` explicit)
         , testCase "DuckDB qualified owners retain only their alias's attachment history" $ do
             let attach = "ATTACH ':memory:' AS aux;"
                 create = "CREATE TABLE aux.main.t AS SELECT 71 AS i;"

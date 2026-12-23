@@ -112,7 +112,7 @@ import Occam.Frontend.Semantics.Query (
  )
 import Occam.Frontend.Semantics.Query.Columns (materializedOutputPeerFeatures)
 import Occam.Frontend.Semantics.Sequence (
-    SequenceEffect (SeqWrite),
+    SequenceEffect (SeqMariaNext, SeqWrite),
     SequenceState (..),
     sequenceExprEffect,
  )
@@ -343,6 +343,9 @@ columnDefinition ctx col =
                 | ctxDialect ctx == DuckDB
                 , Just (SeqWrite ref) <- sequenceExprEffect ctx expr ->
                     (nn, Core.BoundSequenceDefault ref, gen, refs, cons)
+                | ctxDialect ctx == MariaDB
+                , Just (SeqMariaNext ref) <- sequenceExprEffect ctx expr ->
+                    (nn, Core.LateMariaSequenceDefault ref, gen, refs, cons)
                 | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, refs, cons)
                 | hd == Core.AutoIncrementDefault -> acc
                 | otherwise -> (nn, Core.ValueDefault, gen, refs, cons)
