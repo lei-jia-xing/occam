@@ -328,7 +328,8 @@ data SessionValue
 
 -- | Session-state mutation extracted from @SET@, @USE@, @PRAGMA@, or authorization statements.
 data SessionEffect
-    = SetVariable !SessionScope !Name !SessionValue
+    = SelectDuckSchema !(Maybe Ident)
+    | SetVariable !SessionScope !Name !SessionValue
     | SetSessionConfigKey !Text !SessionValue
     | ResetSessionConfigKey !Text
     | SetSearchPath !SessionScope !SearchPathValue

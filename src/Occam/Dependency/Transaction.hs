@@ -606,6 +606,8 @@ restoreCatalog sid snapshot current =
                 restoreStatisticsMap sid snapshot current
             , catalogSchemas =
                 restoreDefinitionMap sid (catalogSchemas snapshot) (catalogSchemas current)
+            , catalogDuckSchemaEvents =
+                restoreDefinitionMap sid (catalogDuckSchemaEvents snapshot) (catalogDuckSchemaEvents current)
             , catalogDuckMacros =
                 Map.mapWithKey
                     ( \kind entries ->

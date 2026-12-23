@@ -57,6 +57,7 @@ module Occam.Dependency.State (
     sqliteDeclaredColumns,
     duckDBDeclaredColumns,
     -- Session and transaction state
+    DuckScope (..),
     SessionState (..),
     sessionFromInit,
     effectiveNamespacePrefix,
@@ -164,8 +165,12 @@ import Occam.Dependency.State.EventHistory (EventHistory)
 -- Session and transaction state
 
 -- | Session configuration with transaction-local overrides and runtime switches.
+data DuckScope = StartupScope | OtherScope | PossibleSchemas !(Set Name)
+    deriving (Eq, Show)
+
 data SessionState = SessionState
     { sessNamespacePrefix :: ![Ident]
+    , sessDuckScope :: !DuckScope
     , sessSearchPath :: ![SearchPathEntry]
     , sessDefaultRelationSchema :: !(Maybe DefaultRelationSchema)
     , sessCurrentUser :: !(Maybe Ident)
@@ -217,6 +222,12 @@ sessionFromInit :: SessionInit -> SessionState
 sessionFromInit SessionInit {..} =
     SessionState
         { sessNamespacePrefix = sessionNamespacePrefix
+        , sessDuckScope =
+            if sessionDefaultRelationSchema == Just DuckDBMain
+                && null sessionNamespacePrefix
+                && null sessionSearchPath
+                then StartupScope
+                else OtherScope
         , sessSearchPath = sessionSearchPath
         , sessDefaultRelationSchema = sessionDefaultRelationSchema
         , sessCurrentUser = sessionCurrentUser

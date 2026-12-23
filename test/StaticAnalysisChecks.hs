@@ -5,7 +5,9 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (fold)
 import Data.IntSet qualified as IntSet
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Occam.Core (
@@ -16,7 +18,7 @@ import Occam.Core (
     StatementId (..),
  )
 import Occam.Dependency (
-    DependencyGraph (graphEdgeCount),
+    DependencyGraph (graphEdgeCount, graphEdges),
     DependentKind (..),
     analyzeStatementsForLint,
  )
@@ -575,6 +577,157 @@ tests =
                 "includes declaring and fetching from the stored view"
                 [1 .. 6]
                 (map (unStatementId . stmtId) kept)
+        , testCase "DuckDB possible default consumption remains visible after a failed single-name switch" $ do
+            forM_ ["USE absent;", "SET schema=absent;", "SET search_path='absent';"] $ \switch -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SCHEMA ns;"
+                            , "CREATE SEQUENCE ns.s START 5;"
+                            , "CREATE TABLE ns.t(i INT DEFAULT nextval('ns.s'));"
+                            , "ATTACH ':memory:' AS aux;"
+                            , "CREATE TABLE aux.main.t(i INT DEFAULT 99);"
+                            , "USE ns;"
+                            , switch
+                            , "INSERT INTO t DEFAULT VALUES;"
+                            , "SELECT nextval('memory.ns.s');"
+                            ]
+                parsed <- parseOrFail DuckDB sql
+                let units = parsedUnits parsed
+                    session = parsedInitialSession parsed
+                    (graph, _, _, _) = analyzeStatementsForLint session units
+                    (kept, _) =
+                        staticSliceSQL
+                            sql
+                            (map unitStatement units)
+                            (buildRelaxedGraph session (map unitStatement units) graph)
+                            SliceBackward
+                            (IntSet.singleton 9)
+                assertBool
+                    "sequence may be advanced by the original insertion"
+                    (8 `elem` map (unStatementId . stmtId) kept)
+        , testCase "DuckDB schema definitions are keyed by the active database" $ do
+            let sql =
+                    BSC.unlines
+                        [ "ATTACH ':memory:' AS aux;"
+                        , "USE aux.main;"
+                        , "CREATE SCHEMA ns;"
+                        , "USE memory.main;"
+                        , "CREATE SCHEMA ns;"
+                        , "USE memory.ns;"
+                        ]
+            parsed <- parseOrFail DuckDB sql
+            let (graph, barriers, _, _) = analyzeStatementsForLint (parsedInitialSession parsed) (parsedUnits parsed)
+                deps = Map.findWithDefault Set.empty (StatementId 6) (graphEdges graph)
+            assertBool
+                "USE binds memory.ns, not aux.ns"
+                (Set.member (StatementId 5) deps && Set.notMember (StatementId 3) deps)
+            assertBool
+                "CREATE in a different database does not collide"
+                (null (Map.findWithDefault [] (StatementId 5) barriers))
+        , testCase "DuckDB possible schema creation remains visible to qualified selectors" $ do
+            forM_ [("USE memory;", "USE memory.fresh;"), ("USE beta;", "USE beta.fresh;")] $ \(change, select) -> do
+                let sql =
+                        BSC.unlines
+                            [ "ATTACH ':memory:' AS aux;"
+                            , "ATTACH ':memory:' AS beta;"
+                            , "USE aux.main;"
+                            , change
+                            , "CREATE SCHEMA fresh;"
+                            , select
+                            ]
+                parsed <- parseOrFail DuckDB sql
+                let (graph, _, _, _) = analyzeStatementsForLint (parsedInitialSession parsed) (parsedUnits parsed)
+                assertBool "schema owner has to include the possible new database" $
+                    Set.member (StatementId 5) (Map.findWithDefault Set.empty (StatementId 6) (graphEdges graph))
+        , testCase "DuckDB rejected selector retains the previous explicit catalog owner" $ do
+            forM_ ["USE missing;", "SET schema=missing;", "SET search_path='missing';"] $ \selector -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE main.t(i INT);"
+                            , "ATTACH ':memory:' AS aux;"
+                            , "CREATE TABLE aux.main.t(i INT);"
+                            , "USE aux.main;"
+                            , selector
+                            , "INSERT INTO t VALUES(7);"
+                            , "SELECT i FROM aux.main.t;"
+                            ]
+                parsed <- parseOrFail DuckDB sql
+                let units = parsedUnits parsed
+                    session = parsedInitialSession parsed
+                    stmts = map unitStatement units
+                    (graph, _, _, _) = analyzeStatementsForLint session units
+                    (kept, _) =
+                        staticSliceSQL sql stmts (buildRelaxedGraph session stmts graph) SliceBackward (IntSet.singleton 7)
+                assertBool
+                    "possible writer sticks to previously explicit owner"
+                    (6 `elem` map (unStatementId . stmtId) kept)
+        , testCase "DuckDB qualified observations retain a producer created after an uncertain switch" $ do
+            forM_ [("USE absent;", "SELECT i FROM ns.x;"), ("USE aux;", "SELECT i FROM aux.main.x;")] $ \(selector, root) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SCHEMA ns;"
+                            , "ATTACH ':memory:' AS aux;"
+                            , "USE ns;"
+                            , selector
+                            , "CREATE TABLE x AS SELECT 41 AS i;"
+                            , root
+                            ]
+                parsed <- parseOrFail DuckDB sql
+                let units = parsedUnits parsed
+                    stmts = map unitStatement units
+                    session = parsedInitialSession parsed
+                    (graph, _, _, _) = analyzeStatementsForLint session units
+                    (kept, _) =
+                        staticSliceSQL sql stmts (buildRelaxedGraph session stmts graph) SliceBackward (IntSet.singleton 6)
+                assertBool
+                    "qualified read keeps the provisional creation"
+                    (5 `elem` map (unStatementId . stmtId) kept)
+        , testCase "DuckDB a sole known candidate survives mutation against a missing alternate owner" $ do
+            forM_ ["DELETE FROM t;", "DROP TABLE IF EXISTS t;"] $ \mutation -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SCHEMA ns;"
+                            , "CREATE TABLE ns.t(i INT);"
+                            , "INSERT INTO ns.t VALUES(41);"
+                            , "ATTACH ':memory:' AS aux;"
+                            , "USE ns;"
+                            , "USE aux;"
+                            , mutation
+                            , "SELECT i FROM memory.ns.t;"
+                            ]
+                parsed <- parseOrFail DuckDB sql
+                let units = parsedUnits parsed
+                    stmts = map unitStatement units
+                    session = parsedInitialSession parsed
+                    (graph, _, _, _) = analyzeStatementsForLint session units
+                    (kept, _) =
+                        staticSliceSQL sql stmts (buildRelaxedGraph session stmts graph) SliceBackward (IntSet.singleton 8)
+                assertBool
+                    "keep prior row and possible mutation"
+                    (all (\k -> k `elem` map (unStatementId . stmtId) kept) [2, 3, 7, 8])
+        , testCase "DuckDB writes through an uncertain switch retain both possible table histories" $ do
+            forM_ [("USE absent;", "SELECT i FROM ns.t;"), ("USE aux;", "SELECT i FROM aux.main.t;")] $ \(selector, root) -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE SCHEMA ns;"
+                            , "CREATE TABLE ns.t(i INT);"
+                            , "ATTACH ':memory:' AS aux;"
+                            , "CREATE TABLE aux.main.t(i INT);"
+                            , "USE ns;"
+                            , selector
+                            , "INSERT INTO t VALUES (41);"
+                            , root
+                            ]
+                parsed <- parseOrFail DuckDB sql
+                let units = parsedUnits parsed
+                    stmts = map unitStatement units
+                    session = parsedInitialSession parsed
+                    (graph, _, _, _) = analyzeStatementsForLint session units
+                    (kept, _) =
+                        staticSliceSQL sql stmts (buildRelaxedGraph session stmts graph) SliceBackward (IntSet.singleton 8)
+                assertBool
+                    "possible writer is not discarded as an ambiguous mutation"
+                    (7 `elem` map (unStatementId . stmtId) kept)
         , testCase "forward object slice finds downstream views and queries" $ do
             let sql =
                     "CREATE TABLE users (id INT PRIMARY KEY);\n"

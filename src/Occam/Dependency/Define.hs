@@ -114,6 +114,7 @@ import Occam.Dependency.Drop (
     detachRelationBindings,
     duckDBHasProvenTypeDependents,
     duckDBSchemaHasKnownMembers,
+    possibleDuckSchemaChange,
     recordViewTypeReleases,
  )
 import Occam.Dependency.DuckMacro (defaultSequenceCandidates)
@@ -2099,13 +2100,16 @@ processDefineSchema sid definition =
                 | otherwise =
                     modifyCatalog
                         (#catalogSchemas %~ Map.insert name (DefinitionState (Just sid) Nothing))
-         in eval
-                & addTouches (schemaTouchKeys name)
-                & addDeps
-                    ( Set.unions
-                        [ existingDeps
-                        , schemaPrefixDeps catalog name
-                        , ownedReleaseDeps (evalSession eval) catalog (OwnedSchema name)
-                        ]
-                    )
-                & installSchema
+         in case possibleDuckSchemaChange sid (schemaName definition) eval of
+                Just possible -> possible
+                Nothing ->
+                    eval
+                        & addTouches (schemaTouchKeys name)
+                        & addDeps
+                            ( Set.unions
+                                [ existingDeps
+                                , schemaPrefixDeps catalog name
+                                , ownedReleaseDeps (evalSession eval) catalog (OwnedSchema name)
+                                ]
+                            )
+                        & installSchema

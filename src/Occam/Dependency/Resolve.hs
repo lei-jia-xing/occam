@@ -3,6 +3,7 @@ module Occam.Dependency.Resolve (
     qualifyDefinitionName,
     qualifyRelationDefinitionName,
     canonicalSchemaName,
+    possibleDuckSchemaKeys,
     duckDBTemporarySchemaKey,
     duckDBTemporaryTypeKey,
     qualifyObjectName,
@@ -19,6 +20,7 @@ module Occam.Dependency.Resolve (
     sequenceFallbackKey,
     resolveRelationKeys,
     resolveDuckMacroKeys,
+    possibleDuckRelationOwner,
     resolvePostgresRelationAtDefinition,
     childSchemaParent,
     resolvePermanentRelationKeys,
@@ -77,6 +79,7 @@ import Occam.Dependency.State (
     ConstraintIdentity (..),
     ConstraintKey (..),
     DomainState (domainStateFallbacks),
+    DuckScope (..),
     IndexKey (..),
     IndexState (indexStateTable),
     ObjectKey (..),
@@ -137,9 +140,32 @@ inMemoryCatalog session =
             [Ident "memory", _] -> True
             _ -> False
 
+-- A schema DDL target inherits a database, not the schema component of
+-- the current path. Bare local path entries refer to the memory catalog.
+possibleDuckSchemaKeys :: SessionState -> Name -> Set.Set Name
+possibleDuckSchemaKeys session (Name [schema])
+    | PossibleSchemas paths <- sessDuckScope session =
+        Set.map
+            ( \case
+                Name [catalog, _] | catalog /= Ident "memory" -> Name [catalog, schema]
+                _ -> Name [schema]
+            )
+            paths
+possibleDuckSchemaKeys _ _ = Set.empty
+
 canonicalSchemaName :: SessionState -> Name -> Name
 canonicalSchemaName session (Name [Ident "memory", schema])
-    | inMemoryCatalog session = Name [schema]
+    | sessDefaultRelationSchema session == Just Core.DuckDBMain = Name [schema]
+canonicalSchemaName session (Name [schema])
+    | sessDefaultRelationSchema session == Just Core.DuckDBMain
+    , let owner = case effectiveNamespacePrefix session of
+            [catalog, _] -> Just catalog
+            _ -> case configuredSearchPath session of
+                Core.SearchPathName (Name [catalog, _]) : _ -> Just catalog
+                _ -> Nothing
+    , Just catalog <- owner
+    , catalog /= Ident "memory" =
+        Name [catalog, schema]
 canonicalSchemaName _ name = name
 
 {- | DuckDB schema keys retain an explicit catalog qualifier except for
@@ -285,6 +311,12 @@ resolveNamespacedKeys allowTemp entriesOf wildcardOf fallbackKeyOf session catal
     , let temp = fallbackKeyOf session ref {nameRefTemp = True}
     , temporary || Map.member temp entries =
         [temp]
+    | PossibleSchemas alternatives <- sessDuckScope session
+    , not temporary
+    , Name [part] <- name =
+        let may = Set.toList (Set.map (\(Name prefix) -> scopedKey False (Name (prefix ++ [part]))) alternatives)
+            present = filter (`Map.member` entries) may
+         in if null present then [permFallbackKey] else present
     -- The selected schema precedes main for an unqualified reference.
     | inMemoryCatalog session
     , [_, _] <- effectiveNamespacePrefix session
@@ -383,6 +415,7 @@ resolveRelationWildcard catalog name =
 -- a later qualified miss to an arbitrary same-named relation.
 creationFallbacks :: SessionState -> Catalog -> NameRef -> Set.Set Name
 creationFallbacks session catalog (NameRef (Name [_]) False)
+    | PossibleSchemas alternatives <- sessDuckScope session = alternatives
     | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
     , null (effectiveNamespacePrefix session) =
         case effectiveSearchPath session of
@@ -440,6 +473,7 @@ creationCollision object session catalog ref canUseExisting
 
 ownerSchema :: (ScopedKey k) => SessionState -> k -> Maybe Name
 ownerSchema session key = case scopedKeyParts key of
+    Just (False, Name [catalog, schema, _]) | Just Core.DuckDBMain <- sessDefaultRelationSchema session -> Just (Name [catalog, schema])
     Just (False, Name [schema, _]) -> Just (Name [schema])
     Just (True, _) -> Name . pure <$> sessTempSchema session
     _ -> Nothing
@@ -479,6 +513,9 @@ possibleOwners session entries candidates slots
 withCreationCandidates ::
     (Eq k, ScopedKey k) => SessionState -> NameRef -> (Ident -> [k] -> [k]) -> [k] -> [k]
 withCreationCandidates session ref candidates resolved
+    | Just Core.DuckDBMain <- sessDefaultRelationSchema session
+    , Just part <- nameLast (nameRefName ref) =
+        resolved ++ filter (`notElem` resolved) (candidates part resolved)
     | Just Core.PostgreSQLPublic <- sessDefaultRelationSchema session
     , [key] <- resolved
     , Just part <- nameLast (nameRefName ref) =
@@ -495,6 +532,16 @@ resolveDuckMacroKeys :: SessionState -> Catalog -> DuckMacroRef -> [RelationKey]
 resolveDuckMacroKeys session catalog (DuckMacroRef kind ref) =
     let entries = Map.findWithDefault Map.empty kind . catalogDuckMacros
      in resolveNamespacedKeys True entries (\_ _ -> []) relationFallbackKey session catalog ref
+
+{- | A singleton filtered from existing objects is not a proof that a bare
+mutation binds it: the selected catalog may have no such object at all.
+-}
+possibleDuckRelationOwner :: SessionState -> NameRef -> Bool
+possibleDuckRelationOwner session (NameRef (Name [_]) False) =
+    case sessDuckScope session of
+        PossibleSchemas _ -> True
+        _ -> False
+possibleDuckRelationOwner _ _ = False
 
 -- | Resolve all matching permanent and temporary relation keys in the catalog.
 resolveRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]

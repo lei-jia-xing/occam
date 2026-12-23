@@ -128,6 +128,7 @@ import Occam.Dependency.Query (
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
+    possibleDuckRelationOwner,
     relationFallbackKey,
     resolveRelationKeys,
     resolveSequenceKeys,
@@ -917,6 +918,23 @@ processBoundDataWrite scan sid write = do
             [_]
                 | Just detail <- missingTarget ->
                     modify' (addBarrier (ScopedBarrier GlobalScope UnknownDMLBarrier (Just detail)))
+            _ : _
+                | possibleDuckRelationOwner session target ->
+                    -- The update may hit one of these owners. Keep its
+                    -- provenance on each live candidate, without performing
+                    -- a definite overwrite or clearing anybody's old rows.
+                    let keep current key = case lookupRelation (evalCatalog current) key of
+                            Nothing -> current
+                            Just rel ->
+                                let mayRows =
+                                        rel
+                                            { relDataWrites = Set.insert sid (relDataWrites rel)
+                                            , relCardinalityWrites = Set.insert sid (relCardinalityWrites rel)
+                                            , relScanOrderWrites = Set.insert sid (relScanOrderWrites rel)
+                                            }
+                                    inputs = relationReadDeps session catalog key ReadData [] False
+                                 in (addDeps inputs current) {evalCatalog = insertRelation key mayRows (evalCatalog current)}
+                     in modify' (ambiguousMutation . (\current -> Foldable.foldl' keep current targetKeys))
             _ : _ : _ -> modify' ambiguousMutation
             _ -> Foldable.traverse_ applyTarget targetKeys
 
