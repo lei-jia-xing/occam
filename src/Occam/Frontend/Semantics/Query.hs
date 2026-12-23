@@ -107,6 +107,7 @@ import Occam.Frontend.Semantics.Builtin (
     isSpecialFuncPureDeterministic,
     isTableGeneratorNameInCtx,
     isUnmodifiedCall,
+    readsStorageInCtx,
  )
 
 import Occam.Frontend.Semantics.Expr (
@@ -2028,6 +2029,10 @@ visitLocatedExpr (L sp expr) = do
         )
         (modify' (\s -> s {vsReadsCatalogExpression = True}))
     case expr of
+        AST.ExprCall (L _ fn)
+            | not ignoredFn
+            , readsStorageInCtx ctx fn ->
+                modify' (\s -> s {vsReadsLiveStorageCatalog = True})
         AST.ExprCall (L _ fn)
             | not ignoredFn
             , clickHouseFunctionNamed ctx ["joinGet", "joinGetOrNull"] fn ->

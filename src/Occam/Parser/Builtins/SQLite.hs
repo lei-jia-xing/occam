@@ -31,7 +31,7 @@ sqliteBuiltins =
                 \lower ltrim match matchinfo max median min mod nth_value ntile nullif \
                 \octet_length offsets percent_rank percentile percentile_cont percentile_disc \
                 \pi pow power printf quote radians rank regexp regexpi replace round row_number \
-                \rtreecheck rtreedepth rtreenode rtrim sha1 sha1b sha3 sha3_agg sign sin sinh \
+                \rtreedepth rtreenode rtrim sha1 sha1b sha3 sha3_agg sign sin sinh \
                 \snippet sqrt strdup strftime string_agg strtod substr substring subtype sum tan \
                 \tanh time timediff total trim trunc typeof unhex unicode unistr unistr_quote \
                 \unixepoch unknown unlikely upper zeroblob"

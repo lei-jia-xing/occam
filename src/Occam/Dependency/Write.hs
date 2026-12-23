@@ -73,6 +73,7 @@ import Occam.Core.Schema (
     nameText,
     populationReadMode,
     scanOrderReadCandidate,
+    sqliteStorageReader,
     usesDeclaredConflicts,
  )
 import Occam.Core.Semantics (
@@ -322,6 +323,11 @@ applyRelationReads enclosing resolve session catalog readFact relationKeys eval 
         eval
         relationKeys
 
+sqlitePageSource :: SessionState -> NameRef -> Bool
+sqlitePageSource session ref =
+    sessDefaultRelationSchema session == Just SQLiteMain
+        && maybe False sqliteStorageReader (nameLast (nameRefName ref))
+
 -- Ordinary views sample physical order or observe the live catalog at the
 -- point of use. Materialized views are snapshots; do not follow them.
 liveRelationReadEffects ::
@@ -336,7 +342,23 @@ liveRelationReadEffects parent session catalog _ keys = go Set.empty [(parent, k
                 ViewRelation ->
                     let sources = viewSourceRequirementsIn enclosing session catalog key rel Nothing
                         next = [(viewScope enclosing key, source) | source <- Map.keys sources]
-                     in Set.union (relDeferredReadEffects rel) (go (Set.insert entry seen) (next ++ rest))
+                        mayUsePages fact =
+                            let ref = readSource fact
+                                bound = storedViewSourceKeysIn enclosing session catalog key rel ref
+                             in maybe False sqliteStorageReader (nameLast (nameRefName ref)) && not (any liveShadow bound)
+                        liveShadow k = case lookupRelation catalog k of
+                            Nothing -> False
+                            Just bound
+                                | relationKeyTemp k
+                                , Just change <- sessSqliteTempStoreChange session ->
+                                    maybe False (> change) (relDefinition bound)
+                                | otherwise -> True
+                        effects
+                            | sessDefaultRelationSchema session == Just SQLiteMain
+                            , any mayUsePages (relSourceReads rel) =
+                                Set.insert ObserveLiveCatalog (relDeferredReadEffects rel)
+                            | otherwise = relDeferredReadEffects rel
+                     in Set.union effects (go (Set.insert entry seen) (next ++ rest))
                 TableRelation ->
                     let effects
                             | relProvenLocalStorage rel && not (storageProofCurrent catalog rel) =
@@ -590,6 +612,9 @@ finishRead session relationKeys sequenceKeys readFact eval
     where
         observed
             | readMode readFact /= ReadSchema
+            , sqlitePageSource session (readSource readFact) =
+                addDeps (evalPriorCatalogChanges eval) eval
+            | readMode readFact /= ReadSchema
             , Just (_, field) <- sqliteEponymousHeaderField session (readSource readFact)
             , Set.member field (sessSqlitePossibleAliasedHeaders session) =
                 eval {evalSqliteHeaderNeedsPrefix = True}
@@ -627,7 +652,8 @@ processReadWith enclosing resolveRelKeys eval readFact =
         observed
             | mayVisitTemp
             , isJust (sessSqliteTempStoreChange session)
-            , isJust (sqliteEponymousHeaderField session ref) =
+            , isJust (sqliteEponymousHeaderField session ref)
+                || sqlitePageSource session ref =
                 eval {evalSqliteHeaderNeedsPrefix = True}
             | otherwise = eval
      in Foldable.foldl' (replayStoredReadEffect (readMode readFact)) observed viewEffects

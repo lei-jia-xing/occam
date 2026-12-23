@@ -3,6 +3,7 @@ module Occam.Frontend.Semantics.Builtin (
     catalogSource,
     isUnmodifiedCall,
     isQuerySafeCallInCtx,
+    readsStorageInCtx,
     isQuerySafeBuiltinName,
     isSpecialFuncQuerySafe,
     isPureDeterministicCallInCtx,
@@ -59,6 +60,7 @@ isQuerySafeBuiltinName ctx name = case classifyBuiltinName ctx name of
     Just FnPureDeterministic -> True
     Just FnVolatileReadOnly -> True
     Just FnTableGenerator -> True
+    Just FnReadsStorage -> True
     _ -> False
 
 -- | True when a special keyword-syntax built-in call introduces no unknown barrier on its own.
@@ -105,6 +107,9 @@ validBuiltinModifiers ctx fn
 isQuerySafeCallInCtx :: AnalysisContext -> AST.FunctionCall -> Bool
 isQuerySafeCallInCtx ctx fn =
     validBuiltinModifiers ctx fn && isQuerySafeBuiltinName ctx (locValue (AST.functionName fn))
+
+readsStorageInCtx :: AnalysisContext -> AST.FunctionCall -> Bool
+readsStorageInCtx ctx fn = classifyBuiltinName ctx (locValue (AST.functionName fn)) == Just FnReadsStorage
 
 -- | True for a deterministic built-in with compatible aggregate and window modifiers.
 isPureDeterministicCallInCtx :: AnalysisContext -> AST.FunctionCall -> Bool
