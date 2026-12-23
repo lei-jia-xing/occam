@@ -491,6 +491,7 @@ scanStatement capture priorState details (sid, facts) =
             ReadTypeOp _ -> False
             ReadCatalogOp -> False
             ReadPgRoutineBindingOp -> False
+            ReadRoutineNamesOp -> False
             ReadSqliteHeaderOp _ _ -> False
             ReadSqliteTempStoreOp -> False
             ReadPossibleCursorSequenceEffectsOp -> False
@@ -669,12 +670,16 @@ processOp scan sid op =
         ReadPossibleCursorSequenceEffectsOp
             | isJust (scanLastCursorEvent scan) -> modify' (addDeps (cursorHistoryDeps scan))
             | otherwise -> pure ()
-        RecordRoutineDDLOp -> modify' (addTouch PgRoutineDDLKey)
+        RecordRoutineDDLOp -> modify' (addTouch RoutineDDLKey)
+        -- A failed lookup can list similar UDF names. Each ClickHouse
+        -- CREATE/DROP links the previous routine event, not all data writes.
+        ReadRoutineNamesOp ->
+            mapM_ (modify' . addDeps . Set.singleton) (Set.lookupMax (touchersForBarrier scan RoutineDDLKey))
         -- A bare overload only needs prior catalog history when the script
         -- could have changed its routine mapping. Keep transaction and
         -- search_path changes in that exceptional case, not every NEXTVAL.
         ReadPgRoutineBindingOp ->
-            unless (Set.null (touchersForBarrier scan PgRoutineDDLKey)) $
+            unless (Set.null (touchersForBarrier scan RoutineDDLKey)) $
                 modify' (addDeps (scanCatalogChanges scan))
         RecordDuckPreparedOp name plan -> modify' \current ->
             let session = evalSession current

@@ -159,7 +159,12 @@ parseCreateObject upper objTok flags triggerStyle definer =
                         <$> if mysqlFamilyTriggerHeader triggerStyle
                             then parseMySQLTrigger triggerStyle flags definer
                             else parseCreateTrigger triggerStyle (cfTemp flags)
-            "FUNCTION" -> requireObj ObjFunction "CREATE FUNCTION" (CreateFunctionObject <$> parseCreateRoutine False)
+            "FUNCTION" -> requireObj ObjFunction "CREATE FUNCTION" $ do
+                style <- asksGrammar (objRoutineStyle . gramObjects)
+                conditional <- wordIsAt 1 "NOT"
+                when (style == RoutineClickHouseLambdaStyle && isNothing (cfOrReplace flags) && conditional) $
+                    void parseIfNotExists
+                CreateFunctionObject <$> parseCreateRoutine False
             "PROCEDURE" -> requireObj ObjProcedure "CREATE PROCEDURE" (CreateProcedureObject <$> parseCreateRoutine True)
             "AGGREGATE" -> requireObj ObjAggregate "CREATE AGGREGATE" (CreateAggregateObject <$> parseCreateAggregate)
             "EXTENSION" -> requireObj ObjExtension "CREATE EXTENSION" (CreateExtensionObject <$> parseCreateExtension)

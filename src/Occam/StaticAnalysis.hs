@@ -560,6 +560,7 @@ opTargetNames = \case
     ReadCatalogOp -> []
     RecordRoutineDDLOp -> []
     ReadPgRoutineBindingOp -> []
+    ReadRoutineNamesOp -> []
     ReadSqliteHeaderOp _ _ -> []
     WriteSqliteHeaderOp _ _ -> []
     ObserveSqliteTempStoreChangeOp -> []

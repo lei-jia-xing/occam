@@ -334,7 +334,7 @@ data BarrierKey
     | ObjectBarrierKey !ObjectKey
     | UserVariableBarrierKey !Ident
     | AnyUserVariableBarrierKey
-    | PgRoutineDDLKey
+    | RoutineDDLKey
     | LastInsertIdHistoryKey
     | MariaSequencePreviousKey !SequenceKey !StatementId
     deriving (Eq, Ord, Show)

@@ -362,6 +362,43 @@ clickhouseMergeModelTests =
                 assertBool "source rows kept" (all (`IntSet.member` kept) [3, 4])
                 when (label == "Set storage") (assertEqual label (IntSet.fromList [1 .. 5]) kept)
                 when (label == "CTE") (assertEqual label (IntSet.fromList [3, 4, 5]) kept)
+        , testCase "scalar SQL lambdas retain definition history, hidden inputs and lookup diagnostics" $ do
+            let define = "CREATE FUNCTION myDouble AS x -> x * 2;"
+                call = "SELECT myDouble(4);"
+                noise = "SELECT 7;"
+                table = "CREATE TABLE default.t(i UInt8) ENGINE=Memory;"
+                write = "INSERT INTO default.t VALUES(4);"
+                probe = "CREATE FUNCTION summed AS x -> x + (SELECT sum(i) FROM default.t);"
+                cases =
+                    [ ([define, noise, call], [1, 3])
+                    , ([define, "CREATE FUNCTION IF NOT EXISTS myDouble AS x -> x+1;", call], [1 .. 3])
+                    , ([define, "DROP FUNCTION myDouble;", call], [1 .. 3])
+                    ,
+                        ( [table, probe, "CREATE VIEW default.v AS SELECT summed(3) AS x;", write, "SELECT x FROM default.v;"]
+                        , [1 .. 5]
+                        )
+                    , ([table, probe, write, "SELECT arrayMap(summed, [3]);"], [1 .. 4])
+                    ,
+                        (
+                            [ table
+                            , "CREATE FUNCTION `s\\x75mmed` AS x -> x+(SELECT sum(i) FROM default.t);"
+                            , write
+                            , "SELECT summed(3);"
+                            ]
+                        , [1 .. 4]
+                        )
+                    , ([define, table, write, "SELECT mydouble(4);"], [1, 4])
+                    , ([define, noise], [2])
+                    ]
+            forM_ cases \(stmts, expected) -> do
+                let sql = BSC.unlines stmts
+                    root = length stmts
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql root
+                assertBool (BSC.unpack sql) (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertEqual
+                    (BSC.unpack sql)
+                    (IntSet.fromList expected)
+                    (fst (relaxedBackwardSlice sql parsed graph root))
         , testCase "relation-valued function arguments retain the definitions and rows" $
             forM_ functionReadCases \(label, stmts, _) -> do
                 let sql = BSC.unlines stmts

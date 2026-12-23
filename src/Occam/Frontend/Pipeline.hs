@@ -34,6 +34,7 @@ import Occam.Frontend.Context (
     AnalysisContext (..),
     IdentifierClass (..),
     IdentifierRules,
+    clickHouseFunctionName,
     foldIdentText,
     identifierRulesFor,
     literalIdentifierPart,
@@ -242,6 +243,14 @@ buildUnits options profile sql hasLexError pureTableEnabled pending = go 0 1 [] 
                         [nameFromASTWith rules IdentRelation (locValue (AST.createMacroName macro)) >>= Core.nameLast]
                     ]
         rules = identifierRulesFor DuckDB (parseServerConfig options)
+        clickHouseFunctions
+            | parseDialect options /= ClickHouse || pureTableEnabled = Set.empty
+            | otherwise =
+                Set.fromList
+                    [ clickHouseFunctionName (locValue (AST.createRoutineName routine))
+                    | PendingUnit {pendingResult = Right (AST.StatementCreate (L _ create))} <- pending
+                    , AST.CreateFunctionObject routine <- [locValue (AST.createObject create)]
+                    ]
 
         -- A macro body is traversed to bind reads, without executing it.
         -- Resolve possible shadowing calls separately, so an ordinary
@@ -306,6 +315,7 @@ buildUnits options profile sql hasLexError pureTableEnabled pending = go 0 1 [] 
                             (pureTableEnabled || (parseDialect options == DuckDB && macroDefinition rawStmt && macroOnly))
                         )
                             { ctxDuckMacroNames = macroNames
+                            , ctxClickHouseFunctionNames = clickHouseFunctions
                             , ctxDuckOnlyMacroDDL = parseDialect options == DuckDB && macroOnly
                             }
                     stmt = unwrapExplainAnalyze rawStmt

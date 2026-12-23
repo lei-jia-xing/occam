@@ -334,7 +334,10 @@ analyzeStatement ctx stmt
             baseFacts =
                 Core.SemanticFacts
                     { Core.factOps =
-                        [Core.RecordRoutineDDLOp | ctxDialect ctx == PostgreSQL && isRoutineDDL stmt]
+                        [Core.RecordRoutineDDLOp | ctxDialect ctx `elem` [PostgreSQL, ClickHouse] && isRoutineDDL stmt]
+                            ++ [ Core.ReadRoutineNamesOp
+                               | ctxDialect ctx == ClickHouse && (isRoutineDDL stmt || vsHasFunction visitor)
+                               ]
                             ++ map (Core.CallDuckMacroOp macroMode) macroCalls
                             ++ seqOps
                             ++ tableDefaultSequenceBindings ctx stmt
