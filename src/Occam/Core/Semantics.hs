@@ -30,6 +30,7 @@ module Occam.Core.Semantics (
     mapTriggerBody,
     dmlEventTarget,
     mapDmlTarget,
+    SuppliedColumns (..),
     CatalogOp (..),
     DuckAttachmentEvent (..),
     SqliteHeaderField (..),
@@ -225,7 +226,7 @@ supplied columns of each default evaluation on the destination.
 An unknown replacement cannot prove that a previous route disappeared.
 -}
 data RuleAction
-    = RuleWrite !TriggerEvent !DataWrite ![Ident] ![[Ident]]
+    = RuleWrite !TriggerEvent !DataWrite ![Ident] ![SuppliedColumns]
     | RuleNoAction
     | RuleUnmodeled
     deriving (Eq, Show)
@@ -251,6 +252,12 @@ repeated attachment attempt can fail and leave the old owner in place.
 -}
 data DuckAttachmentEvent = FreshMemoryMount | PossibleStoredMount | Unmount
     deriving (Eq, Show, Generic)
+
+{- | Inputs supplied by every row. Positional inputs are zero-based and
+acquire their target names only once the target is resolved.
+-}
+data SuppliedColumns = SuppliedNames ![Ident] | SuppliedPositions ![Int]
+    deriving (Eq, Ord, Show)
 
 -- | DDL or schema catalog operation emitted by a single SQL statement.
 data CatalogOp
@@ -313,7 +320,7 @@ data CatalogOp
       CheckCatalogWriteOp !ObjectRef
     | WriteDataOp !DataWrite
     | -- | Potential default evaluation on columns without a supplied value.
-      EvaluateDefaultsExcept !NameRef ![Ident]
+      EvaluateDefaultsExcept !NameRef !SuppliedColumns
     | PurgeMariaDBHistoryOp !NameRef ![ReadFact]
     | WriteSequenceOp !SequenceWrite
     | MayAdvancePgSequenceOp !NameRef

@@ -79,6 +79,7 @@ import Occam.Core.Schema (
     TypeRefOp (..),
     ViewColumnLineage (..),
     ViewDef (..),
+    ViewInsertProjection (..),
     ViewReadEffect (ObserveLiveCatalog),
     nameText,
     scanOrderReadCandidate,
@@ -219,6 +220,7 @@ import Occam.Dependency.State (
     ambiguousMutation,
     clearRelationObjects,
     configuredSearchPath,
+    declaredColumnOrder,
     declaredShape,
     definedRelationKind,
     duckDBReadOnlyCatalogBarrier,
@@ -1098,6 +1100,19 @@ postgresOnCommitProblem session key definition
             _ -> Just OnCommitOwnerUnproven
     | otherwise = Nothing
 
+-- PostgreSQL fixes the projection at definition time. A later ADD COLUMN
+-- on the source cannot make an INSERT through a star supply that column.
+bindInsertProjection :: Catalog -> Set RelationKey -> ViewDef -> [(Ident, Ident)]
+bindInsertProjection catalog sources definition = fromMaybe [] do
+    projection <- viewInsertProjection definition
+    [key] <- pure (Set.toList sources)
+    source <- lookupRelation catalog key
+    columns <- case projection of
+        ProjectStar -> declaredColumnOrder source
+        ProjectColumns names -> Just names
+    let aliases = viewColumns definition
+    pure (zip (aliases ++ drop (length aliases) columns) columns)
+
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()
 processDefineView sid definition =
@@ -1194,6 +1209,8 @@ processDefineView sid definition =
             kind
                 | viewMaterialized definition = MaterializedViewRelation
                 | otherwise = ViewRelation
+            sources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
+            projection = bindInsertProjection catalog sources definition
             relation =
                 (newRelation kind)
                     { relDefinition = Just sid
@@ -1206,8 +1223,12 @@ processDefineView sid definition =
                     , relPossibleTypes = typeCandidates <> Foldable.fold outputTypesMap <> Foldable.fold outputDomainsMap
                     , relViewBindDeps = bindings
                     , relDeferredReadEffects = viewReadEffects definition
-                    , relColumnShape = UnorderedColumns (Set.fromList (viewColumns definition))
-                    , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
+                    , relColumnShape =
+                        if null projection
+                            then UnorderedColumns (Set.fromList (viewColumns definition))
+                            else declaredShape (map fst projection)
+                    , relSources = sources
+                    , relInsertProjection = projection
                     , relUnresolvedSources = unresolved
                     , relSourceReads = sourceReads
                     , relFieldCandidates = viewFieldCandidates definition

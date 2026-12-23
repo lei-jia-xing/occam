@@ -491,6 +491,7 @@ renameRelationColumns from to sid relation =
         , relColumnDomains = renameColMap Set.union (relColumnDomains relation)
         , relSchemaWrites = Set.insert sid (relSchemaWrites relation)
         , relColumnLineage = map renameLineage (relColumnLineage relation)
+        , relInsertProjection = [(renameIdent out, input) | (out, input) <- relInsertProjection relation]
         }
     where
         renameIdent name
@@ -788,6 +789,10 @@ renameSourceReadColumns session catalog group rename viewKey relation =
     relation
         { relSourceReads = map renameRead (relSourceReads relation)
         , relColumnLineage = map renameLineage (relColumnLineage relation)
+        , relInsertProjection =
+            if Set.disjoint group (relSources relation)
+                then relInsertProjection relation
+                else [(out, rename input) | (out, input) <- relInsertProjection relation]
         , relConditionColumns = map renameSourceCol (relConditionColumns relation)
         , relFieldCandidates = map renameSourceCol (relFieldCandidates relation)
         }

@@ -115,6 +115,7 @@ import Occam.Frontend.Semantics.Query.Columns (
     isBasePlainSelect,
     isPlainTableRef,
     materializedOutputPeerFeatures,
+    queryInsertProjection,
  )
 import Occam.Frontend.Semantics.Sequence (
     SequenceEffect (SeqMariaNext, SeqWrite),
@@ -940,6 +941,9 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                             AST.ViewBodyQuery (L _ q) -> ctxDialect ctx == SQLite && provesConstantRowProjection ctx q visitor excluded
                             AST.ViewBodyOpaque _ -> False
                         , Core.viewColumnLineage = lineage
+                        , Core.viewInsertProjection = case AST.createViewBody cv of
+                            AST.ViewBodyQuery (L _ q) | not (AST.createViewMaterialized cv) -> queryInsertProjection ctx q
+                            _ -> Nothing
                         , Core.viewConditionColumns = condCols
                         }
                 route = immediateInsertRoute ctx cv

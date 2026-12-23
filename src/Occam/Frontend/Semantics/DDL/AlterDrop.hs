@@ -380,6 +380,7 @@ alterViewQueryFacts ctx visitor stmt query baseFacts =
                         , Core.viewHasConstantRowProjection =
                             ctxDialect ctx == SQLite && provesConstantRowProjection ctx query visitor excluded
                         , Core.viewColumnLineage = lineage
+                        , Core.viewInsertProjection = Nothing
                         , Core.viewConditionColumns = condCols
                         }
                 facts =

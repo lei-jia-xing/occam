@@ -814,6 +814,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   can depend on existing names. Changing a serial default alone does not
   release the owned sequence. A later owner can also require an earlier table
   or view to occupy a name while PostgreSQL disambiguates its generated name.
+- **PostgreSQL inserts through views**. For a plain, single-source view
+  projecting direct columns or a star, the analyzer maps supplied values
+  through the stored projection. Omitted columns and explicit `DEFAULT`
+  can advance a base-table sequence. The projection binds at CREATE VIEW
+  and the current column default is consulted at INSERT. This covers
+  nested direct projections and excludes materialized and aggregate views.
 - **PostgreSQL owned defaults**: For explicitly declared `serial` variants and identity columns, possible allocations depend on the preceding allocation for the same owner, even after renames, row deletion, truncation or rollback. Insertions and assignments targeting those columns may allocate; reassignments and INSERT … SELECT also retain target or source heap history because scan order can determine which row receives each value. Unresolved accesses that may reference an implicit owner fence instead of guessing a sequence name.
 - **DuckDB TRUNCATE**: checks existing incoming foreign-key rows, not
   just the child declaration. Keep row presence, the referenced child
