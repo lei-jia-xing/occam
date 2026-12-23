@@ -791,6 +791,7 @@ visitQuery q = do
         s
             { vsAliases = aliases Seq.|> newEntry
             , vsAliasScopeStack = newScope : vsAliasScopeStack s
+            , vsHasQuery = True
             , vsSelectScopes = Nothing : vsSelectScopes s
             , vsPendingDerivedLimits = newPending
             }

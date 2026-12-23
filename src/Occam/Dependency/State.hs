@@ -359,7 +359,7 @@ data ScanState = ScanState
     -- ^ Until the run ends, elapsed effects may originate from either transaction outcome.
     , scanReplayCheckpoint :: !(Maybe StatementId)
     , scanLastStatus :: !(Maybe StatementId)
-    , scanLastResultSet :: !(Maybe StatementId)
+    , scanFoundRowsProducer :: !(Maybe StatementId)
     , scanPriorStatements :: !(Set StatementId)
     }
 
@@ -385,7 +385,7 @@ initialScanState initSession =
                 , scanUncertainRollbackTail = Nothing
                 , scanReplayCheckpoint = Nothing
                 , scanLastStatus = Nothing
-                , scanLastResultSet = Nothing
+                , scanFoundRowsProducer = Nothing
                 , scanPriorStatements = Set.empty
                 }
      in if sessAutocommit session

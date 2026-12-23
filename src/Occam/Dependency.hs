@@ -450,10 +450,11 @@ scanStatement capture priorState details (sid, facts) =
             _ -> replayDeps
         -- A diagnostic SHOW observes the previous status without changing
         -- it. A SELECT reads the old status before publishing its own rows.
-        (status, rows) = case factResult facts of
-            DiagnosticShow -> (scanLastStatus priorState, scanLastResultSet priorState)
-            StatementStatus -> (Just sid, scanLastResultSet priorState)
-            ResultSet -> (Just sid, Just sid)
+        (status, foundRows) = case factResult facts of
+            DiagnosticShow -> (scanLastStatus priorState, scanFoundRowsProducer priorState)
+            StatementStatus -> (Just sid, scanFoundRowsProducer priorState)
+            SelectResult -> (Just sid, Just sid)
+            DmlWithQuery -> (Just sid, Nothing)
             UnknownResult -> (Nothing, Nothing)
         -- An unknown writer needs its full prefix. Each checkpoint links
         -- its predecessor plus intervening statements once.
@@ -472,7 +473,7 @@ scanStatement capture priorState details (sid, facts) =
                     , scanUncertainRollbackTail = if isJust uncertainBefore || uncertainNow then Just sid else Nothing
                     , scanReplayCheckpoint = if needsPrefix then Just sid else scanReplayCheckpoint state7
                     , scanLastStatus = status
-                    , scanLastResultSet = rows
+                    , scanFoundRowsProducer = foundRows
                     , scanLastCursorEvent =
                         if CursorHistoryOp `elem` effectiveOps then Just sid else scanLastCursorEvent state7
                     }
@@ -660,7 +661,7 @@ processOp scan sid op =
              in addDeps deps eval
         ReadMySQLWarningsOp -> observeResult (scanLastStatus scan)
         ReadMariaDBRowCountOp -> observeResult (scanLastStatus scan)
-        ReadMariaDBFoundRowsOp -> observeResult (scanLastResultSet scan)
+        ReadMariaDBFoundRowsOp -> observeResult (scanFoundRowsProducer scan)
         -- Keep all potential producers: an INSERT may generate no ID,
         -- and a setter expression may never execute.
         ReadMySQLLastInsertIdOp ->

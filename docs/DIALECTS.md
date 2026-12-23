@@ -851,10 +851,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   A diagnostic SHOW preserves the messages. A SELECT sees the previous
   count before replacing the diagnostics with its own.
 - **MariaDB statement results**. `ROW_COUNT()` observes the last statement
-  status. `FOUND_ROWS()` follows the last result set through ordinary DML,
-  DO and SET, including a SELECT with `SQL_CALC_FOUND_ROWS`. A SELECT that
-  reads either value publishes a new result. For both dialects an unknown
-  producer requires replay of the preceding statements at the observation.
+  status. `FOUND_ROWS()` follows the preceding SELECT, including one with
+  `SQL_CALC_FOUND_ROWS`, across DO, SET and ordinary DML. Returning rows
+  from DELETE or a VALUES-based INSERT or REPLACE does not by itself
+  replace that count. A query inside a mutation can affect it, so a later
+  `FOUND_ROWS()` conservatively retains the replay prefix. A SELECT that
+  reads either value publishes a new result.
 - **MariaDB CTE cycle restriction**: `CYCLE ... RESTRICT` matches keys
   against the CTE's output, without creating a mark or path column.
   The analyzer retains reads from all arms, including producers of

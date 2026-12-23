@@ -472,21 +472,22 @@ analyzeStatement ctx stmt
                 )
                 factsWithBody {Core.factOps = dedupedOps}
 
--- Only a top-level result replaces FOUND_ROWS(). An unclassified command
--- may have executed arbitrary SQL, so a later observer needs replay.
+-- RETURNING emits rows but does not by itself replace FOUND_ROWS().
+-- A query inside a mutation can affect the count independently of its
+-- RETURNING clause. Keep the DML status precise in either case.
 statementResult :: SQLDialect -> VisitorState -> AST.Statement -> Core.StatementResult
 statementResult dialect visitor stmt
     | dialect `notElem` [MySQL, MariaDB] = Core.UnknownResult
     | otherwise = case stmt of
-        AST.StatementQuery _ | vsSelectIntoCount visitor == 0 -> Core.ResultSet
+        AST.StatementQuery _ | vsSelectIntoCount visitor == 0 -> Core.SelectResult
         AST.StatementShow (L _ s) | dialect == MySQL -> case AST.showSubject s of
             AST.ShowMessages {} -> Core.DiagnosticShow
             AST.ShowMessageCount {} -> Core.DiagnosticShow
             AST.ShowWords _ -> Core.UnknownResult
-        AST.StatementInsert (L _ i) -> dml (AST.insertReturning i)
-        AST.StatementDelete (L _ d) -> dml (AST.deleteReturning d)
-        AST.StatementUpdate (L _ u) -> dml (AST.updateReturning u)
-        AST.StatementDeleteHistory _ -> Core.StatementStatus
+        AST.StatementInsert _ -> dml
+        AST.StatementDelete _ -> dml
+        AST.StatementUpdate _ -> dml
+        AST.StatementDeleteHistory _ -> dml
         AST.StatementSet _ -> Core.StatementStatus
         AST.StatementDo _ -> Core.StatementStatus
         AST.StatementCreate (L _ create)
@@ -499,7 +500,9 @@ statementResult dialect visitor stmt
                 Core.StatementStatus
         _ -> Core.UnknownResult
     where
-        dml returning = if null returning then Core.StatementStatus else Core.ResultSet
+        dml
+            | dialect == MariaDB && vsHasQuery visitor = Core.DmlWithQuery
+            | otherwise = Core.StatementStatus
 
 -- SQLite maintains this relation implicitly for AUTOINCREMENT tables.
 -- https://www.sqlite.org/autoinc.html

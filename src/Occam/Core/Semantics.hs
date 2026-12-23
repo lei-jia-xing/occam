@@ -481,10 +481,10 @@ possibleSqliteRollbackBarrier =
             "possible implicit SQLite transaction rollback; preserving the replay prefix for later observations"
         )
 
-{- | Top-level MySQL-family result provenance. A status replaces the
-statement diagnostics but leaves the last MariaDB result set intact.
+{- | Top-level MySQL-family result provenance. A statement can return
+rows to the client without replacing the MariaDB FOUND_ROWS producer.
 -}
-data StatementResult = UnknownResult | StatementStatus | ResultSet | DiagnosticShow
+data StatementResult = UnknownResult | StatementStatus | SelectResult | DmlWithQuery | DiagnosticShow
     deriving (Eq, Show)
 
 -- | Complete static dependency facts extracted for one parsed SQL statement.

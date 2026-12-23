@@ -8684,6 +8684,14 @@ mysqlRecomputedIndexTests server =
                         (IntSet.member (root - 3) deps)
                     forM_ server $ \srv -> forM_ [sql, cut] (assertEqual "valid row" "7" <=< execMysqlOrFail "computed index" srv [])
 
+mariaReturningStatements :: [ByteString]
+mariaReturningStatements =
+    [ "DELETE FROM t RETURNING i;"
+    , "DELETE FROM t WHERE i=0 RETURNING i;"
+    , "INSERT INTO t VALUES(4) RETURNING i;"
+    , "REPLACE INTO t VALUES(4) RETURNING i;"
+    ]
+
 statementHistoryTests :: TestTree
 statementHistoryTests =
     testGroup
@@ -8721,6 +8729,22 @@ statementHistoryTests =
             check MariaDB [table, rows, query, "SELECT 1 WHERE FALSE;", found] [4, 5]
             check MariaDB [table, rows, query, "SELECT 7;", found] [4, 5]
             check MariaDB [table, rows, query, found, found] [1 .. 5]
+        , testCase "MariaDB RETURNING preserves FOUND_ROWS while replacing statement status" $ do
+            let two = "SELECT 1 UNION ALL SELECT 2;"
+            forM_ mariaReturningStatements \mutation -> do
+                let setup = [table, rows, two, mutation]
+                check MariaDB (setup ++ [found]) [3, 5]
+                check MariaDB (setup ++ [affected]) [1, 2, 4, 5]
+                check MariaDB (setup ++ ["SELECT FOUND_ROWS(), ROW_COUNT();"]) [1 .. 5]
+            forM_
+                [ "INSERT INTO t SELECT 4;"
+                , "INSERT INTO t SELECT 4 RETURNING i;"
+                , "DELETE FROM t WHERE i IN (SELECT 1 UNION ALL SELECT 2) RETURNING i;"
+                ]
+                \mutation -> do
+                    check MariaDB [table, rows, two, mutation, found] [1 .. 5]
+                    check MariaDB [table, rows, two, mutation, affected] [1, 2, 4, 5]
+            check MariaDB [table, rows, two, "DELETE FROM t RETURNING i;", "SELECT 7;", found] [5, 6]
         , testCase "MariaDB ROW_COUNT observes both DML and results" $ do
             check MariaDB [noise, table, rows, affected] [2, 3, 4]
             forM_ [query, "UPDATE t SET i=i+1;", "UPDATE t SET i=i;"] \producer ->
@@ -8993,6 +9017,12 @@ mariadbSemanticTests srv =
             replay ["SELECT i FROM t ORDER BY i;", "DO 0;", found] "3"
             replay ["SELECT i FROM t ORDER BY i LIMIT 1;", found] "1"
             replay ["SELECT SQL_CALC_FOUND_ROWS i FROM t ORDER BY i LIMIT 1;", found] "3"
+        , testCase "MariaDB RETURNING rows do not replace the preceding SELECT count" $ do
+            let setup = ["CREATE TABLE t(i INT);", "INSERT INTO t VALUES(2),(7),(9);", "SELECT 1 UNION ALL SELECT 2;"]
+                replay suffix = statementHistoryReplay MariaDB srv (setup ++ suffix)
+            forM_ mariaReturningStatements \mutation -> replay [mutation, "SELECT FOUND_ROWS();"] "2"
+            replay ["DELETE FROM t RETURNING i;", "SELECT FOUND_ROWS(), ROW_COUNT();"] "2\t-1"
+            replay ["INSERT INTO t SELECT 4 RETURNING i;", "SELECT FOUND_ROWS();"] "1"
         , testCase "MariaDB execution budget is not a second result limit" $ do
             let setup = ["CREATE TABLE t(i INT);", "INSERT INTO t VALUES(2),(1),(3);"]
             forM_

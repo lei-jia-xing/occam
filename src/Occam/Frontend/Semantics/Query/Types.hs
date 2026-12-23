@@ -142,6 +142,7 @@ data VisitorState = VisitorState
     , vsIgnoredFunctionRoots :: ![ByteSpan]
     , vsIgnoredRelationSpans :: ![ByteSpan]
     , vsIgnoredUserVarSpans :: ![ByteSpan]
+    , vsHasQuery :: !Bool
     , vsSelectIntoCount :: !Int
     , vsColumns :: ![([Text], Int)]
     , vsNiladicColumns :: ![(Text, Int)]
