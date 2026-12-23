@@ -49,6 +49,9 @@ module Occam.Dependency.State.Catalog (
     StatisticsState (..),
     Catalog (..),
     emptyCatalog,
+    storageProofCurrent,
+    startTrackingStorage,
+    expireStorageProofs,
     newRelation,
     -- Pure catalog operations
     lookupRelation,
@@ -356,7 +359,8 @@ data RelationState = RelationState
     -- ^ Dependencies of binding the stored DuckDB query, including nested sources.
     , relViewSourceReleases :: !(Set StatementId)
     -- ^ Releases of actual SQLite view sources, even after the name is reused.
-    , relViewReadEffects :: !(Set ViewReadEffect)
+    , relProvenLocalStorage :: !Bool
+    , relDeferredReadEffects :: !(Set ViewReadEffect)
     , relColumnShape :: !ColumnShape
     , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
     , relSqliteStorage :: !(Maybe SqliteTableStorage)
@@ -531,11 +535,16 @@ in another relation can keep the previous definition alive.
 data RelationNameEvent = DropOnly !StatementId | CoupledName !StatementId
     deriving (Eq, Show)
 
+data StorageProofHorizon = NoTrackedStorage | TrackedStorage | OpaqueStorageChange !StatementId
+    deriving (Eq, Show)
+
 data Catalog = Catalog
     { catalogRelations :: !(Map RelationKey RelationState)
     , -- True if this catalog or a restored snapshot may contain ON COMMIT actions.
       catalogMayHaveOnCommit :: !Bool
     , catalogRelationsByLast :: !(Map Ident (Set RelationKey))
+    , catalogStorageProofHorizon :: !StorageProofHorizon
+    -- ^ Once tracked storage exists, the latest possible unmodeled rebind.
     , catalogCopiedDeps :: !(Set StatementId)
     -- ^ Source definitions retained by copies, carried forward to replacements in the same slot.
     , catalogNameHistory :: !(Map Ident (Map RelationKey RelationNameEvent))
@@ -582,6 +591,7 @@ emptyCatalog =
         { catalogRelations = Map.empty
         , catalogMayHaveOnCommit = False
         , catalogRelationsByLast = Map.empty
+        , catalogStorageProofHorizon = NoTrackedStorage
         , catalogCopiedDeps = Set.empty
         , catalogNameHistory = Map.empty
         , catalogInsertRoutes = Map.empty
@@ -607,6 +617,22 @@ emptyCatalog =
         , catalogNextUnnamedConstraint = 0
         }
 
+storageProofCurrent :: Catalog -> RelationState -> Bool
+storageProofCurrent cat rel =
+    relProvenLocalStorage rel && case catalogStorageProofHorizon cat of
+        OpaqueStorageChange lastChange -> relDefinition rel > Just lastChange
+        _ -> isJust (relDefinition rel)
+
+startTrackingStorage :: Catalog -> Catalog
+startTrackingStorage cat = case catalogStorageProofHorizon cat of
+    NoTrackedStorage -> cat {catalogStorageProofHorizon = TrackedStorage}
+    _ -> cat
+
+expireStorageProofs :: StatementId -> Catalog -> Catalog
+expireStorageProofs sid cat = case catalogStorageProofHorizon cat of
+    NoTrackedStorage -> cat
+    _ -> cat {catalogStorageProofHorizon = OpaqueStorageChange sid}
+
 newRelation :: RelationKind -> RelationState
 newRelation kind =
     RelationState
@@ -618,7 +644,8 @@ newRelation kind =
         , relViewTypeNames = []
         , relViewBindDeps = Set.empty
         , relViewSourceReleases = Set.empty
-        , relViewReadEffects = Set.empty
+        , relProvenLocalStorage = False
+        , relDeferredReadEffects = Set.empty
         , relColumnShape = UnorderedColumns Set.empty
         , relColumnStorageFeatures = Map.empty
         , relSqliteStorage = Nothing

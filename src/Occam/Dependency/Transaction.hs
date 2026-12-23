@@ -577,6 +577,9 @@ restoreCatalog sid snapshot current =
               catalogInsertRoutes =
                 Map.unionWith Set.union (catalogInsertRoutes snapshot) (catalogInsertRoutes current)
             , catalogRoutePrefixThrough = catalogRoutePrefixThrough snapshot
+            , -- An opaque storage change invalidates positive engine evidence.
+              -- Rolling back a snapshot must not make an older proof valid again.
+              catalogStorageProofHorizon = catalogStorageProofHorizon current
             , catalogCopiedDeps = catalogCopiedDeps snapshot
             , catalogNameHistory = catalogNameHistory snapshot
             , catalogGeneratedReleases = catalogGeneratedReleases snapshot

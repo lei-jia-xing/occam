@@ -174,6 +174,7 @@ import Occam.Dependency.State (
     sqliteDeclaredColumns,
     writeSignature,
  )
+import Occam.Dependency.State.Catalog (storageProofCurrent)
 import Optics.Core ((%~), (&))
 
 -- Write-state application.
@@ -308,19 +309,26 @@ applyRelationReads enclosing resolve session catalog readFact relationKeys eval 
 
 -- Ordinary views sample physical order or observe the live catalog at the
 -- point of use. Materialized views are snapshots; do not follow them.
-liveViewReadEffects ::
+liveRelationReadEffects ::
     Maybe RelationKey -> SessionState -> Catalog -> ReadMode -> [RelationKey] -> Set ViewReadEffect
-liveViewReadEffects _ _ _ ReadSchema _ = Set.empty
-liveViewReadEffects parent session catalog _ keys = go Set.empty [(parent, key) | key <- keys]
+liveRelationReadEffects _ _ _ ReadSchema _ = Set.empty
+liveRelationReadEffects parent session catalog _ keys = go Set.empty [(parent, key) | key <- keys]
     where
         go _ [] = Set.empty
         go seen (entry@(enclosing, key) : rest)
             | Set.notMember entry seen
-            , Just rel <- lookupRelation catalog key
-            , relKind rel == ViewRelation =
-                let sources = viewSourceRequirementsIn enclosing session catalog key rel Nothing
-                    next = [(viewScope enclosing key, source) | source <- Map.keys sources]
-                 in Set.union (relViewReadEffects rel) (go (Set.insert entry seen) (next ++ rest))
+            , Just rel <- lookupRelation catalog key = case relKind rel of
+                ViewRelation ->
+                    let sources = viewSourceRequirementsIn enclosing session catalog key rel Nothing
+                        next = [(viewScope enclosing key, source) | source <- Map.keys sources]
+                     in Set.union (relDeferredReadEffects rel) (go (Set.insert entry seen) (next ++ rest))
+                TableRelation ->
+                    let effects
+                            | relProvenLocalStorage rel && not (storageProofCurrent catalog rel) =
+                                Set.singleton ObserveLiveCatalog
+                            | otherwise = relDeferredReadEffects rel
+                     in Set.union effects (go seen rest)
+                _ -> go seen rest
             | otherwise = go seen rest
 
 {- | Observations requiring statement history rather than only the latest
@@ -593,7 +601,7 @@ processReadWith enclosing resolveRelKeys eval readFact =
             filter
                 (`Map.member` catalogSequences catalog)
                 (resolveSequenceKeys session catalog (readSource readFact))
-        viewEffects = liveViewReadEffects enclosing session catalog (readMode readFact) relationKeys
+        viewEffects = liveRelationReadEffects enclosing session catalog (readMode readFact) relationKeys
         applyEffect current = \case
             ObserveLiveCatalog -> addDeps (evalPriorCatalogChanges current) current
             SamplePhysicalOrder -> addBarrier (ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing) current

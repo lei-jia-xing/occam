@@ -68,6 +68,7 @@ import Occam.Core.Schema (
     SqliteRowLayout (SqliteWithoutRowidTable),
     SqliteTableStorage (sqliteStorageRowLayout),
     StatisticsDef (..),
+    StorageReadOrigin (..),
     TableDef (..),
     TableLike (..),
     TableLikePolicy (..),
@@ -78,6 +79,7 @@ import Occam.Core.Schema (
     TypeRefOp (..),
     ViewColumnLineage (..),
     ViewDef (..),
+    ViewReadEffect (ObserveLiveCatalog),
     nameText,
     scanOrderReadCandidate,
     tableLikeReads,
@@ -232,6 +234,7 @@ import Occam.Dependency.State (
     relColumns,
     setColumnStorageFeatures,
  )
+import Occam.Dependency.State.Catalog (startTrackingStorage, storageProofCurrent)
 import Occam.Dependency.Write (processRead, processReadWith)
 import Optics.Core ((%~), (&))
 
@@ -480,6 +483,8 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relColumnDomains = Map.unionsWith Set.union (map relColumnDomains copies)
         , relPossibleTypes = inheritedTypes
         , relOpaqueLike = opaqueLike
+        , relProvenLocalStorage = localStorage
+        , relDeferredReadEffects = if observesCatalog then Set.singleton ObserveLiveCatalog else Set.empty
         , relSqliteStorage = tableSqliteStorage definition
         , relSqliteVirtualModule = tableSqliteVirtualModule definition
         , relSources = resolvedSourceKeys session catalog (tableSources definition)
@@ -495,6 +500,19 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relRollbackPolicy = tableRollbackPolicy definition
         }
     where
+        -- Resolve against the pre-creation catalog. A renamed storage
+        -- moves with its relation state; a replacement gets fresh evidence.
+        (localStorage, observesCatalog) = case tableStorageReadOrigin definition of
+            Just LocalStoredRows -> (True, False)
+            Just CatalogStoredRows -> (False, True)
+            Just (InheritedStorage ref)
+                | [owner] <- resolveRelationKeys session catalog ref
+                , owner == relationFallbackKey session ref
+                , Just source <- lookupRelation catalog owner
+                , relKind source == TableRelation && storageProofCurrent catalog source ->
+                    (True, False)
+                | otherwise -> (False, True)
+            Nothing -> (False, False)
         inheritedTypes
             | sessDefaultRelationSchema session == Just PostgreSQLPublic =
                 foldMap
@@ -564,7 +582,11 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
             installConstraints session sid key (tableConstraintValues definition ++ extraConstraints) catalog1
         relation = base {relConstraints = constraintKeys, relIndexes = Map.keysSet indexes}
         installed =
-            insertRelation key relation catalog2 {catalogIndexes = Map.union indexes (catalogIndexes catalog2)}
+            let withIndexes = catalog2 {catalogIndexes = Map.union indexes (catalogIndexes catalog2)}
+                tracked
+                    | relProvenLocalStorage relation = startTrackingStorage withIndexes
+                    | otherwise = withIndexes
+             in insertRelation key relation tracked
      in if tableOrReplace definition
             then recordForeignKeyRemovals session sid key catalog installed
             else installed
@@ -1180,7 +1202,7 @@ processDefineView sid definition =
                     , relColumnDomains = outputDomainsMap
                     , relPossibleTypes = typeCandidates <> Foldable.fold outputTypesMap <> Foldable.fold outputDomainsMap
                     , relViewBindDeps = bindings
-                    , relViewReadEffects = viewReadEffects definition
+                    , relDeferredReadEffects = viewReadEffects definition
                     , relColumnShape = UnorderedColumns (Set.fromList (viewColumns definition))
                     , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
                     , relUnresolvedSources = unresolved

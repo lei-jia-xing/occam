@@ -5026,6 +5026,7 @@ checks =
                     False
                     Nothing
                     Nothing
+                    Nothing
             index =
                 IndexDef
                     { indexRef = NamedIndex (objectName ["ix_t_id"])
