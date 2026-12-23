@@ -22,6 +22,8 @@ data BuiltinSemanticClass
       FnPureDeterministic
     | -- | Non-mutating read of runtime/clock/session/RNG state (safe from cross-statement barriers in queries).
       FnVolatileReadOnly
+    | -- | Reads database storage that is not an explicit relational input.
+      FnReadsStorage
     | -- | Explicit sequence state operation (@nextval@, @currval@, @setval@, @lastval@).
       FnSequence
     | -- | Pure row-generating table function (@generate_series@, @range@, @unnest@, @numbers@, etc.).

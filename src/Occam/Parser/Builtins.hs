@@ -102,6 +102,7 @@ lookupBuiltinClass ::
 lookupBuiltinClass dialect mSchema fnPart = do
     lookupBs <- resolveBuiltinLookupBs cat mSchema fnPart dialect
     let res
+            | dialect == SQLite && lookupBs == "rtreecheck" = Just FnReadsStorage
             | Set.member lookupBs (catSessionEffect cat) = Just FnSessionEffect
             | Set.member lookupBs (catExternalIO cat)
                 || any (`BSC.isPrefixOf` lookupBs) (catExternalIOPrefixes cat) =

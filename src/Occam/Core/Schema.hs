@@ -32,6 +32,7 @@ module Occam.Core.Schema (
     PgSequenceReference (..),
     TableDef (..),
     StorageReadOrigin (..),
+    sqliteStorageReader,
     SqliteRowLayout (..),
     SqliteTableStorage (..),
     SqliteVirtualModule (..),
@@ -397,6 +398,10 @@ inherited engine only proven isolated storage can exclude live catalog reads.
 -}
 data StorageReadOrigin = LocalStoredRows | CatalogStoredRows | InheritedStorage !NameRef
     deriving (Eq, Show)
+
+-- | An eponymous SQLite module whose rows are backed by the live database.
+sqliteStorageReader :: Ident -> Bool
+sqliteStorageReader (Ident name) = name == "dbstat"
 
 -- | Storage type inputs we can identify without inferring expression types.
 data QueryOutputTypeRef

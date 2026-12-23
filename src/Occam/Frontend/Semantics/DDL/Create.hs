@@ -1498,7 +1498,11 @@ virtualTableDefinition ctx cvt name temporary =
         , Core.tableInheritParents = []
         , Core.tableOnCommit = Nothing
         , Core.tableSqliteStorage = Nothing
-        , Core.tableStorageReadOrigin = Nothing
+        , Core.tableStorageReadOrigin = case AST.nameParts (locValue (AST.createVirtualTableModule cvt)) of
+            [L _ part]
+                | ctxDialect ctx == SQLite && Core.sqliteStorageReader (canonicalIdent ctx IdentOther part) ->
+                    Just Core.CatalogStoredRows
+            _ -> Nothing
         , Core.tableSqliteVirtualModule = sqliteVirtualModule ctx cvt name temporary
         , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt
         , Core.tableOrReplace = False

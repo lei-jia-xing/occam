@@ -351,11 +351,10 @@ pragmaFacts ctx stmt baseFacts =
                 alias -> Core.SqliteAttachedHeader alias
             _ -> Nothing
 
--- CHECK enforcement is a connection flag, including when addressed through
--- main or temp. Unlike database-header PRAGMAs, it survives ROLLBACK.
+-- These connection flags survive ROLLBACK even when addressed via main or temp.
 sqliteScopedPragma :: AnalysisContext -> AST.PragmaStmt -> Text -> Bool
 sqliteScopedPragma ctx stmt name
-    | name == "ignore_check_constraints" = isJust (sqlitePragmaQualifier stmt)
+    | name `elem` ["ignore_check_constraints", "trusted_schema"] = isJust (sqlitePragmaQualifier stmt)
     | otherwise = case AST.nameParts (locValue (AST.pragmaName stmt)) of
         [_] -> scopedRuntimeSetting ctx name
         _ -> False

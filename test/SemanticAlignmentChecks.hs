@@ -4429,6 +4429,42 @@ sqliteSemanticTests =
                 (_, graph, deps, _) <- parseAndSlice SQLite sql 2
                 assertBool "setting is scoped" (not (graphHasGlobalBarrier graph))
                 assertEqual "generated expression retains the setting" (IntSet.fromList [1, 2]) deps
+        , testCase "SQLite storage observers retain writes only when the source reads storage" $ do
+            let check rows want = do
+                    let sql = BSC.unlines rows
+                        root = length rows
+                    (parsed, graph, _, _) <- parseAndSlice SQLite sql root
+                    let (kept, _) = relaxedBackwardSlice sql parsed graph root
+                    assertEqual (show rows) want (IntSet.toList kept)
+                create = "CREATE TABLE t(x);"
+                write = "INSERT INTO t VALUES(7),(8);"
+                query src = "SELECT sum(ncell) FROM " <> src <> " WHERE name='t';"
+            check
+                ["CREATE VIRTUAL TABLE r USING rtree(id,x0,x1);", "SELECT 8;", "SELECT rtreecheck('r');"]
+                [1, 3]
+            check
+                [ "PRAGMA trusted_schema=ON;"
+                , "CREATE VIEW v AS SELECT rtreecheck('r') AS c;"
+                , "CREATE VIRTUAL TABLE r USING rtree(id,x0,x1);"
+                , "SELECT c FROM v;"
+                ]
+                [1 .. 4]
+            forM_ ["dbstat", "dbstat('main')"] \src -> check [create, write, query src] [1, 2, 3]
+            check [create, "CREATE VIRTUAL TABLE s USING dbstat;", write, query "s"] [1 .. 4]
+            check [create, write, "CREATE TEMP TABLE dbstat(name,ncell);", query "dbstat"] [3, 4]
+            check
+                [ create
+                , "CREATE TEMP TABLE dbstat(name,ncell);"
+                , "PRAGMA temp_store=MEMORY;"
+                , write
+                , query "dbstat"
+                ]
+                [1 .. 5]
+            check [create, write, "WITH dbstat(name,ncell) AS (VALUES('t',4)) " <> query "dbstat"] [3]
+            let view = "CREATE TEMP VIEW v AS SELECT count(*) AS n FROM dbstat WHERE name='t';"
+                readView = "SELECT n FROM v;"
+            check [view, create, readView] [1 .. 3]
+            check [view, "CREATE TEMP TABLE dbstat(name);", create, readView] [1, 2, 4]
         , testCase "SQLite invoked FTS5 tables retain their own rows, including builtin-name collisions" $ do
             forM_ [("docs", "docs"), ("docs", "main.docs"), ("json_each", "json_each")] \(name, source) -> do
                 let sql =
