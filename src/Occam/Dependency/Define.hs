@@ -7,6 +7,7 @@ module Occam.Dependency.Define (
     bindDefaultSequence,
     bindMacroDefault,
     bindLateMariaDefault,
+    installPgDefault,
     resolvedSourceKeys,
     unresolvedSourceRefs,
     installInFreeSqliteSlot,
@@ -54,6 +55,7 @@ import Occam.Core.Schema (
     NameRef (..),
     OnCommitAction (..),
     OnCommitClause (..),
+    PgSequenceReference (..),
     QueryOutputTypeBinding (..),
     QueryOutputTypeRef (..),
     ReadFact (..),
@@ -157,6 +159,7 @@ import Occam.Dependency.Query (
 import Occam.Dependency.Resolve (
     CreationObject (..),
     boundDuckDBSequence,
+    boundPgSequence,
     canonicalSchemaName,
     creationCollision,
     creationFallbacks,
@@ -337,29 +340,33 @@ expression reads them only when the assignment asks for the default.
 installColumnInputs ::
     SessionState -> Catalog -> StatementId -> RelationState -> ColumnDef -> RelationState
 installColumnInputs session catalog sid relation column =
-    (setColumnStorageFeatures (columnName column) (columnStorageFeatures column) relation)
-        { relGeneratedInputs = install (columnGenerated column) (relGeneratedInputs relation)
-        , relDefaultInputs = install (not (columnGenerated column)) (relDefaultInputs relation)
-        , relOwnedSequenceColumns =
-            case columnDefault column of
-                OwnedSequenceDefault -> Set.insert (columnName column) (relOwnedSequenceColumns relation)
-                _ -> relOwnedSequenceColumns relation
-        , relBoundDefaultSequences = case columnDefault column of
-            BoundSequenceDefault ref -> bindDefaultSequence session catalog (columnName column) ref relation
-            LateMariaSequenceDefault ref -> bindLateMariaDefault session catalog (columnName column) ref relation
-            _ -> Map.delete (columnName column) (relBoundDefaultSequences relation)
-        , relPossibleDefaultSequences = case columnDefault column of
-            DuckMacroDefault calls -> bindMacroDefault session catalog (columnName column) calls relation
-            _ -> Map.delete (columnName column) (relPossibleDefaultSequences relation)
-        , relSequenceDefaults =
-            case columnDefault column of
-                OwnedSequenceDefault -> assignOwner (ColumnSequence sid (columnName column))
-                -- MODIFY/CHANGE can keep the same table counter.
-                AutoIncrementDefault ->
-                    Map.insertWith (\_ old -> old) (columnName column) (TableCounter sid) (relSequenceDefaults relation)
-                _ -> Map.delete (columnName column) (relSequenceDefaults relation)
-        }
+    installPg $
+        (setColumnStorageFeatures (columnName column) (columnStorageFeatures column) relation)
+            { relGeneratedInputs = install (columnGenerated column) (relGeneratedInputs relation)
+            , relDefaultInputs = install (not (columnGenerated column)) (relDefaultInputs relation)
+            , relOwnedSequenceColumns =
+                case columnDefault column of
+                    OwnedSequenceDefault -> Set.insert (columnName column) (relOwnedSequenceColumns relation)
+                    _ -> relOwnedSequenceColumns relation
+            , relBoundDefaultSequences = case columnDefault column of
+                BoundSequenceDefault ref -> bindDefaultSequence session catalog (columnName column) ref relation
+                LateMariaSequenceDefault ref -> bindLateMariaDefault session catalog (columnName column) ref relation
+                _ -> Map.delete (columnName column) (relBoundDefaultSequences relation)
+            , relPossibleDefaultSequences = case columnDefault column of
+                DuckMacroDefault calls -> bindMacroDefault session catalog (columnName column) calls relation
+                _ -> Map.delete (columnName column) (relPossibleDefaultSequences relation)
+            , relSequenceDefaults =
+                case columnDefault column of
+                    OwnedSequenceDefault -> assignOwner (ColumnSequence sid (columnName column))
+                    -- MODIFY/CHANGE can keep the same table counter.
+                    AutoIncrementDefault ->
+                        Map.insertWith (\_ old -> old) (columnName column) (TableCounter sid) (relSequenceDefaults relation)
+                    _ -> Map.delete (columnName column) (relSequenceDefaults relation)
+            }
     where
+        installPg = case columnDefault column of
+            PgSequenceDefault timing ref -> installPgDefault session catalog (columnName column) timing ref
+            _ -> id
         assignOwner owner = Map.insert (columnName column) owner (relSequenceDefaults relation)
         inputs = columnValueInputs column
         -- A generated constant is still a generated column. Keep its
@@ -387,6 +394,21 @@ bindMacroDefault session catalog column calls relation =
                     (fmap (uncurry BoundSequenceSlot) . boundDuckDBSequence session catalog)
                     (defaultSequenceCandidates session catalog calls)
                 )
+
+-- An inferred (overloadable) call may allocate, but does not prove that
+-- DROP must fail. Explicit regclass references own the originating object.
+installPgDefault ::
+    SessionState -> Catalog -> Ident -> PgSequenceReference -> NameRef -> RelationState -> RelationState
+installPgDefault session catalog column timing target rel =
+    let bindings = case timing of
+            PgTextReference -> Set.singleton (LatePgSequenceName target)
+            _ -> foldMap (Set.singleton . uncurry EarlyPgSequenceOrigin) (boundPgSequence session catalog target)
+        owned = if timing == PgRegclassReference then bindings else Set.empty
+        possible = if timing == PgRegclassReference then Set.empty else bindings
+     in rel
+            { relBoundDefaultSequences = Map.insert column owned (relBoundDefaultSequences rel)
+            , relPossibleDefaultSequences = Map.insert column possible (relPossibleDefaultSequences rel)
+            }
 
 -- Bind at definition time. An equally named sequence created later is a
 -- different object, and a later USE must not redirect the default.

@@ -70,6 +70,7 @@ import Occam.Dependency.Define (
     bindMacroDefault,
     boundTypeHasResultPeers,
     installColumnInputs,
+    installPgDefault,
     resolveTypeOrDomainDeps,
  )
 import Occam.Dependency.Drop (
@@ -794,6 +795,8 @@ schemaChangeDescendants session catalog key only changes
             ChangeColumnNullability _ -> InheritedChange
             ReplaceColumnType _ _ -> InheritedChange
             ReplaceColumnDefault TrackDefaultChange -> InheritedChange
+            ReplaceColumnDefault PossiblePgDefaultChange -> InheritedChange
+            ReplaceColumnDefault DropPgDefault -> InheritedChange
             _ -> LocalChange
         propagation _ = LocalChange
         scope CheckConstraint {} = InheritedChange
@@ -1448,6 +1451,19 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                             then Map.delete column (relDefaultInputs relation)
                             else Map.insert column (Set.fromList refs) (relDefaultInputs relation)
                     }
+            ReplaceColumnDefault PossiblePgDefaultChange -> preservePgDefault
+            ReplaceColumnDefault DropPgDefault
+                | relKind relation == TableRelation
+                , hasDeclaredColumn relation column
+                , Map.notMember column (relGeneratedInputs relation)
+                , Set.notMember column (relOwnedSequenceColumns relation) ->
+                    relation
+                        { relSequenceDefaults = Map.update keepCounter column (relSequenceDefaults relation)
+                        , relDefaultInputs = Map.delete column (relDefaultInputs relation)
+                        , relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
+                        , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
+                        }
+                | otherwise -> preservePgDefault
             ReplaceColumnDefault (BindMacroDefault calls) ->
                 relation
                     { relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
@@ -1458,6 +1474,20 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                     { relBoundDefaultSequences = bindDefaultSequence session catalog column ref relation
                     , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
                     }
+            ReplaceColumnDefault (BindPgDefault timing ref) ->
+                let proposed = installPgDefault session catalog column timing ref relation
+                    at field rel = Map.findWithDefault Set.empty column (field rel)
+                    previous = at relBoundDefaultSequences relation
+                    next = at relBoundDefaultSequences proposed
+                    certain = Set.intersection previous next
+                    alternatives =
+                        Set.unions
+                            [previous, next, at relPossibleDefaultSequences relation, at relPossibleDefaultSequences proposed]
+                 in proposed
+                        { relBoundDefaultSequences = Map.insert column certain (relBoundDefaultSequences proposed)
+                        , relPossibleDefaultSequences =
+                            Map.insert column (Set.difference alternatives certain) (relPossibleDefaultSequences proposed)
+                        }
             ReplaceColumnDefault (BindLateMariaDefault ref) ->
                 relation {relBoundDefaultSequences = bindLateMariaDefault session catalog column ref relation}
             ReplaceColumnDefault UntrackedDefaultChange ->
@@ -1467,6 +1497,18 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                     }
             ChangeColumnNullability _ -> relation
             OtherColumnAlteration -> relation
+        -- The binder or another action in the same statement can reject
+        -- a replacement. Preserve the old lineage as possible, not certain.
+        preservePgDefault =
+            relation
+                { relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
+                , relPossibleDefaultSequences =
+                    Map.unionWith
+                        Set.union
+                        (Map.restrictKeys (relBoundDefaultSequences relation) (Set.singleton column))
+                        (relPossibleDefaultSequences relation)
+                , relDefaultInputs = Map.insertWith Set.union column (Set.fromList refs) (relDefaultInputs relation)
+                }
         -- A replacement with no sequence can still fail, including a
         -- literal outside the target's range. With no success witness a
         -- later omitted-column INSERT may use the old MariaDB default.
@@ -1475,7 +1517,7 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
             let remaining = Set.filter isLateMaria bindings
              in if Set.null remaining then Nothing else Just remaining
         isLateMaria LateMariaSequenceName {} = True
-        isLateMaria BoundSequenceSlot {} = False
+        isLateMaria _ = False
         keepCounter owner@TableCounter {} = Just owner
         keepCounter ColumnSequence {} = Nothing
         withoutType =

@@ -332,6 +332,7 @@ data BarrierKey
     | ObjectBarrierKey !ObjectKey
     | UserVariableBarrierKey !Ident
     | AnyUserVariableBarrierKey
+    | PgRoutineDDLKey
     | LastInsertIdHistoryKey
     | MariaSequencePreviousKey !SequenceKey !StatementId
     deriving (Eq, Ord, Show)
@@ -458,6 +459,8 @@ data TriggerState = TriggerState
 data DefaultSequenceBinding
     = BoundSequenceSlot !SequenceKey !StatementId
     | LateMariaSequenceName !NameRef
+    | EarlyPgSequenceOrigin !SequenceKey !StatementId
+    | LatePgSequenceName !NameRef
     deriving (Eq, Ord, Show, Generic)
 
 data SequenceState = SequenceState

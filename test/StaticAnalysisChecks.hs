@@ -134,6 +134,75 @@ tests =
                             )
                         )
                     assertBool "still removes unrelated first statement" (StatementId 1 `notElem` map stmtId kept)
+        , testCase "PostgreSQL literal sequence defaults retain the sequence at table definition" $ do
+            let source = "CREATE SEQUENCE s START WITH 17;"
+                declaration = "CREATE TABLE t(i int DEFAULT nextval('s'));"
+                sql = BSC.unlines [source, declaration, "INSERT INTO t DEFAULT VALUES;", "SELECT sum(i) FROM t;"]
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                stmts = map unitStatement units
+                session = parsedInitialSession parsed
+                (graph, _, _, _) = analyzeStatementsForLint session units
+                sliced root =
+                    map
+                        (unStatementId . stmtId)
+                        ( fst
+                            ( staticSliceSQL
+                                sql
+                                stmts
+                                (buildRelaxedGraph session stmts graph)
+                                SliceBackward
+                                (IntSet.singleton root)
+                            )
+                        )
+            assertEqual "CREATE retains the prerequisite" [1, 2] (sliced 2)
+            assertEqual "reading the row retains the input sequence" [1 .. 4] (sliced 4)
+        , testCase
+            "a PostgreSQL sequence rename keeps the original nontransactional allocation across rollback"
+            $ do
+                let rows =
+                        [ "CREATE SEQUENCE public.s START 11;"
+                        , "BEGIN;"
+                        , "ALTER SEQUENCE public.s RENAME TO x;"
+                        , "SELECT pg_catalog.nextval('public.x');"
+                        , "DROP SEQUENCE public.x;"
+                        , "CREATE SEQUENCE public.s START 101;"
+                        , "SELECT pg_catalog.nextval('public.s');"
+                        , "ROLLBACK;"
+                        , "SELECT pg_catalog.nextval('public.s');"
+                        ]
+                    sql = BSC.unlines rows
+                parsed <- parseOrFail PostgreSQL sql
+                let units = parsedUnits parsed
+                    stmts = map unitStatement units
+                    session = parsedInitialSession parsed
+                    (graph, _, _, _) = analyzeStatementsForLint session units
+                    (kept, _) =
+                        staticSliceSQL sql stmts (buildRelaxedGraph session stmts graph) SliceBackward (IntSet.singleton 9)
+                assertEqual "typed ALTER SEQUENCE RENAME" (replicate 9 Nothing) (map unitParseError units)
+                assertBool
+                    "the old generation's allocation survived both rename and DROP"
+                    (StatementId 4 `elem` map stmtId kept)
+        , testCase "PostgreSQL sequence default changes distinguish a rejected SET from a successful DROP" $ do
+            let check change expected = do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE SEQUENCE public.s START 17;"
+                                , "CREATE TABLE public.t(i bigint DEFAULT pg_catalog.nextval('public.s'::pg_catalog.regclass));"
+                                , change
+                                , "INSERT INTO public.t DEFAULT VALUES;"
+                                , "SELECT pg_catalog.currval('public.s');"
+                                ]
+                    parsed <- parseOrFail PostgreSQL sql
+                    let units = parsedUnits parsed
+                        stmts = map unitStatement units
+                        session = parsedInitialSession parsed
+                        (graph, _, _, _) = analyzeStatementsForLint session units
+                        (kept, _) =
+                            staticSliceSQL sql stmts (buildRelaxedGraph session stmts graph) SliceBackward (IntSet.singleton 5)
+                    assertEqual (BSC.unpack change) expected (StatementId 4 `elem` map stmtId kept)
+            check "ALTER TABLE public.t ALTER i SET DEFAULT missing_column;" True
+            check "ALTER TABLE public.t ALTER i DROP DEFAULT;" False
         , testCase "PostgreSQL literal regclass lookups keep catalog history in the relaxed slice" $ do
             let table = "CREATE TABLE t(i int);"
                 shadow =

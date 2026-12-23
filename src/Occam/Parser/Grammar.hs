@@ -359,6 +359,7 @@ data AlterGrammar = AlterGrammar
     , alterViewAsQuery :: !Support
     , alterType :: !Support
     , alterDomain :: !Support
+    , alterSequenceRename :: !Support
     , alterStatistics :: !Support
     , alterTableModifySetting :: !Support
     , alterTableModifyColumn :: !Support
@@ -1160,6 +1161,7 @@ defaultBaseGrammar =
                 , alterViewAsQuery = Unsupported
                 , alterType = Unsupported
                 , alterDomain = Unsupported
+                , alterSequenceRename = Unsupported
                 , alterStatistics = Unsupported
                 , alterTableModifySetting = Unsupported
                 , alterTableModifyColumn = Unsupported

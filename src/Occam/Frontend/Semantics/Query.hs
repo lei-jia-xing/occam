@@ -658,6 +658,7 @@ visitTableConstraint = \case
 visitAlter :: AST.AlterStmt -> VisitM ()
 visitAlter alt = case AST.alterObject alt of
     AST.AlterObjectType -> pure ()
+    AST.AlterObjectSequence -> pure ()
     AST.AlterObjectStatistics -> pure ()
     AST.AlterObjectDomain ->
         forM_ (AST.alterActions alt) \(L _ action) -> case action of

@@ -71,6 +71,8 @@ import Occam.Frontend.Semantics.Query (
  )
 import Occam.Frontend.Semantics.Sequence (
     SequenceEffect (SeqMariaNext, SeqWrite),
+    pgDefaultBindingOps,
+    pgDefaultSequence,
     sequenceExprEffect,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd)
@@ -233,6 +235,12 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
     AST.AlterObjectView -> alterViewFacts ctx visitor stmt baseFacts
     AST.AlterObjectType -> alterTypeFacts ctx stmt baseFacts
     AST.AlterObjectDomain -> alterDomainFacts ctx visitor stmt baseFacts
+    AST.AlterObjectSequence ->
+        case (relationRef ctx (locValue (AST.alterTable stmt)), AST.alterActions stmt) of
+            (Just source, [L _ (AST.AlterRenameTable (L _ destination))])
+                | Just name <- nameFromAST ctx IdentRelation destination ->
+                    appendFactOps [Core.RenamePgSequenceOp source name] baseFacts
+            _ -> appendFactBarriers [unknownAlterBarrier ctx] baseFacts
     AST.AlterObjectStatistics -> alterStatsFacts ctx stmt baseFacts
     AST.AlterObjectTable -> case relationRef ctx (locValue (AST.alterTable stmt)) of
         Nothing ->
@@ -281,7 +289,7 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
             AST.AlterDelete {} -> True
             _ -> False
         stepAction table (chAcc, opAcc, bAcc) (L sp action) =
-            let (chs, ops, bs) = alterChange ctx visitor table sp (renameSourceRequirement stmt) action
+            let (chs, ops, bs) = alterChange ctx visitor table sp stmt action
              in (chAcc ++ chs, opAcc ++ ops, bAcc ++ bs)
 
 -- DuckDB rejects these ALTER declarations even if ALTER TABLE IF EXISTS
@@ -436,10 +444,10 @@ alterChange ::
     VisitorState ->
     Core.NameRef ->
     ByteSpan ->
-    Core.RenameSourceRequirement ->
+    AST.AlterStmt ->
     AST.AlterAction ->
     ([Core.AlterChange], [Core.CatalogOp], [Core.ScopedBarrier])
-alterChange ctx visitor table actionSpan renameRequirement action =
+alterChange ctx visitor table actionSpan stmt action =
     case action of
         AST.AlterAddColumn ifNotExists cols position ->
             let chs =
@@ -476,7 +484,7 @@ alterChange ctx visitor table actionSpan renameRequirement action =
             ( []
             ,
                 [ Core.RenameOp
-                    renameRequirement
+                    (renameSourceRequirement stmt)
                     ( Core.RenameColumnOp
                         table
                         (canonicalIdent ctx IdentColumn oldPart)
@@ -504,6 +512,7 @@ alterChange ctx visitor table actionSpan renameRequirement action =
                 refs = alterOpColumns ctx colAct
                 typeOps =
                     alterOpTypeOps ctx table col colAct
+                        ++ concat [pgDefaultBindingOps ctx expr | AST.AlterSetDefault (L _ expr) <- [colAct]]
                         ++ [ Core.ReadOp (Core.ReadFact ref Core.ReadSchema [] False)
                            | AST.AlterSetDefault (L _ expr) <- [colAct]
                            , Just (SeqMariaNext ref) <- [sequenceExprEffect ctx expr]
@@ -527,9 +536,17 @@ alterChange ctx visitor table actionSpan renameRequirement action =
                         | ctxDialect ctx == MariaDB
                         , Just (SeqMariaNext ref) <- sequenceExprEffect ctx expr ->
                             Core.ReplaceColumnDefault (Core.BindLateMariaDefault ref)
+                        | Just (timing, ref) <- pgDefaultSequence ctx expr ->
+                            Core.ReplaceColumnDefault (Core.BindPgDefault timing ref)
                     AST.AlterSetDefault arg
                         | calls@(_ : _) <- defaultMacroCalls ctx arg ->
                             Core.ReplaceColumnDefault (Core.BindMacroDefault calls)
+                    AST.AlterDropDefault
+                        | ctxDialect ctx == PostgreSQL
+                        , [_] <- AST.alterActions stmt ->
+                            Core.ReplaceColumnDefault Core.DropPgDefault
+                    AST.AlterDropDefault | ctxDialect ctx == PostgreSQL -> Core.ReplaceColumnDefault Core.PossiblePgDefaultChange
+                    AST.AlterSetDefault {} | ctxDialect ctx == PostgreSQL -> Core.ReplaceColumnDefault Core.PossiblePgDefaultChange
                     AST.AlterSetDefault {} -> defaultChange
                     AST.AlterDropDefault -> defaultChange
                     _ -> Core.OtherColumnAlteration
@@ -541,7 +558,7 @@ alterChange ctx visitor table actionSpan renameRequirement action =
             let oldName = canonicalIdent ctx IdentColumn oldPart
                 newName = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
                 renameOps =
-                    [ Core.RenameOp renameRequirement (Core.RenameColumnOp table oldName newName False)
+                    [ Core.RenameOp (renameSourceRequirement stmt) (Core.RenameColumnOp table oldName newName False)
                     | oldName /= newName
                     ]
                 typeOps = columnDefinitionTypeRefs ctx table cdef
@@ -559,7 +576,8 @@ alterChange ctx visitor table actionSpan renameRequirement action =
             case nameFromAST ctx IdentRelation newName of
                 Just n ->
                     let (target, placement) = tableRenameTarget ctx table n
-                     in resolvedRelationOp (Core.RenameOp renameRequirement (Core.RenameRelation table target placement))
+                     in resolvedRelationOp
+                            (Core.RenameOp (renameSourceRequirement stmt) (Core.RenameRelation table target placement))
                 Nothing -> unknownAlter
         AST.AlterAttachPartition (L _ partName) bound ->
             case relationRef ctx partName of

@@ -320,6 +320,8 @@ data TxFrame = TxFrame
     , frameCatalog :: !Catalog
     , frameSession :: !SessionState
     , frameSavepoints :: ![Savepoint]
+    , framePgSequenceWrites :: !(Map StatementId (Set StatementId))
+    -- ^ Nontransactional allocations keyed by creation origin, not a name registry.
     , frameDeferredCheck :: !Bool
     }
     deriving (Eq, Show)
@@ -380,6 +382,7 @@ initialScanState initSession =
                             , frameCatalog = emptyCatalog
                             , frameSession = session
                             , frameSavepoints = []
+                            , framePgSequenceWrites = Map.empty
                             , frameDeferredCheck = False
                             }
                         ]
@@ -407,6 +410,7 @@ data Eval = Eval
     , evalDropForeignKeyCheck :: !(Maybe Bool)
     -- ^ During SQLite implicit deletes, whether a row-dependent FK check was reached.
     , evalFrameId :: !(Maybe Int)
+    , evalPgSequenceOrigins :: !(Set StatementId)
     , evalDeferredCheck :: !Bool
     , evalTransactionActive :: !Bool
     , evalTransactionBoundary :: Maybe StatementId
@@ -432,6 +436,7 @@ initialEval sid state =
         , evalCapturedCascades = Nothing
         , evalDropForeignKeyCheck = Nothing
         , evalFrameId = frameId <$> listToMaybe (scanTransactions state)
+        , evalPgSequenceOrigins = Set.empty
         , evalDeferredCheck = False
         , evalTransactionActive = active
         , evalTransactionBoundary = if active then transactionOpener state else scanLastTransactionExit state
@@ -573,6 +578,16 @@ evalToState eval state =
         { scanCatalog = evalCatalog eval
         , scanSession = evalSession eval
         , scanTransactions = case scanTransactions state of
-            frame : rest | evalDeferredCheck eval -> frame {frameDeferredCheck = True} : rest
+            frame : rest
+                | evalDeferredCheck eval || not (Set.null (evalPgSequenceOrigins eval)) ->
+                    frame
+                        { frameDeferredCheck = frameDeferredCheck frame || evalDeferredCheck eval
+                        , framePgSequenceWrites =
+                            Set.foldr
+                                (\origin -> Map.insertWith Set.union origin (Set.singleton (evalCurrentStatement eval)))
+                                (framePgSequenceWrites frame)
+                                (evalPgSequenceOrigins eval)
+                        }
+                        : rest
             frames -> frames
         }
