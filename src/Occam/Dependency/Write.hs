@@ -112,6 +112,8 @@ import Occam.Dependency.Query (
     relationTargetDeps,
     relationWriteDeps,
     sequenceAccessDeps,
+    sqliteEponymousHeaderDeps,
+    sqliteEponymousHeaderField,
     sqliteExactRelationSlotHasIndex,
     sqliteExplicitSlot,
     sqlitePhysicalKeyColumns,
@@ -549,8 +551,18 @@ finishRead session relationKeys sequenceKeys readFact eval
         let fallbackKey = relationFallbackKey session (readSource readFact)
          in addTouches
                 (RelationBarrierKey fallbackKey : relationSchemaBarrierKeys fallbackKey)
-                (protectUnboundOwner eval)
+                (protectUnboundOwner (addDeps headerDeps observed))
     | otherwise = eval
+    where
+        observed
+            | readMode readFact /= ReadSchema
+            , Just (_, field) <- sqliteEponymousHeaderField session (readSource readFact)
+            , Set.member field (sessSqlitePossibleAliasedHeaders session) =
+                eval {evalSqliteHeaderNeedsPrefix = True}
+            | otherwise = eval
+        headerDeps
+            | readMode readFact == ReadSchema = Set.empty
+            | otherwise = sqliteEponymousHeaderDeps session (evalCatalog eval) (readSource readFact)
 
 -- | Variant of 'processRead' parameterized by custom relation-key resolution (used by views).
 processReadWith ::
@@ -575,7 +587,20 @@ processReadWith enclosing resolveRelKeys eval readFact =
             ObserveLiveCatalog -> addDeps (evalPriorCatalogChanges current) current
             SamplePhysicalOrder -> addBarrier (ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing) current
             ExpandDuckMacro call -> processMacroCall ReadData call current
-     in Foldable.foldl' applyEffect eval viewEffects
+        ref = readSource readFact
+        mayVisitTemp = case nameRefName ref of
+            Name [_] -> True
+            Name [Ident "temp", _] -> True
+            _ -> nameRefTemp ref
+        -- A storage change can destroy a shadowing TEMP table. A repeated or
+        -- failed change can leave it alive. Neither binding is certain here.
+        observed
+            | mayVisitTemp
+            , isJust (sessSqliteTempStoreChange session)
+            , isJust (sqliteEponymousHeaderField session ref) =
+                eval {evalSqliteHeaderNeedsPrefix = True}
+            | otherwise = eval
+     in Foldable.foldl' applyEffect observed viewEffects
             & applyRelationReads enclosing (resolveRelKeys session) session catalog readFact relationKeys
             & applySequenceReads catalog readFact sequenceKeys
             & addReadBarriers (historySensitiveInputBarriers enclosing session catalog readFact relationKeys)

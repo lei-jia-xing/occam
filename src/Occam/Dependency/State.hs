@@ -141,6 +141,7 @@ import Occam.Core.Semantics (
     SearchPathEntry (..),
     SessionInit (..),
     SessionValue (..),
+    SqliteHeaderField,
     ViewSourceBinding,
  )
 import Occam.Core.Types (StatementId)
@@ -185,6 +186,11 @@ data SessionState = SessionState
     , sessAttachedSchemas :: ![Ident]
     -- ^ SQLite attached database names in attachment order (after temp and main).
     , sessDuckCatalogChoice :: !(Maybe StatementId)
+    , sessSqlitePossibleAliasedHeaders :: !(Set SqliteHeaderField)
+    -- ^ An opaque file-backed write might reach the same file under another alias or main.
+    , sessSqliteTempStoreChange :: !(Maybe StatementId)
+    -- ^ Storage-change attempts are connection history, not transactional header values.
+    , sessSqliteAttachmentEvent :: !(Maybe StatementId)
     , sessOpaqueAttachBy :: !(Map Ident StatementId)
     , sessAttachedBy :: !(Map Ident StatementId)
     , sessDetachedBy :: !(Map Ident StatementId)
@@ -220,6 +226,9 @@ sessionFromInit SessionInit {..} =
         , sessForeignKeyActionsFireTriggers = sessionForeignKeyActionsFireTriggers
         , sessAttachedSchemas = []
         , sessDuckCatalogChoice = Nothing
+        , sessSqlitePossibleAliasedHeaders = Set.empty
+        , sessSqliteTempStoreChange = Nothing
+        , sessSqliteAttachmentEvent = Nothing
         , sessOpaqueAttachBy = Map.empty
         , sessAttachedBy = Map.empty
         , sessDetachedBy = Map.empty
@@ -315,6 +324,7 @@ data ScanState = ScanState
     , scanCatalogChanges :: !(Set StatementId)
     , scanUncertainRollbackTail :: !(Maybe StatementId)
     -- ^ Until the run ends, elapsed effects may originate from either transaction outcome.
+    , scanSqliteHeaderCheckpoint :: !(Maybe StatementId)
     , scanPriorStatements :: !(Set StatementId)
     }
 
@@ -336,6 +346,7 @@ initialScanState initSession =
                 , scanSchemaTouchersEmpty = Set.empty
                 , scanCatalogChanges = Set.empty
                 , scanUncertainRollbackTail = Nothing
+                , scanSqliteHeaderCheckpoint = Nothing
                 , scanPriorStatements = Set.empty
                 }
      in if sessAutocommit session
@@ -363,6 +374,7 @@ data Eval = Eval
     { evalCurrentStatement :: !StatementId
     , evalPriorCatalogChanges :: !(Set StatementId)
     -- ^ Shared scan frontier for a direct or deferred live catalog read.
+    , evalSqliteHeaderNeedsPrefix :: !Bool
     , evalDeps :: !(Set StatementId)
     , evalTouches :: !(Set BarrierKey)
     , evalBarriers :: ![ScopedBarrier]
@@ -391,6 +403,7 @@ initialEval sid state =
     Eval
         { evalCurrentStatement = sid
         , evalPriorCatalogChanges = scanCatalogChanges state
+        , evalSqliteHeaderNeedsPrefix = False
         , evalDeps = Set.empty
         , evalTouches = Set.empty
         , evalBarriers = []

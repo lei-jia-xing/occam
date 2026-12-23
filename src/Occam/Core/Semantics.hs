@@ -31,6 +31,8 @@ module Occam.Core.Semantics (
     mapDmlTarget,
     CatalogOp (..),
     SqliteHeaderField (..),
+    SqliteHeaderDatabase (..),
+    sqliteHeaderField,
     SemanticFacts (..),
 ) where
 
@@ -226,6 +228,15 @@ data RuleMutation = SetRule !RuleAction | RemoveRule
 data SqliteHeaderField = SqliteUserVersion | SqliteApplicationId
     deriving (Eq, Ord, Show)
 
+data SqliteHeaderDatabase owner = SqliteMainHeader | SqliteTempHeader | SqliteAttachedHeader !owner
+    deriving (Eq, Ord, Show)
+
+sqliteHeaderField :: Text -> Maybe SqliteHeaderField
+sqliteHeaderField = \case
+    "user_version" -> Just SqliteUserVersion
+    "application_id" -> Just SqliteApplicationId
+    _ -> Nothing
+
 -- | DDL or schema catalog operation emitted by a single SQL statement.
 data CatalogOp
     = DefineTableOp !TableDef
@@ -262,8 +273,10 @@ data CatalogOp
     | -- An opaque routine CREATE/DROP is a catalog mutation even when its
       -- global effect barrier is relaxed. No routine body is executed here.
       RecordRoutineDDLOp
-    | ReadSqliteMainHeaderOp !SqliteHeaderField
-    | WriteSqliteMainHeaderOp !SqliteHeaderField
+    | ReadSqliteHeaderOp !(SqliteHeaderDatabase Ident) !SqliteHeaderField
+    | WriteSqliteHeaderOp !(SqliteHeaderDatabase Ident) !SqliteHeaderField
+    | ObserveSqliteTempStoreChangeOp
+    | ReadSqliteTempStoreOp
     | ReadFieldOp !SourceColumn
     | ReadTypeOp !TypeRefOp
     | -- Check the write's transaction access without interpreting its

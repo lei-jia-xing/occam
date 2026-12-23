@@ -289,10 +289,10 @@ pragmaFacts ctx stmt baseFacts =
                     then (appendFactOps [metaOp] baseFacts, False)
                     else pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) (appendFactOps [metaOp] baseFacts)
             | ctxDialect ctx == SQLite
-            , sqlitePragmaQualifier stmt `elem` [Just [], Just [Core.Ident "main"]]
-            , Just field <- sqliteHeaderField name ->
-                let op = maybe Core.ReadSqliteMainHeaderOp (const Core.WriteSqliteMainHeaderOp) mValue
-                 in (appendFactOps [op field] baseFacts, False)
+            , Just database <- headerDatabase
+            , Just field <- Core.sqliteHeaderField name ->
+                let op = maybe Core.ReadSqliteHeaderOp (const Core.WriteSqliteHeaderOp) mValue
+                 in (appendFactOps [op database field] baseFacts, False)
             | ctxDialect ctx == SQLite
             , name == "foreign_keys"
             , isNothing (sqlitePragmaQualifier stmt) ->
@@ -330,21 +330,26 @@ pragmaFacts ctx stmt baseFacts =
             -- Changing temp_store destroys the connection's temporary objects.
             -- https://www.sqlite.org/pragma.html#pragma_temp_store
             | ctxDialect ctx == SQLite
-            , name == "temp_store"
-            , isNothing mValue ->
-                pragmaInertResult baseFacts
+            , name `elem` ["temp_store", "temp_store_directory"] ->
+                case mValue of
+                    Nothing -> (appendFactOps [Core.ReadSqliteTempStoreOp] baseFacts, False)
+                    Just _ ->
+                        pragmaBarrierResult
+                            (Just (TE.decodeUtf8 (unitSource ctx)))
+                            (appendFactOps [Core.ObserveSqliteTempStoreChangeOp] baseFacts)
             | name `elem` ["journal_mode", "synchronous", "cache_size", "page_size"] ->
                 pragmaStorageFacts ctx name mValue baseFacts
             | otherwise ->
                 pragmaBarrierResult (Just (TE.decodeUtf8 (unitSource ctx))) baseFacts
     where
         mValue = AST.pragmaValue stmt
-
-sqliteHeaderField :: Text -> Maybe Core.SqliteHeaderField
-sqliteHeaderField = \case
-    "user_version" -> Just Core.SqliteUserVersion
-    "application_id" -> Just Core.SqliteApplicationId
-    _ -> Nothing
+        headerDatabase = case AST.nameParts (locValue (AST.pragmaName stmt)) of
+            [_] -> Just Core.SqliteMainHeader
+            [L _ schema, _] -> Just $ case canonicalIdent ctx IdentRelation schema of
+                Core.Ident "main" -> Core.SqliteMainHeader
+                Core.Ident "temp" -> Core.SqliteTempHeader
+                alias -> Core.SqliteAttachedHeader alias
+            _ -> Nothing
 
 -- CHECK enforcement is a connection flag, including when addressed through
 -- main or temp. Unlike database-header PRAGMAs, it survives ROLLBACK.
