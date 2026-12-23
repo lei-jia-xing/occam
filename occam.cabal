@@ -137,6 +137,7 @@ library
     Occam.Dependency.Session
     Occam.Dependency.State
     Occam.Dependency.State.Catalog
+    Occam.Dependency.State.EventHistory
     Occam.Dependency.Transaction
     Occam.Dependency.Write
     Occam.Evaluation.Execution

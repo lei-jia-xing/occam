@@ -31,7 +31,7 @@ import Occam.Core.Schema (
     ColumnDrop (..),
     ColumnNullabilityChange (SetColumnNotNull),
     ConflictAction (ConflictExplicitRollback),
-    DataWrite (dataWriteKind),
+    DataWrite (dataWriteKind, dataWriteTarget),
     DropObject (DropRelation),
     DropOp (dropObjects),
     ForeignKey (..),
@@ -39,7 +39,7 @@ import Occam.Core.Schema (
     Name (..),
     NameRef (..),
     ReadFact (ReadFact, readColumns, readSource),
-    ReadMode (ReadSchema),
+    ReadMode (ReadData, ReadSchema),
     RelationKind (MaterializedViewRelation, TableRelation, ViewRelation),
     RenameOp (..),
     SqliteErrorPolicy (SqliteRollback),
@@ -136,8 +136,10 @@ import Occam.Dependency.State (
     recordRelationNameEvent,
     recordWriteInputs,
     relColumns,
+    rememberInputs,
     transactionActive,
  )
+import Occam.Dependency.State.EventHistory (eventBodies, eventInputs, recordEvent)
 import Occam.Dependency.Transaction (
     applyTxEffects,
     ensureFrame,
@@ -638,6 +640,35 @@ processOp scan sid op =
             | isJust (scanLastCursorEvent scan) -> modify' (addDeps (cursorHistoryDeps scan))
             | otherwise -> pure ()
         RecordRoutineDDLOp -> pure ()
+        RecordDuckPreparedOp name plan -> modify' \current ->
+            let session = evalSession current
+                old = Map.lookup name (sessDuckPrepared session)
+                entries = Map.insert name (recordEvent sid plan old) (sessDuckPrepared session)
+                boundary = [previous | evalTransactionActive current, Just previous <- [evalTransactionBoundary current]]
+                -- Recreating a live input with the same spelling must retain
+                -- its intervening DROP if PREPARE keeps the old definition.
+                bound = maybe current (const (rememberInputs (evalDeps current) current)) plan
+             in (addDeps (Set.fromList boundary <> foldMap eventInputs old) bound)
+                    { evalSession = session {sessDuckPrepared = entries}
+                    }
+        ExecuteDuckPreparedOp name -> modify' \current ->
+            case Map.lookup name (sessDuckPrepared (evalSession current)) of
+                Nothing -> current
+                Just history ->
+                    -- Binding or an argument can fail, so the pre-execution
+                    -- rows are also a possible outcome of an attempted write.
+                    -- Preserve their lineage before ordinary DML processing
+                    -- can replace it. Nothing here evaluates SQL parameters.
+                    let plans = eventBodies history
+                        targets = Set.fromList [dataWriteTarget w | plan <- plans, WriteDataOp w <- factOps plan]
+                        start =
+                            foldl'
+                                (\acc ref -> processRead acc (ReadFact ref ReadData [] False))
+                                (addDeps (eventInputs history) current)
+                                targets
+                        replay acc plan =
+                            foldl' (flip addBarrier) (execState (processOps scan sid (factOps plan)) acc) (factBarriers plan)
+                     in foldl' replay start plans
         ObserveDuckCatalogChoice -> modify' \eval ->
             let session = evalSession eval
              in (addDeps (Set.fromList (catMaybes [sessDuckCatalogChoice session])) eval)
