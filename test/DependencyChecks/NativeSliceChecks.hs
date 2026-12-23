@@ -3,6 +3,7 @@ module DependencyChecks.NativeSliceChecks (nativeSliceChecks, duckdbNativeSliceC
 import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
+import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -38,6 +39,7 @@ import Occam.Parser (
  )
 import Occam.Reducer (cutRemovedStatementIds)
 import Occam.Slicer (backwardSlice)
+import SemanticAlignmentChecks.SliceAssertions (parseAndSlice, relaxedBackwardSlice)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
@@ -1099,6 +1101,41 @@ duckdbNativeSliceChecks =
     testGroup
         "Execute DuckDB dependency slices"
         [ generatedNativeSliceChecks DuckDB
+        , testCase "DuckDB implicit MERGE INSERT pairs sequence defaults with the native source order" $
+            forM_ ["INSERT BY NAME", "INSERT (j) VALUES (x.j)"] $ \action -> do
+                let input =
+                        [ "CREATE SEQUENCE seq START 11;"
+                        , "CREATE TABLE t(i INT DEFAULT nextval('seq'),j INT);"
+                        , "CREATE TABLE noise(x INT);"
+                        , "CREATE TABLE s(k INT PRIMARY KEY,j INT);"
+                        , "INSERT INTO s VALUES(1,7),(2,8);"
+                        , "UPDATE s SET k=3 WHERE k=1;"
+                        , "MERGE INTO t USING (SELECT j FROM s) x ON false WHEN NOT MATCHED THEN " <> action <> ";"
+                        , "SELECT i,j FROM t ORDER BY i;"
+                        ]
+                    expected = "SELECT * FROM (VALUES (11,8),(12,7)) t(i,j) ORDER BY i;"
+                    changed = "SELECT * FROM (VALUES (11,7),(12,8)) t(i,j) ORDER BY i;"
+                    sql = BSC.unlines input
+                -- Strict mode intentionally keeps global deferred-expression
+                -- history; unrelated SQL must disappear from the CLI's relaxed cut.
+                checkNativeSlice DuckDB input expected [] [(6, changed)]
+                (parsed, graph, _, _) <- parseAndSlice DuckDB sql 8
+                let (kept, cut) = relaxedBackwardSlice sql parsed graph 8
+                assertEqual "exact CLI slice drops only the noise" (IntSet.fromList [1, 2, 4, 5, 6, 7, 8]) kept
+                oracle <- generateDuckDBContractTimeout 5000000 expected >>= either (assertFailure . show) pure
+                assertEqual "CLI slice preserves native order" OracleAccepted
+                    =<< duckdbContractOracleTimeout 5000000 oracle cut
+        , testCase "DuckDB MATCHED may implicitly insert another row with omitted defaults" $
+            checkNativeSlice
+                DuckDB
+                [ "CREATE TABLE t(i INT DEFAULT 42,j INT);"
+                , "INSERT INTO t VALUES(3,1);"
+                , "MERGE INTO t USING (SELECT 7 AS j) s ON true WHEN MATCHED THEN INSERT BY NAME;"
+                , "SELECT i,j FROM t ORDER BY i;"
+                ]
+                "SELECT * FROM (VALUES (3,1),(42,7)) t(i,j) ORDER BY i;"
+                []
+                [(3, "SELECT 3 AS i,1 AS j;")]
         , testCase "DuckDB a bound default advances an already-observed sequence" $
             checkNativeSlice
                 DuckDB

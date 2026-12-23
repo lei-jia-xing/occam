@@ -182,6 +182,9 @@ visitStatementAt isNested stmt = do
             -- Implicit assignments consume the derived source's complete projection.
             let implicit (L _ clause) = case AST.mergeClauseAction clause of
                     AST.MergeUpdateByName _ -> True
+                    AST.MergeInsertByName _ -> True
+                    AST.MergeUpdateByPosition _ -> True
+                    AST.MergeInsertByPosition _ -> True
                     _ -> False
             unless (any implicit (AST.mergeClauses merge)) (visitTableRef visitQ (AST.mergeSource merge))
             traverse_ visitE (AST.mergeMatchExpression (AST.mergeMatch merge))
@@ -190,6 +193,9 @@ visitStatementAt isNested stmt = do
                 case AST.mergeClauseAction mc of
                     AST.MergeUpdate assigns -> forM_ assigns (traverse_ visitE . AST.assignmentExpressions . locValue)
                     AST.MergeUpdateByName _ -> pure ()
+                    AST.MergeInsertByName _ -> pure ()
+                    AST.MergeUpdateByPosition _ -> pure ()
+                    AST.MergeInsertByPosition _ -> pure ()
                     AST.MergeInsert _ vals -> mapM_ visitE vals
                     AST.MergeInsertDefaultValues -> pure ()
                     AST.MergeDelete -> pure ()

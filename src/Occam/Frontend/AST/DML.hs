@@ -315,6 +315,9 @@ data MergeAction
     = MergeUpdate ![Located Assignment]
     | -- | Bound source output names, not synthetic assignments.
       MergeUpdateByName ![NamePart]
+    | MergeInsertByName ![NamePart]
+    | MergeUpdateByPosition !Int
+    | MergeInsertByPosition !Int
     | MergeInsert ![Located NamePart] ![Located Expr]
     | MergeInsertDefaultValues
     | MergeDelete

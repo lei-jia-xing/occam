@@ -184,6 +184,7 @@ import Occam.Dependency.Schema (schemaContents)
 import Occam.Dependency.State (
     AllocationOwner (..),
     Catalog (..),
+    ColumnShape (..),
     ConstraintState (..),
     DefinitionState (..),
     DomainState (..),
@@ -207,10 +208,13 @@ import Occam.Dependency.State (
     ambiguousMutation,
     clearRelationObjects,
     configuredSearchPath,
+    declaredShape,
     definedRelationKind,
     duckDBReadOnlyCatalogBarrier,
     duckDBReadOnlyRelationBarrier,
     effectiveCurrentUser,
+    hasDeclaredColumn,
+    hasDeclaredColumns,
     insertRelation,
     lookupRelation,
     modifyCatalog,
@@ -219,6 +223,7 @@ import Occam.Dependency.State (
     newRelation,
     recordCopiedInputs,
     recordExternalInputs,
+    relColumns,
     setColumnStorageFeatures,
  )
 import Occam.Dependency.Write (processRead, processReadWith)
@@ -410,8 +415,11 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         { relDefinition = Just sid
         , relCreationFallbacks =
             creationFallbacks session catalog (NameRef (tableName definition) (tableTemporary definition))
-        , relColumns =
-            Set.fromList (map columnName (tableColumns definition)) `Set.union` foldMap relColumns copies
+        , relColumnShape =
+            let names = map columnName (tableColumns definition)
+             in if null (tableLike definition) && not (tableFromQuery definition) && null copies
+                    then declaredShape names
+                    else UnorderedColumns (Set.fromList names `Set.union` foldMap relColumns copies)
         , relColumnTypes = Map.unionsWith Set.union (map relColumnTypes copies)
         , relColumnDomains = Map.unionsWith Set.union (map relColumnDomains copies)
         , relPossibleTypes = inheritedTypes
@@ -563,7 +571,7 @@ incompleteLikeSnapshot (LikeColumnSnapshot, [source]) =
         || relOpaqueLike source
         || not (Set.null (relInheritParents source))
         || not (Set.null (relPartitionParents source))
-        || ( Set.null (relColumns source)
+        || ( not (hasDeclaredColumns source)
                 && (relKind source /= TableRelation || not (null (relSourceReads source)))
            )
 incompleteLikeSnapshot _ = True
@@ -654,7 +662,7 @@ resolveOutputTypeDeps session catalog refs =
         copiedOutputs rel ref
             | relKind rel == TableRelation
             , relFromQuery rel
-            , not (Set.null (relColumns rel))
+            , hasDeclaredColumns rel
             , relColumns rel `Set.isSubsetOf` Map.findWithDefault Set.empty ref selected =
                 postgresBoundTypeCandidates session catalog rel
             | otherwise = (Set.empty, Set.empty)
@@ -678,7 +686,7 @@ outputColumnOwners session catalog key =
 
 knownOutputColumn :: Ident -> RelationState -> Bool
 knownOutputColumn col rel =
-    Set.member col (relColumns rel)
+    hasDeclaredColumn rel col
         || Map.member col (relColumnTypes rel)
         || Map.member col (relColumnDomains rel)
 
@@ -1117,7 +1125,7 @@ processDefineView sid definition =
                     , relPossibleTypes = typeCandidates <> Foldable.fold outputTypesMap <> Foldable.fold outputDomainsMap
                     , relViewBindDeps = bindings
                     , relViewReadEffects = viewReadEffects definition
-                    , relColumns = Set.fromList (viewColumns definition)
+                    , relColumnShape = UnorderedColumns (Set.fromList (viewColumns definition))
                     , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
                     , relUnresolvedSources = unresolved
                     , relSourceReads = sourceReads
@@ -1193,7 +1201,7 @@ resolveIndexInputs catalog keys def
     | indexShape def /= ComputedIndex = def
     | [key] <- keys
     , Just owner <- Map.lookup key (catalogRelations catalog)
-    , all (`Set.member` relColumns owner) (indexColumns def) =
+    , all (hasDeclaredColumn owner) (indexColumns def) =
         def
     | otherwise = def {indexShape = OpaqueIndex}
 
@@ -1287,12 +1295,12 @@ knownConditionalIndex session catalog def [table] key@(NamedIndexKey name@(Name 
     , Just owner <- lookupRelation catalog table
     , isJust (relDefinition owner)
     , relKind owner == TableRelation
-    , not (Set.null (relColumns owner))
+    , hasDeclaredColumns owner
     , indexShape def == PlainIndex
     , not (null (indexColumns def))
     , Map.notMember (indexRelationKey session name) (catalogRelations catalog) =
         isJust (Map.lookup key (catalogIndexes catalog) >>= indexDefinition)
-            || ( all (`Set.member` relColumns owner) (indexColumns def)
+            || ( all (hasDeclaredColumn owner) (indexColumns def)
                     && not (relFromQuery owner)
                     && (not (indexUnique def) || Set.null (relDataWrites owner))
                )

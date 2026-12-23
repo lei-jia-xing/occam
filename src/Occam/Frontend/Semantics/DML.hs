@@ -682,6 +682,7 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                         ]
                     isInsert = \case
                         Core.MergeAdds {} -> True
+                        Core.MergeAddsPosition {} -> True
                         _ -> False
                     dw =
                         Core.DataWrite
@@ -700,6 +701,7 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                         | ctxDialect ctx == DuckDB
                         , L _ clause <- AST.mergeClauses m
                         , supplied <- case AST.mergeClauseAction clause of
+                            AST.MergeInsertByName cols -> [map (canonicalIdent ctx IdentColumn) cols]
                             AST.MergeInsertDefaultValues -> [[]]
                             AST.MergeInsert cols vals
                                 | not (null cols) ->
@@ -722,6 +724,9 @@ mergeArm :: AnalysisContext -> AST.MergeAction -> Maybe (Core.MergeArm Core.Iden
 mergeArm ctx = \case
     AST.MergeUpdate assigns -> Just (Core.MergeSets (assignmentColumns ctx assigns))
     AST.MergeUpdateByName cols -> Just (Core.MergeSets (map (canonicalIdent ctx IdentColumn) cols))
+    AST.MergeInsertByName cols -> Just (Core.MergeAdds (map (canonicalIdent ctx IdentColumn) cols))
+    AST.MergeUpdateByPosition width -> Just (Core.MergeSetsPosition width)
+    AST.MergeInsertByPosition width -> Just (Core.MergeAddsPosition width)
     AST.MergeInsert cols _ -> Just (Core.MergeAdds (map (canonicalIdent ctx IdentColumn . locValue) cols))
     AST.MergeInsertDefaultValues -> Just (Core.MergeAdds [])
     AST.MergeDelete -> Just Core.MergeRemoves

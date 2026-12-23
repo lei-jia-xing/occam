@@ -39,7 +39,7 @@ import Occam.Parser (
     parseSQL,
  )
 import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.HUnit (assertEqual, assertFailure, testCase)
+import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
 tests :: TestTree
 tests =
@@ -720,6 +720,15 @@ assembleColumnsTests =
             tgtB <- findTarget targets "b"
             assertEqual "b free" Nothing (targetBlocked tgtB)
             assertEqual "3 sites" 3 (length (targetSites tgtB))
+        , testCase "DuckDB positional MERGE protects the target width but not unrelated tables" $ do
+            let sql =
+                    "CREATE TABLE t(a INT, b INT); CREATE TABLE u(c INT, loose INT); INSERT INTO u(c, loose) VALUES (1, 2); MERGE INTO t USING (SELECT 3 AS x, 7 AS y) s ON false WHEN NOT MATCHED THEN INSERT BY POSITION;"
+            (_, targets) <- parseAndAssemble DuckDB sql
+            forM_ ["a", "b"] $ \name -> do
+                target <- findTarget targets name
+                assertBool "no unpaired target-width deletion" (isJust (targetBlocked target))
+            assertEqual "an unrelated table stays editable" Nothing . targetBlocked
+                =<< findTarget targets "loose"
         , testCase "PostgreSQL alter column USING and ROLLBACK AND CHAIN" do
             let sql1 =
                     "CREATE TABLE t(a INT, b INT, c INT);\nALTER TABLE t ALTER COLUMN a TYPE BIGINT USING (a + b);\nINSERT INTO t(a, b, c) VALUES (1, 2, 3);"

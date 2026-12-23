@@ -149,12 +149,15 @@ import Occam.Dependency.State (
     addDeps,
     addTouches,
     ambiguousMutation,
+    appendShapeColumn,
     definedRelationKind,
     deleteConstraint,
     deleteIndex,
     deleteStatistics,
     duckDBDeclaredColumns,
     duckDBReadOnlyRelationBarrier,
+    forgetShapeOrder,
+    hasDeclaredColumn,
     insertRelation,
     lookupRelation,
     modifyCatalog,
@@ -162,6 +165,7 @@ import Occam.Dependency.State (
     nameLast,
     newRelation,
     recordExternalInputs,
+    removeShapeColumns,
     setColumnStorageFeatures,
     sqliteDeclaredColumns,
  )
@@ -396,13 +400,13 @@ sqliteColumnAlterFailure session catalog key changes
                 | Just columns <- sqliteDeclaredColumns owner
                 , lastOrdinaryColumn owner columns column ->
                     Just "SQLite DROP COLUMN cannot remove the last ordinary column"
-                | Set.member column (relColumns owner)
+                | hasDeclaredColumn owner column
                 , tableOwnedConstraintUsesColumn tableKeyConstraint catalog key owner column ->
                     Just "SQLite DROP COLUMN cannot remove a table-owned key column"
-                | Set.member column (relColumns owner)
+                | hasDeclaredColumn owner column
                 , any (knownIndex . snd) (dropColumnIndexes catalog key owner column) ->
                     Just "SQLite DROP COLUMN leaves a live index that reads the column"
-                | Set.member column (relColumns owner)
+                | hasDeclaredColumn owner column
                 , survivingGeneratedReads owner column ->
                     Just "SQLite DROP COLUMN leaves a generated column that reads the column"
             _ -> Nothing
@@ -447,7 +451,7 @@ survivingGeneratedReads owner input =
     where
         readsInput (output, inputs) =
             output /= input
-                && Set.member output (relColumns owner)
+                && hasDeclaredColumn owner output
                 && Set.member input inputs
 
 -- Even an index on a different column depends on this table's catalog
@@ -482,19 +486,19 @@ duckColumnAlterFailure eval key changes
                 , Just columns <- duckDBDeclaredColumns owner
                 , Set.notMember column columns ->
                     Just "DuckDB DROP COLUMN names no declared column"
-                | Set.member column (relColumns owner)
+                | hasDeclaredColumn owner column
                 , survivingGeneratedReads owner column ->
                     Just "DuckDB cannot drop a column still used by a generated column"
                 | Just columns <- duckDBDeclaredColumns owner
                 , lastOrdinaryColumn owner columns column ->
                     Just "DuckDB cannot drop the last non-generated column"
-                | Set.member column (relColumns owner)
+                | hasDeclaredColumn owner column
                 , retainedIndexUses owner column ->
                     Just "DuckDB cannot drop a column still used by a dropped index"
-                | Set.member column (relColumns owner)
+                | hasDeclaredColumn owner column
                 , keyUsesColumn owner column ->
                     Just "DuckDB cannot drop a column used by a primary or unique key"
-                | Set.member column (relColumns owner)
+                | hasDeclaredColumn owner column
                 , foreignKeyUsesColumn owner column ->
                     Just "DuckDB cannot drop a foreign-key child column"
             -- Binding and validation precede catalog mutation, even
@@ -513,7 +517,7 @@ duckColumnAlterFailure eval key changes
                 , Map.member column (relGeneratedInputs owner) ->
                     Just "DuckDB cannot change the default of a generated column"
                 | ReplaceColumnType {} <- alteration
-                , Set.member column (relColumns owner) ->
+                , hasDeclaredColumn owner column ->
                     typeChangeFailure owner column
             _ -> Nothing
     | otherwise = Nothing
@@ -585,7 +589,7 @@ existingColumnAddition catalog key [AddColumn addition]
     | Just relation <- lookupRelation catalog key
     , Just _ <- relDefinition relation
     , let col = columnName (columnAdditionDefinition addition)
-    , Set.member col (relColumns relation) =
+    , hasDeclaredColumn relation col =
         Just addition
 existingColumnAddition _ _ _ = Nothing
 
@@ -631,7 +635,7 @@ uncertainStatistics relation changes =
                 || any unresolved targets
     where
         unresolved (col, target) =
-            Set.notMember col (relColumns relation)
+            not (hasDeclaredColumn relation col)
                 || relOpaqueLike relation
                 -- PG18 rejects virtual columns. The catalog does not
                 -- distinguish their storage from stored generated ones.
@@ -812,7 +816,7 @@ uncertainInheritedColumnChange ::
 uncertainInheritedColumnChange session catalog key relation only descendants = \case
     AddColumn addition
         | only ->
-            Set.notMember (columnName (columnAdditionDefinition addition)) (relColumns relation) && hasChildren
+            not (hasDeclaredColumn relation (columnName (columnAdditionDefinition addition))) && hasChildren
     DropColumn (ColumnDrop col _ _)
         | only -> hasPartitions
         | otherwise ->
@@ -931,7 +935,7 @@ duckDBKnownCatalogReplacement :: RelationState -> AlterChange -> Bool
 duckDBKnownCatalogReplacement _ (AddColumn addition)
     | columnAdditionIfNotExists addition = False
 duckDBKnownCatalogReplacement relation change =
-    duckDBCatalogReplacingAlter (`Set.member` relColumns relation) change
+    duckDBCatalogReplacingAlter (hasDeclaredColumn relation) change
 
 -- | Process @ALTER TABLE ... ATTACH PARTITION@.
 processAttachPartition :: StatementId -> PartitionLink -> State Eval ()
@@ -1075,7 +1079,7 @@ applyAddColumn session sid key (catalog, relation) addition =
                 ++ [ForeignKeyConstraint foreignKey | foreignKey <- columnReferences column]
         (catalog1, keys) = installConstraints session sid key allConstraints catalog
         stored
-            | Set.member (columnName column) (relColumns relation) = column
+            | hasDeclaredColumn relation (columnName column) = column
             | otherwise =
                 column
                     { columnStorageFeatures =
@@ -1083,7 +1087,7 @@ applyAddColumn session sid key (catalog, relation) addition =
                     }
      in ( catalog1
         , (installColumnInputs session catalog sid relation stored)
-            { relColumns = Set.insert (columnName column) (relColumns relation)
+            { relColumnShape = appendShapeColumn (columnName column) (relColumnShape relation)
             , relConstraints = Set.union keys (relConstraints relation)
             }
         )
@@ -1193,7 +1197,7 @@ applyDropColumn session key (catalog, relation) column cascade =
         withoutCol = Map.filterWithKey (\k _ -> lowerIdent k /= colLower)
         relation1 =
             relation
-                { relColumns = Set.delete column (relColumns relation)
+                { relColumnShape = removeShapeColumns (Set.singleton column) (relColumnShape relation)
                 , relColumnStorageFeatures = Map.delete column (relColumnStorageFeatures relation)
                 , relColumnWrites = Map.delete column (relColumnWrites relation)
                 , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
@@ -1417,7 +1421,7 @@ applyAlterColumn ::
     (Catalog, RelationState)
 applyAlterColumn _ _ _ current _ _ (SetColumnStatistics _) = current
 applyAlterColumn session key sid (catalog, relation) column refs effect =
-    (catalog, updated {relColumns = Set.insert column (relColumns relation)})
+    (catalog, updated {relColumnShape = forgetShapeOrder column (relColumnShape relation)})
     where
         updated = case effect of
             ReplaceColumnType storage alias ->

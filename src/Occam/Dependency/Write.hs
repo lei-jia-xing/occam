@@ -155,11 +155,14 @@ import Occam.Dependency.State (
     duckDBDeclaredColumns,
     duckDBReadOnlyCatalogBarrier,
     duckDBReadOnlyRelationBarrier,
+    duckDBWritableOrder,
+    hasDeclaredColumn,
     insertRelation,
     isTableCounter,
     lookupRelation,
     modifyCatalog,
     newRelation,
+    relColumns,
     sqliteDeclaredColumns,
     writeSignature,
  )
@@ -351,7 +354,7 @@ historySensitiveInputBarriers parent session catalog fact keys
             | relKind rel /= ViewRelation
             , Just col <- locator
             , maybe False (Set.member col) columns
-            , Set.notMember col (relColumns rel) =
+            , not (hasDeclaredColumn rel col) =
                 Just PhysicalRowHistory
             | otherwise = Nothing
 
@@ -363,7 +366,7 @@ historySensitiveInputBarriers parent session catalog fact keys
             , relKind rel /= ViewRelation
             , requested <- maybeToList columns
             , any
-                (\column -> Set.member column requested && Set.notMember column (relColumns rel))
+                (\column -> Set.member column requested && not (hasDeclaredColumn rel column))
                 postgresHistoryColumns
             ]
 
@@ -668,7 +671,48 @@ matchingTriggers catalog key tag =
             ]
 
 processDataWrite :: ScanState -> StatementId -> DataWrite -> State Eval ()
-processDataWrite scan sid write = do
+processDataWrite scan sid write
+    | MergeWrite arms <- dataWriteKind write
+    , any positional arms = do
+        initial <- get
+        let catalog = evalCatalog initial
+            session = evalSession initial
+            target = dataWriteTarget write
+            keys = resolveRelationKeys session catalog target
+            resolve order arm = case arm of
+                MergeSetsPosition n | length order == n -> Just (MergeSets order)
+                MergeAddsPosition n | length order == n -> Just (MergeAdds order)
+                _
+                    | positional arm -> Nothing
+                    | otherwise -> Just arm
+            resolved = case keys of
+                [key]
+                    | sessDefaultRelationSchema session == Just DuckDBMain ->
+                        lookupRelation catalog key >>= duckDBWritableOrder >>= \order -> traverse (resolve order) arms
+                _ -> Nothing
+        case resolved of
+            Just bound ->
+                processBoundDataWrite
+                    scan
+                    sid
+                    write {dataWriteKind = MergeWrite bound, dataWriteColumns = mergeArmColumns bound}
+            Nothing -> modify' $ \ev ->
+                addBarrier
+                    ( ScopedBarrier
+                        GlobalScope
+                        UnknownDMLBarrier
+                        (Just "MERGE position has unknown or mismatched target width")
+                    )
+                    $ addDeps (foldMap (\key -> relationTargetDeps session catalog key target) keys)
+                    $ Foldable.foldl' processRead ev (dataWriteReads write)
+    | otherwise = processBoundDataWrite scan sid write
+    where
+        positional MergeSetsPosition {} = True
+        positional MergeAddsPosition {} = True
+        positional _ = False
+
+processBoundDataWrite :: ScanState -> StatementId -> DataWrite -> State Eval ()
+processBoundDataWrite scan sid write = do
     initial <- get
     let session = evalSession initial
         catalog = evalCatalog initial
@@ -687,9 +731,20 @@ processDataWrite scan sid write = do
         -- read path so this also follows an ordinary view to its inputs.
         orderedSource = case dataWriteKind write of
             InsertWrite _ -> any hasOwner targetKeys
-            MergeWrite _ -> any hasOwner targetKeys
+            MergeWrite arms -> any (\key -> hasOwner key || usesBoundDefault key arms) targetKeys
             _ -> False
         hasOwner key = maybe False (not . Map.null . relSequenceDefaults) (lookupRelation catalog key)
+        -- Physical source order determines which allocated value each row
+        -- receives when an INSERT arm omits a sequence-backed column.
+        usesBoundDefault key arms = case lookupRelation catalog key of
+            Just rel ->
+                or
+                    [ not (Set.null generations) && column `notElem` supplied
+                    | MergeAdds supplied <- arms
+                    , defaults <- [relBoundDefaultSequences rel, relPossibleDefaultSequences rel]
+                    , (column, generations) <- Map.toList defaults
+                    ]
+            Nothing -> False
         readInput current input
             | orderedSource && (readMode input == ReadData || scanOrderReadCandidate (readMode input)) =
                 processRead current input {readMode = ReadPositionalInput}
@@ -1301,6 +1356,8 @@ parentForeignKeyEventMatches _ _ _ _ _ = False
 mergeParentWrites :: [MergeArm Ident] -> [(WriteKind, [Ident])]
 mergeParentWrites = mapMaybe $ \case
     MergeAdds _ -> Nothing
+    MergeAddsPosition _ -> Nothing
+    MergeSetsPosition _ -> Nothing
     MergeSets columns -> Just (UpdateWrite UpdateFilteredRows, columns)
     MergeRemoves -> Just (DeleteWrite DeleteFilteredRows, [])
 

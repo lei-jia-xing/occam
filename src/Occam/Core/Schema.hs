@@ -722,7 +722,12 @@ data ConflictAction
 {- | Possible mutations, not a guessed choice of which MERGE arm runs.
 Omitted insert columns (including DEFAULT VALUES) are still an insert.
 -}
-data MergeArm col = MergeAdds ![col] | MergeSets ![col] | MergeRemoves
+data MergeArm col
+    = MergeAdds ![col]
+    | MergeSets ![col]
+    | MergeSetsPosition !Int
+    | MergeAddsPosition !Int
+    | MergeRemoves
     deriving (Eq, Show, Functor, Foldable)
 
 -- | Preserve the flat, first-seen column order for existing write consumers.

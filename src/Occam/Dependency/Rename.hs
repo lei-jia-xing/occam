@@ -114,6 +114,7 @@ import Occam.Dependency.State (
     deleteRelation,
     duckDBDeclaredColumns,
     duckDBReadOnlyRelationBarrier,
+    hasDeclaredColumn,
     insertRelation,
     lookupRelation,
     mutateResolved,
@@ -121,6 +122,8 @@ import Occam.Dependency.State (
     newRelation,
     rebuildForeignKeys,
     recordRelationNameEvent,
+    relColumns,
+    renameShapeColumns,
     sqliteDeclaredColumns,
  )
 import Optics.Core ((&))
@@ -216,7 +219,7 @@ processRename _ sid eval _ (RenameColumnOp table from to only) =
                         `Set.union` relationTargetDeps session currentCatalog key table
                         `Set.union` foldMap (foldMap (relationConstraintDeps currentCatalog) . lookupRelation currentCatalog) group
                 foreignKeyRelease
-                    | Set.member from (relColumns relation) =
+                    | hasDeclaredColumn relation from =
                         duckDBForeignKeyReleaseDeps session relation
                     | otherwise = Set.empty
                 current1 = addTouches (foldMap relationTouchKeys group) (addDeps deps current)
@@ -236,12 +239,12 @@ processRename _ sid eval _ (RenameColumnOp table from to only) =
                     | Just DuckDBMain <- sessDefaultRelationSchema session
                     , Just detail <- declaredColumnRenameFailure (duckDBDeclaredColumns relation) from to =
                         Just ("DuckDB " <> detail)
-                    | Set.member from (relColumns relation)
+                    | hasDeclaredColumn relation from
                     , duckDBHasBoundForeignKeyChild session currentCatalog key =
                         Just "DuckDB cannot rename a column while the table has a live foreign-key child"
                     | duckDBHasOwnedForeignKeyColumn session currentCatalog key from =
                         Just "DuckDB cannot rename a column used by a table-owned foreign key"
-                    | Set.member from (relColumns relation)
+                    | hasDeclaredColumn relation from
                     , duckDBHasBoundStandaloneIndex session currentCatalog key =
                         Just "DuckDB cannot rename a column while a defined index depends on the table"
                     | uncertain = Just "blocked or unresolved PostgreSQL inherited column rename"
@@ -426,7 +429,7 @@ renameRelationColumns from to sid relation =
     relation
         { -- An inherited or query-defined column may be absent from this
           -- collection. A rename must not make a partial shape look complete.
-          relColumns = Set.map renameIdent (relColumns relation)
+          relColumnShape = renameShapeColumns renameIdent (relColumnShape relation)
         , relColumnStorageFeatures = renameColMap Set.union (relColumnStorageFeatures relation)
         , relColumnWrites = renameColMap Set.union (relColumnWrites relation)
         , relOwnedSequenceColumns = Set.map renameIdent (relOwnedSequenceColumns relation)

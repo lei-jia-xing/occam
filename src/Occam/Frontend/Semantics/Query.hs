@@ -427,9 +427,18 @@ visitMerge m = do
     visitTableRef (locValue (AST.mergeSource m))
     -- DuckDB 2.0.1 can use one source row for a repeated matched
     -- UPDATE. RETURNING can independently expose target traversal.
-    when (ctxDialect ctx == DuckDB && any (matchedUpdate . locValue) (AST.mergeClauses m)) $
+    let clauses = map locValue (AST.mergeClauses m)
+        implicitInsert cl = case AST.mergeClauseAction cl of
+            AST.MergeInsertByName _ -> True
+            AST.MergeInsertByPosition _ -> True
+            _ -> False
+        observesTarget =
+            not (null (AST.mergeReturning m))
+                || any (\cl -> implicitInsert cl && AST.mergeClauseMatched cl) clauses
+    -- Input order assigns sequence defaults to specific inserted rows.
+    when (ctxDialect ctx == DuckDB && any (\cl -> matchedUpdate cl || implicitInsert cl) clauses) $
         recordScanOrderInputs
-            (locSpan (AST.mergeSource m) : [locSpan (AST.mergeTarget m) | not (null (AST.mergeReturning m))])
+            (locSpan (AST.mergeSource m) : [locSpan (AST.mergeTarget m) | observesTarget])
     case AST.mergeMatch m of
         AST.MergeOn predicate -> visitLocatedExpr predicate
         AST.MergeUsing cols -> when (nested == 0) (recordUnqualifiedMatchKeys cols)
@@ -438,6 +447,9 @@ visitMerge m = do
         case AST.mergeClauseAction cl of
             AST.MergeUpdate assigns -> traverse_ visitAssignment assigns
             AST.MergeUpdateByName _ -> pure ()
+            AST.MergeInsertByName _ -> pure ()
+            AST.MergeUpdateByPosition _ -> pure ()
+            AST.MergeInsertByPosition _ -> pure ()
             AST.MergeInsert _ exprs -> traverse_ visitLocatedExpr exprs
             AST.MergeInsertDefaultValues -> pure ()
             AST.MergeDelete -> pure ()
@@ -451,6 +463,7 @@ visitMerge m = do
         matchedUpdate cl
             | AST.MergeUpdate _ <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
             | AST.MergeUpdateByName _ <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
+            | AST.MergeUpdateByPosition _ <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
             | otherwise = False
 
 visitReturning ::
