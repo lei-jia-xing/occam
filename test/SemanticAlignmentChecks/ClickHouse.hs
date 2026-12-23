@@ -231,6 +231,29 @@ directRouteCases =
         back = "RENAME TABLE moved TO src;"
         write = "INSERT INTO src VALUES(1);"
 
+structureCopySQL :: ByteString -> ByteString
+structureCopySQL clause =
+    BSC.unlines
+        [ "CREATE TABLE seed(i UInt32) ENGINE=Memory;"
+        , "INSERT INTO seed VALUES(9);"
+        , "CREATE TABLE noise(x UInt32) ENGINE=Memory;"
+        , "CREATE TABLE copied " <> clause <> ";"
+        , "SELECT count(i) FROM copied;"
+        ]
+
+-- A copied Merge engine matches a table created only after the copy. A
+-- declaration-time catalog prefix or a link to the original table is not enough.
+inheritedStorageSQL :: [ByteString] -> [ByteString] -> ByteString
+inheritedStorageSQL prepare body =
+    BSC.unlines $
+        [ "CREATE DATABASE dyn;"
+        , "CREATE TABLE dyn.seed(i UInt32) ENGINE=Memory;"
+        , "INSERT INTO dyn.seed VALUES(9);"
+        ]
+            ++ prepare
+            ++ ["CREATE TABLE dyn.copied AS dyn.seed;"]
+            ++ body
+
 clickhouseMergeModelTests :: TestTree
 clickhouseMergeModelTests =
     testGroup
@@ -273,6 +296,19 @@ clickhouseMergeModelTests =
                 edges = sum (map Set.size (Map.elems (graphEdges graph)))
             assertBool "all source inserts remain" (all (`IntSet.member` kept) [6 .. root - 1])
             assertBool ("linear edge budget: " ++ show edges) (edges < 16 * count)
+        , testCase "explicit local storage copies the source definition but not rows" $
+            forM_ ["AS seed", "AS seed ENGINE=Memory", "ENGINE=Null AS seed"] \clause -> do
+                let sql = structureCopySQL clause
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 5
+                assertBool "no parse fallback" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                let (kept, _) = relaxedBackwardSlice sql parsed graph 5
+                assertEqual "copy needs schema, not old rows" (IntSet.fromList [1, 4, 5]) kept
+        , testCase "unsupported explicit engine and repeated AS do not silently become copies" $
+            forM_ ["AS seed ENGINE=Merge(currentDatabase(), '^part_')", "AS seed ENGINE=Memory AS seed"] \clause -> do
+                (parsed, _, _, _) <- parseAndSlice ClickHouse ("CREATE TABLE copied " <> clause <> ";") 1
+                assertBool
+                    "outside modeled structure-copy boundary"
+                    (any ((/= Nothing) . unitParseError) (parsedUnits parsed))
         , testCase "COLUMNS transformers keep their input and original projection" $
             forM_ matcherCases \(projection, _) -> do
                 let sql = matcherSQL projection
@@ -1047,6 +1083,46 @@ clickhouseSemanticTests =
                 let (_, sliced) = relaxedBackwardSlice sql parsed graph root
                 assertEqual (label ++ " native") expected =<< execClickHouseOrFail sql
                 assertEqual (label ++ " slice") expected =<< execClickHouseOrFail sliced
+        , testCase "explicit local storage AS table copies no rows, unlike AS SELECT" $
+            forM_
+                [ ("AS seed", "0")
+                , ("AS seed ENGINE=Memory", "0")
+                , ("ENGINE=Null AS seed", "0")
+                , ("ENGINE=Memory AS SELECT * FROM seed", "1")
+                ]
+                \(clause, wanted) -> do
+                    let sql = structureCopySQL clause
+                    (_, _, _, sliced) <- parseAndSlice ClickHouse sql 5
+                    assertEqual "native original" wanted =<< execClickHouseOrFail sql
+                    assertEqual "native slice" wanted =<< execClickHouseOrFail sliced
+        , testCase "inherited engine evidence follows live source identity and observes later catalog rows" $ do
+            let merge = "CREATE TABLE dyn.seed(i UInt32) ENGINE=Merge('dyn','^part_');"
+                observe = "SELECT i FROM dyn.v ORDER BY i;"
+                later =
+                    [ "CREATE VIEW dyn.v AS SELECT i FROM dyn.copied;"
+                    , "CREATE TABLE dyn.part_new(i UInt32) ENGINE=Memory;"
+                    , "INSERT INTO dyn.part_new VALUES(42);"
+                    , observe
+                    ]
+                cases =
+                    [
+                        (
+                            [ "CREATE TABLE dyn.other(i UInt32) ENGINE=Merge('dyn','^part_');"
+                            , "EXCHANGE TABLES dyn.seed AND dyn.other;"
+                            ]
+                        , "42"
+                        )
+                    , (["RENAME TABLE dyn.seed TO dyn.old;", merge], "42")
+                    , (["DROP TABLE dyn.seed;", merge], "42")
+                    , (["RENAME TABLE dyn.seed TO dyn.old;", "RENAME TABLE dyn.old TO dyn.seed;"], "")
+                    ]
+            forM_ cases \(prepare, wanted) -> do
+                let sql = inheritedStorageSQL prepare later
+                    root = 4 + length prepare + length later
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql root
+                let (_, sliced) = relaxedBackwardSlice sql parsed graph root
+                assertEqual "native original" wanted =<< execClickHouseOrFail sql
+                assertEqual "native slice" wanted =<< execClickHouseOrFail sliced
         , testCase
             "ClickHouse OPTIMIZE DEDUPLICATE BY native slice keeps an input write and OPTIMIZE through an existing view"
             $ do

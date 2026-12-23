@@ -139,6 +139,7 @@ import Occam.Dependency.State (
     rememberInputs,
     transactionActive,
  )
+import Occam.Dependency.State.Catalog (expireStorageProofs)
 import Occam.Dependency.State.EventHistory (eventBodies, eventInputs, recordEvent)
 import Occam.Dependency.Transaction (
     applyTxEffects,
@@ -385,7 +386,18 @@ scanStatement capture priorState details (sid, facts) =
                     ++ [possibleSqliteRollbackBarrier | uncertainNow, isNothing uncertainBefore]
                 )
         (eval2, sessionTouched) = applySessionEffects sid (factSession facts) eval1'
-        state4 = evalToState eval2 state3
+        state4 = evalToState (expireStorageEvidence eval2) state3
+        -- A scoped EXCHANGE is currently an unknown DDL effect. So are
+        -- opaque table alterations. Do not retain affirmative engine
+        -- evidence across a possible rebind, even when a name still exists.
+        expireStorageEvidence current
+            | any
+                ( (`elem` [UnknownDDLBarrier, UnknownAlterBarrier, UnknownDropBarrier, UnknownStatementBarrier])
+                    . barrierReason
+                )
+                (evalBarriers current) =
+                current {evalCatalog = expireStorageProofs sid (evalCatalog current)}
+            | otherwise = current
         state5 = settleAutocommit sid state3 state4
         (state6, postTxDeps) = applyTxEffects sid (factPostTx facts) state5
         eval3 =

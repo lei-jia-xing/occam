@@ -449,6 +449,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableIfNotExists = AST.createTableIfNotExists ct
             , Core.tableOrReplace = AST.createOrReplace createStmt
             , Core.tableSqliteStorage = if ctxDialect ctx == SQLite then Just sqliteStorage else Nothing
+            , Core.tableStorageReadOrigin = tableStorageReadOrigin ctx ct
             , Core.tableSqliteVirtualModule = Nothing
             }
     where
@@ -621,6 +622,10 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             [ Core.TableLike ref (tableLikePolicy ctx options)
             | (Just ref, options) <- likeClauses
             ]
+                ++ [ Core.TableLike ref Core.LikeDependencyOnly
+                   | Just source <- [AST.createTableStructureSource ct]
+                   , Just ref <- [relationRef ctx (locValue source)]
+                   ]
         likeBarriers =
             [ Core.ScopedBarrier Core.GlobalScope Core.UnknownDDLBarrier (Just "unmodeled LIKE source")
             | any (isNothing . fst) likeClauses
@@ -694,6 +699,20 @@ tableLikePolicy ctx options
                 , "STATISTICS"
                 , "STORAGE"
                 ]
+
+tableStorageReadOrigin :: AnalysisContext -> AST.CreateTable -> Maybe Core.StorageReadOrigin
+tableStorageReadOrigin ctx ct
+    | ctxDialect ctx /= ClickHouse = Nothing
+    | Just engine <- AST.createTableEngine ct =
+        let part = AST.tableEngineName engine
+            spelling = AST.namePartRaw (locValue part)
+         in if spelling `elem` ["Memory", "Null"]
+                && locSpan part == AST.opaqueBodySpan (AST.tableEngineExpression engine)
+                then Just Core.LocalStoredRows
+                else if spelling == "Merge" then Just Core.CatalogStoredRows else Nothing
+    | Just (L _ source) <- AST.createTableStructureSource ct =
+        Core.InheritedStorage <$> relationRef ctx source
+    | otherwise = Nothing
 
 tableCatalogEffects ::
     AnalysisContext ->
@@ -1479,6 +1498,7 @@ virtualTableDefinition ctx cvt name temporary =
         , Core.tableInheritParents = []
         , Core.tableOnCommit = Nothing
         , Core.tableSqliteStorage = Nothing
+        , Core.tableStorageReadOrigin = Nothing
         , Core.tableSqliteVirtualModule = sqliteVirtualModule ctx cvt name temporary
         , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt
         , Core.tableOrReplace = False

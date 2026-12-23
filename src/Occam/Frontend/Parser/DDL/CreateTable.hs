@@ -28,7 +28,7 @@ import Control.Applicative ((<|>))
 import Control.Monad (join, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
-import Control.Monad.Trans.State.Strict (StateT, execStateT, modify')
+import Control.Monad.Trans.State.Strict (StateT, execStateT, gets, modify')
 import Data.ByteString (ByteString)
 import Data.Foldable (find)
 import Data.Functor (($>))
@@ -77,6 +77,7 @@ data CreateTableTail = CreateTableTail
     , cttSettings :: ![Located SettingItem]
     , cttPartitionBy :: !(Maybe (Located PartitionBy))
     , cttPartitionSpec :: !(Maybe OpaqueBody)
+    , cttStructureSource :: !(Maybe (Located Name))
     , cttAs :: !(Maybe (Located Query))
     , cttWithData :: !(Maybe Bool)
     }
@@ -117,7 +118,7 @@ parseCreateTable = do
                 _ <- requireSupport (tblPartitionOf . gramTable) (locSpan tok) "PARTITION OF"
                 parsePartitionOf (locSpan tok)
     sqlite <- allowSupport (tblOptSqliteStrict . tblOptions . gramTable)
-    let emptyTail = CreateTableTail [] Nothing [] Nothing Nothing Nothing Nothing
+    let emptyTail = CreateTableTail [] Nothing [] Nothing Nothing Nothing Nothing Nothing
     tailInfo <- case (likeOnly, sqlite) of
         (True, _) -> pure emptyTail
         (_, True) -> do
@@ -128,14 +129,22 @@ parseCreateTable = do
         _ -> execStateT parseCreateTableTail emptyTail
     when (hasParens && isJust (cttAs tailInfo)) $
         void (requireSupport (tblCtasColumnList . gramTable) (locSpan name) "CTAS column list")
+    when (isJust (cttStructureSource tailInfo)) $ do
+        let directStorage engine =
+                let part = tableEngineName engine
+                 in namePartRaw (locValue part) `elem` ["Memory", "Null"]
+                        && locSpan part == opaqueBodySpan (tableEngineExpression engine)
+        unless (not hasParens && maybe True directStorage (cttEngine tailInfo)) $
+            unexpectedHere "AS table permits only modeled explicit engine overrides"
     let hasBody =
             hasParens
                 || not (null elements)
+                || isJust (cttStructureSource tailInfo)
                 || isJust (cttAs tailInfo)
                 || isJust (cttEngine tailInfo)
                 || isJust partOf
     unless hasBody $
-        unexpectedHere "CREATE TABLE requires a column list, PARTITION OF, ENGINE, or AS query"
+        unexpectedHere "CREATE TABLE requires a column list, PARTITION OF, ENGINE, or AS clause"
     pure
         CreateTable
             { createTableName = name
@@ -147,6 +156,7 @@ parseCreateTable = do
             , createTablePartitionOf = partOf
             , createTablePartitionBy = cttPartitionBy tailInfo
             , createTablePartitionSpec = cttPartitionSpec tailInfo
+            , createTableStructureSource = cttStructureSource tailInfo
             , createTableAs = cttAs tailInfo
             , createTableWithData = cttWithData tailInfo
             }
@@ -192,7 +202,7 @@ parseCreateTableNonQueryTail :: StateT CreateTableTail P ()
 parseCreateTableNonQueryTail =
     lift currentHeadWord >>= \case
         Just w
-            | asciiEqCI "AS" w -> lift (expectWordCI "AS") *> collectCreateTableQuery
+            | asciiEqCI "AS" w -> lift (expectWordCI "AS") *> collectCreateTableAs
             | asciiEqCI "SETTINGS" w -> do
                 items <- lift do
                     tok <- expectWordCI "SETTINGS"
@@ -245,7 +255,9 @@ parseCreateTableNonQueryTail =
                     EngineNone -> lift do
                         engTok <- expectWordCI "ENGINE"
                         unexpectedUnsupported engTok "ENGINE clause is not supported"
-                parseCreateTableTail
+                -- A trailing ENGINE is the last modeled clause of AS table.
+                copying <- gets (isJust . cttStructureSource)
+                unless copying parseCreateTableTail
         Just _ -> collectOption
         Nothing -> do
             comma <- lift ((== Just TokComma) <$> peekToken)
@@ -257,6 +269,24 @@ parseCreateTableNonQueryTail =
             option <- lift parseTableOption
             modify' (\s -> s {cttOptions = option : cttOptions s})
             parseCreateTableTail
+
+-- ClickHouse AS [db.]table copies a definition, not rows. Do not lower
+-- it to SELECT *, nor accept table functions as named sources.
+collectCreateTableAs :: StateT CreateTableTail P ()
+collectCreateTableAs = do
+    clickHouse <-
+        lift ((== EngineClickHouseExpr) <$> asksGrammar (tblOptEngineMode . tblOptions . gramTable))
+    query <- lift (queryStartsAt 0)
+    if not clickHouse || query
+        then collectCreateTableQuery
+        else do
+            source <- lift parseName
+            when (length (nameParts (locValue source)) > 2) $
+                lift (unexpectedHere "expected [db.]table after AS")
+            modify' (\s -> s {cttStructureSource = Just source})
+            hasEngine <- gets (isJust . cttEngine)
+            engineAfter <- lift (wordIsCurrent "ENGINE")
+            when (not hasEngine && engineAfter) parseCreateTableNonQueryTail
 
 collectCreateTableQuery :: StateT CreateTableTail P ()
 collectCreateTableQuery = do

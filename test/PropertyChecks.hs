@@ -78,6 +78,7 @@ factOp fact =
                     , tableInheritParents = []
                     , tableOnCommit = Nothing
                     , tableSqliteStorage = Nothing
+                    , tableStorageReadOrigin = Nothing
                     , tableSqliteVirtualModule = Nothing
                     , tableIfNotExists = False
                     , tableOrReplace = False

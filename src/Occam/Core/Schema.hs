@@ -31,6 +31,7 @@ module Occam.Core.Schema (
     ColumnDefault (..),
     PgSequenceReference (..),
     TableDef (..),
+    StorageReadOrigin (..),
     SqliteRowLayout (..),
     SqliteTableStorage (..),
     SqliteVirtualModule (..),
@@ -387,7 +388,14 @@ data TableDef = TableDef
     , tableOrReplace :: !Bool
     , tableSqliteStorage :: !(Maybe SqliteTableStorage)
     , tableSqliteVirtualModule :: !(Maybe SqliteVirtualModule)
+    , tableStorageReadOrigin :: !(Maybe StorageReadOrigin)
     }
+    deriving (Eq, Show)
+
+{- | Storage dependencies are bound when the table is created. For an
+inherited engine only proven isolated storage can exclude live catalog reads.
+-}
+data StorageReadOrigin = LocalStoredRows | CatalogStoredRows | InheritedStorage !NameRef
     deriving (Eq, Show)
 
 -- | Storage type inputs we can identify without inferring expression types.
