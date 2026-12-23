@@ -135,6 +135,8 @@ data VisitorState = VisitorState
     , vsObjectAliasCast :: !Bool
     , vsMariaDBRowCount :: !Bool
     , vsMariaDBRowsExamined :: !Bool
+    , vsReadsLastInsertId :: !Bool
+    , vsMaySetLastInsertId :: !Bool
     , vsIgnoredFunctionRoots :: ![ByteSpan]
     , vsIgnoredRelationSpans :: ![ByteSpan]
     , vsIgnoredUserVarSpans :: ![ByteSpan]

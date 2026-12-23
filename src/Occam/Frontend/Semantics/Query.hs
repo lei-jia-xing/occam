@@ -137,6 +137,8 @@ import Occam.Frontend.Semantics.Pure (
     isEmptyClickHouseTuple,
     isNonNullScalarLiteral,
     isOrderInsensitiveCountExpr,
+    mysqlLastInsertIdVariable,
+    parseSysVarName,
     typeNameCoreRefs,
  )
 import Occam.Frontend.Semantics.Sequence (
@@ -1974,6 +1976,20 @@ visitLocatedExpr (L sp expr) = do
                 , canonicalIdentText ctx IdentOther part == "like"
                 , length (AST.functionArgs fn) `elem` [2, 3] ->
                     modify' (\s -> s {vsSqliteLike = True})
+            _ -> pure ()
+    when (ctxDialect ctx `elem` [MySQL, MariaDB] && not ignoredFn) $
+        case expr of
+            AST.ExprCall (L _ fn)
+                | isUnmodifiedCall fn
+                , [L _ part] <- AST.nameParts (locValue (AST.functionName fn))
+                , canonicalIdentText ctx IdentOther part == "last_insert_id" ->
+                    case AST.functionArgs fn of
+                        [] -> modify' (\s -> s {vsReadsLastInsertId = True})
+                        [_] -> modify' (\s -> s {vsMaySetLastInsertId = True})
+                        _ -> pure ()
+            AST.ExprParam AST.ParamSystem raw
+                | maybe False mysqlLastInsertIdVariable (parseSysVarName ctx raw) ->
+                    modify' (\s -> s {vsReadsLastInsertId = True})
             _ -> pure ()
     ignoredVar <- gets (elem sp . vsIgnoredUserVarSpans)
     unless ignoredVar $

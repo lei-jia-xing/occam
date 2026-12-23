@@ -255,6 +255,9 @@ data CatalogOp
     | ReadOp !ReadFact
     | ReadAttachedMetadataOp !NameRef
     | ReadTableCounterOp !NameRef
+    | ReadMySQLLastInsertIdOp
+    | MaySetMySQLLastInsertIdOp
+    | MayAllocateMySQLLastInsertIdOp !NameRef
     | ReadCatalogOp
     | -- An opaque routine CREATE/DROP is a catalog mutation even when its
       -- global effect barrier is relaxed. No routine body is executed here.

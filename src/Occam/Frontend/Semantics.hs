@@ -378,8 +378,36 @@ analyzeStatement ctx stmt
             fieldReads = case stmt of
                 AST.StatementCreate (L _ create) | AST.CreateViewObject _ <- locValue (AST.createObject create) -> []
                 _ -> map Core.ReadFieldOp (visitorFieldCandidates visitor [])
+            -- A stored view/routine is not evaluated by CREATE; a CTAS is.
+            executesExpressions = case stmt of
+                AST.StatementCreate (L _ create)
+                    | AST.CreateTableObject table <- locValue (AST.createObject create) ->
+                        isJust (AST.createTableAs table)
+                    | otherwise -> False
+                AST.StatementAlter {} -> False
+                _ -> not isPlainExplain
+            connectionIdOps
+                | ctxDialect ctx `notElem` [MySQL, MariaDB] || not executesExpressions = []
+                | otherwise =
+                    [Core.ReadMySQLLastInsertIdOp | vsReadsLastInsertId visitor]
+                        ++ [Core.MaySetMySQLLastInsertIdOp | vsMaySetLastInsertId visitor || ctasMayAllocate]
+                        ++ [ Core.MayAllocateMySQLLastInsertIdOp (Core.dataWriteTarget write)
+                           | AST.StatementInsert {} <- [stmt]
+                           , Core.WriteDataOp write <- Core.factOps factsWithBody
+                           , Core.InsertWrite {} <- [Core.dataWriteKind write]
+                           ]
+            ctasMayAllocate =
+                any
+                    ( \case
+                        Core.DefineTableOp table ->
+                            Core.tableFromQuery table
+                                && any ((== Core.AutoIncrementDefault) . Core.columnDefault) (Core.tableColumns table)
+                        _ -> False
+                    )
+                    (Core.factOps factsWithBody)
             dedupedOps =
-                fieldReads
+                connectionIdOps
+                    ++ fieldReads
                     ++ catalogReadsAtBinding
                     ++ dedupSequenceWrites (Core.factOps factsWithBody)
                     ++ visitorTypeOps

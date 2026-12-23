@@ -8435,6 +8435,42 @@ mysqlRecomputedIndexTests server =
                         (IntSet.member (root - 3) deps)
                     forM_ server $ \srv -> forM_ [sql, cut] (assertEqual "valid row" "7" <=< execMysqlOrFail "computed index" srv [])
 
+mysqlFamilyLastInsertIdReplay :: SQLDialect -> MysqlServer -> TestTree
+mysqlFamilyLastInsertIdReplay dialect srv =
+    testCase "connection ID survives skipped producers and rollback in the slice" $ do
+        let table = "CREATE TABLE t(i INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB;"
+            insertId = "INSERT INTO t VALUES(NULL);"
+            getter = "SELECT LAST_INSERT_ID();"
+            setter = "SET SESSION last_insert_id=71;"
+        forM_
+            [ ([table, insertId], getter, "1")
+            ,
+                (
+                    [ setter
+                    , table
+                    , "START TRANSACTION;"
+                    , insertId
+                    , "ROLLBACK;"
+                    , "INSERT INTO t VALUES(100);"
+                    , "INSERT IGNORE INTO t VALUES(100);"
+                    , "INSERT INTO t SELECT 0 FROM t WHERE FALSE;"
+                    , "SET @dummy = IF(FALSE, LAST_INSERT_ID(83), 0);"
+                    ]
+                , "SELECT @@SESSION.last_insert_id;"
+                , "1"
+                )
+            , ([setter, "SET @@session.last_insert_id=78;"], getter, "78")
+            , (["SET SESSION identity=80;"], getter, "80")
+            , ([setter], "SELECT @@identity;", "71")
+            ]
+            \(prefix, root, expected) -> do
+                let sql = BSC.unlines (prefix ++ [root])
+                (_, _, _, cut) <- parseAndSlice dialect sql (length prefix + 1)
+                assertEqual "native connection value" expected
+                    =<< execMysqlOrFail "LAST_INSERT_ID original" srv [] sql
+                assertEqual "native sliced connection value" expected
+                    =<< execMysqlOrFail "LAST_INSERT_ID slice" srv [] cut
+
 mysqlFamilyShowCreateReplay :: SQLDialect -> MysqlServer -> TestTree
 mysqlFamilyShowCreateReplay dialect srv =
     testCase "SHOW CREATE TABLE preserves native schema and AUTO_INCREMENT text" $ do
@@ -8471,6 +8507,7 @@ mysqlSemanticTests srv =
         , mysqlMutationModifierTests MySQL (Just srv)
         , mysqlFamilyNativeCascadeTriggerTests MySQL srv
         , mysqlFamilyShowCreateReplay MySQL srv
+        , mysqlFamilyLastInsertIdReplay MySQL srv
         , testCase "DROP TEMPORARY TABLE does not implicitly commit whereas DROP TABLE commits" $ do
             let sqlNoCommit =
                     BSC.unlines
@@ -8621,6 +8658,7 @@ mariadbSemanticTests srv =
                     (_, _, _, cut) <- parseAndSlice MariaDB script 3
                     assertEqual "native output" expected =<< execMysqlOrFail "MariaDB budget original" srv [] script
                     assertEqual "sliced output" expected =<< execMysqlOrFail "MariaDB budget slice" srv [] cut
+        , mysqlFamilyLastInsertIdReplay MariaDB srv
         , testCase "DROP TEMPORARY TABLE/SEQUENCE do not commit; CREATE TEMPORARY SEQUENCE commits" $ do
             let sqlDropTemp =
                     BSC.unlines

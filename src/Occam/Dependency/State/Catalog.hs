@@ -249,6 +249,7 @@ data BarrierKey
     | ObjectBarrierKey !ObjectKey
     | UserVariableBarrierKey !Ident
     | AnyUserVariableBarrierKey
+    | LastInsertIdHistoryKey
     deriving (Eq, Ord, Show)
 
 -- | Possible append targets cannot by themselves prove that DROP fails.
