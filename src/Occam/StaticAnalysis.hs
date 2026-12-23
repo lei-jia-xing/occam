@@ -539,7 +539,7 @@ opTargetNames = \case
     DefineStatisticsOp sd -> [statsName sd, nameRefName (statsTable sd)]
     DefineSchemaOp sd -> [schemaName sd]
     ObserveOpaqueAttachOp ident -> [Name [ident]]
-    ObserveDuckCatalogAlias _ -> []
+    ObserveDuckCatalogAlias _ _ -> []
     RecordDuckPreparedOp ident _ -> [Name [ident]]
     ExecuteDuckPreparedOp _ -> []
     ObserveDuckCatalogChoice -> []

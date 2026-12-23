@@ -160,6 +160,7 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.State.Catalog
+import Occam.Dependency.State.DuckStoredHistory (DuckStoredHistory)
 import Occam.Dependency.State.EventHistory (EventHistory)
 
 -- Session and transaction state
@@ -350,6 +351,7 @@ data ScanState = ScanState
     , scanTouchers :: !(Map BarrierKey (Set StatementId))
     , scanSchemaTouchersByLast :: !(Map Ident (Map Name (Set StatementId)))
     , scanSchemaTouchersEmpty :: !(Set StatementId)
+    , scanDuckStoredHistory :: !(Maybe DuckStoredHistory)
     , scanLastCursorEvent :: !(Maybe StatementId)
     , scanCatalogChanges :: !(Set StatementId)
     , scanUncertainRollbackTail :: !(Maybe StatementId)
@@ -374,6 +376,7 @@ initialScanState initSession =
                 , scanTouchers = Map.empty
                 , scanSchemaTouchersByLast = Map.empty
                 , scanSchemaTouchersEmpty = Set.empty
+                , scanDuckStoredHistory = Nothing
                 , scanLastCursorEvent = Nothing
                 , scanCatalogChanges = Set.empty
                 , scanUncertainRollbackTail = Nothing

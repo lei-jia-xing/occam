@@ -76,6 +76,7 @@ import Occam.Dependency.Alter (
 import Occam.Dependency.Barrier (
     barrierKeysForScope,
     lastBarrierDeps,
+    possibleCatalogQualifier,
     preserveCatalogWriteAccess,
     touchersForBarrier,
  )
@@ -141,6 +142,7 @@ import Occam.Dependency.State (
     transactionActive,
  )
 import Occam.Dependency.State.Catalog (expireStorageProofs)
+import Occam.Dependency.State.DuckStoredHistory (advanceDuckStoredHistory)
 import Occam.Dependency.State.EventHistory (eventBodies, eventInputs, recordEvent)
 import Occam.Dependency.Transaction (
     applyTxEffects,
@@ -437,7 +439,14 @@ scanStatement capture priorState details (sid, facts) =
                     _ -> False
             _ -> False
         mayRollback _ = False
-        deps = case uncertainBefore of
+        (storedHistory, storedDeps) =
+            advanceDuckStoredHistory
+                sid
+                [(kind, alias) | ObserveDuckCatalogAlias kind alias <- effectiveOps]
+                [alias | key <- Set.toList (evalTouches eval3), Just alias <- [possibleCatalogQualifier key]]
+                (not (null (factPreTx facts) && null (factPostTx facts)))
+                (scanDuckStoredHistory priorState)
+        deps = Set.union storedDeps $ case uncertainBefore of
             Just previous -> Set.insert previous headerDeps
             Nothing | uncertainNow -> Set.union headerDeps (scanPriorStatements priorState)
             _ -> headerDeps
@@ -454,7 +463,8 @@ scanStatement capture priorState details (sid, facts) =
             finishStatement
                 sid
                 state7
-                    { scanCatalogChanges = changes
+                    { scanDuckStoredHistory = storedHistory
+                    , scanCatalogChanges = changes
                     , scanUncertainRollbackTail = if isJust uncertainBefore || uncertainNow then Just sid else Nothing
                     , scanSqliteHeaderCheckpoint = if needsPrefix then Just sid else scanSqliteHeaderCheckpoint state7
                     , scanLastCursorEvent =
@@ -702,7 +712,8 @@ processOp scan sid op =
                     }
         ReadDuckCatalogChoice -> modify' \eval ->
             addDeps (Set.fromList (catMaybes [sessDuckCatalogChoice (evalSession eval)])) eval
-        ObserveDuckCatalogAlias alias -> modify' \eval ->
+        ObserveDuckCatalogAlias _ Nothing -> pure ()
+        ObserveDuckCatalogAlias _ (Just alias) -> modify' \eval ->
             let catalog = evalCatalog eval
                 history = catalogDuckAliases catalog
                 boundary = [sid' | evalTransactionActive eval, Just sid' <- [evalTransactionBoundary eval]]
@@ -794,17 +805,10 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
         attachedSchemaDeps =
             Set.unions
                 [schemaAttachmentDeps resolutionSession schema | SchemaBarrierKey (Name [schema]) <- touchedKeys]
-        duckAliasDeps =
-            Set.unions
-                [ duckCatalogAliasDeps resolutionCatalog alias
-                | SchemaBarrierKey (Name parts) <- touchedKeys
-                , -- alias.table can also name a local schema; retain the alias event
-                -- as a possible prerequisite, never as proof of the bound owner.
-                alias <- case parts of
-                    [candidate] -> [candidate]
-                    [candidate, _] -> [candidate]
-                    _ -> []
-                ]
+        duckAliasDeps
+            | Map.null (catalogDuckAliases resolutionCatalog) = Set.empty
+            | otherwise =
+                foldMap (duckCatalogAliasDeps resolutionCatalog) (mapMaybe possibleCatalogQualifier touchedKeys)
         detachedShadowDeps =
             Set.fromList
                 [ detachSid

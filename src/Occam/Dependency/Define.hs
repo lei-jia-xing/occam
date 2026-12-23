@@ -191,6 +191,7 @@ import Occam.Dependency.Resolve (
 import Occam.Dependency.Schema (schemaContents)
 import Occam.Dependency.State (
     AllocationOwner (..),
+    BarrierKey (SchemaBarrierKey),
     Catalog (..),
     ColumnShape (..),
     ConstraintState (..),
@@ -213,6 +214,7 @@ import Occam.Dependency.State (
     TypeState (..),
     addBarrier,
     addDeps,
+    addTouch,
     addTouches,
     ambiguousMutation,
     clearRelationObjects,
@@ -1994,8 +1996,14 @@ processReadType sid op =
             touches =
                 concatMap typeTouchKeys (Set.toList matchedTypes)
                     ++ concatMap domainTouchKeys (Set.toList matchedDomains)
+            -- An external DuckDB type can exist in a mounted namespace
+            -- even when this script has no matching in-memory definition.
+            -- Observe the qualifier, not a type definition or ownership.
+            unresolved = case (sessDefaultRelationSchema session, nameParts (typeRefName op)) of
+                (Just DuckDBMain, qualifier : _ : _) -> addTouch (SchemaBarrierKey (Name [qualifier])) eval
+                _ -> eval
          in if Set.null matchedTypes && Set.null matchedDomains
-                then eval
+                then unresolved
                 else
                     eval
                         & addDeps (Set.union deps exposed)

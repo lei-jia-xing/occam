@@ -1,6 +1,7 @@
 -- | Barrier keys: matching, touch-key expansion, and scope lookup.
 module Occam.Dependency.Barrier (
     relationSchemaBarrierKeys,
+    possibleCatalogQualifier,
     dedupe,
     relationTouchKeys,
     indexTouchKeys,
@@ -21,7 +22,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
-import Occam.Core.Schema (Name (..))
+import Occam.Core.Schema (Ident, Name (..))
 import Occam.Core.Semantics (
     BarrierReason (UnknownDDLBarrier),
     BarrierScope (..),
@@ -34,14 +35,15 @@ import Occam.Dependency.Resolve (duckDBTemporaryTypeKey, resolveObjectKeys, reso
 import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (catalogTypes),
+    ConstraintKey (constraintKeyTable),
     Eval (..),
-    IndexKey,
+    IndexKey (..),
     ObjectKey (..),
     RelationKey (..),
     ScanState (..),
-    SequenceKey,
+    SequenceKey (sequenceKeyName),
     SessionState,
-    TriggerKey,
+    TriggerKey (..),
     addBarrier,
     definedRelationKind,
     duckDBReadOnlyCatalogBarrier,
@@ -50,6 +52,31 @@ import Occam.Dependency.State (
  )
 
 -- Key matching and touch-key expansion
+
+{- | Leading qualifier of a touched catalog namespace or named object. A
+two-part object may name an ordinary schema, not an attached database.
+This key is suitable for possible dependency evidence, not name resolution.
+-}
+possibleCatalogQualifier :: BarrierKey -> Maybe Ident
+possibleCatalogQualifier = \case
+    SchemaBarrierKey (Name [q]) -> Just q
+    SchemaBarrierKey (Name [q, _]) -> Just q
+    ObjectBarrierKey obj -> case obj of
+        BarrierRelationKey k -> qualified (relationKeyName k)
+        BarrierIndexKey (NamedIndexKey n) -> qualified n
+        BarrierIndexKey (TableIndexKey k _) -> qualified (relationKeyName k)
+        BarrierTriggerKey (NamedTriggerKey n) -> qualified n
+        BarrierTriggerKey (TableTriggerKey k _) -> qualified (relationKeyName k)
+        BarrierSequenceKey k -> qualified (sequenceKeyName k)
+        BarrierTypeKey n -> qualified n
+        BarrierDomainKey n -> qualified n
+        BarrierStatisticsKey n -> qualified n
+        BarrierSchemaKey n -> qualified n
+        BarrierConstraintKey k -> qualified (relationKeyName (constraintKeyTable k))
+    _ -> Nothing
+    where
+        qualified (Name (q : _ : _)) = Just q
+        qualified _ = Nothing
 
 -- | Schema barrier keys inferred from multi-part relation qualifiers.
 relationSchemaBarrierKeys :: RelationKey -> [BarrierKey]
