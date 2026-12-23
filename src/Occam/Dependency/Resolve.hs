@@ -27,6 +27,7 @@ module Occam.Dependency.Resolve (
     viewScope,
     resolveSequenceKeys,
     boundDuckDBSequence,
+    boundPgSequence,
     tableSequenceOwner,
     tableSchemaIndexKey,
     indexLookupPath,
@@ -53,6 +54,7 @@ module Occam.Dependency.Resolve (
     resolveObjectKeys,
 ) where
 
+import Control.Monad (guard)
 import Data.List (find, unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
@@ -82,7 +84,7 @@ import Occam.Dependency.State (
     RelationNameEvent (CoupledName, DropOnly),
     RelationState (relCreationFallbacks, relDefinition),
     SequenceKey (..),
-    SequenceState (sequenceDefinition),
+    SequenceState (sequenceDefinition, sequenceOrigin),
     SessionState (..),
     TriggerKey (..),
     TypeState (typeStateFallbacks),
@@ -676,6 +678,18 @@ boundDuckDBSequence session catalog ref = do
             (resolveNamespacedKeys True catalogSequences (\_ _ -> []) sequenceFallbackKey session catalog ref)
     generation <- Map.lookup key (catalogSequences catalog) >>= sequenceDefinition
     pure (key, generation)
+
+-- A PostgreSQL DEFAULT binds only a proven namespace candidate, not
+-- the broad same-suffix fallback used to retain possible immediate reads.
+boundPgSequence :: SessionState -> Catalog -> NameRef -> Maybe (SequenceKey, StatementId)
+boundPgSequence session catalog ref = do
+    Just Core.PostgreSQLPublic <- pure (sessDefaultRelationSchema session)
+    [key] <-
+        pure
+            (resolveNamespacedKeys True catalogSequences (\_ _ -> []) sequenceFallbackKey session catalog ref)
+    guard (Map.notMember key (catalogSequenceFallbacks catalog))
+    origin <- Map.lookup key (catalogSequences catalog) >>= sequenceOrigin
+    pure (key, origin)
 
 -- | Resolve all matching temporary and permanent sequence keys in the catalog.
 resolveSequenceKeys :: SessionState -> Catalog -> NameRef -> [SequenceKey]

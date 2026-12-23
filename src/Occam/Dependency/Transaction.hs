@@ -122,6 +122,7 @@ createFrame state explicit begin =
                 , frameCatalog = scanCatalog state
                 , frameSession = scanSession state
                 , frameSavepoints = []
+                , framePgSequenceWrites = Map.empty
                 , frameDeferredCheck = False
                 }
      in (frame, state {scanNextFrameId = identifier + 1})
@@ -319,7 +320,7 @@ rollbackTo sid name state =
                 (_, []) -> state
                 (_, saved : older) ->
                     let catalog1 =
-                            restoreCatalog sid (savepointCatalog saved) (scanCatalog state)
+                            restoreFrameCatalog sid frame (savepointCatalog saved) (scanCatalog state)
                         session1 = restoreSettings (scanSession state) (savepointSession saved)
                         frame1 = frame {frameSavepoints = saved : older}
                      in state
@@ -428,13 +429,34 @@ commitFrame sid state =
                     , scanTransactions = rest
                     }
 
+{- | A PostgreSQL allocator advances even when its sequence was renamed,
+dropped or replaced before rollback. Reattach only allocations published
+by the snapshot object's creation origin; never copy a same-name successor.
+-}
+restoreFrameCatalog :: StatementId -> TxFrame -> Catalog -> Catalog -> Catalog
+restoreFrameCatalog sid frame saved live
+    | Map.null journal = restored
+    | otherwise = restored {catalogSequences = Map.mapWithKey reconcile (catalogSequences restored)}
+    where
+        restored = restoreCatalog sid saved live
+        journal = framePgSequenceWrites frame
+        reconcile key result
+            | Just before <- Map.lookup key (catalogSequences saved)
+            , Just origin <- sequenceOrigin before =
+                let writes = Map.findWithDefault Set.empty origin journal
+                 in result
+                        { sequenceWrites = sequenceWrites before <> writes
+                        , sequenceNonTxWrites = sequenceNonTxWrites before <> writes
+                        }
+            | otherwise = result
+
 -- | Roll back the top frame to its snapshot, preserving non-transactional effects.
 rollbackFrame :: StatementId -> ScanState -> ScanState
 rollbackFrame sid state =
     case scanTransactions state of
         [] -> state
         frame : rest ->
-            let restored = restoreCatalog sid (frameCatalog frame) (scanCatalog state)
+            let restored = restoreFrameCatalog sid frame (frameCatalog frame) (scanCatalog state)
                 catalog1 = markImplicitRollback sid state restored
                 session1 = restoreSettings (scanSession state) (frameSession frame)
              in state

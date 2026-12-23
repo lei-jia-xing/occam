@@ -20,6 +20,7 @@ module Occam.Dependency.Write (
     processDmlEvent,
     processSequenceWrite,
     processMariaSequenceUse,
+    processPossiblePgAdvance,
     processDefaultSequenceWrites,
     applyForeignKeys,
     applyChildChecks,
@@ -1370,6 +1371,19 @@ processDefaultSequenceWrites scan sid target supplied = do
                     sid
                     (SequenceWrite (NameRef (sequenceKeyName key) (sequenceKeyTemp key)) False)
                     key
+        LatePgSequenceName name -> processPossiblePgAdvance sid name
+        EarlyPgSequenceOrigin hint origin ->
+            let matches state = sequenceOrigin state == Just origin
+                -- After a rename or slot recreation, the DEFAULT still
+                -- belongs to the original OID, not a new occupant.
+                live = case Map.lookup hint (catalogSequences catalog) of
+                    Just state | matches state -> [hint]
+                    _ -> Map.keys (Map.filter matches (catalogSequences catalog))
+             in forM_ live \key ->
+                    writeResolvedSequence
+                        sid
+                        (SequenceWrite (NameRef (sequenceKeyName key) (sequenceKeyTemp key)) False)
+                        key
         LateMariaSequenceName name
             | [_] <- nameParts (nameRefName name)
             , not (null (effectiveNamespacePrefix (evalSession eval))) ->
@@ -1420,6 +1434,19 @@ processSequenceWrite sid write = do
                 )
             )
 
+{- | A bare call can bind a user function. Retain potential input/allocator
+lineage only for already known sequence objects, never create a phantom
+sequence or claim the call definitely executed.
+-}
+processPossiblePgAdvance :: StatementId -> NameRef -> State Eval ()
+processPossiblePgAdvance sid target = do
+    current <- get
+    let session = evalSession current
+        catalog = evalCatalog current
+    forM_ (resolveSequenceKeys session catalog target) \key ->
+        when (isJust (Map.lookup key (catalogSequences catalog) >>= sequenceDefinition)) $
+            writeResolvedSequence sid (SequenceWrite target False) key
+
 -- An advance may publish a previous value, whereas SETVAL and direct writes
 -- to the backing sequence never use this connection-history slot.
 processMariaSequenceUse :: ScanState -> StatementId -> Bool -> NameRef -> State Eval ()
@@ -1452,6 +1479,13 @@ writeResolvedSequence sid write key = modify' $ \current ->
         existing = Map.lookup key (catalogSequences catalog)
         state = fromMaybe (SequenceState Nothing Nothing Set.empty Set.empty Nothing transactional) existing
         nextState = recordSequenceWrite sid transactional state
+        rememberAllocation ev
+            | sessDefaultRelationSchema (evalSession ev) == Just PostgreSQLPublic
+            , evalTransactionActive ev
+            , not transactional
+            , Just origin <- sequenceOrigin state =
+                ev {evalPgSequenceOrigins = Set.insert origin (evalPgSequenceOrigins ev)}
+            | otherwise = ev
         deps = sequenceAccessDeps (evalSession current) catalog (sequenceWriteTarget write) key ReadData
      in case existing >>= sequenceDefinition of
             Just _
@@ -1461,6 +1495,7 @@ writeResolvedSequence sid write key = modify' $ \current ->
                 current
                     & addTouches (sequenceTouchKeys key)
                     & addDeps deps
+                    & rememberAllocation
                     & modifyCatalog (#catalogSequences %~ Map.insert key nextState)
 
 -- Foreign keys

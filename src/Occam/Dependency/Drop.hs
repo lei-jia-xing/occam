@@ -930,6 +930,10 @@ dropSequence sid mode reference =
                                     & addDeps (sequenceAccessDeps session catalog reference key ReadData)
                             dropIt = modifyCatalog (releaseNamedObject session sid (OwnedSequence key) . deleteSequence key)
                          in case (mode, boundOwners) of
+                                (_, _)
+                                    | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+                                    , Just origin <- sequenceOrigin state ->
+                                        pgDropSequence sid mode key origin base dropIt
                                 (_, []) -> dropIt base
                                 (DropRestrict, _) ->
                                     base
@@ -952,6 +956,44 @@ dropSequence sid mode reference =
                                             & modifyCatalog remove
                                             & dropIt
                 _ -> eval
+
+{- | A PostgreSQL sequence is owned by no referencing table: CASCADE
+removes the dependent DEFAULT expression only. Possible overload effects
+are useful for replay, but are not evidence that RESTRICT must error.
+-}
+pgDropSequence ::
+    StatementId -> DropMode -> SequenceKey -> StatementId -> Eval -> (Eval -> Eval) -> Eval
+pgDropSequence sid mode key origin base dropIt =
+    let catalog = evalCatalog base
+        matches (EarlyPgSequenceOrigin _ old) = old == origin
+        matches _ = False
+        owns rel = any (any matches) (relBoundDefaultSequences rel)
+        possible rel = any (any matches) (relPossibleDefaultSequences rel)
+        involved = Map.keys (Map.filter (\rel -> owns rel || possible rel) (catalogRelations catalog))
+        deps = foldMap (relationDefinitionDeps catalog) involved
+        noted = addTouches (concatMap relationTouchKeys involved) (addDeps deps base)
+        clear = Map.mapMaybe $ \refs ->
+            let rest = Set.filter (not . matches) refs
+             in if Set.null rest then Nothing else Just rest
+        detach rel =
+            rel
+                { relBoundDefaultSequences = clear (relBoundDefaultSequences rel)
+                , relPossibleDefaultSequences = clear (relPossibleDefaultSequences rel)
+                , relSchemaWrites = Set.insert sid (relSchemaWrites rel)
+                }
+        -- Keep the attempted DROP reachable whether a shadowed overload
+        -- made its dependency real or not. This records provenance rather
+        -- than asserting that the DROP succeeded.
+        attempted = modifyCatalog $ \cat ->
+            cat
+                { catalogSequences = Map.adjust (\st -> st {sequenceRestoredBy = Just sid}) key (catalogSequences cat)
+                }
+     in case (mode, involved) of
+            (_, []) -> dropIt base
+            (DropRestrict, _) -> attempted noted
+            (DropCascade, _) ->
+                dropIt
+                    (modifyCatalog (\cat -> foldl' (\acc owner -> modifyRelation owner detach acc) cat involved) noted)
 
 -- Only a real detachment frees an object for DROP RESTRICT.
 -- A table drop removes all references; an ALTER may leave others.

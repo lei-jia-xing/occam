@@ -13,7 +13,7 @@ module Occam.Dependency (
     cascadeWrites,
 ) where
 
-import Control.Monad ((>=>))
+import Control.Monad (unless, (>=>))
 import Control.Monad.Trans.State.Strict (State, execState, modify', state)
 import Data.IntMap.Lazy (IntMap)
 import Data.IntMap.Lazy qualified as IntMap
@@ -101,7 +101,7 @@ import Occam.Dependency.Query (
     sqliteTriggerValidationSources,
     storedViewSourceKeys,
  )
-import Occam.Dependency.Rename (processRename)
+import Occam.Dependency.Rename (processPgSequenceRename, processRename)
 import Occam.Dependency.Resolve (resolvePostgresRelationAtDefinition, resolveRelationKeys)
 import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
@@ -155,6 +155,7 @@ import Occam.Dependency.Write (
     processHistoryPurge,
     processMacroCall,
     processMariaSequenceUse,
+    processPossiblePgAdvance,
     processRead,
     processRefresh,
     processSequenceWrite,
@@ -466,6 +467,7 @@ scanStatement capture priorState details (sid, facts) =
             ReadMariaSequencePreviousOp _ -> False
             ReadTypeOp _ -> False
             ReadCatalogOp -> False
+            ReadPgRoutineBindingOp -> False
             ReadSqliteHeaderOp _ _ -> False
             ReadSqliteTempStoreOp -> False
             ReadPossibleCursorSequenceEffectsOp -> False
@@ -586,6 +588,7 @@ processOp scan sid op =
         DefineTriggerOp definition -> processDefineTrigger scan sid definition
         ChangeRuleOp owner name mutation -> modify' (changeRule sid owner name mutation)
         DefineSequenceOp definition -> processDefineSequence sid definition
+        RenamePgSequenceOp source destination -> modify' (processPgSequenceRename sid source destination)
         DefineTypeOp definition -> processDefineType sid definition
         DefineDomainOp definition -> processDefineDomain sid definition
         DefineStatisticsOp definition -> processDefineStatistics sid definition
@@ -643,7 +646,13 @@ processOp scan sid op =
         ReadPossibleCursorSequenceEffectsOp
             | isJust (scanLastCursorEvent scan) -> modify' (addDeps (cursorHistoryDeps scan))
             | otherwise -> pure ()
-        RecordRoutineDDLOp -> pure ()
+        RecordRoutineDDLOp -> modify' (addTouch PgRoutineDDLKey)
+        -- A bare overload only needs prior catalog history when the script
+        -- could have changed its routine mapping. Keep transaction and
+        -- search_path changes in that exceptional case, not every NEXTVAL.
+        ReadPgRoutineBindingOp ->
+            unless (Set.null (touchersForBarrier scan PgRoutineDDLKey)) $
+                modify' (addDeps (scanCatalogChanges scan))
         RecordDuckPreparedOp name plan -> modify' \current ->
             let session = evalSession current
                 old = Map.lookup name (sessDuckPrepared session)
@@ -704,6 +713,7 @@ processOp scan sid op =
         PurgeMariaDBHistoryOp target cutoffReads -> modify' (processHistoryPurge scan target cutoffReads)
         EvaluateDefaultsExcept target supplied -> processDefaultSequenceWrites scan sid target supplied
         WriteSequenceOp write -> processSequenceWrite sid write
+        MayAdvancePgSequenceOp target -> processPossiblePgAdvance sid target
         AdvanceMariaSequenceOp target -> processMariaSequenceUse scan sid True target
         ReadMariaSequencePreviousOp target -> processMariaSequenceUse scan sid False target
         AlterTableOp alter -> processAlterTable scan sid alter

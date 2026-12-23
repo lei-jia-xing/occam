@@ -274,7 +274,7 @@ mergeNestedWithWrites hasWith nested writes facts
 sequenceInsertDefaults ::
     AnalysisContext -> Core.NameRef -> AST.InsertStmt -> [Core.Ident] -> [Core.CatalogOp]
 sequenceInsertDefaults ctx target ins named
-    | ctxDialect ctx `notElem` [DuckDB, MariaDB] = []
+    | ctxDialect ctx `notElem` [DuckDB, MariaDB, PostgreSQL] = []
     | otherwise = case AST.insertSource ins of
         AST.InsertDefaultValues -> use []
         AST.InsertValues _ rows -> case named of

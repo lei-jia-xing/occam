@@ -90,6 +90,7 @@ postgresqlGrammar =
                 , alterViewOwnerTo = ParseOnly
                 , alterType = Native
                 , alterDomain = Native
+                , alterSequenceRename = Native
                 , alterStatistics = Native
                 , alterTablePartitionInherit = Native
                 , -- https://www.postgresql.org/docs/18/sql-altertable.html

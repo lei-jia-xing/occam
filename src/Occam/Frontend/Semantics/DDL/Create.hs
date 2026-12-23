@@ -119,6 +119,7 @@ import Occam.Frontend.Semantics.Query.Columns (
 import Occam.Frontend.Semantics.Sequence (
     SequenceEffect (SeqMariaNext, SeqWrite),
     SequenceState (..),
+    pgDefaultSequence,
     sequenceExprEffect,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..), spanEnd, spanStart)
@@ -351,6 +352,8 @@ columnDefinition ctx col =
                 | ctxDialect ctx == MariaDB
                 , Just (SeqMariaNext ref) <- sequenceExprEffect ctx expr ->
                     (nn, Core.LateMariaSequenceDefault ref, gen, refs, cons)
+                | Just (timing, ref) <- pgDefaultSequence ctx expr ->
+                    (nn, Core.PgSequenceDefault timing ref, gen, refs, cons)
                 | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, refs, cons)
                 | hd == Core.AutoIncrementDefault -> acc
                 | otherwise -> (nn, Core.ValueDefault, gen, refs, cons)

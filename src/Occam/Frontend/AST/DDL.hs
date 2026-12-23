@@ -622,6 +622,7 @@ data AlterObject
     | AlterObjectView
     | AlterObjectType
     | AlterObjectDomain
+    | AlterObjectSequence
     | AlterObjectStatistics
     deriving (Eq, Ord, Show)
 

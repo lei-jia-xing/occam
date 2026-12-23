@@ -2,6 +2,7 @@
 module Occam.Dependency.Rename (
     renameConstraintChildColumns,
     processRename,
+    processPgSequenceRename,
     moveRelationObjects,
     updateViewSources,
     updateForeignKeyParents,
@@ -69,6 +70,7 @@ import Occam.Dependency.Query (
     relationConstraintDeps,
     relationNameDeps,
     relationObjectDeps,
+    relationSlotDeps,
     relationTargetDeps,
     releaseNamedObject,
     releaseRowType,
@@ -85,6 +87,8 @@ import Occam.Dependency.Resolve (
     qualifyRenameName,
     resolvePermanentRelationKeys,
     resolveRelationKeys,
+    resolveSequenceKeys,
+    sequenceFallbackKey,
     tableSequenceOwner,
  )
 import Occam.Dependency.State (
@@ -101,7 +105,7 @@ import Occam.Dependency.State (
     RuleRoutes (..),
     ScanState,
     SequenceKey (..),
-    SequenceState (sequenceDefinition),
+    SequenceState (sequenceDefinition, sequenceRestoredBy),
     SessionState (sessDefaultRelationSchema, sessViewSourceBinding),
     StatisticsState (..),
     TriggerKey (..),
@@ -154,6 +158,53 @@ renameConstraintChildColumns rename constraint =
 
 -- RENAME
 
+{- | PostgreSQL shares relation, index and sequence names. Never turn a
+same-suffix fallback into proven ownership. Only an exact live slot can
+move; its creation origin survives even though its last DDL changes.
+-}
+processPgSequenceRename :: StatementId -> NameRef -> Name -> Eval -> Eval
+processPgSequenceRename sid source destination eval
+    | [old] <- resolveSequenceKeys session catalog source
+    , old == sequenceFallbackKey session source
+    , Map.notMember old (catalogSequenceFallbacks catalog)
+    , Just state <- Map.lookup old (catalogSequences catalog)
+    , Just _ <- sequenceDefinition state =
+        let name = qualifyRenameName (sequenceKeyName old) destination
+            new = SequenceKey (sequenceKeyTemp old) name
+            slot = RelationKey (sequenceKeyTemp old) name
+            occupied = relationSlotDeps session catalog slot
+         in if Set.null occupied
+                then moveSequenceSlot sid source old new state eval
+                else
+                    let attempted = Map.insert old (state {sequenceRestoredBy = Just sid}) (catalogSequences catalog)
+                     in addDeps
+                            (occupied <> sequenceAccessDeps session catalog source old ReadData)
+                            eval {evalCatalog = catalog {catalogSequences = attempted}}
+    | otherwise = ambiguousMutation (addDeps (evalPriorCatalogChanges eval) eval)
+    where
+        catalog = evalCatalog eval
+        session = evalSession eval
+
+-- Shared object move after each dialect has resolved the source and
+-- checked its own destination policy. Creation origin does not change.
+moveSequenceSlot ::
+    StatementId -> NameRef -> SequenceKey -> SequenceKey -> SequenceState -> Eval -> Eval
+moveSequenceSlot sid source old new state eval =
+    let session = evalSession eval
+        catalog = evalCatalog eval
+        name = sequenceKeyName new
+        slot = RelationKey (sequenceKeyTemp new) name
+        deps =
+            sequenceAccessDeps session catalog source old ReadData
+                <> renameReleaseDeps catalog slot
+                <> schemaPrefixDeps catalog name
+        moved =
+            Map.insert new (state {sequenceDefinition = Just sid}) (Map.delete old (catalogSequences catalog))
+        released = releaseNamedObject session sid (OwnedSequence old) (catalog {catalogSequences = moved})
+     in (addTouches (sequenceTouchKeys old ++ sequenceTouchKeys new) (addDeps deps eval))
+            { evalCatalog = released
+            }
+
 -- | Apply a 'RenameOp' (@RENAME TABLE@, @RENAME PERMANENT TABLE@, or @RENAME COLUMN@) to the catalog and graph.
 processRename :: ScanState -> StatementId -> Eval -> RenameSourceRequirement -> RenameOp -> Eval
 processRename scan sid eval RequireRenameSource operation
@@ -179,16 +230,7 @@ processRename _ sid eval _ (RenameRelation from to placement)
     , Just state <- Map.lookup old (catalogSequences catalog) =
         let name = relationRenameDestination session placement (sequenceKeyTemp old) (sequenceKeyName old) to
             new = SequenceKey (sequenceKeyTemp old) name
-            slot = RelationKey (sequenceKeyTemp old) name
-            deps =
-                sequenceAccessDeps session catalog from old ReadData
-                    `Set.union` renameReleaseDeps catalog slot
-                    `Set.union` schemaPrefixDeps catalog name
-            moved =
-                Map.insert new (state {sequenceDefinition = Just sid}) (Map.delete old (catalogSequences catalog))
-            released = releaseNamedObject session sid (OwnedSequence old) (catalog {catalogSequences = moved})
-            touched = sequenceTouchKeys old ++ sequenceTouchKeys new
-         in (addTouches touched (addDeps deps eval)) {evalCatalog = released}
+         in moveSequenceSlot sid from old new state eval
     | otherwise = renameRelationWith sid resolveRelationKeys Nothing eval from to placement
     where
         session = evalSession eval

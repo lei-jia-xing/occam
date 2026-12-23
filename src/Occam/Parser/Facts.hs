@@ -180,6 +180,7 @@ opDdl (DefineTriggerOp t) =
         , "name" .= triggerRefName (triggerRef t)
         ]
     ]
+opDdl (RenamePgSequenceOp source _) = [ddlOpJson "rename-sequence" (nameText (nameRefName source))]
 opDdl (DefineSequenceOp s) = [ddlOpJson "create-sequence" (nameText (sequenceName s))]
 opDdl (DefineTypeOp t) = [ddlOpJson "create-type" (nameText (typeName t))]
 opDdl (DefineDomainOp d) = [ddlOpJson "create-domain" (nameText (domainName d))]

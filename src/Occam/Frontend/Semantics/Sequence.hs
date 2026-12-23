@@ -5,12 +5,14 @@ module Occam.Frontend.Semantics.Sequence (
     initialSequenceState,
     sequenceRefFromExpr,
     sequenceFunctionEffect,
+    pgDefaultSequence,
     sequenceExprEffect,
     isPostgresObjectCast,
     inIgnoredFunctionRoot,
     recordSequenceExpr,
     sequenceEffectsForStatement,
     tableDefaultSequenceBindings,
+    pgDefaultBindingOps,
 ) where
 
 import Data.List (unsnoc)
@@ -20,6 +22,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Occam.Core.Schema qualified as Core
+import Occam.Core.Semantics qualified as Core
 import Occam.Frontend.AST.DDL qualified as AST
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
@@ -61,6 +64,8 @@ data SequenceEffect
 data SequenceState = SequenceState
     { seqWrites :: ![Core.NameRef]
     , seqReads :: ![Core.NameRef]
+    , seqPossiblePgAdvances :: ![Core.NameRef]
+    , seqPossiblePgObservers :: ![Core.NameRef]
     , seqUnknown :: !Bool
     , seqUnresolvedSequenceCall :: !Bool
     , seqMariaNext :: ![Core.NameRef]
@@ -76,6 +81,8 @@ initialSequenceState ignoredRoots =
     SequenceState
         { seqWrites = []
         , seqReads = []
+        , seqPossiblePgAdvances = []
+        , seqPossiblePgObservers = []
         , seqUnknown = False
         , seqUnresolvedSequenceCall = False
         , seqMariaNext = []
@@ -158,6 +165,35 @@ sequenceFunctionEffect dialect pureEnabled rules fn = do
                     Nothing -> Just SeqUnknown
             _ -> Just SeqUnknown
 
+{- | Object dependency and allocation are independent: a shadowing overload
+can consume a regclass argument without ever incrementing the sequence.
+-}
+pgDefaultSequence :: AnalysisContext -> AST.Expr -> Maybe (Core.PgSequenceReference, Core.NameRef)
+pgDefaultSequence ctx (AST.ExprCall (L _ fn))
+    | ctxDialect ctx == PostgreSQL
+    , isUnmodifiedCall fn
+    , let parts =
+            map (canonicalIdentText ctx IdentOther . locValue) (AST.nameParts (locValue (AST.functionName fn)))
+    , parts == ["pg_catalog", "nextval"] || parts == ["nextval"]
+    , [L _ (AST.FunctionArgExpr (L _ arg))] <- AST.functionArgs fn =
+        let name = sequenceRefFromExpr PostgreSQL (ctxIdentRules ctx)
+            inferred = if parts == ["pg_catalog", "nextval"] then Core.PgRegclassReference else Core.PgInferredReference
+         in case arg of
+                lit@AST.ExprLiteral {} -> (inferred,) <$> name lit
+                AST.ExprCast style (L _ lit@AST.ExprLiteral {}) (L _ ty)
+                    | style `elem` [AST.CastFunction, AST.CastDoubleColon]
+                    , null (AST.typeNameArgs ty)
+                    , null (AST.typeNameSuffix ty)
+                    , AST.typeNameArrayDims ty == 0 ->
+                        case map (canonicalIdentText ctx IdentOther . locValue) (AST.typeNameParts ty) of
+                            ["pg_catalog", "regclass"] -> (Core.PgRegclassReference,) <$> name lit
+                            ["regclass"] -> (inferred,) <$> name lit
+                            ["pg_catalog", "text"] -> (Core.PgTextReference,) <$> name lit
+                            ["text"] -> (Core.PgTextReference,) <$> name lit
+                            _ -> Nothing
+                _ -> Nothing
+pgDefaultSequence _ _ = Nothing
+
 -- | Classify an expression as a PostgreSQL or DuckDB sequence effect if applicable.
 sequenceExprEffect :: AnalysisContext -> AST.Expr -> Maybe SequenceEffect
 sequenceExprEffect ctx = \case
@@ -228,7 +264,22 @@ recordSequenceExpr ctx sp expr st = case sequenceExprEffect ctx expr of
     Just (SeqRead ref) -> boundSequenceName st {seqReads = seqReads st ++ [ref]}
     Just (SeqMariaNext ref) -> st {seqMariaNext = ref : seqMariaNext st}
     Just (SeqMariaPrevious ref) -> st {seqMariaPrevious = ref : seqMariaPrevious st}
-    Just SeqUnknown -> st {seqUnknown = True, seqUnresolvedSequenceCall = True}
+    Just SeqUnknown ->
+        let unknown = st {seqUnknown = True, seqUnresolvedSequenceCall = True}
+         in case expr of
+                AST.ExprCall (L _ fn)
+                    | ctxDialect ctx == PostgreSQL
+                    , isUnmodifiedCall fn
+                    , [L _ part] <- AST.nameParts (locValue (AST.functionName fn))
+                    , [L _ (AST.FunctionArgExpr (L _ arg))] <- AST.functionArgs fn
+                    , Just ref <- sequenceRefFromExpr PostgreSQL (ctxIdentRules ctx) arg ->
+                        -- Overloads may shadow these names. Keep the ordinary
+                        -- unknown-call barrier, never publish object ownership.
+                        case canonicalIdentText ctx IdentOther part of
+                            "nextval" -> unknown {seqPossiblePgAdvances = ref : seqPossiblePgAdvances unknown}
+                            "currval" -> unknown {seqPossiblePgObservers = ref : seqPossiblePgObservers unknown}
+                            _ -> unknown
+                _ -> unknown
     Nothing -> case expr of
         AST.ExprCall (L _ fn) ->
             let isCount = isUnconditionalCountExpr ctx expr (ctxPureTableEnabled ctx)
@@ -282,14 +333,38 @@ sequenceEffectsForStatement ctx stmt = case stmt of
 
 -- Both engines require the sequence when defining a DEFAULT, without
 -- advancing it until a row evaluates that expression.
-tableDefaultSequenceBindings :: AnalysisContext -> AST.Statement -> [Core.NameRef]
+tableDefaultSequenceBindings :: AnalysisContext -> AST.Statement -> [Core.CatalogOp]
 tableDefaultSequenceBindings ctx (AST.StatementCreate (L _ create))
+    | ctxDialect ctx == PostgreSQL
+    , AST.CreateTableObject ct <- locValue (AST.createObject create) =
+        concat
+            [ pgDefault constraint
+            | L _ (AST.TableElementColumn (L _ col)) <- AST.createTableElements ct
+            , L _ constraint <- AST.columnConstraints col
+            ]
     | ctxDialect ctx `elem` [DuckDB, MariaDB]
     , AST.CreateTableObject ct <- locValue (AST.createObject create) =
         let defs = [col | L _ (AST.TableElementColumn col) <- AST.createTableElements ct]
             bindings = foldl' (visitColDefaults ctx) (initialSequenceState []) defs
-         in seqReads bindings ++ seqWrites bindings ++ seqMariaNext bindings
+         in map schemaRead (seqReads bindings ++ seqWrites bindings ++ seqMariaNext bindings)
+    where
+        pgDefault (AST.ColumnConstraintNamed _ inner) = pgDefault inner
+        pgDefault (AST.ColumnConstraintOnConflict inner _) = pgDefault inner
+        pgDefault (AST.ColumnConstraintDefault (L _ expr)) = pgDefaultBindingOps ctx expr
+        pgDefault _ = []
 tableDefaultSequenceBindings _ _ = []
+
+-- The type of a resolved argument and the chosen overload are separate.
+-- A bare nextval may bind a prior routine even with a pg_catalog cast.
+pgDefaultBindingOps :: AnalysisContext -> AST.Expr -> [Core.CatalogOp]
+pgDefaultBindingOps ctx expr@(AST.ExprCall (L _ fn))
+    | Just (timing, ref) <- pgDefaultSequence ctx expr =
+        [Core.ReadPgRoutineBindingOp | [_] <- [AST.nameParts (locValue (AST.functionName fn))]]
+            ++ [schemaRead ref | timing /= Core.PgTextReference]
+pgDefaultBindingOps _ _ = []
+
+schemaRead :: Core.NameRef -> Core.CatalogOp
+schemaRead target = Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)
 
 visitColDefaults :: AnalysisContext -> SequenceState -> Located AST.ColumnDef -> SequenceState
 visitColDefaults ctx st (L _ col) =

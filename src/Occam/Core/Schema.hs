@@ -29,6 +29,7 @@ module Occam.Core.Schema (
     ColumnDef (..),
     ColumnStorageFeature (..),
     ColumnDefault (..),
+    PgSequenceReference (..),
     TableDef (..),
     SqliteRowLayout (..),
     SqliteTableStorage (..),
@@ -293,10 +294,14 @@ data OnCommitClause = OnCommitClause
 {- | Unlike a value expression, a sequence-backed default can change
 later allocations even when the affected rows no longer exist.
 -}
+data PgSequenceReference = PgRegclassReference | PgInferredReference | PgTextReference
+    deriving (Eq, Show)
+
 data ColumnDefault
     = NoColumnDefault
     | ValueDefault
     | BoundSequenceDefault !NameRef
+    | PgSequenceDefault !PgSequenceReference !NameRef
     | DuckMacroDefault ![DuckMacroCall]
     | LateMariaSequenceDefault !NameRef
     | OwnedSequenceDefault
@@ -800,10 +805,13 @@ data SequenceWrite = SequenceWrite
 -- | Whether this path already models replacement of default lineage.
 data ColumnDefaultTracking
     = TrackDefaultChange
+    | PossiblePgDefaultChange
+    | DropPgDefault
     | UntrackedDefaultChange
     | BindSequenceDefault !NameRef
     | BindMacroDefault ![DuckMacroCall]
     | BindLateMariaDefault !NameRef
+    | BindPgDefault !PgSequenceReference !NameRef
     deriving (Eq, Show)
 
 data ColumnNullabilityChange = SetColumnNotNull | DropColumnNotNull

@@ -246,6 +246,7 @@ data CatalogOp
     | DefineTriggerOp !TriggerDef
     | ChangeRuleOp !NameRef !Ident !RuleMutation
     | DefineSequenceOp !SequenceDef
+    | RenamePgSequenceOp !NameRef !Name
     | DefineTypeOp !TypeDef
     | DefineDomainOp !DomainDef
     | DefineStatisticsOp !StatisticsDef
@@ -281,6 +282,7 @@ data CatalogOp
     | -- An opaque routine CREATE/DROP is a catalog mutation even when its
       -- global effect barrier is relaxed. No routine body is executed here.
       RecordRoutineDDLOp
+    | ReadPgRoutineBindingOp
     | ReadSqliteHeaderOp !(SqliteHeaderDatabase Ident) !SqliteHeaderField
     | WriteSqliteHeaderOp !(SqliteHeaderDatabase Ident) !SqliteHeaderField
     | ObserveSqliteTempStoreChangeOp
@@ -295,6 +297,7 @@ data CatalogOp
       EvaluateDefaultsExcept !NameRef ![Ident]
     | PurgeMariaDBHistoryOp !NameRef ![ReadFact]
     | WriteSequenceOp !SequenceWrite
+    | MayAdvancePgSequenceOp !NameRef
     | AdvanceMariaSequenceOp !NameRef
     | ReadMariaSequencePreviousOp !NameRef
     | AlterTableOp !AlterTable

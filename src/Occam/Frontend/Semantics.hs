@@ -238,6 +238,10 @@ analyzeStatement ctx stmt
                         ++ [ Core.ReadOp (Core.ReadFact s Core.ReadData [] False)
                            | s <- seqReads seqState
                            ]
+                        ++ map Core.MayAdvancePgSequenceOp (dedupPreserve (seqPossiblePgAdvances seqState))
+                        ++ [ Core.ReadOp (Core.ReadFact ref Core.ReadData [] False)
+                           | ref <- dedupPreserve (seqPossiblePgObservers seqState)
+                           ]
                         ++ map Core.AdvanceMariaSequenceOp (dedupPreserve (seqMariaNext seqState))
                         ++ map Core.ReadMariaSequencePreviousOp (dedupPreserve (seqMariaPrevious seqState))
             allowsDeferredCall = case stmt of
@@ -331,8 +335,9 @@ analyzeStatement ctx stmt
                         [Core.RecordRoutineDDLOp | ctxDialect ctx == PostgreSQL && isRoutineDDL stmt]
                             ++ map (Core.CallDuckMacroOp macroMode) macroCalls
                             ++ seqOps
-                            ++ [ Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)
-                               | target <- dedupPreserve (tableDefaultSequenceBindings ctx stmt)
+                            ++ tableDefaultSequenceBindings ctx stmt
+                            ++ [ Core.ReadPgRoutineBindingOp
+                               | not (null (seqPossiblePgAdvances seqState) && null (seqPossiblePgObservers seqState))
                                ]
                     , Core.factSession = []
                     , Core.factPreTx = txCommitEffs

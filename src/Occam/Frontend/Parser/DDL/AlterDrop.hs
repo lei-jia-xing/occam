@@ -328,7 +328,7 @@ parseSqliteAlterTable = do
 parseOtherAlter :: P AlterStmt
 parseOtherAlter = do
     objectKind <-
-        matchAnyWordCI ["TABLE", "VIEW", "TYPE", "DOMAIN", "STATISTICS"] >>= \case
+        matchAnyWordCI ["TABLE", "VIEW", "TYPE", "DOMAIN", "STATISTICS", "SEQUENCE"] >>= \case
             Just (tok, word)
                 | asciiEqCI "VIEW" word -> do
                     _ <- requireSupport (alterView . gramAlter) (locSpan tok) "ALTER VIEW"
@@ -339,6 +339,9 @@ parseOtherAlter = do
                 | asciiEqCI "DOMAIN" word -> do
                     _ <- requireSupport (alterDomain . gramAlter) (locSpan tok) "ALTER DOMAIN"
                     pure AlterObjectDomain
+                | asciiEqCI "SEQUENCE" word -> do
+                    _ <- requireSupport (alterSequenceRename . gramAlter) (locSpan tok) "ALTER SEQUENCE RENAME"
+                    pure AlterObjectSequence
                 | asciiEqCI "STATISTICS" word -> do
                     _ <- requireSupport (alterStatistics . gramAlter) (locSpan tok) "ALTER STATISTICS"
                     pure AlterObjectStatistics
@@ -362,6 +365,12 @@ parseOtherAlter = do
         AlterObjectView -> (: []) <$> parseAlterViewAction
         AlterObjectType -> parseAlterTypeActions
         AlterObjectDomain -> (: []) <$> parseAlterDomainAction
+        AlterObjectSequence -> do
+            action <- withLocated do
+                _ <- expectWordCI "RENAME"
+                _ <- expectWordCI "TO"
+                AlterRenameTable <$> withLocated (Name . (: []) <$> parseNamePart)
+            pure [action]
         AlterObjectStatistics -> (: []) <$> parseAlterStatsAction ifExists
     settings <- case objectKind of
         AlterObjectTable ->
