@@ -188,8 +188,16 @@ analyzeColumnUnit source sem pp =
         insertTargets =
             [ Core.dataWriteTarget dw
             | Core.WriteDataOp dw <- Core.factOps sem
-            , Core.InsertWrite _ <- [Core.dataWriteKind dw]
+            , case Core.dataWriteKind dw of
+                Core.InsertWrite _ -> True
+                -- These consume the full target width. No writable MERGE
+                -- position has a paired editable target declaration yet.
+                Core.MergeWrite arms -> any positionalArm arms
+                _ -> False
             ]
+        positionalArm Core.MergeSetsPosition {} = True
+        positionalArm Core.MergeAddsPosition {} = True
+        positionalArm _ = False
         -- Only a unique outer write owns this statement's VALUES or SELECT
         -- spans. CTE writes and COPY FROM also consume the target's shape.
         inserts

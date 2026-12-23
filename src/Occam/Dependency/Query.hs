@@ -206,6 +206,8 @@ import Occam.Dependency.State (
     TriggerState (..),
     TypeState (..),
     columnsWithStorageFeature,
+    hasDeclaredColumn,
+    hasDeclaredColumns,
     insertRelation,
     lookupRelation,
     modifyRelation,
@@ -213,6 +215,7 @@ import Occam.Dependency.State (
     newRelation,
     recordOwnedRelease,
     recordRelationNameEvent,
+    relColumns,
  )
 import Occam.Dependency.State.Catalog (recordDetachedColumnDeps)
 
@@ -837,7 +840,7 @@ duckDBHasOwnedForeignKeyColumn session catalog key column
     , Just owner <- lookupRelation catalog key
     , Just _ <- relDefinition owner
     , relKind owner == TableRelation
-    , Set.member column (relColumns owner) =
+    , hasDeclaredColumn owner column =
         any usesColumn (relConstraints owner)
     | otherwise = False
     where
@@ -1499,8 +1502,8 @@ sourceColumnAvailable :: Catalog -> RelationKey -> SourceColumn -> Bool
 sourceColumnAvailable catalog key (FieldCandidate _ column)
     | Just rel <- lookupRelation catalog key
     , not (relOpaqueLike rel)
-    , not (Set.null (relColumns rel)) =
-        Set.member column (relColumns rel)
+    , hasDeclaredColumns rel =
+        hasDeclaredColumn rel column
 sourceColumnAvailable _ _ _ = True
 
 addViewColumns ::
@@ -1691,7 +1694,7 @@ readModeForBoundStorage relation = \case
         aliasBinds alias binding =
             relKind relation == TableRelation
                 && isJust (relDefinition relation)
-                && (binding == AliasOfDuckHavingOutsideGrouping || Set.notMember alias (relColumns relation))
+                && (binding == AliasOfDuckHavingOutsideGrouping || not (hasDeclaredColumn relation alias))
                 && identText alias `notElem` ["rowid", "_rowid_", "oid"]
         comparisonPeers =
             columnsWithStorageFeature relation SortPeersCanDifferInResult `Set.union` strictPeers

@@ -135,6 +135,7 @@ import Occam.Dependency.State (
     recordExternalInputs,
     recordRelationNameEvent,
     recordWriteInputs,
+    relColumns,
     transactionActive,
  )
 import Occam.Dependency.Transaction (

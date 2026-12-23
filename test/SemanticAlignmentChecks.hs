@@ -5047,6 +5047,52 @@ duckdbSemanticTests =
         [ duckdbSliceTests (Just execDuckOrFail)
         , updateReturningTests DuckDB (Just execDuckOrFail)
         , conflictReturningTests DuckDB (Just execDuckOrFail)
+        , testCase "positional MERGE follows altered declaration order and skips a generated slot" $
+            forM_ ["INSERT", "INSERT BY POSITION"] $ \action -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE noise(k INT);"
+                            , "CREATE TABLE t(z INT,g INT GENERATED ALWAYS AS (z*10),discard INT,a INT);"
+                            , "ALTER TABLE t ADD COLUMN tail INT;"
+                            , "ALTER TABLE t DROP COLUMN discard;"
+                            , "ALTER TABLE t RENAME COLUMN a TO middle;"
+                            , "MERGE INTO t USING (SELECT 7 AS tail,3 AS z,5 AS middle) s ON false WHEN NOT MATCHED THEN "
+                                <> action
+                                <> " RETURNING t.*;"
+                            ]
+                (_, graph, deps, cut) <- parseAndSlice DuckDB sql 6
+                assertBool "declared writable slots bind without a global fence" (not (graphHasGlobalBarrier graph))
+                assertBool "ignore unrelated table" (IntSet.notMember 1 deps)
+                forM_
+                    [sql, cut]
+                    ( assertEqual "physical output order, not source names" [[Number 7, Number 70, Number 3, Number 5]]
+                        <=< execDuckOrFail
+                    )
+        , testCase "a later SELECT retains both positional MERGEs on an unknown CTAS layout" do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t AS SELECT 41 AS z, 13 AS a;"
+                        , "MERGE INTO t USING (SELECT 7 AS x, 3 AS y) s ON TRUE WHEN MATCHED THEN UPDATE BY POSITION;"
+                        , "MERGE INTO t USING (SELECT 5 AS x, 9 AS y) s ON FALSE WHEN NOT MATCHED THEN INSERT BY POSITION;"
+                        , "SELECT z,a FROM t ORDER BY z;"
+                        ]
+            (parsed, graph, _, _) <- parseAndSlice DuckDB sql 4
+            let (kept, cut) = relaxedBackwardSlice sql parsed graph 4
+            assertEqual "both writes contribute to the selected rows" (IntSet.fromList [1 .. 4]) kept
+            forM_
+                [sql, cut]
+                ( assertEqual "update and inserted row survive" [[Number 5, Number 9], [Number 7, Number 3]]
+                    <=< execDuckOrFail
+                )
+        , testCase "positional MERGE fences a missing writable slot or unknown CTAS layout" $
+            forM_ ["CREATE TABLE t(z INT,a INT DEFAULT 42);", "CREATE TABLE t AS SELECT 1 AS z;"] $ \create -> do
+                let sql =
+                        BSC.unlines
+                            [ create
+                            , "MERGE INTO t USING (SELECT 7 AS z) s ON true WHEN MATCHED THEN UPDATE BY POSITION;"
+                            ]
+                (_, graph, _, _) <- parseAndSlice DuckDB sql 2
+                assertBool "no guessed successful positional mapping" (graphHasGlobalBarrier graph)
         , testCase "DuckDB a temporary index with the same name cannot steal the conflict key" $ do
             let sql =
                     BSC.unlines

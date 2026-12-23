@@ -191,6 +191,14 @@ cteBodyTests =
                 $ \selector ->
                     assertRejected duckdbProfile (merge "(SELECT 7 AS j) s" selector)
             assertRejected postgresqlProfile (merge "(SELECT 7 AS j) s" "MATCHED")
+        , testCase "DuckDB implicit MERGE INSERT uses only a visible source" $ do
+            let merge clause = "MERGE INTO t USING (SELECT 7 AS j) s ON true WHEN " <> clause <> " THEN INSERT BY NAME"
+            forM_ ["MATCHED", "NOT MATCHED", "NOT MATCHED BY TARGET"] $ \clause -> do
+                statement <- parseSingle duckdbProfile (merge clause)
+                validateStatementInvariants (merge clause) statement
+            forM_ ["MATCHED BY SOURCE", "MATCHED BY TARGET", "NOT MATCHED BY SOURCE"] $
+                assertRejected duckdbProfile . merge
+            assertRejected postgresqlProfile (merge "NOT MATCHED")
         , testCase "DuckDB MERGE USING keys have their own syntax and spans" $ do
             let prefix = "MERGE INTO t USING s AS src "
                 suffix = " WHEN MATCHED THEN DELETE;"
@@ -1250,6 +1258,9 @@ postgresMergeActionTests =
         actionTag = \case
             MergeUpdate _ -> "UPDATE"
             MergeUpdateByName _ -> "UPDATE BY NAME"
+            MergeInsertByName _ -> "INSERT BY NAME"
+            MergeUpdateByPosition _ -> "UPDATE BY POSITION"
+            MergeInsertByPosition _ -> "INSERT BY POSITION"
             MergeDelete -> "DELETE"
             MergeInsert _ _ -> "INSERT"
             MergeInsertDefaultValues -> "DEFAULT"

@@ -24,6 +24,16 @@ module Occam.Dependency.State.Catalog (
     ObjectKey (..),
     BarrierKey (..),
     -- Catalog state
+    ColumnShape (..),
+    relColumns,
+    hasDeclaredColumn,
+    hasDeclaredColumns,
+    declaredShape,
+    appendShapeColumn,
+    forgetShapeOrder,
+    removeShapeColumns,
+    renameShapeColumns,
+    duckDBWritableOrder,
     RelationState (..),
     RuleRoutes (..),
     DuckMacroState (..),
@@ -61,6 +71,7 @@ module Occam.Dependency.State.Catalog (
     nameLast,
 ) where
 
+import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
@@ -177,6 +188,70 @@ duckDBDeclaredColumns relation
         ordinaryDeclaredColumns relation
     | otherwise = Nothing
 
+-- | One source of truth for both known membership and, when proven, ordinal position.
+data ColumnShape = OrderedColumns !(Map Ident Int) | UnorderedColumns !(Set Ident)
+    deriving (Eq, Show, Generic)
+
+relColumns :: RelationState -> Set Ident
+relColumns = shapeMembers . relColumnShape
+
+-- Avoid reconstructing a Set of all keys for the common membership read.
+hasDeclaredColumn :: RelationState -> Ident -> Bool
+hasDeclaredColumn relation column = case relColumnShape relation of
+    OrderedColumns slots -> Map.member column slots
+    UnorderedColumns names -> Set.member column names
+
+hasDeclaredColumns :: RelationState -> Bool
+hasDeclaredColumns relation = case relColumnShape relation of
+    OrderedColumns slots -> not (Map.null slots)
+    UnorderedColumns names -> not (Set.null names)
+
+shapeMembers :: ColumnShape -> Set Ident
+shapeMembers (OrderedColumns slots) = Map.keysSet slots
+shapeMembers (UnorderedColumns names) = names
+
+declaredShape :: [Ident] -> ColumnShape
+declaredShape names
+    | Map.size slots == length names = OrderedColumns slots
+    | otherwise = UnorderedColumns (Map.keysSet slots)
+    where
+        slots = Map.fromList (zip names [0 ..])
+
+appendShapeColumn :: Ident -> ColumnShape -> ColumnShape
+appendShapeColumn name (OrderedColumns slots)
+    | Map.member name slots = OrderedColumns slots
+    | otherwise = OrderedColumns (Map.insert name (1 + foldr max (-1) slots) slots)
+appendShapeColumn name (UnorderedColumns names) = UnorderedColumns (Set.insert name names)
+
+forgetShapeOrder :: Ident -> ColumnShape -> ColumnShape
+forgetShapeOrder name shape
+    | Set.member name (shapeMembers shape) = shape
+    | otherwise = UnorderedColumns (Set.insert name (shapeMembers shape))
+
+removeShapeColumns :: Set Ident -> ColumnShape -> ColumnShape
+removeShapeColumns removed (OrderedColumns slots) = OrderedColumns (Map.withoutKeys slots removed)
+removeShapeColumns removed (UnorderedColumns names) = UnorderedColumns (Set.difference names removed)
+
+renameShapeColumns :: (Ident -> Ident) -> ColumnShape -> ColumnShape
+renameShapeColumns f (OrderedColumns slots)
+    | Map.size renamed == Map.size slots = OrderedColumns renamed
+    | otherwise = UnorderedColumns (Map.keysSet renamed)
+    where
+        renamed = Map.mapKeys f slots
+renameShapeColumns f (UnorderedColumns names) = UnorderedColumns (Set.map f names)
+
+duckDBWritableOrder :: RelationState -> Maybe [Ident]
+duckDBWritableOrder relation = do
+    _ <- duckDBDeclaredColumns relation
+    case relColumnShape relation of
+        OrderedColumns slots ->
+            Just
+                ( map
+                    fst
+                    (sortOn snd (Map.toList (Map.withoutKeys slots (Map.keysSet (relGeneratedInputs relation)))))
+                )
+        UnorderedColumns _ -> Nothing
+
 ordinaryDeclaredColumns :: RelationState -> Maybe (Set Ident)
 ordinaryDeclaredColumns relation
     | Just _ <- relDefinition relation
@@ -278,7 +353,7 @@ data RelationState = RelationState
     , relViewSourceReleases :: !(Set StatementId)
     -- ^ Releases of actual SQLite view sources, even after the name is reused.
     , relViewReadEffects :: !(Set ViewReadEffect)
-    , relColumns :: !(Set Ident)
+    , relColumnShape :: !ColumnShape
     , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
     , relSqliteStorage :: !(Maybe SqliteTableStorage)
     , relSqliteVirtualModule :: !(Maybe SqliteVirtualModule)
@@ -524,7 +599,7 @@ newRelation kind =
         , relViewBindDeps = Set.empty
         , relViewSourceReleases = Set.empty
         , relViewReadEffects = Set.empty
-        , relColumns = Set.empty
+        , relColumnShape = UnorderedColumns Set.empty
         , relColumnStorageFeatures = Map.empty
         , relSqliteStorage = Nothing
         , relSqliteVirtualModule = Nothing

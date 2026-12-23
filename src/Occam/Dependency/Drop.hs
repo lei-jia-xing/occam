@@ -182,6 +182,7 @@ import Occam.Dependency.State (
     newRelation,
     recordOwnedRelease,
     recordRelationNameEvent,
+    removeShapeColumns,
  )
 import Occam.Dependency.State.Catalog (recordDetachedColumnDeps)
 import Occam.Dependency.Write (applyParentActions)
@@ -1302,7 +1303,7 @@ removeDroppedColsStats mSid droppedCols hadTableRef relKey rel catalog =
             ]
         rel1 =
             rel
-                { relColumns = relColumns rel `Set.difference` droppedCols
+                { relColumnShape = removeShapeColumns droppedCols (relColumnShape rel)
                 , relColumnStorageFeatures = Map.withoutKeys (relColumnStorageFeatures rel) droppedCols
                 , relColumnWrites = Map.withoutKeys (relColumnWrites rel) droppedCols
                 , relColumnTypes = Map.withoutKeys (relColumnTypes rel) droppedCols
