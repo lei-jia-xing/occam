@@ -56,6 +56,8 @@ import Occam.Core.Semantics (
     ScopedBarrier (..),
     SemanticFacts (..),
     SessionInit,
+    SqliteHeaderDatabase (..),
+    SqliteHeaderField,
     TxEffect (TxCommit),
     possibleSqliteRollbackBarrier,
     postgresHistoryColumns,
@@ -95,6 +97,7 @@ import Occam.Dependency.Enforcement (referencedParentColumns)
 import Occam.Dependency.Query (
     fieldReadDeps,
     schemaAttachmentDeps,
+    sqliteHeaderDeps,
     sqliteTriggerValidationSources,
     storedViewSourceKeys,
  )
@@ -416,15 +419,25 @@ scanStatement capture priorState details (sid, facts) =
             _ -> False
         mayRollback _ = False
         deps = case uncertainBefore of
-            Just previous -> Set.insert previous ordinaryDeps
-            Nothing | uncertainNow -> Set.union ordinaryDeps (scanPriorStatements priorState)
-            _ -> ordinaryDeps
+            Just previous -> Set.insert previous headerDeps
+            Nothing | uncertainNow -> Set.union headerDeps (scanPriorStatements priorState)
+            _ -> headerDeps
+        -- Replay exact history only for a header observation or storage operation
+        -- whose result may depend on external identity or runtime locks. Each
+        -- checkpoint links its predecessor plus intervening statements once.
+        needsPrefix = evalSqliteHeaderNeedsPrefix eval3
+        headerDeps
+            | needsPrefix = Set.union ordinaryDeps $ case scanSqliteHeaderCheckpoint priorState of
+                Nothing -> scanPriorStatements priorState
+                Just prev -> Set.insert prev (snd (Set.split prev (scanPriorStatements priorState)))
+            | otherwise = ordinaryDeps
         state8 =
             finishStatement
                 sid
                 state7
                     { scanCatalogChanges = changes
                     , scanUncertainRollbackTail = if isJust uncertainBefore || uncertainNow then Just sid else Nothing
+                    , scanSqliteHeaderCheckpoint = if needsPrefix then Just sid else scanSqliteHeaderCheckpoint state7
                     }
         -- Catalogs can expose data (row counts, sequence state), not
         -- just definitions. Include rollback and session visibility
@@ -445,7 +458,8 @@ scanStatement capture priorState details (sid, facts) =
             MayAllocateMySQLLastInsertIdOp _ -> False
             ReadTypeOp _ -> False
             ReadCatalogOp -> False
-            ReadSqliteMainHeaderOp _ -> False
+            ReadSqliteHeaderOp _ _ -> False
+            ReadSqliteTempStoreOp -> False
             ReadFieldOp _ -> False
             _ -> True
         isPreTxCommit = \case
@@ -564,15 +578,15 @@ processOp scan sid op =
         DefineDuckMacroOp ref inputs calls writes -> modify' (defineMacro sid ref inputs calls writes)
         DropDuckMacroOp ref -> modify' (dropMacro sid ref)
         CallDuckMacroOp mode call -> modify' (processMacroCall mode call)
-        ObserveOpaqueAttachOp schema -> modify' $ \current ->
+        ObserveOpaqueAttachOp schema -> modify' $ withSqliteAttachmentEvent sid $ \current ->
             let session = evalSession current
                 marked =
                     current
                         { evalSession = session {sessOpaqueAttachBy = Map.insert schema sid (sessOpaqueAttachBy session)}
                         }
              in addDeps (schemaAttachmentDeps session schema) marked
-        AttachSchemaOp schema -> modify' (processAttachSchema sid schema)
-        DetachSchemaOp schema -> modify' (processDetachSchema sid schema)
+        AttachSchemaOp schema -> modify' (withSqliteAttachmentEvent sid (processAttachSchema sid schema))
+        DetachSchemaOp schema -> modify' (withSqliteAttachmentEvent sid (processDetachSchema sid schema))
         ReadOp readFact -> modify' (`processRead` readFact)
         ReadAttachedMetadataOp _ -> pure ()
         -- SHOW CREATE includes the next AUTO_INCREMENT value. Reuse
@@ -623,16 +637,16 @@ processOp scan sid op =
              in (addDeps (Set.fromList (boundary ++ deps)) eval)
                     { evalCatalog = catalog {catalogDuckAliases = Map.insert alias (sid, Nothing) history}
                     }
-        ReadSqliteMainHeaderOp field -> modify' \eval ->
-            let deps = case Map.lookup field (catalogSqliteMainHeaders (evalCatalog eval)) of
-                    Nothing -> Set.empty
-                    Just old -> Set.fromList (catMaybes [definitionStatement old, definitionRestoredBy old])
-             in addDeps deps eval
-        WriteSqliteMainHeaderOp field ->
-            modify' \eval ->
-                let catalog = evalCatalog eval
-                    headers = Map.insert field (DefinitionState (Just sid) Nothing) (catalogSqliteMainHeaders catalog)
-                 in eval {evalCatalog = catalog {catalogSqliteMainHeaders = headers}}
+        ReadSqliteHeaderOp database field -> modify' (processSqliteHeader sid False database field)
+        WriteSqliteHeaderOp database field -> modify' (processSqliteHeader sid True database field)
+        ReadSqliteTempStoreOp -> modify' \eval ->
+            addDeps (maybe Set.empty Set.singleton (sessSqliteTempStoreChange (evalSession eval))) eval
+        ObserveSqliteTempStoreChangeOp -> modify' \eval ->
+            let session = evalSession eval
+             in eval
+                    { evalSqliteHeaderNeedsPrefix = True
+                    , evalSession = session {sessSqliteTempStoreChange = Just sid}
+                    }
         ReadTypeOp typeRef -> processReadType sid typeRef
         CheckCatalogWriteOp target -> modify' (preserveCatalogWriteAccess scan sid target)
         WriteDataOp write -> processDataWrite scan sid write
@@ -787,6 +801,66 @@ isFallbackSessionBarrier :: ScopedBarrier -> Bool
 isFallbackSessionBarrier (ScopedBarrier GlobalScope UnknownSessionEffectBarrier _) = True
 isFallbackSessionBarrier _ = False
 
+-- Private-memory and empty-name attached databases are separate lifetimes.
+-- A path is not a database identity: it may fail to open, be another alias
+-- of an existing file, or survive DETACH and reattach under a different name.
+processSqliteHeader ::
+    StatementId -> Bool -> SqliteHeaderDatabase Ident -> SqliteHeaderField -> Eval -> Eval
+processSqliteHeader sid writing database field eval =
+    let session = evalSession eval
+        catalog = evalCatalog eval
+        bound = case database of
+            SqliteMainHeader -> Just SqliteMainHeader
+            SqliteTempHeader -> Just SqliteTempHeader
+            SqliteAttachedHeader alias
+                | Map.notMember alias (sessOpaqueAttachBy session) ->
+                    SqliteAttachedHeader <$> Map.lookup alias (sessAttachedBy session)
+                | otherwise -> Nothing
+        lifecycle = case database of
+            SqliteTempHeader -> maybe Set.empty Set.singleton (sessSqliteTempStoreChange session)
+            SqliteMainHeader -> Set.empty
+            SqliteAttachedHeader alias -> schemaAttachmentDeps session alias
+        updated = case bound of
+            Nothing ->
+                eval
+                    { evalSqliteHeaderNeedsPrefix = True
+                    , evalSession =
+                        if writing
+                            then
+                                session
+                                    { sessSqlitePossibleAliasedHeaders = Set.insert field (sessSqlitePossibleAliasedHeaders session)
+                                    }
+                            else session
+                    }
+            Just owner
+                | writing ->
+                    eval
+                        { evalCatalog =
+                            catalog
+                                { catalogSqliteHeaders =
+                                    Map.insert (owner, field) (DefinitionState (Just sid) Nothing) (catalogSqliteHeaders catalog)
+                                }
+                        }
+                | otherwise ->
+                    let marked
+                            | owner == SqliteMainHeader && Set.member field (sessSqlitePossibleAliasedHeaders session) =
+                                eval {evalSqliteHeaderNeedsPrefix = True}
+                            | otherwise = eval
+                     in addDeps (sqliteHeaderDeps catalog owner field) marked
+     in addDeps lifecycle updated
+
+-- SQLite's attachment limit is connection-wide, including failed and opaque
+-- attempts. Retain a chain of only lifecycle events, not unrelated SQL.
+withSqliteAttachmentEvent :: StatementId -> (Eval -> Eval) -> Eval -> Eval
+withSqliteAttachmentEvent sid operation before
+    | sessDefaultRelationSchema previous == Just SQLiteMain =
+        let marked = after {evalSession = (evalSession after) {sessSqliteAttachmentEvent = Just sid}}
+         in maybe marked (\old -> addDeps (Set.singleton old) marked) (sessSqliteAttachmentEvent previous)
+    | otherwise = after
+    where
+        previous = evalSession before
+        after = operation before
+
 processAttachSchema :: StatementId -> Ident -> Eval -> Eval
 processAttachSchema sid schema eval =
     let session = evalSession eval
@@ -812,8 +886,19 @@ processAttachSchema sid schema eval =
                  in (withPrevDetach touched) {evalSession = session'}
 
 processDetachSchema :: StatementId -> Ident -> Eval -> Eval
-processDetachSchema sid schema eval =
-    let session = evalSession eval
+processDetachSchema sid schema original =
+    let previous = evalSession original
+        -- DETACH inside a transaction can fail merely because the alias was
+        -- read. Preserve this uncertain lifetime rather than assigning its
+        -- former header to a supposedly fresh in-memory attachment.
+        eval
+            | evalTransactionActive original =
+                original
+                    { evalSession = previous {sessOpaqueAttachBy = Map.insert schema sid (sessOpaqueAttachBy previous)}
+                    , evalSqliteHeaderNeedsPrefix = True
+                    }
+            | otherwise = original
+        session = evalSession eval
         withTx =
             if evalTransactionActive eval
                 then maybe id (addDeps . Set.singleton) (evalTransactionBoundary eval)

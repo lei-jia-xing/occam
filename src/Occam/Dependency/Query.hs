@@ -4,6 +4,9 @@ module Occam.Dependency.Query (
     relationNameDeps,
     relationTargetDeps,
     schemaAttachmentDeps,
+    sqliteHeaderDeps,
+    sqliteEponymousHeaderDeps,
+    sqliteEponymousHeaderField,
     sequenceAccessDeps,
     createReleaseDeps,
     renameReleaseDeps,
@@ -95,6 +98,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text qualified as T
 import Occam.Core.Schema (
     ColumnStorageFeature (..),
     Constraint (..),
@@ -129,9 +133,12 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ObjectRef (..),
+    SqliteHeaderDatabase (..),
+    SqliteHeaderField,
     TriggerBody (TriggerInline),
     TriggerEffect (TriggerRead),
     ViewSourceBinding (BindViewRelations),
+    sqliteHeaderField,
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Enforcement (
@@ -267,6 +274,37 @@ sequenceAccessDeps session catalog ref key mode = case Map.lookup key entries of
                 ]
 
 -- | DML and DDL targets use ordinary relation resolution.
+sqliteHeaderDeps ::
+    Catalog -> SqliteHeaderDatabase StatementId -> SqliteHeaderField -> Set StatementId
+sqliteHeaderDeps catalog database field =
+    case Map.lookup (database, field) (catalogSqliteHeaders catalog) of
+        Nothing -> Set.empty
+        Just old -> Set.fromList (catMaybes [definitionStatement old, definitionRestoredBy old])
+
+-- After normal binding found no relation, these two eponymous SQLite
+-- tables observe main, even with an explicit schema qualifier. A dropped
+-- namesake remains relevant: keeping its creation without the release
+-- would hide the eponymous table again.
+sqliteEponymousHeaderField :: SessionState -> NameRef -> Maybe (Ident, SqliteHeaderField)
+sqliteEponymousHeaderField session ref
+    | Just SQLiteMain <- sessDefaultRelationSchema session
+    , Just part@(Ident spelling) <- nameLast (nameRefName ref)
+    , Just field <- T.stripPrefix "pragma_" spelling >>= sqliteHeaderField =
+        Just (part, field)
+    | otherwise = Nothing
+
+sqliteEponymousHeaderDeps :: SessionState -> Catalog -> NameRef -> Set StatementId
+sqliteEponymousHeaderDeps session catalog ref
+    | Just (part, field) <- sqliteEponymousHeaderField session ref =
+        let oldSlots = Map.keys (Map.findWithDefault Map.empty part (catalogNameHistory catalog))
+            relevant key
+                | nameRefTemp ref = relationKeyTemp key
+                | Name [_] <- nameRefName ref = True
+                | otherwise = not (relationKeyTemp key) && relationKeyName key == nameRefName ref
+         in sqliteHeaderDeps catalog SqliteMainHeader field
+                `Set.union` Set.fromList (mapMaybe (vacantRelationRelease catalog) (filter relevant oldSlots))
+    | otherwise = Set.empty
+
 schemaAttachmentDeps :: SessionState -> Ident -> Set StatementId
 schemaAttachmentDeps session schema =
     Set.fromList

@@ -67,7 +67,7 @@ import Occam.Core.Semantics (
     ),
     BarrierScope (GlobalScope, TransactionStateScope),
     BeginPolicy (..),
-    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
     SessionValue (..),
     TxEffect (..),
@@ -286,6 +286,19 @@ such as USE can outlive both full and savepoint rollback.
 -}
 restoreSettings :: SessionState -> SessionState -> SessionState
 restoreSettings current saved
+    -- SQLite rewinds database-header writes, not connection attachment lifetimes.
+    -- In particular, a DETACH attempt may outlive rollback whether it succeeded
+    -- or was blocked by a read lock; retain the evidence, not a guessed outcome.
+    | sessDefaultRelationSchema current == Just SQLiteMain =
+        saved
+            { sessAttachedSchemas = sessAttachedSchemas current
+            , sessAttachedBy = sessAttachedBy current
+            , sessDetachedBy = sessDetachedBy current
+            , sessOpaqueAttachBy = sessOpaqueAttachBy current
+            , sessSqliteAttachmentEvent = sessSqliteAttachmentEvent current
+            , sessSqliteTempStoreChange = sessSqliteTempStoreChange current
+            , sessSqlitePossibleAliasedHeaders = sessSqlitePossibleAliasedHeaders current
+            }
     | sessSettingsSurviveRollback current =
         current
             { sessTxNamespacePrefix = sessTxNamespacePrefix saved
@@ -575,8 +588,8 @@ restoreCatalog sid snapshot current =
                     (catalogDuckMacros snapshot)
             , catalogDuckAliases = catalogDuckAliases (markDuckAliasExit sid snapshot current)
             , catalogSequenceDefaultReleases = catalogSequenceDefaultReleases snapshot
-            , catalogSqliteMainHeaders =
-                restoreDefinitionMap sid (catalogSqliteMainHeaders snapshot) (catalogSqliteMainHeaders current)
+            , catalogSqliteHeaders =
+                restoreDefinitionMap sid (catalogSqliteHeaders snapshot) (catalogSqliteHeaders current)
             , catalogNextUnnamedConstraint =
                 max
                     (catalogNextUnnamedConstraint snapshot)

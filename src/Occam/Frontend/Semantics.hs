@@ -1053,7 +1053,7 @@ sqliteAttachAlias :: AnalysisContext -> AST.Expr -> AST.NamePart -> Maybe Core.I
 sqliteAttachAlias ctx sourceExpr aliasPart = case sourceExpr of
     AST.ExprLiteral lit
         | Just raw <- decodeStringLiteral lit
-        , T.toLower raw `elem` [":memory:", ""] ->
+        , raw `elem` [":memory:", ""] ->
             let alias = canonicalIdent ctx IdentRelation aliasPart
              in if alias `elem` [Core.Ident "main", Core.Ident "temp"]
                     then Nothing

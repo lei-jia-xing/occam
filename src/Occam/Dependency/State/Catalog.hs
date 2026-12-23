@@ -93,7 +93,13 @@ import Occam.Core.Schema (
     WriteKind (..),
     nameLast,
  )
-import Occam.Core.Semantics (SqliteHeaderField, TriggerBody, TriggerEvent, TriggerTiming)
+import Occam.Core.Semantics (
+    SqliteHeaderDatabase,
+    SqliteHeaderField,
+    TriggerBody,
+    TriggerEvent,
+    TriggerTiming,
+ )
 import Occam.Core.Types (StatementId)
 import Optics.Core ((%~), (&))
 
@@ -471,7 +477,7 @@ data Catalog = Catalog
     deliberately distinct from the presence or identity of an attachment.
     -}
     , catalogSequenceDefaultReleases :: !(Map (SequenceKey, StatementId) (Set StatementId))
-    , catalogSqliteMainHeaders :: !(Map SqliteHeaderField DefinitionState)
+    , catalogSqliteHeaders :: !(Map (SqliteHeaderDatabase StatementId, SqliteHeaderField) DefinitionState)
     , catalogNextUnnamedConstraint :: !Int
     -- ^ Monotonic serial for naming unnamed constraints.
     }
@@ -502,7 +508,7 @@ emptyCatalog =
         , catalogDuckMacros = Map.empty
         , catalogDuckAliases = Map.empty
         , catalogSequenceDefaultReleases = Map.empty
-        , catalogSqliteMainHeaders = Map.empty
+        , catalogSqliteHeaders = Map.empty
         , catalogNextUnnamedConstraint = 0
         }
 

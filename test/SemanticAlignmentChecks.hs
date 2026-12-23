@@ -4631,10 +4631,92 @@ sqliteSemanticTests =
             (_, _, deps, sliceSql) <- parseAndSlice SQLite sql 5
             assertEqual "only the relevant setter and reader survive" (IntSet.fromList [1, 5]) deps
             assertEqual "slice replays unchanged header" [[Number 24]] =<< execSqliteOrFail sliceSql
-        , testCase "SQLite non-main header pragmas remain unmodeled" $ do
-            forM_ ["PRAGMA temp.user_version=2;", "PRAGMA aux.application_id;", "PRAGMA schema_version;"] \sql -> do
-                (_, graph, _, _) <- parseAndSlice SQLite sql 1
-                assertBool "unsupported header keeps its fallback" (graphHasGlobalBarrier graph)
+        , testCase "SQLite header eponymous tables read main only after relation binding" $ do
+            let header = "PRAGMA main.user_version=17;"
+                check rows n expectHeader = do
+                    let sql = BSC.unlines rows
+                        root = length rows
+                    (parsed, graph, _, _) <- parseAndSlice SQLite sql root
+                    let (kept, cut) = relaxedBackwardSlice sql parsed graph root
+                    assertEqual "main producer attribution" expectHeader (IntSet.member 1 kept)
+                    assertEqual "native row" [[Number n]] =<< execSqliteOrFail sql
+                    assertEqual "relaxed slice row" [[Number n]] =<< execSqliteOrFail cut
+            forM_
+                [ "pragma_user_version"
+                , "pragma_user_version()"
+                , "temp.pragma_user_version()"
+                , "nosuch.pragma_user_version()"
+                ]
+                \source ->
+                    check [header, "PRAGMA temp.user_version=25;", "SELECT * FROM " <> source <> ";"] 17 True
+            check ["PRAGMA application_id=41;", "SELECT * FROM pragma_application_id();"] 41 True
+            check
+                [ header
+                , "CREATE TEMP TABLE pragma_user_version(user_version);"
+                , "INSERT INTO pragma_user_version VALUES(91);"
+                , "SELECT * FROM pragma_user_version;"
+                ]
+                91
+                False
+            check
+                [header, "WITH pragma_user_version(x) AS (VALUES(89)) SELECT * FROM pragma_user_version;"]
+                89
+                False
+            check
+                [ header
+                , "SAVEPOINT s;"
+                , "PRAGMA user_version=31;"
+                , "ROLLBACK TO s;"
+                , "SELECT * FROM pragma_user_version();"
+                ]
+                17
+                True
+            check
+                [ header
+                , "CREATE TEMP TABLE pragma_user_version(x);"
+                , "DROP TABLE pragma_user_version;"
+                , "SELECT * FROM pragma_user_version;"
+                ]
+                17
+                True
+            check
+                [ header
+                , "CREATE TEMP TABLE pragma_user_version(x);"
+                , "INSERT INTO pragma_user_version VALUES(91);"
+                , "PRAGMA temp_store=MEMORY;"
+                , "SELECT * FROM pragma_user_version;"
+                ]
+                17
+                True
+        , testCase "SQLite temp header values observe their database and storage lifetime" $ do
+            let temp = "PRAGMA temp.user_version=11;"
+                readTemp = "PRAGMA temp.user_version;"
+                change = "PRAGMA temp_store=MEMORY;"
+            forM_
+                [ ([temp, "PRAGMA main.user_version=42;", readTemp], 11)
+                , ([temp, change, readTemp], 0)
+                , ([change, temp, change, readTemp], 11)
+                , ([temp, "PRAGMA temp_store_directory='';", readTemp], 0)
+                , ([temp, "SAVEPOINT s;", "PRAGMA temp.user_version=17;", "ROLLBACK TO s;", readTemp], 11)
+                ]
+                \(rows, n) -> do
+                    let sql = BSC.unlines rows
+                    (parsed, graph, _, _) <- parseAndSlice SQLite sql (length rows)
+                    let (_, cut) = relaxedBackwardSlice sql parsed graph (length rows)
+                    assertEqual "native" [[Number n]] =<< execSqliteOrFail sql
+                    assertEqual "relaxed replay" [[Number n]] =<< execSqliteOrFail cut
+        , testCase "SQLite header attachment lifetime survives rollback and rollback to savepoint" $ do
+            let attach = "ATTACH ':memory:' AS aux;"
+                readHeader = "PRAGMA aux.user_version;"
+            forM_ [("BEGIN;", "ROLLBACK;"), ("SAVEPOINT s;", "ROLLBACK TO s;")] $ \(begin, rewind) -> do
+                let rows = [attach, "PRAGMA aux.user_version=15;", begin, "DETACH aux;", attach, rewind, readHeader]
+                    sql = BSC.unlines rows
+                (_, _, _, cut) <- parseAndSlice SQLite sql (length rows)
+                assertEqual "fresh attachment starts at zero" [[Number 0]] =<< execSqliteOrFail sql
+                assertEqual "slice retains fresh attachment" [[Number 0]] =<< execSqliteOrFail cut
+        , testCase "SQLite unsupported schema version pragma remains unmodeled" $ do
+            (_, graph, _, _) <- parseAndSlice SQLite "PRAGMA schema_version;" 1
+            assertBool "unsupported header keeps its fallback" (graphHasGlobalBarrier graph)
         , testCase "table metadata pragmas preserve SQLite schema and TEMP lookup in slices" $ do
             let tableSetup =
                     [ "CREATE TABLE Orders (id INT);"
