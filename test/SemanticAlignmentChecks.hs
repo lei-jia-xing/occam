@@ -4528,6 +4528,38 @@ sqliteSemanticTests =
                 executeSqliteCandidate >=> \case
                     Left err -> assertBool ("expected missing docs: " <> show err) ("no such table" `T.isInfixOf` err)
                     Right rows -> assertFailure ("expected missing FTS5 backing, got " <> show rows)
+        , testCase "SQLite UPDATE OR REPLACE cascades the possible implicit delete, including inside triggers" $ do
+            let setup =
+                    [ "PRAGMA foreign_keys=ON;"
+                    , "CREATE TABLE dst(id INTEGER PRIMARY KEY,v UNIQUE);"
+                    , "CREATE TABLE child(parent REFERENCES dst(id) ON DELETE CASCADE);"
+                    , "INSERT INTO dst VALUES(1,10),(2,20);"
+                    , "INSERT INTO child VALUES(1),(2);"
+                    ]
+                observe stmts query expected = do
+                    let rows = setup ++ stmts ++ [query]
+                        sql = BSC.unlines rows
+                    (parsed, graph, _, _) <- parseAndSlice SQLite sql (length rows)
+                    let (_, cut) = relaxedBackwardSlice sql parsed graph (length rows)
+                    assertEqual "native result" expected =<< execSqliteOrFail sql
+                    assertEqual "relaxed slice" expected =<< execSqliteOrFail cut
+                direct = ["UPDATE OR REPLACE dst SET v=99;"]
+                inherited =
+                    [ "CREATE TABLE src(x);"
+                    , "INSERT INTO src VALUES(1);"
+                    , "CREATE TRIGGER log AFTER UPDATE ON src BEGIN UPDATE dst SET v=99; END;"
+                    , "UPDATE OR REPLACE src SET x=2;"
+                    ]
+                nestedPolicy =
+                    [ "CREATE TABLE src(x);"
+                    , "INSERT INTO src VALUES(1);"
+                    , "CREATE TRIGGER log AFTER UPDATE ON src BEGIN UPDATE OR IGNORE dst SET v=99; END;"
+                    , "UPDATE OR REPLACE src SET x=2;"
+                    ]
+            forM_ [direct, inherited, nestedPolicy] \stmts -> do
+                observe stmts "SELECT parent FROM child ORDER BY parent;" [[Number 2]]
+                observe stmts "SELECT id,v FROM dst ORDER BY id;" [[Number 2, Number 99]]
+            observe ["UPDATE OR REPLACE dst SET v=10 WHERE id=2;"] "SELECT parent FROM child;" [[Number 2]]
         , testCase "SQLite invoking an ordinary view preserves its not-a-function error" $ do
             let sql =
                     BSC.unlines

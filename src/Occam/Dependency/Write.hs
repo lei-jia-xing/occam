@@ -55,6 +55,7 @@ import Occam.Core.Schema (
     RefreshOp (..),
     RelationKind (..),
     SequenceWrite (..),
+    SqliteErrorPolicy (..),
     SqliteVirtualModule (..),
     TruncateBehavior (..),
     TruncateIdentity (..),
@@ -901,10 +902,22 @@ applyRelationWrite origin sid key kind columns only = do
         policy
             | sessDefaultRelationSchema session /= Just SQLiteMain = Nothing
             | otherwise = case kind of
+                UpdateWrite UpdateSqliteReplaceRows -> Just ConflictReplace
                 UpdateWrite UpdateSqliteIgnoreRows -> Just ConflictExplicitIgnore
+                UpdateWrite (UpdateSqliteErrorRows action) -> Just $ case action of
+                    SqliteAbort -> ConflictExplicitError
+                    SqliteFail -> ConflictExplicitFail
+                    SqliteRollback -> ConflictExplicitRollback
                 UpdateWrite UpdateSqliteUpsertRows -> Just ConflictExplicitError
                 InsertWrite action
-                    | action `elem` [ConflictReplace, ConflictExplicitIgnore, ConflictExplicitError] -> Just action
+                    | action
+                        `elem` [ ConflictReplace
+                               , ConflictExplicitIgnore
+                               , ConflictExplicitError
+                               , ConflictExplicitFail
+                               , ConflictExplicitRollback
+                               ] ->
+                        Just action
                 _ -> Nothing
     when (Map.notMember key (catalogRelations catalog)) $ modify' protectUnboundOwner
     when (relOpaqueLike relation) $
@@ -1080,6 +1093,12 @@ inheritConflict eval (Just ConflictExplicitError) (TriggerDml (DmlInsert target 
 inheritConflict _ (Just ConflictReplace) (TriggerDml (DmlInsert target columns action)) =
     [TriggerDml (DmlDelete target DeleteReplaceConflictRows) | action /= ConflictReplace]
         ++ [TriggerDml (DmlInsert target columns ConflictReplace)]
+inheritConflict _ (Just ConflictReplace) (TriggerDml (DmlUpdate target columns scope)) =
+    [ TriggerRead (ReadFact target ReadScanOrder [] False)
+    , TriggerRead (ReadFact target ReadColumnDefaults [] False)
+    ]
+        ++ [TriggerDml (DmlDelete target DeleteReplaceConflictRows) | scope /= UpdateSqliteReplaceRows]
+        ++ [TriggerDml (DmlUpdate target columns UpdateSqliteReplaceRows)]
 inheritConflict _ (Just ConflictReplace) effect@(TriggerDml (DmlDelete _ DeleteReplaceConflictRows)) = [effect]
 inheritConflict _ (Just _) effect@TriggerDml {} =
     [ TriggerBarrier

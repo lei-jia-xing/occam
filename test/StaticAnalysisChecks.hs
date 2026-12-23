@@ -3,10 +3,11 @@ module StaticAnalysisChecks (tests) where
 import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
+import Data.Foldable (fold)
 import Data.IntSet qualified as IntSet
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Occam.Core (Statement (stmtId), StatementId (..))
+import Occam.Core (ScopedBarrier (barrierDetail), Statement (stmtId), StatementId (..))
 import Occam.Dependency (DependentKind (..), analyzeStatementsForLint)
 import Occam.Facts (StatementUnit (unitStatement))
 import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, parseSQL)
@@ -62,6 +63,63 @@ tests =
             assertBool "preserves preamble comment" ("-- header comment" `BSC.isInfixOf` out)
             assertBool "excludes unrelated logs" (not ("logs" `BSC.isInfixOf` out))
             assertBool "excludes downstream view in backward mode" (not ("v_orders" `BSC.isInfixOf` out))
+        , testCase
+            "SQLite explicit rollback uncertainty keeps an exact replay without assuming a transaction result"
+            $ do
+                let setup = ["CREATE TABLE t(x UNIQUE);", "INSERT INTO t VALUES(1);", "CREATE TABLE m(v);"]
+                    witness = "SELECT count(*) FROM m;"
+                forM_
+                    [ ("BEGIN;", "INSERT OR ROLLBACK INTO t VALUES(2),(1);")
+                    , ("SAVEPOINT s;", "INSERT OR ROLLBACK INTO t VALUES(2),(3);")
+                    , ("BEGIN;", "UPDATE OR ROLLBACK t SET x=1;")
+                    ]
+                    \(open, write) -> do
+                        let rows =
+                                setup ++ [open, "INSERT INTO m VALUES(1);", write, "INSERT INTO m VALUES(2);", "ROLLBACK;", witness]
+                            sql = BSC.unlines rows
+                        parsed <- parseOrFail SQLite sql
+                        let units = parsedUnits parsed
+                            statements = map unitStatement units
+                            session = parsedInitialSession parsed
+                            (graph, barriers, _, _) = analyzeStatementsForLint session units
+                            relaxed = buildRelaxedGraph session statements graph
+                            (kept, _) = staticSliceSQL sql statements relaxed SliceBackward (IntSet.singleton (length rows))
+                        let why =
+                                [ msg
+                                | b <- fold barriers
+                                , Just msg <- [barrierDetail b]
+                                , "possible implicit SQLite transaction rollback" `T.isPrefixOf` msg
+                                ]
+                        assertEqual "one visible uncertainty diagnostic" 1 (length why)
+                        assertEqual "same SQL prefix" [1 .. length rows] (map (unStatementId . stmtId) kept)
+        , testCase "SQLite rollback uncertainty does not fence other modes" $ do
+            forM_
+                [ ([], "INSERT OR ROLLBACK INTO t VALUES(1);")
+                , (["BEGIN;"], "INSERT OR ABORT INTO t VALUES(1);")
+                , ([], "UPDATE OR ROLLBACK t SET x=1;")
+                , (["BEGIN;"], "UPDATE OR ABORT t SET x=1;")
+                , (["BEGIN;"], "UPDATE OR FAIL t SET x=1;")
+                , (["BEGIN;"], "INSERT INTO t VALUES(1);")
+                ]
+                \(opening, insert) -> do
+                    let rows = ["SELECT 42;", "CREATE TABLE t(x UNIQUE);"] ++ opening ++ [insert, "SELECT count(*) FROM t;"]
+                        sql = BSC.unlines rows
+                    parsed <- parseOrFail SQLite sql
+                    let units = parsedUnits parsed
+                        statements = map unitStatement units
+                        session = parsedInitialSession parsed
+                        (graph, barriers, _, _) = analyzeStatementsForLint session units
+                        relaxed = buildRelaxedGraph session statements graph
+                        (kept, _) = staticSliceSQL sql statements relaxed SliceBackward (IntSet.singleton (length rows))
+                    assertBool
+                        "no rollback diagnostic"
+                        ( not
+                            ( any
+                                (maybe False (T.isPrefixOf "possible implicit SQLite transaction rollback") . barrierDetail)
+                                (fold barriers)
+                            )
+                        )
+                    assertBool "still removes unrelated first statement" (StatementId 1 `notElem` map stmtId kept)
         , testCase "PostgreSQL literal regclass lookups keep catalog history in the relaxed slice" $ do
             let table = "CREATE TABLE t(i int);"
                 shadow =

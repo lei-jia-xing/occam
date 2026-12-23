@@ -616,7 +616,7 @@ data DmlGrammar = DmlGrammar
     , dmlMergeUpdateByName :: !Bool
     , dmlMergeUsingKeys :: !Bool
     , dmlMergeRestrictActions :: !Bool
-    , dmlUpdateOrIgnore :: !Support
+    , dmlUpdateOrConflict :: !Support
     , dmlUpdateOnly :: !Support
     , dmlUpdateStar :: !Support
     , dmlUpdateFrom :: !Support
@@ -1291,7 +1291,7 @@ defaultBaseGrammar =
                 , dmlMergeUpdateByName = False
                 , dmlMergeUsingKeys = False
                 , dmlMergeRestrictActions = False
-                , dmlUpdateOrIgnore = Unsupported
+                , dmlUpdateOrConflict = Unsupported
                 , dmlUpdateOnly = Unsupported
                 , dmlUpdateStar = Unsupported
                 , dmlUpdateFrom = Unsupported

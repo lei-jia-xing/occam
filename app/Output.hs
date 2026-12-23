@@ -43,6 +43,7 @@ import Occam.Core (
     Statement (..),
     StatementId (..),
     nameText,
+    possibleSqliteRollbackBarrier,
  )
 import Occam.Dependency (
     DependencyGraph (graphFastEdges),
@@ -79,7 +80,7 @@ import Occam.Slicer (backwardSliceFast, reduceStatementDependencies)
 import Occam.StaticAnalysis (
     LintReport (..),
     LintSummary (..),
-    SliceDirection,
+    SliceDirection (SliceBackward),
     analyzeStaticRisks,
     renderLintText,
     selectLineStatements,
@@ -493,6 +494,14 @@ sliceStaticSQL logger dialect inputFile direction lineNums objects outPath = do
             )
     let allRoots = IntSet.union lineRoots objectRoots
         (_, slicedSQL) = staticSliceSQL sql stmtList relaxedGraph direction allRoots
+    when (direction == SliceBackward) $
+        forM_ (Map.toList barriers) \(sid, actions) ->
+            when
+                ( possibleSqliteRollbackBarrier `elem` actions
+                    && isJust (IntSet.lookupGE (unStatementId sid) allRoots)
+                )
+                $ forM_ (barrierDetail possibleSqliteRollbackBarrier)
+                $ hPutStrLn stderr . ("note: " ++) . T.unpack
     writeBytesDestination logger inputFile outPath slicedSQL
 
 {- | Run static migration and dependency risk checks without executing SQL.

@@ -310,6 +310,8 @@ data ScanState = ScanState
     , scanSchemaTouchersByLast :: !(Map Ident (Map Name (Set StatementId)))
     , scanSchemaTouchersEmpty :: !(Set StatementId)
     , scanCatalogChanges :: !(Set StatementId)
+    , scanUncertainRollbackTail :: !(Maybe StatementId)
+    -- ^ Until the run ends, elapsed effects may originate from either transaction outcome.
     , scanPriorStatements :: !(Set StatementId)
     }
 
@@ -330,6 +332,7 @@ initialScanState initSession =
                 , scanSchemaTouchersByLast = Map.empty
                 , scanSchemaTouchersEmpty = Set.empty
                 , scanCatalogChanges = Set.empty
+                , scanUncertainRollbackTail = Nothing
                 , scanPriorStatements = Set.empty
                 }
      in if sessAutocommit session

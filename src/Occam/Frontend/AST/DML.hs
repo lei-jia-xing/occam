@@ -22,6 +22,7 @@ module Occam.Frontend.AST.DML (
     MutationModifier (..),
     UpdateStmt (..),
     UpdateOrAction (..),
+    SqliteErrorPolicy (..),
     DeleteStmt (..),
     DeleteHistoryStmt (..),
     deleteHistoryCutoffExpr,
@@ -38,6 +39,7 @@ module Occam.Frontend.AST.DML (
 
 import Data.List.NonEmpty (NonEmpty)
 import Data.Maybe (maybeToList)
+import Occam.Core.Schema (SqliteErrorPolicy (..))
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.Span (Located (..))
@@ -209,7 +211,7 @@ data UpdateStmt = UpdateStmt
     deriving (Eq, Show)
 
 -- | SQLite's supported statement-level UPDATE conflict action.
-data UpdateOrAction = UpdateOrIgnore
+data UpdateOrAction = UpdateOrIgnore | UpdateOrReplace | UpdateOrError !SqliteErrorPolicy
     deriving (Eq, Show)
 
 -- | DELETE target, USING, WHERE, ORDER BY, LIMIT, and RETURNING, including multi-table forms.
