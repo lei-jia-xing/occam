@@ -18,6 +18,7 @@ module Occam.Core.Semantics (
     BarrierScope (..),
     ScopedBarrier (..),
     possibleSqliteRollbackBarrier,
+    userVariableReadBarrier,
     TriggerTiming (..),
     TriggerEvent (..),
     TriggerBody (..),
@@ -39,6 +40,7 @@ module Occam.Core.Semantics (
 
 import Data.Aeson (FromJSON, ToJSON)
 import Data.Map.Strict (Map)
+import Data.Set (Set)
 import Data.Text (Text)
 import GHC.Generics (Generic)
 import Occam.Core.Schema (
@@ -74,6 +76,7 @@ import Occam.Core.Schema (
     TypeDef,
     TypeRefOp,
     ViewDef,
+    ViewReadEffect,
  )
 
 -- | Single entry in a @search_path@ configuration (schema name or @$user@).
@@ -258,7 +261,7 @@ data CatalogOp
     | DefineDomainOp !DomainDef
     | DefineStatisticsOp !StatisticsDef
     | DefineSchemaOp !SchemaDef
-    | DefineDuckMacroOp !DuckMacroRef ![ReadFact] ![DuckMacroCall] ![SequenceWrite]
+    | DefineDuckMacroOp !DuckMacroRef ![ReadFact] !(Set ViewReadEffect) ![SequenceWrite]
     | DropDuckMacroOp !DuckMacroRef
     | CallDuckMacroOp !ReadMode !DuckMacroCall
     | -- A file-backed SQLite ATTACH may fail or expose pre-existing objects.
@@ -454,6 +457,13 @@ data ScopedBarrier = ScopedBarrier
     }
     deriving (Eq, Ord, Show, Generic)
     deriving anyclass (FromJSON, ToJSON)
+
+userVariableReadBarrier :: Maybe Ident -> ScopedBarrier
+userVariableReadBarrier name =
+    ScopedBarrier
+        (maybe AnyUserVariableScope UserVariableScope name)
+        UnsupportedExpressionBarrier
+        (Just (maybe "DuckDB session variable lookup" (("user variable " <>) . identText) name))
 
 -- | The graph cannot decide whether an explicitly requested transaction rollback ran.
 possibleSqliteRollbackBarrier :: ScopedBarrier

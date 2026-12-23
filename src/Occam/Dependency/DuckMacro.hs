@@ -9,8 +9,9 @@ import Occam.Core.Schema (
     DuckMacroRef (..),
     NameRef (..),
     ReadFact (..),
-    ReadMode (ReadSchema),
+    ReadMode (ReadData, ReadSchema),
     SequenceWrite (..),
+    ViewReadEffect (..),
  )
 import Occam.Core.Semantics (
     BarrierReason (UnknownStatementBarrier),
@@ -50,17 +51,19 @@ defaultSequenceCandidates session catalog = go Set.empty
                         , Just candidate <- [Map.lookup kind (catalogDuckMacros catalog) >>= Map.lookup key]
                         ]
                  in map sequenceWriteTarget (concatMap macroSequenceWrites matches)
-                        ++ go (Set.insert ref seen) (concatMap macroCalls matches ++ rest)
+                        ++ go
+                            (Set.insert ref seen)
+                            ([nested | m <- matches, ExpandDuckMacro nested <- Set.toList (macroReadEffects m)] ++ rest)
 
 defineMacro ::
     StatementId ->
     DuckMacroRef ->
     [ReadFact] ->
-    [DuckMacroCall] ->
+    Set.Set ViewReadEffect ->
     [SequenceWrite] ->
     Eval ->
     Eval
-defineMacro sid (DuckMacroRef kind ref) inputs calls writes eval =
+defineMacro sid (DuckMacroRef kind ref) inputs effects writes eval =
     let catalog = evalCatalog eval
         key = relationFallbackKey (evalSession eval) ref
         macros = catalogDuckMacros catalog
@@ -79,10 +82,10 @@ defineMacro sid (DuckMacroRef kind ref) inputs calls writes eval =
                 DuckMacroState
                     sid
                     (inputs `union` macroInputs old)
-                    (calls `union` macroCalls old)
+                    (effects <> macroReadEffects old)
                     (writes `union` macroSequenceWrites old)
                     Nothing
-            Nothing -> DuckMacroState sid inputs calls writes Nothing
+            Nothing -> DuckMacroState sid inputs effects writes Nothing
         updated = Map.insert key candidates entries
      in rememberInputs (evalDeps touched) $
             addDeps (foldMap macroDeps previous) $
@@ -109,12 +112,13 @@ macroDeps macro = Set.insert (macroDefinition macro) (foldMap Set.singleton (mac
 callMacro ::
     (Eval -> ReadFact -> Eval) ->
     (Eval -> SequenceWrite -> Eval) ->
+    (ReadMode -> Eval -> ViewReadEffect -> Eval) ->
     ReadMode ->
     DuckMacroCall ->
     Eval ->
     Eval
-callMacro readInput writeSequence mode call@(DuckMacroCall ref@(DuckMacroRef kind name) fallback) eval
-    | Set.member call (evalVisitedDuckMacros eval) = eval
+callMacro readInput writeSequence replay mode call@(DuckMacroCall ref@(DuckMacroRef kind name) fallback) eval
+    | Set.member visit (evalVisitedDuckMacros eval) = eval
     | [key] <- resolveDuckMacroKeys session catalog ref =
         let temporary = relationFallbackKey session name {nameRefTemp = True}
             releases = foldMap (ownedReleaseDeps session catalog . OwnedDuckMacro kind) [key, temporary]
@@ -125,7 +129,7 @@ callMacro readInput writeSequence mode call@(DuckMacroCall ref@(DuckMacroRef kin
                         readBody current fact = readInput current (if mode == ReadSchema then fact {readMode = ReadSchema} else fact)
                         inputs = foldl' readBody bound (macroInputs macro)
                         effects = if mode == ReadSchema then inputs else foldl' writeSequence inputs (macroSequenceWrites macro)
-                     in foldl' (flip (callMacro readInput writeSequence mode)) effects (macroCalls macro)
+                     in foldl' (replay mode) effects (macroReadEffects macro)
                 Nothing -> case fallback of
                     Just sources -> foldl' readInput base [ReadFact source mode [] False | source <- sources]
                     Nothing -> unresolved base
@@ -133,5 +137,7 @@ callMacro readInput writeSequence mode call@(DuckMacroCall ref@(DuckMacroRef kin
     where
         catalog = evalCatalog eval
         session = evalSession eval
-        visited = eval {evalVisitedDuckMacros = Set.insert call (evalVisitedDuckMacros eval)}
+        -- A bind-only visit must not suppress a later evaluation in the same statement.
+        visit = (if mode == ReadSchema then ReadSchema else ReadData, call)
+        visited = eval {evalVisitedDuckMacros = Set.insert visit (evalVisitedDuckMacros eval)}
         unresolved = addBarrier (ScopedBarrier GlobalScope UnknownStatementBarrier (Just "unresolved DuckDB macro"))

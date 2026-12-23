@@ -86,6 +86,7 @@ import Occam.Core.Semantics (
     TriggerTiming (..),
     ViewSourceBinding (BindViewRelations),
     postgresHistoryColumns,
+    userVariableReadBarrier,
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
@@ -237,9 +238,22 @@ processRead = processReadWith Nothing resolveRelationKeys
 -- A macro expansion mutates sequence provenance at the invoking statement,
 -- never at CREATE. Stored views and direct calls share this execution path.
 processMacroCall :: ReadMode -> DuckMacroCall -> Eval -> Eval
-processMacroCall = callMacro processRead write
+processMacroCall = callMacro processRead write replayStoredReadEffect
     where
         write current effect = execState (processSequenceWrite (evalCurrentStatement current) effect) current
+
+-- Binding a DuckDB view can re-infer its output type from a live variable.
+-- Do not execute a deferred sequence write merely to describe that type.
+replayStoredReadEffect :: ReadMode -> Eval -> ViewReadEffect -> Eval
+replayStoredReadEffect mode current = \case
+    ReadDuckVariable name -> addBarrier (userVariableReadBarrier name) current
+    ExpandDuckMacro call -> processMacroCall mode call current
+    ObserveLiveCatalog
+        | mode == ReadSchema -> current
+        | otherwise -> addDeps (evalPriorCatalogChanges current) current
+    SamplePhysicalOrder
+        | mode == ReadSchema -> current
+        | otherwise -> addBarrier (ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing) current
 
 {- | Pruning changes history, not the live row frontier. Its target touch
 lets later temporal scans retain it. No ordinary DELETE event is emitted.
@@ -312,7 +326,7 @@ applyRelationReads enclosing resolve session catalog readFact relationKeys eval 
 -- point of use. Materialized views are snapshots; do not follow them.
 liveRelationReadEffects ::
     Maybe RelationKey -> SessionState -> Catalog -> ReadMode -> [RelationKey] -> Set ViewReadEffect
-liveRelationReadEffects _ _ _ ReadSchema _ = Set.empty
+liveRelationReadEffects _ session _ ReadSchema _ | sessDefaultRelationSchema session /= Just DuckDBMain = Set.empty
 liveRelationReadEffects parent session catalog _ keys = go Set.empty [(parent, key) | key <- keys]
     where
         go _ [] = Set.empty
@@ -603,10 +617,6 @@ processReadWith enclosing resolveRelKeys eval readFact =
                 (`Map.member` catalogSequences catalog)
                 (resolveSequenceKeys session catalog (readSource readFact))
         viewEffects = liveRelationReadEffects enclosing session catalog (readMode readFact) relationKeys
-        applyEffect current = \case
-            ObserveLiveCatalog -> addDeps (evalPriorCatalogChanges current) current
-            SamplePhysicalOrder -> addBarrier (ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing) current
-            ExpandDuckMacro call -> processMacroCall ReadData call current
         ref = readSource readFact
         mayVisitTemp = case nameRefName ref of
             Name [_] -> True
@@ -620,7 +630,7 @@ processReadWith enclosing resolveRelKeys eval readFact =
             , isJust (sqliteEponymousHeaderField session ref) =
                 eval {evalSqliteHeaderNeedsPrefix = True}
             | otherwise = eval
-     in Foldable.foldl' applyEffect observed viewEffects
+     in Foldable.foldl' (replayStoredReadEffect (readMode readFact)) observed viewEffects
             & applyRelationReads enclosing (resolveRelKeys session) session catalog readFact relationKeys
             & applySequenceReads catalog readFact sequenceKeys
             & addReadBarriers (historySensitiveInputBarriers enclosing session catalog readFact relationKeys)

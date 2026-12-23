@@ -478,11 +478,12 @@ Nothing leaves an unresolved call opaque.
 data DuckMacroCall = DuckMacroCall !DuckMacroRef !(Maybe [NameRef])
     deriving (Eq, Ord, Show)
 
--- | Effects evaluated on each read of an ordinary (not materialized) view.
+-- | Observations replayed when binding or evaluating stored queries and macros.
 data ViewReadEffect
     = SamplePhysicalOrder
     | ObserveLiveCatalog
     | ExpandDuckMacro !DuckMacroCall
+    | ReadDuckVariable !(Maybe Ident)
     deriving (Eq, Ord, Show)
 
 -- | Normalized view or materialized-view metadata including sources and output lineage.

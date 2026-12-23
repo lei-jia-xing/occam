@@ -88,7 +88,6 @@ import Occam.Core.Schema (
     ColumnStorageFeature,
     Constraint (..),
     DeleteScope,
-    DuckMacroCall,
     DuckMacroKind,
     ForeignKey,
     Ident,
@@ -122,7 +121,7 @@ import Optics.Core ((%~), (&))
 data DuckMacroState = DuckMacroState
     { macroDefinition :: !StatementId
     , macroInputs :: ![ReadFact]
-    , macroCalls :: ![DuckMacroCall]
+    , macroReadEffects :: !(Set ViewReadEffect)
     , macroSequenceWrites :: ![SequenceWrite]
     , macroRestoredBy :: !(Maybe StatementId)
     }

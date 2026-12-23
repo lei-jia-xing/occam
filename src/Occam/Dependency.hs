@@ -616,7 +616,7 @@ processOp scan sid op =
         DefineDomainOp definition -> processDefineDomain sid definition
         DefineStatisticsOp definition -> processDefineStatistics sid definition
         DefineSchemaOp definition -> processDefineSchema sid definition
-        DefineDuckMacroOp ref inputs calls writes -> modify' (defineMacro sid ref inputs calls writes)
+        DefineDuckMacroOp ref inputs effects writes -> modify' (defineMacro sid ref inputs effects writes)
         DropDuckMacroOp ref -> modify' (dropMacro sid ref)
         CallDuckMacroOp mode call -> modify' (processMacroCall mode call)
         ObserveOpaqueAttachOp schema -> modify' $ withSqliteAttachmentEvent sid $ \current ->

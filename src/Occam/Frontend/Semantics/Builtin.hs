@@ -1,5 +1,6 @@
 -- | Dialect-aware semantic classification for built-in function calls and niladic built-ins.
 module Occam.Frontend.Semantics.Builtin (
+    catalogSource,
     isUnmodifiedCall,
     isQuerySafeCallInCtx,
     isQuerySafeBuiltinName,
@@ -13,6 +14,9 @@ module Occam.Frontend.Semantics.Builtin (
 ) where
 
 import Data.Maybe (isJust, isNothing)
+import Data.Set qualified as Set
+import Data.Text qualified as T
+import Occam.Core.Schema qualified as Core
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.Context (AnalysisContext (..), unquoteNamePart)
 import Occam.Frontend.Span (Located (..))
@@ -146,3 +150,46 @@ isExternalIOTableFuncInCtx ctx (AST.Name parts) = case parts of
         | isDialectSystemSchema (ctxDialect ctx) (AST.namePartQuoted schema) (unquoteNamePart schema) ->
             isExternalIOTableFunctionIn (ctxDialect ctx) (unquoteNamePart part)
     _ -> False
+
+-- A catalog row can represent an unrelated definition or mutation. A
+-- normal read of the spelling "sqlite_schema" has no edge to that DDL.
+-- Check the source, not an alias, and only after lexical CTE resolution.
+catalogSource :: SQLDialect -> Core.NameRef -> Bool
+catalogSource dialect ref =
+    case reverse (Core.namePartsText (Core.nameRefName ref)) of
+        table : schema : _ -> case dialect of
+            SQLite -> sqliteCatalog table
+            PostgreSQL -> schema `elem` ["pg_catalog", "information_schema"]
+            DuckDB -> schema `elem` ["pg_catalog", "information_schema"] || (schema == "main" && duckCatalog table)
+            MySQL -> T.toLower schema == "information_schema"
+            MariaDB -> T.toLower schema == "information_schema"
+            ClickHouse -> schema `elem` ["system", "information_schema", "INFORMATION_SCHEMA"]
+        [table] -> case dialect of
+            SQLite -> sqliteCatalog table
+            PostgreSQL -> not (Core.nameRefTemp ref) && pgCatalog table
+            DuckDB -> pgCatalog table || duckCatalog table
+            _ -> False
+        [] -> False
+    where
+        sqliteNames t = t `elem` ["sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"]
+        sqliteCatalog t =
+            sqliteNames t
+                || t
+                    `elem` ["pragma_table_list", "pragma_database_list", "sqlite_stat1", "sqlite_stat4"]
+        duckCatalog t = sqliteNames t || Set.member t duckViews
+        pgCatalog t = Set.member t pgRelations
+
+duckViews :: Set.Set T.Text
+duckViews =
+    Set.fromList $
+        T.words
+            "duckdb_columns duckdb_constraints duckdb_databases duckdb_indexes \
+            \duckdb_logs duckdb_schemas duckdb_tables duckdb_types duckdb_views"
+
+pgRelations :: Set.Set T.Text
+pgRelations =
+    Set.fromList $
+        T.words
+            "pg_class pg_attribute pg_attrdef pg_constraint pg_index pg_indexes \
+            \pg_namespace pg_type pg_views pg_tables pg_matviews pg_sequence \
+            \pg_sequences pg_proc pg_trigger pg_inherits pg_enum pg_depend pg_rewrite pg_description"
