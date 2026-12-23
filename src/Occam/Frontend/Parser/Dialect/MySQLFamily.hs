@@ -157,6 +157,7 @@ mysqlFamilyGrammar =
                 , utilRenameTable = Native
                 , utilOptimizeStyle = OptimizeGeneric
                 , utilShow = ParseOnly
+                , utilShowDiagnostics = ParseOnly
                 , utilDo = DoExprList
                 , utilCall = CallOptionalParens
                 , utilDescribe = Native

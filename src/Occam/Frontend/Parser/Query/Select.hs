@@ -241,6 +241,7 @@ parseMySQLSelectModifiers = go SelectDefault []
             | asciiEqCI "DISTINCT" name = Just (MySQLSelectDistinct, Just SelectDistinct)
             | asciiEqCI "DISTINCTROW" name = Just (MySQLSelectDistinctRow, Just SelectDistinct)
             | asciiEqCI "STRAIGHT_JOIN" name = Just (MySQLSelectStraightJoin, Nothing)
+            | asciiEqCI "SQL_CALC_FOUND_ROWS" name = Just (MySQLSelectCalcFoundRows, Nothing)
             | otherwise = Nothing
 
 parseSelectCoreTail ::

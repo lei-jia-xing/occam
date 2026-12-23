@@ -62,6 +62,7 @@ import Occam.Core.Semantics (
     TriggerDef (..),
     TriggerEffect (..),
     TxEffect (..),
+    emptySemanticFacts,
  )
 import Occam.Core.Types (Span (..), Statement (..), StatementId)
 import Occam.Dependency (cascadeWrites)
@@ -98,7 +99,7 @@ statementFactsJson extras idx unit =
         ]
     where
         Span startByte endByte = stmtSpan (unitStatement unit)
-        semantics = maybe (SemanticFacts [] [] [] [] [] False) factSemantics (unitFacts unit)
+        semantics = maybe emptySemanticFacts factSemantics (unitFacts unit)
         ops = factOps semantics
         cascadeExtras = Map.findWithDefault [] (stmtId (unitStatement unit)) extras
         readsJson = map readFactJson (concatMap opReads ops)

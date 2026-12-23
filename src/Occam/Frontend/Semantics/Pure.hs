@@ -13,6 +13,7 @@ module Occam.Frontend.Semantics.Pure (
     exprValue,
     parseSysVarName,
     mysqlLastInsertIdVariable,
+    mysqlSessionVariable,
     pragmaBool,
     pragmaSessionValue,
     dedupPreserve,
@@ -531,10 +532,12 @@ parseSysVarName ctx raw = do
     Core.Name <$> zipWithM foldOne [0 ..] parts
 
 mysqlLastInsertIdVariable :: Core.Name -> Bool
-mysqlLastInsertIdVariable (Core.Name parts) =
+mysqlLastInsertIdVariable name =
+    mysqlSessionVariable name `elem` [Just "last_insert_id", Just "identity"]
+
+mysqlSessionVariable :: Core.Name -> Maybe Text
+mysqlSessionVariable (Core.Name parts) =
     case map (T.toLower . Core.identText) parts of
-        [name] -> slotName (fromMaybe name (T.stripPrefix "@@" name))
-        [scope, name] | scope `elem` ["@@session", "@@local"] -> slotName name
-        _ -> False
-    where
-        slotName name = name `elem` ["last_insert_id", "identity"]
+        [name] -> Just (fromMaybe name (T.stripPrefix "@@" name))
+        [scope, name] | scope `elem` ["@@session", "@@local"] -> Just name
+        _ -> Nothing

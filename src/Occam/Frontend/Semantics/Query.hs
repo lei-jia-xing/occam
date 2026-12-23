@@ -142,6 +142,7 @@ import Occam.Frontend.Semantics.Pure (
     isNonNullScalarLiteral,
     isOrderInsensitiveCountExpr,
     mysqlLastInsertIdVariable,
+    mysqlSessionVariable,
     parseSysVarName,
     typeNameCoreRefs,
  )
@@ -2105,12 +2106,6 @@ visitLocatedExpr (L sp expr) = do
                         | Just name <- decodeStringLiteral lit ->
                             recordUserVar (foldIdentText (ctxIdentRules ctx) IdentOther True name)
                     _ -> modify' (\s -> s {vsUnknownUserVarRead = True})
-        AST.ExprCall (L _ fn)
-            | ctxDialect ctx == MariaDB
-            , [L _ part] <- AST.nameParts (locValue (AST.functionName fn))
-            , T.toLower (unquoteNamePart part) == "row_count"
-            , null (AST.functionArgs fn) ->
-                modify' (\s -> s {vsMariaDBRowCount = True})
         _ -> pure ()
     case expr of
         AST.ExprCall (L _ fn)
@@ -2142,19 +2137,25 @@ visitLocatedExpr (L sp expr) = do
                 , length (AST.functionArgs fn) `elem` [2, 3] ->
                     modify' (\s -> s {vsSqliteLike = True})
             _ -> pure ()
+    let mariaBuiltin part = ctxDialect ctx == MariaDB && not (AST.namePartQuoted part)
     when (ctxDialect ctx `elem` [MySQL, MariaDB] && not ignoredFn) $
         case expr of
             AST.ExprCall (L _ fn)
                 | isUnmodifiedCall fn
-                , [L _ part] <- AST.nameParts (locValue (AST.functionName fn))
-                , canonicalIdentText ctx IdentOther part == "last_insert_id" ->
-                    case AST.functionArgs fn of
-                        [] -> modify' (\s -> s {vsReadsLastInsertId = True})
-                        [_] -> modify' (\s -> s {vsMaySetLastInsertId = True})
+                , [L _ part] <- AST.nameParts (locValue (AST.functionName fn)) ->
+                    case (canonicalIdentText ctx IdentOther part, AST.functionArgs fn) of
+                        ("last_insert_id", []) -> modify' (\s -> s {vsReadsLastInsertId = True})
+                        ("last_insert_id", [_]) -> modify' (\s -> s {vsMaySetLastInsertId = True})
+                        ("row_count", []) | mariaBuiltin part -> modify' (\s -> s {vsMariaDBRowCount = True})
+                        ("found_rows", []) | mariaBuiltin part -> modify' (\s -> s {vsMariaDBFoundRows = True})
                         _ -> pure ()
             AST.ExprParam AST.ParamSystem raw
-                | maybe False mysqlLastInsertIdVariable (parseSysVarName ctx raw) ->
-                    modify' (\s -> s {vsReadsLastInsertId = True})
+                | Just name <- parseSysVarName ctx raw ->
+                    if mysqlLastInsertIdVariable name
+                        then modify' (\s -> s {vsReadsLastInsertId = True})
+                        else
+                            when (ctxDialect ctx == MySQL && mysqlSessionVariable name == Just "warning_count") $
+                                modify' (\s -> s {vsMySQLWarningCount = True})
             _ -> pure ()
     ignoredVar <- gets (elem sp . vsIgnoredUserVarSpans)
     unless ignoredVar $

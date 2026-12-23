@@ -846,6 +846,15 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   and explicit target partition selection are not modeled. `ROW_COUNT()`
   observes the affected history rows, so that diagnostic has an explicit
   ordering barrier.
+- **MySQL statement diagnostics**. `@@warning_count`, `SHOW WARNINGS` and
+  `SHOW COUNT(*) WARNINGS` retain the preceding producer and its inputs.
+  A diagnostic SHOW preserves the messages. A SELECT sees the previous
+  count before replacing the diagnostics with its own.
+- **MariaDB statement results**. `ROW_COUNT()` observes the last statement
+  status. `FOUND_ROWS()` follows the last result set through ordinary DML,
+  DO and SET, including a SELECT with `SQL_CALC_FOUND_ROWS`. A SELECT that
+  reads either value publishes a new result. For both dialects an unknown
+  producer requires replay of the preceding statements at the observation.
 - **MariaDB CTE cycle restriction**: `CYCLE ... RESTRICT` matches keys
   against the CTE's output, without creating a mark or path column.
   The analyzer retains reads from all arms, including producers of

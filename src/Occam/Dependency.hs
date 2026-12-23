@@ -58,7 +58,9 @@ import Occam.Core.Semantics (
     SessionInit,
     SqliteHeaderDatabase (..),
     SqliteHeaderField,
+    StatementResult (..),
     TxEffect (TxCommit),
+    emptySemanticFacts,
     possibleSqliteRollbackBarrier,
     postgresHistoryColumns,
  )
@@ -199,12 +201,8 @@ emptyGraph =
 extractFacts :: StatementUnit -> SemanticFacts
 extractFacts unit =
     maybe
-        SemanticFacts
-            { factOps = []
-            , factSession = []
-            , factPreTx = []
-            , factPostTx = []
-            , factReadsSessionConfig = True
+        emptySemanticFacts
+            { factReadsSessionConfig = True
             , factBarriers =
                 [ ScopedBarrier
                     GlobalScope
@@ -447,15 +445,21 @@ scanStatement capture priorState details (sid, facts) =
                 (not (null (factPreTx facts) && null (factPostTx facts)))
                 (scanDuckStoredHistory priorState)
         deps = Set.union storedDeps $ case uncertainBefore of
-            Just previous -> Set.insert previous headerDeps
-            Nothing | uncertainNow -> Set.union headerDeps (scanPriorStatements priorState)
-            _ -> headerDeps
-        -- Replay exact history only for a header observation or storage operation
-        -- whose result may depend on external identity or runtime locks. Each
-        -- checkpoint links its predecessor plus intervening statements once.
-        needsPrefix = evalSqliteHeaderNeedsPrefix eval3
-        headerDeps
-            | needsPrefix = Set.union ordinaryDeps $ case scanSqliteHeaderCheckpoint priorState of
+            Just previous -> Set.insert previous replayDeps
+            Nothing | uncertainNow -> Set.union replayDeps (scanPriorStatements priorState)
+            _ -> replayDeps
+        -- A diagnostic SHOW observes the previous status without changing
+        -- it. A SELECT reads the old status before publishing its own rows.
+        (status, rows) = case factResult facts of
+            DiagnosticShow -> (scanLastStatus priorState, scanLastResultSet priorState)
+            StatementStatus -> (Just sid, scanLastResultSet priorState)
+            ResultSet -> (Just sid, Just sid)
+            UnknownResult -> (Nothing, Nothing)
+        -- An unknown writer needs its full prefix. Each checkpoint links
+        -- its predecessor plus intervening statements once.
+        needsPrefix = evalNeedsReplayPrefix eval3
+        replayDeps
+            | needsPrefix = Set.union ordinaryDeps $ case scanReplayCheckpoint priorState of
                 Nothing -> scanPriorStatements priorState
                 Just prev -> Set.insert prev (snd (Set.split prev (scanPriorStatements priorState)))
             | otherwise = ordinaryDeps
@@ -466,7 +470,9 @@ scanStatement capture priorState details (sid, facts) =
                     { scanDuckStoredHistory = storedHistory
                     , scanCatalogChanges = changes
                     , scanUncertainRollbackTail = if isJust uncertainBefore || uncertainNow then Just sid else Nothing
-                    , scanSqliteHeaderCheckpoint = if needsPrefix then Just sid else scanSqliteHeaderCheckpoint state7
+                    , scanReplayCheckpoint = if needsPrefix then Just sid else scanReplayCheckpoint state7
+                    , scanLastStatus = status
+                    , scanLastResultSet = rows
                     , scanLastCursorEvent =
                         if CursorHistoryOp `elem` effectiveOps then Just sid else scanLastCursorEvent state7
                     }
@@ -485,6 +491,9 @@ scanStatement capture priorState details (sid, facts) =
             ReadAttachedMetadataOp _ -> False
             ReadTableCounterOp _ -> False
             ReadMySQLLastInsertIdOp -> False
+            ReadMySQLWarningsOp -> False
+            ReadMariaDBRowCountOp -> False
+            ReadMariaDBFoundRowsOp -> False
             MaySetMySQLLastInsertIdOp -> False
             MayAllocateMySQLLastInsertIdOp _ -> False
             ReadMariaSequencePreviousOp _ -> False
@@ -602,6 +611,10 @@ cursorHistoryDeps scan = case scanLastCursorEvent scan of
     Nothing -> scanCatalogChanges scan
     Just prev -> Set.insert prev (snd (Set.split prev (scanCatalogChanges scan)))
 
+observeResult :: Maybe StatementId -> State Eval ()
+observeResult (Just writer) = modify' (addDeps (Set.singleton writer))
+observeResult Nothing = modify' (\e -> e {evalNeedsReplayPrefix = True})
+
 processOp :: ScanState -> StatementId -> CatalogOp -> State Eval ()
 processOp scan sid op =
     case op of
@@ -645,6 +658,9 @@ processOp scan sid op =
                         , Just writer <- [Map.lookup owner (catalogOwnedSequenceWrites catalog)]
                         ]
              in addDeps deps eval
+        ReadMySQLWarningsOp -> observeResult (scanLastStatus scan)
+        ReadMariaDBRowCountOp -> observeResult (scanLastStatus scan)
+        ReadMariaDBFoundRowsOp -> observeResult (scanLastResultSet scan)
         -- Keep all potential producers: an INSERT may generate no ID,
         -- and a setter expression may never execute.
         ReadMySQLLastInsertIdOp ->
@@ -733,7 +749,7 @@ processOp scan sid op =
         ObserveSqliteTempStoreChangeOp -> modify' \eval ->
             let session = evalSession eval
              in eval
-                    { evalSqliteHeaderNeedsPrefix = True
+                    { evalNeedsReplayPrefix = True
                     , evalSession = session {sessSqliteTempStoreChange = Just sid}
                     }
         ReadTypeOp typeRef -> processReadType sid typeRef
@@ -906,7 +922,7 @@ processSqliteHeader sid writing database field eval =
         updated = case bound of
             Nothing ->
                 eval
-                    { evalSqliteHeaderNeedsPrefix = True
+                    { evalNeedsReplayPrefix = True
                     , evalSession =
                         if writing
                             then
@@ -927,7 +943,7 @@ processSqliteHeader sid writing database field eval =
                 | otherwise ->
                     let marked
                             | owner == SqliteMainHeader && Set.member field (sessSqlitePossibleAliasedHeaders session) =
-                                eval {evalSqliteHeaderNeedsPrefix = True}
+                                eval {evalNeedsReplayPrefix = True}
                             | otherwise = eval
                      in addDeps (sqliteHeaderDeps catalog owner field) marked
      in addDeps lifecycle updated
@@ -978,7 +994,7 @@ processDetachSchema sid schema original =
             | evalTransactionActive original =
                 original
                     { evalSession = previous {sessOpaqueAttachBy = Map.insert schema sid (sessOpaqueAttachBy previous)}
-                    , evalSqliteHeaderNeedsPrefix = True
+                    , evalNeedsReplayPrefix = True
                     }
             | otherwise = original
         session = evalSession eval

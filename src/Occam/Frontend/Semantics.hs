@@ -17,6 +17,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Vector qualified as V
 import Occam.Core.Schema qualified as Core
+import Occam.Core.Semantics (emptySemanticFacts)
 import Occam.Core.Semantics qualified as Core
 import Occam.Frontend.AST.DDL qualified as AST
 import Occam.Frontend.AST.DML qualified as AST
@@ -108,10 +109,6 @@ import Occam.Parser.Grammar (
     isSupported,
  )
 import Occam.Parser.Types (SQLDialect (..))
-
--- | Empty 'Core.SemanticFacts' with no catalog ops, session effects, tx effects, or barriers.
-emptySemanticFacts :: Core.SemanticFacts
-emptySemanticFacts = Core.SemanticFacts [] [] [] [] [] False
 
 {- | Extract 'Core.SemanticFacts' for a single parsed statement under @ctx@.
 
@@ -282,7 +279,7 @@ analyzeStatement ctx stmt
                 ]
             diagnosticsBarriers =
                 [ Core.ScopedBarrier Core.GlobalScope Core.MariaDBRowCountBarrier Nothing
-                | not isPlainExplain && vsMariaDBRowCount visitor
+                | executesExpressions && vsMariaDBRowCount visitor
                 ]
             selectIntoOutsideQuery =
                 vsSelectIntoCount visitor > 0
@@ -358,6 +355,7 @@ analyzeStatement ctx stmt
                             ++ examineBarriers
                     , Core.factReadsSessionConfig =
                         readsSessionConfig stmt || vsHasFunction visitor || vsSqliteLike visitor
+                    , Core.factResult = statementResult (ctxDialect ctx) visitor stmt
                     }
             deferredSequences = schemaOnlyMatView && not (null (seqReads seqState) && null (seqWrites seqState))
             (factsWithBody, inertPragma) = dispatchStatement ctx visitor deferredSequences stmt baseFacts
@@ -405,10 +403,13 @@ analyzeStatement ctx stmt
                     | otherwise -> False
                 AST.StatementAlter {} -> False
                 _ -> not isPlainExplain
-            connectionIdOps
+            connectionOps
                 | ctxDialect ctx `notElem` [MySQL, MariaDB] || not executesExpressions = []
                 | otherwise =
-                    [Core.ReadMySQLLastInsertIdOp | vsReadsLastInsertId visitor]
+                    [Core.ReadMySQLWarningsOp | vsMySQLWarningCount visitor]
+                        ++ [Core.ReadMariaDBRowCountOp | vsMariaDBRowCount visitor]
+                        ++ [Core.ReadMariaDBFoundRowsOp | vsMariaDBFoundRows visitor]
+                        ++ [Core.ReadMySQLLastInsertIdOp | vsReadsLastInsertId visitor]
                         ++ [Core.MaySetMySQLLastInsertIdOp | vsMaySetLastInsertId visitor || ctasMayAllocate]
                         ++ [ Core.MayAllocateMySQLLastInsertIdOp (Core.dataWriteTarget write)
                            | AST.StatementInsert {} <- [stmt]
@@ -432,7 +433,7 @@ analyzeStatement ctx stmt
                 , seqUnresolvedSequenceCall seqState || not (null (seqWrites seqState) && null (seqReads seqState))
                 ]
             dedupedOps =
-                connectionIdOps
+                connectionOps
                     ++ cursorObserverOps
                     ++ fieldReads
                     ++ catalogReadsAtBinding
@@ -470,6 +471,35 @@ analyzeStatement ctx stmt
                     ++ sqliteSequenceBarriers
                 )
                 factsWithBody {Core.factOps = dedupedOps}
+
+-- Only a top-level result replaces FOUND_ROWS(). An unclassified command
+-- may have executed arbitrary SQL, so a later observer needs replay.
+statementResult :: SQLDialect -> VisitorState -> AST.Statement -> Core.StatementResult
+statementResult dialect visitor stmt
+    | dialect `notElem` [MySQL, MariaDB] = Core.UnknownResult
+    | otherwise = case stmt of
+        AST.StatementQuery _ | vsSelectIntoCount visitor == 0 -> Core.ResultSet
+        AST.StatementShow (L _ s) | dialect == MySQL -> case AST.showSubject s of
+            AST.ShowMessages {} -> Core.DiagnosticShow
+            AST.ShowMessageCount {} -> Core.DiagnosticShow
+            AST.ShowWords _ -> Core.UnknownResult
+        AST.StatementInsert (L _ i) -> dml (AST.insertReturning i)
+        AST.StatementDelete (L _ d) -> dml (AST.deleteReturning d)
+        AST.StatementUpdate (L _ u) -> dml (AST.updateReturning u)
+        AST.StatementDeleteHistory _ -> Core.StatementStatus
+        AST.StatementSet _ -> Core.StatementStatus
+        AST.StatementDo _ -> Core.StatementStatus
+        AST.StatementCreate (L _ create)
+            | dialect == MySQL
+            , AST.CreateTableObject {} <- locValue (AST.createObject create) ->
+                Core.StatementStatus
+        AST.StatementDrop (L _ dropStmt)
+            | dialect == MySQL
+            , AST.DropTable <- locValue (AST.dropObject dropStmt) ->
+                Core.StatementStatus
+        _ -> Core.UnknownResult
+    where
+        dml returning = if null returning then Core.StatementStatus else Core.ResultSet
 
 -- SQLite maintains this relation implicitly for AUTOINCREMENT tables.
 -- https://www.sqlite.org/autoinc.html
@@ -715,6 +745,8 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
     AST.StatementDescribe (L _ desc) ->
         (describeFacts analyzeStatement ctx visitor desc baseFacts, False)
     AST.StatementShow (L _ s)
+        | Core.factResult baseFacts == Core.DiagnosticShow ->
+            (appendFactOps [Core.ReadMySQLWarningsOp] baseFacts, False)
         | Just ops <- showSchemaOps ctx s ->
             (appendFactOps ops baseFacts, False)
     AST.StatementExists (L _ ex) ->
@@ -945,7 +977,8 @@ showSchemaOps ctx s
     | isJust (AST.showLike s) || isJust (AST.showWhere s) = Nothing
     | otherwise = do
         L _ name <- AST.showTarget s
-        subject <- traverse unquotedKeyword (AST.showSubject s)
+        AST.ShowWords parts <- pure (AST.showSubject s)
+        subject <- traverse unquotedKeyword parts
         target <- relationRef ctx name
         let schema = Core.ReadOp (Core.ReadFact target Core.ReadSchema [] False)
         case subject of

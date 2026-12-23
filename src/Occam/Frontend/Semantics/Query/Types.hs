@@ -134,6 +134,8 @@ data VisitorState = VisitorState
     , vsSqliteLike :: !Bool
     , vsObjectAliasCast :: !Bool
     , vsMariaDBRowCount :: !Bool
+    , vsMariaDBFoundRows :: !Bool
+    , vsMySQLWarningCount :: !Bool
     , vsMariaDBRowsExamined :: !Bool
     , vsReadsLastInsertId :: !Bool
     , vsMaySetLastInsertId :: !Bool

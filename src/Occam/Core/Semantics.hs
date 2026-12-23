@@ -36,6 +36,8 @@ module Occam.Core.Semantics (
     SqliteHeaderDatabase (..),
     sqliteHeaderField,
     SemanticFacts (..),
+    StatementResult (..),
+    emptySemanticFacts,
 ) where
 
 import Data.Aeson (FromJSON, ToJSON)
@@ -283,6 +285,9 @@ data CatalogOp
     | ReadAttachedMetadataOp !NameRef
     | ReadTableCounterOp !NameRef
     | ReadMySQLLastInsertIdOp
+    | ReadMySQLWarningsOp
+    | ReadMariaDBRowCountOp
+    | ReadMariaDBFoundRowsOp
     | MaySetMySQLLastInsertIdOp
     | MayAllocateMySQLLastInsertIdOp !NameRef
     | -- Portal events may consume a deferred result, change position or close a portal.
@@ -476,6 +481,12 @@ possibleSqliteRollbackBarrier =
             "possible implicit SQLite transaction rollback; preserving the replay prefix for later observations"
         )
 
+{- | Top-level MySQL-family result provenance. A status replaces the
+statement diagnostics but leaves the last MariaDB result set intact.
+-}
+data StatementResult = UnknownResult | StatementStatus | ResultSet | DiagnosticShow
+    deriving (Eq, Show)
+
 -- | Complete static dependency facts extracted for one parsed SQL statement.
 data SemanticFacts = SemanticFacts
     { factOps :: ![CatalogOp]
@@ -484,5 +495,9 @@ data SemanticFacts = SemanticFacts
     , factPostTx :: ![TxEffect]
     , factBarriers :: ![ScopedBarrier]
     , factReadsSessionConfig :: !Bool
+    , factResult :: !StatementResult
     }
     deriving (Eq, Show, Generic)
+
+emptySemanticFacts :: SemanticFacts
+emptySemanticFacts = SemanticFacts [] [] [] [] [] False UnknownResult

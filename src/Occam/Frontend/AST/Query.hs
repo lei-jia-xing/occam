@@ -351,6 +351,7 @@ data MySQLSelectModifier
     | MySQLSelectDistinct
     | MySQLSelectDistinctRow
     | MySQLSelectStraightJoin
+    | MySQLSelectCalcFoundRows
     deriving (Eq, Show)
 
 -- | One projection item, its optional alias, and whether @AS@ was written.

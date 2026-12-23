@@ -279,6 +279,7 @@ deriving instance Data OptimizeSelector
 deriving instance Data OptimizeExpansion
 deriving instance Data OptimizeColumnSet
 deriving instance Data OptimizeExclusion
+deriving instance Data ShowSubject
 deriving instance Data ShowStmt
 deriving instance Data RefreshMaterializedViewStmt
 deriving instance Data CommentTargetKind

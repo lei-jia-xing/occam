@@ -112,6 +112,7 @@ tests =
         , mariadbCycleRestrictModelTests
         , mariaSystemTimeModelTests
         , mariaDeleteHistoryModelTests
+        , statementHistoryTests
         , mysqlFamilyTemporaryRollbackTests
         , mysqlFamilyEngineRollbackTests
         , mysqlFamilyExecutableCommentTests
@@ -8683,6 +8684,93 @@ mysqlRecomputedIndexTests server =
                         (IntSet.member (root - 3) deps)
                     forM_ server $ \srv -> forM_ [sql, cut] (assertEqual "valid row" "7" <=< execMysqlOrFail "computed index" srv [])
 
+statementHistoryTests :: TestTree
+statementHistoryTests =
+    testGroup
+        "MySQL-family statement history in relaxed slices"
+        [ testCase "MySQL warning readers follow the writer and its prerequisites" $ do
+            let create = "CREATE TABLE t1(id INT);"
+                duplicate = "CREATE TABLE IF NOT EXISTS t1(id INT);"
+            check MySQL [noise, create, duplicate, warnings] [2, 3, 4]
+            forM_
+                [ warnings
+                , "SELECT @@SESSION.warning_count;"
+                , "SELECT @@local.WARNING_COUNT + 1;"
+                , messages
+                , "SHOW WARNINGS LIMIT 1;"
+                , "SHOW COUNT(*) WARNINGS;"
+                ]
+                \reader ->
+                    check MySQL [noise, missing, reader] [2, 3]
+            check MySQL ["SET SESSION sql_notes=0;", missing, warnings] [1, 2, 3]
+            check MySQL ["CREATE TABLE absent(i INT);", missing, warnings] [1, 2, 3]
+            check MySQL [missing, messages, warnings] [1, 3]
+            check MySQL [missing, warnings, messages] [1, 2, 3]
+            check MySQL [missing, "SELECT 7;", messages] [2, 3]
+            check MySQL [missing, "SELECT 7;"] [2]
+            check MySQL [missing, "SELECT @@global.warning_count;"] [2]
+            check MySQL [missing, "EXPLAIN SELECT @@warning_count;"] [2]
+        , testCase "MariaDB last result set survives status-only statements" $ do
+            forM_
+                [query, "SELECT i FROM t LIMIT 1;", "SELECT SQL_CALC_FOUND_ROWS i FROM t ORDER BY i LIMIT 1;"]
+                \q ->
+                    check MariaDB [noise, table, rows, q, found] [2, 3, 4, 5]
+            forM_ ["INSERT INTO t VALUES(4);", "DO 0;", "SET @v=1;"] \status -> do
+                check MariaDB [table, rows, query, status, found] [1, 2, 3, 5]
+                check MariaDB [table, rows, query, status, "SELECT FOUND_ROWS(), ROW_COUNT();"] [1, 2, 3, 4, 5]
+            check MariaDB [table, rows, query, "SELECT 1 WHERE FALSE;", found] [4, 5]
+            check MariaDB [table, rows, query, "SELECT 7;", found] [4, 5]
+            check MariaDB [table, rows, query, found, found] [1 .. 5]
+        , testCase "MariaDB ROW_COUNT observes both DML and results" $ do
+            check MariaDB [noise, table, rows, affected] [2, 3, 4]
+            forM_ [query, "UPDATE t SET i=i+1;", "UPDATE t SET i=i;"] \producer ->
+                check MariaDB [noise, table, rows, producer, affected] [2, 3, 4, 5]
+            check MariaDB [table, rows, query, "DO 1;", affected] [4, 5]
+        , testCase "unexecuted expressions and non-builtin forms do not observe history" $ do
+            forM_
+                [ "SELECT 7;"
+                , "SELECT 'FOUND_ROWS()';"
+                , "EXPLAIN SELECT ROW_COUNT(), FOUND_ROWS();"
+                , "CREATE VIEW v AS SELECT FOUND_ROWS() AS n;"
+                , "SELECT db.found_rows();"
+                , "SELECT `row_count`();"
+                , "SELECT FOUND_ROWS(1);"
+                ]
+                \reader -> check MariaDB [table, rows, query, reader] [4]
+        , testCase "a possible opaque writer retains the replay prefix" $ do
+            check MariaDB [table, rows, query, "CALL p();", found] [1 .. 5]
+            check MySQL [missing, "CALL p();", messages] [1 .. 3]
+        ]
+    where
+        noise = "CREATE TABLE unrelated(x INT);"
+        missing = "DROP TABLE IF EXISTS absent;"
+        warnings = "SELECT @@warning_count;"
+        messages = "SHOW WARNINGS;"
+        table = "CREATE TABLE t(i INT);"
+        rows = "INSERT INTO t VALUES(2),(7),(9);"
+        query = "SELECT i FROM t ORDER BY i;"
+        found = "SELECT FOUND_ROWS();"
+        affected = "SELECT ROW_COUNT();"
+        check dialect statements expected = do
+            let sql = BSC.unlines statements
+                root = length statements
+            (parsed, graph, _, _) <- parseAndSlice dialect sql root
+            assertEqual (BSC.unpack sql) (replicate root Nothing) (map unitParseError (parsedUnits parsed))
+            let (kept, _) = relaxedBackwardSlice sql parsed graph root
+            assertEqual (BSC.unpack sql) expected (IntSet.toList kept)
+
+statementHistoryReplay :: SQLDialect -> MysqlServer -> [ByteString] -> T.Text -> IO ()
+statementHistoryReplay dialect srv statements expected = do
+    let sql = BSC.unlines statements
+        root = length statements
+    (parsed, graph, _, _) <- parseAndSlice dialect sql root
+    let (_, cut) = relaxedBackwardSlice sql parsed graph root
+    -- A preserving SHOW can disappear from the slice. Only the last
+    -- observation is selected, so intermediate result rows may differ.
+    forM_ [sql, cut] \script -> do
+        output <- execMysqlOrFail "statement history" srv [] script
+        assertEqual (BSC.unpack script) expected (T.takeWhileEnd (/= '\n') output)
+
 mysqlFamilyLastInsertIdReplay :: SQLDialect -> MysqlServer -> TestTree
 mysqlFamilyLastInsertIdReplay dialect srv =
     testCase "connection ID survives skipped producers and rollback in the slice" $ do
@@ -8756,6 +8844,14 @@ mysqlSemanticTests srv =
         , mysqlFamilyNativeCascadeTriggerTests MySQL srv
         , mysqlFamilyShowCreateReplay MySQL srv
         , mysqlFamilyLastInsertIdReplay MySQL srv
+        , testCase "MySQL warnings survive diagnostic SHOW and clear on SELECT" $ do
+            let missing = "DROP TABLE IF EXISTS absent;"
+                warnings = "SELECT @@warning_count;"
+                replay = statementHistoryReplay MySQL srv
+            replay ["CREATE TABLE t(id INT);", "CREATE TABLE IF NOT EXISTS t(id INT);", warnings] "1"
+            replay [missing, "SHOW COUNT(*) WARNINGS;"] "1"
+            replay [missing, "SHOW COUNT(*) WARNINGS;", "SELECT @@warning_count + 10;"] "11"
+            replay [missing, warnings, "SHOW WARNINGS;"] "1"
         , testCase "DROP TEMPORARY TABLE does not implicitly commit whereas DROP TABLE commits" $ do
             let sqlNoCommit =
                     BSC.unlines
@@ -8889,6 +8985,14 @@ mariadbSemanticTests srv =
         , mysqlMutationModifierTests MariaDB (Just srv)
         , mysqlFamilyNativeCascadeTriggerTests MariaDB srv
         , mysqlFamilyShowCreateReplay MariaDB srv
+        , testCase "MariaDB observes result cardinality separately from DML status" $ do
+            let setup = ["CREATE TABLE t(i INT);", "INSERT INTO t VALUES(2),(7),(9);"]
+                replay suffix = statementHistoryReplay MariaDB srv (setup ++ suffix)
+                found = "SELECT FOUND_ROWS();"
+            replay ["SELECT ROW_COUNT();"] "3"
+            replay ["SELECT i FROM t ORDER BY i;", "DO 0;", found] "3"
+            replay ["SELECT i FROM t ORDER BY i LIMIT 1;", found] "1"
+            replay ["SELECT SQL_CALC_FOUND_ROWS i FROM t ORDER BY i LIMIT 1;", found] "3"
         , testCase "MariaDB execution budget is not a second result limit" $ do
             let setup = ["CREATE TABLE t(i INT);", "INSERT INTO t VALUES(2),(1),(3);"]
             forM_
