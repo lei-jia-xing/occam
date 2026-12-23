@@ -260,6 +260,10 @@ data CatalogOp
       -}
       ObserveDuckCatalogAlias !Ident
     | ObserveDuckCatalogChoice
+    | -- Candidate session definitions and removal attempts; unlike a catalog
+      -- object, the prepared name is not restored by a DuckDB transaction.
+      RecordDuckPreparedOp !Ident !(Maybe SemanticFacts)
+    | ExecuteDuckPreparedOp !Ident
     | ReadDuckCatalogChoice
     | AttachSchemaOp !Ident
     | DetachSchemaOp !Ident

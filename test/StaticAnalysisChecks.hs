@@ -9,7 +9,11 @@ import Data.Maybe (isJust)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Occam.Core (ScopedBarrier (barrierDetail), Statement (stmtId), StatementId (..))
-import Occam.Dependency (DependentKind (..), analyzeStatementsForLint)
+import Occam.Dependency (
+    DependencyGraph (graphEdgeCount),
+    DependentKind (..),
+    analyzeStatementsForLint,
+ )
 import Occam.Facts (StatementUnit (unitParseError, unitStatement))
 import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, parseSQL)
 import Occam.Proposals (buildRelaxedGraph)
@@ -153,6 +157,72 @@ tests =
                     relaxed = buildRelaxedGraph session stmts graph
                     (kept, _) = staticSliceSQL sql stmts relaxed SliceBackward (IntSet.singleton (length stmts))
                 assertEqual (BSC.unpack sql) expected (map (unStatementId . stmtId) kept)
+        , testCase "DuckDB prepared session definitions and rebound source generations survive slicing" $ do
+            let check statements required excluded = do
+                    let sql = BSC.unlines statements
+                    parsed <- parseOrFail DuckDB sql
+                    let units = parsedUnits parsed
+                        stmts = map unitStatement units
+                        session = parsedInitialSession parsed
+                        (graph, _, _, _) = analyzeStatementsForLint session units
+                        (kept, _) =
+                            staticSliceSQL
+                                sql
+                                stmts
+                                (buildRelaxedGraph session stmts graph)
+                                SliceBackward
+                                (IntSet.singleton (length statements))
+                        ids = map (unStatementId . stmtId) kept
+                    assertBool (show ids) (all (`elem` ids) required && all (`notElem` ids) excluded)
+            check
+                [ "CREATE TABLE src AS SELECT 11 i;"
+                , "CREATE TABLE noise(j INT);"
+                , "PREPARE unused AS SELECT 101;"
+                , "PREPARE p AS SELECT i FROM src;"
+                , "SELECT 100;"
+                , "DROP TABLE src;"
+                , "CREATE TABLE src AS SELECT 37 i;"
+                , "EXECUTE p;"
+                ]
+                [1, 4, 6, 7, 8]
+                [2, 3, 5]
+            check
+                ["CREATE MACRO answer() AS 41;", "PREPARE p AS SELECT ?;", "EXECUTE p(answer());"]
+                [1, 2, 3]
+                []
+            check ["PREPARE p AS SELECT 41;", "PREPARE p AS SELECT missing_col;", "EXECUTE p;"] [1, 2, 3] []
+            check ["PREPARE p AS SELECT 41;", "BEGIN;", "DEALLOCATE p;", "ROLLBACK;", "EXECUTE p;"] [1, 3, 5] []
+            check
+                [ "CREATE TABLE dst(i INT);"
+                , "PREPARE p AS INSERT INTO dst VALUES(?);"
+                , "EXECUTE p(41);"
+                , "SELECT sum(i) FROM dst;"
+                ]
+                [1 .. 4]
+                []
+            let sq = "CREATE SEQUENCE s START 41;"
+                tick = "CREATE MACRO tick() AS nextval('s');"
+                prep = "PREPARE p AS SELECT tick();"
+                curr = "SELECT currval('s');"
+            check [sq, tick, prep, "EXECUTE p;", curr] [1 .. 5] []
+            check [sq, tick, prep, curr] [1, 4] [2, 3]
+        , testCase "DuckDB repeated prepared replacements do not create quadratic direct edges" $ do
+            let n = 256
+                sql =
+                    BSC.unlines
+                        (concat [["PREPARE p AS SELECT " <> BSC.pack (show i) <> ";", "EXECUTE p;"] | i <- [1 .. n]])
+            parsed <- parseOrFail DuckDB sql
+            let units = parsedUnits parsed
+                stmts = map unitStatement units
+                session = parsedInitialSession parsed
+                (graph, _, _, _) = analyzeStatementsForLint session units
+                relaxed = buildRelaxedGraph session stmts graph
+                count = graphEdgeCount relaxed
+                (kept, _) = staticSliceSQL sql stmts relaxed SliceBackward (IntSet.singleton (2 * n))
+            assertBool ("direct edges: " ++ show count) (count < 4 * n)
+            assertBool
+                "definition chain still reaches first and latest events"
+                (all (\i -> StatementId i `elem` map stmtId kept) [1, 2 * n - 1, 2 * n])
         , testCase "DuckDB qualified owners retain only their alias's attachment history" $ do
             let attach = "ATTACH ':memory:' AS aux;"
                 create = "CREATE TABLE aux.main.t AS SELECT 71 AS i;"

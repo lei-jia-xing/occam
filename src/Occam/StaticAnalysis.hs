@@ -538,6 +538,8 @@ opTargetNames = \case
     DefineSchemaOp sd -> [schemaName sd]
     ObserveOpaqueAttachOp ident -> [Name [ident]]
     ObserveDuckCatalogAlias _ -> []
+    RecordDuckPreparedOp ident _ -> [Name [ident]]
+    ExecuteDuckPreparedOp _ -> []
     ObserveDuckCatalogChoice -> []
     ReadDuckCatalogChoice -> []
     DefineDuckMacroOp (DuckMacroRef _ ref) _ _ _ -> [nameRefName ref]

@@ -193,6 +193,7 @@ analyzeStatement ctx stmt
                 _ -> Core.ReadData
             needSharedSeqs = case stmt of
                 AST.StatementCreate _ -> schemaOnlyMatView || macroDefinition
+                AST.StatementExecute _ -> ctxDialect ctx == DuckDB
                 AST.StatementQuery _ -> True
                 AST.StatementPivot _ -> True
                 AST.StatementInsert _ -> True
@@ -232,6 +233,7 @@ analyzeStatement ctx stmt
                            ]
             allowsDeferredCall = case stmt of
                 AST.StatementCreate _ -> schemaOnlyMatView || macroDefinition
+                AST.StatementExecute _ -> ctxDialect ctx == DuckDB
                 AST.StatementQuery _ -> True
                 AST.StatementPivot _ -> True
                 AST.StatementInsert _ -> True
@@ -741,6 +743,22 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
         (existsFacts ctx ex baseFacts, False)
     AST.StatementExchange (L _ ex) ->
         (exchangeFacts ctx ex baseFacts, False)
+    AST.StatementPrepare (L _ prep)
+        | ctxDialect ctx == DuckDB
+        , Just name <- preparedName (AST.prepareName prep) ->
+            let bodyFacts = case AST.prepareSource prep of
+                    AST.PrepareStatement (L _ body) | supportedBody body -> analyzeStatement ctx body
+                    _ -> emptySemanticFacts
+             in opaquePrepared
+                    (concatMap bindPrepared (Core.factOps bodyFacts) ++ [Core.RecordDuckPreparedOp name (Just bodyFacts)])
+    AST.StatementExecute (L _ ex)
+        | ctxDialect ctx == DuckDB
+        , Just name <- preparedName (AST.executeName ex) ->
+            opaquePrepared [Core.ExecuteDuckPreparedOp name]
+    AST.StatementDeallocate (L _ dealloc)
+        | ctxDialect ctx == DuckDB
+        , Just name <- AST.deallocateName dealloc >>= preparedName ->
+            opaquePrepared [Core.RecordDuckPreparedOp name Nothing]
     AST.StatementDo (L _ d) ->
         (doFacts analyzeStatement ctx visitor d baseFacts, False)
     AST.StatementCall _ ->
@@ -756,6 +774,35 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
         , False
         )
     where
+        -- Only ordinary query/DML bodies are replayable. Keep the existing
+        -- opaque fallback for unsupported text and never interpret its SQL.
+        supportedBody = \case
+            AST.StatementQuery _ -> True
+            AST.StatementInsert _ -> True
+            AST.StatementUpdate _ -> True
+            AST.StatementDelete _ -> True
+            _ -> False
+        bindPrepared = \case
+            Core.ReadOp r -> [Core.ReadOp r {Core.readMode = Core.ReadSchema}]
+            Core.CallDuckMacroOp _ call -> [Core.CallDuckMacroOp Core.ReadSchema call]
+            Core.WriteSequenceOp w -> [schemaRead (Core.sequenceWriteTarget w)]
+            Core.WriteDataOp w ->
+                schemaRead (Core.dataWriteTarget w)
+                    : [Core.ReadOp r {Core.readMode = Core.ReadSchema} | r <- Core.dataWriteReads w]
+            _ -> []
+        schemaRead ref = Core.ReadOp (Core.ReadFact ref Core.ReadSchema [] False)
+        preparedName (L _ (AST.Name [L _ part])) = Just (canonicalIdent ctx IdentOther part)
+        preparedName _ = Nothing
+        opaquePrepared ops =
+            ( appendFactBarriers
+                [ Core.ScopedBarrier
+                    Core.GlobalScope
+                    Core.UnknownStatementBarrier
+                    (Just (TE.decodeUtf8 (unitSource ctx)))
+                ]
+                (appendFactOps ops baseFacts)
+            , False
+            )
         -- Track attempts, not successful namespace switches. A failing SET
         -- leaves the previous choice in effect, so preserve the producer chain.
         observeChoice relevant = appendFactOps [Core.ObserveDuckCatalogChoice | ctxDialect ctx == DuckDB, relevant] baseFacts

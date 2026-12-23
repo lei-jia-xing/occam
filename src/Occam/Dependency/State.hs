@@ -150,6 +150,7 @@ import Occam.Core.Semantics (
     DefaultRelationSchema (DuckDBMain),
     ScopedBarrier (..),
     SearchPathEntry (..),
+    SemanticFacts,
     SessionInit (..),
     SessionValue (..),
     SqliteHeaderField,
@@ -157,6 +158,7 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.State.Catalog
+import Occam.Dependency.State.EventHistory (EventHistory)
 
 -- Session and transaction state
 
@@ -196,6 +198,7 @@ data SessionState = SessionState
     , sessForeignKeyActionsFireTriggers :: !Bool
     , sessAttachedSchemas :: ![Ident]
     -- ^ SQLite attached database names in attachment order (after temp and main).
+    , sessDuckPrepared :: !(Map Ident (EventHistory SemanticFacts))
     , sessDuckCatalogChoice :: !(Maybe StatementId)
     , sessSqlitePossibleAliasedHeaders :: !(Set SqliteHeaderField)
     -- ^ An opaque file-backed write might reach the same file under another alias or main.
@@ -236,6 +239,7 @@ sessionFromInit SessionInit {..} =
         , sessViewSourceBinding = sessionViewSourceBinding
         , sessForeignKeyActionsFireTriggers = sessionForeignKeyActionsFireTriggers
         , sessAttachedSchemas = []
+        , sessDuckPrepared = Map.empty
         , sessDuckCatalogChoice = Nothing
         , sessSqlitePossibleAliasedHeaders = Set.empty
         , sessSqliteTempStoreChange = Nothing

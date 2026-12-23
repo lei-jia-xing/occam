@@ -230,6 +230,9 @@ visitStatement stmt = do
 visitStatementBody :: AST.Statement -> VisitM ()
 visitStatementBody = \case
     AST.StatementQuery (L _ q) -> visitQuery q
+    AST.StatementExecute (L _ ex) -> do
+        dialect <- gets (ctxDialect . vsContext)
+        when (dialect == DuckDB) (traverse_ visitLocatedExpr (AST.executeArgs ex))
     AST.StatementPivot (L _ piv) -> visitPivot piv
     AST.StatementInsert (L _ ins) -> visitInsert ins
     AST.StatementUpdate (L _ upd) -> visitUpdate upd
