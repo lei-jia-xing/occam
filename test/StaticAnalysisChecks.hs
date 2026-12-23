@@ -998,6 +998,34 @@ tests =
                 "one finding preserves source order without the harmless default change"
                 ["Potentially breaking ALTER TABLE on t (actions: DROP COLUMN b; ALTER COLUMN c SET NOT NULL)"]
                 (map findingMessage (lintFindings report))
+        , testCase "lint attributes an FK to its bound parent, not the current namesake" $ do
+            let pg =
+                    "CREATE SCHEMA a; CREATE SCHEMA b; CREATE TABLE a.p(id int PRIMARY KEY); CREATE TABLE b.p(id int PRIMARY KEY); "
+                        <> "SET search_path TO a,b; CREATE TABLE a.c(x int REFERENCES p(id)); SET search_path TO b; "
+                sq owner =
+                    "ATTACH ':memory:' AS aux; CREATE TABLE main.p(id int PRIMARY KEY); CREATE TEMP TABLE p(id int PRIMARY KEY); "
+                        <> "CREATE TABLE aux.p(id int PRIMARY KEY); CREATE TABLE "
+                        <> owner
+                        <> ".c(x int REFERENCES p(id)); "
+            forM_
+                [ (PostgreSQL, pg, "a.p", True)
+                , (PostgreSQL, pg, "b.p", False)
+                , (SQLite, sq "main", "main.p", True)
+                , (SQLite, sq "main", "temp.p", False)
+                , (SQLite, sq "aux", "aux.p", True)
+                , (SQLite, sq "aux", "main.p", False)
+                ]
+                \(dialect, setup, target, bound) -> do
+                    let sql = setup <> "DROP TABLE " <> target <> ";"
+                    parsed <- parseOrFail dialect sql
+                    let units = parsedUnits parsed
+                        initSess = parsedInitialSession parsed
+                        (graph, _, commits, deps) = analyzeStatementsForLint initSess units
+                        report = analyzeStaticRisks dialect initSess sql units graph commits deps
+                    assertEqual
+                        (show (dialect, target))
+                        [() | bound]
+                        [() | f <- lintFindings report, DependentObject DepForeignKey _ <- findingDependents f]
         , testCase "lint reports both sides of a self-referential foreign key" $ do
             let sql =
                     "CREATE TABLE tree (id INT PRIMARY KEY, parent_id INT, note INT, CONSTRAINT parent_fk FOREIGN KEY (parent_id) REFERENCES tree);\n"
