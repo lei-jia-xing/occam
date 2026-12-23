@@ -51,8 +51,8 @@ module Occam.Parser.Grammar (
     StarModifierStyle (..),
     IntervalStyle (..),
     BraceExprStyle (..),
-    InRhsStyle (..),
     ExprGrammar (..),
+    InRhsStyle (..),
     CollationStyle (..),
     SymbolicOperatorStyle (..),
     MySQLPipesMode (..),
@@ -684,7 +684,7 @@ data CollationStyle = CollationExpressionName | CollationClickHouseOrderLocale
     deriving (Eq, Ord, Show)
 
 -- | Meaning of a non-parenthesized IN operand.
-data InRhsStyle = InParensOnly | InSqliteTable | InDuckExpression
+data InRhsStyle = InParensOnly | InSqliteTable | InDuckExpression | InClickHouseNamed
     deriving (Eq, Ord, Show, Read, Enum, Bounded)
 
 -- | Mutually exclusive expressions starting with an opening brace.
@@ -706,7 +706,6 @@ data ExprGrammar = ExprGrammar
     , exprTupleFieldIndex :: !Support
     , exprCompositeWildcard :: !Support
     , exprColonEqAssign :: !Support
-    , exprGlobalInSubquery :: !Bool
     , exprInRhsStyle :: !InRhsStyle
     , exprEmptyInList :: !Support
     , exprCharsetStringIntroducer :: !Support
@@ -1323,7 +1322,6 @@ defaultBaseGrammar =
                 , exprTupleFieldIndex = Unsupported
                 , exprCompositeWildcard = Unsupported
                 , exprColonEqAssign = Unsupported
-                , exprGlobalInSubquery = False
                 , exprInRhsStyle = InParensOnly
                 , exprEmptyInList = Unsupported
                 , exprCharsetStringIntroducer = Unsupported

@@ -50,6 +50,8 @@ deriving instance Data Alias
 deriving instance Data Literal
 deriving instance Data ParamKind
 deriving instance Data Expr
+deriving instance Data InPlacement
+
 deriving instance Data InSubqueryOrigin
 deriving instance Data KeyValueKind
 deriving instance Data IntervalModifier

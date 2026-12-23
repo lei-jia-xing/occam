@@ -1909,6 +1909,22 @@ postgresLiteralRegclassLookup ctx expr =
         literal (L _ (AST.ExprLiteral (AST.Literal LitString _))) = True
         literal _ = False
 
+-- A lexical CTE hides a physical table. Ordinary columns or scalar aliases
+-- can also win; retain their normal expression reads and the possible table
+-- rather than pretending the parser settled ambiguous name binding.
+visitNamedInSource :: AnalysisContext -> Located AST.Expr -> VisitM ()
+visitNamedInSource ctx (L sp (AST.ExprColumn (L _ name))) =
+    forM_ (relationRef ctx name) \ref -> do
+        binding <- cteBindingAt (Core.nameParts (Core.nameRefName ref)) (spanStart sp)
+        case binding of
+            LookupRelation ->
+                modify'
+                    ( \s ->
+                        s {vsImplicitRelationReads = Core.ReadFact ref Core.ReadData [] False : vsImplicitRelationReads s}
+                    )
+            _ -> pure ()
+visitNamedInSource _ _ = pure ()
+
 visitLocatedExpr :: Located AST.Expr -> VisitM ()
 visitLocatedExpr (L sp expr) = do
     ctx <- gets vsContext
@@ -2057,6 +2073,10 @@ visitLocatedExpr (L sp expr) = do
             _ -> pure ()
     case expr of
         AST.ExprUnary _ e -> visitLocatedExpr e
+        AST.ExprBinary (AST.OpNamedIn _ _) l r -> do
+            visitNamedInSource ctx r
+            visitLocatedExpr l
+            visitLocatedExpr r
         AST.ExprBinary _ l r -> visitLocatedExpr l >> visitLocatedExpr r
         AST.ExprCast _ e (L _ ty) -> recordTypeName ty >> visitLocatedExpr e
         AST.ExprCastExpr e1 e2 -> visitLocatedExpr e1 >> visitLocatedExpr e2

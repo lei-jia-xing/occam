@@ -108,7 +108,7 @@ clickhouseGrammar =
                 }
         , gramExpr =
             (gramExpr defaultBaseGrammar)
-                { exprGlobalInSubquery = True
+                { exprInRhsStyle = InClickHouseNamed
                 , exprCollationStyle = CollationClickHouseOrderLocale
                 , exprBraceStyle = BraceExprClickHouseParameter
                 , exprColonCast = Native

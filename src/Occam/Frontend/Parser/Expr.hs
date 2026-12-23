@@ -305,6 +305,10 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         pure (L (mergeSpan (locSpan lhs) (locSpan high)) (ExprBetween negated lhs low high))
     InfixIn negated origin -> do
         let global = origin == InSubqueryGlobalWritten
+            namedOperand rhs = case locValue rhs of
+                ExprColumn _ -> Just (ExprBinary (OpNamedIn negated (if global then InGlobal else InLocal)) lhs rhs)
+                ExprParen inner -> namedOperand inner
+                _ -> Nothing
         when global (void (expectWordCI "GLOBAL"))
         when negated (void (expectWordCI "NOT"))
         _ <- expectWordCI "IN"
@@ -317,19 +321,26 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
             (False, tok, InDuckExpression)
                 | tok /= Just TokLParen ->
                     ExprBinary (OpInExpression negated) lhs <$> parseExprPrecWithin endsHere (precCompare + 1)
+            (_, tok, InClickHouseNamed) | tok /= Just TokLParen -> do
+                -- A Set table can be used directly here even though SELECT
+                -- from that storage is illegal. Do not synthesize a query.
+                rhs <- parseExprPrecWithin endsHere (precCompare + 1)
+                maybe (unexpectedHere "expected a named ClickHouse IN operand") pure (namedOperand rhs)
             _ -> inParens do
                 isQuery <- queryStartsAt 0
                 if isQuery
                     then ExprInSubquery negated origin lhs <$> parseQueryHook WrappedOperand
                     else do
-                        when global (unexpectedHere "expected a subquery for GLOBAL IN")
                         mClose <- peekToken
                         items <- case mClose of
                             Just TokRParen -> do
                                 _ <- requireSupport (exprEmptyInList . gramExpr) (locSpan lhs) "empty IN () list"
                                 pure []
                             _ -> parseCommaSeparated parseExpr
-                        pure (ExprInList negated lhs items)
+                        case items of
+                            [item] | style == InClickHouseNamed, Just named <- namedOperand item -> pure named
+                            _ | global -> unexpectedHere "expected a subquery or named operand for GLOBAL IN"
+                            _ -> pure (ExprInList negated lhs items)
         locatedSpanning (locSpan lhs) predicate
     InfixLike negated likeOp -> do
         when negated (void (expectWordCI "NOT"))
@@ -530,7 +541,14 @@ parseWordExpr endsHere minPrec sp raw
     | asciiEqCI "NULL" raw = advanceTok $> L sp ExprNull
     | asciiEqCI "TRUE" raw = advanceTok $> L sp (ExprBoolean True)
     | asciiEqCI "FALSE" raw = advanceTok $> L sp (ExprBoolean False)
-    | asciiEqCI "DEFAULT" raw = advanceTok $> L sp ExprDefault
+    | asciiEqCI "DEFAULT" raw = do
+        style <- asksGrammar (exprInRhsStyle . gramExpr)
+        following <- fmap locValue <$> peekTokAt 1
+        -- ClickHouse's default database is an unquoted identifier in a
+        -- qualified name, not the DEFAULT expression.
+        if style == InClickHouseNamed && following == Just TokDot
+            then parseName >>= nameSuffix
+            else advanceTok $> L sp ExprDefault
     | asciiEqCI "NOT" raw = do
         notForbidsHigher <- asksGrammar (exprNotForbidsHigherPrec . gramExpr)
         when (notForbidsHigher && minPrec > precNot) $

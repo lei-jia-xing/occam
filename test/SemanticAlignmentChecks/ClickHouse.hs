@@ -157,6 +157,42 @@ matcherSQL projection =
         , "SELECT " <> projection <> " FROM t;"
         ]
 
+namedInCases :: [(String, [ByteString], T.Text)]
+namedInCases =
+    [ ("Set storage", basic ++ ["SELECT id FROM sales WHERE id IN allowed ORDER BY id;"], "2")
+    ,
+        ( "GLOBAL NOT IN"
+        , basic ++ ["SELECT id FROM sales WHERE id GLOBAL NOT IN allowed ORDER BY id;"]
+        , "1"
+        )
+    , ("scalar column first", shadow ++ ["SELECT id FROM sales WHERE id IN allowed ORDER BY id;"], "1")
+    , ("qualified Set", shadow ++ ["SELECT id FROM sales WHERE id IN default.allowed ORDER BY id;"], "2")
+    ,
+        ( "selected alias"
+        , basic ++ ["SELECT id AS allowed FROM sales WHERE id IN allowed ORDER BY id;"]
+        , "1\n2"
+        )
+    ,
+        ( "CTE"
+        , basic ++ ["WITH allowed AS (SELECT 1 AS k) SELECT id FROM sales WHERE id IN allowed ORDER BY id;"]
+        , "1"
+        )
+    ,
+        ( "nested GLOBAL"
+        , basic ++ ["SELECT id FROM sales WHERE id GLOBAL IN ((allowed)) ORDER BY id;"]
+        , "2"
+        )
+    , ("parenthesized", basic ++ ["SELECT id FROM sales WHERE id IN (allowed) ORDER BY id;"], "2")
+    ]
+    where
+        set = ["CREATE TABLE allowed(k UInt32) ENGINE=Set;", "INSERT INTO allowed VALUES(2);"]
+        basic = set ++ ["CREATE TABLE sales(id UInt32) ENGINE=Memory;", "INSERT INTO sales VALUES(1),(2);"]
+        shadow =
+            set
+                ++ [ "CREATE TABLE sales(id UInt32, allowed UInt32) ENGINE=Memory;"
+                   , "INSERT INTO sales VALUES(1,1),(2,3);"
+                   ]
+
 clickhouseMergeModelTests :: TestTree
 clickhouseMergeModelTests =
     testGroup
@@ -189,6 +225,15 @@ clickhouseMergeModelTests =
                         pure
                         (parseFrontend (defaultParseOptions ClickHouse) ("SELECT " <> projection <> " FROM numbers(1);"))
                 assertBool "invalid matcher syntax" (any ((/= Nothing) . unitParseError) (parsedUnits parsed))
+        , testCase "named IN retains physical inputs but not a table shadowed by a CTE" $
+            forM_ namedInCases \(label, statements, _) -> do
+                let sql = BSC.unlines statements
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 5
+                assertBool label (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                let (kept, _) = relaxedBackwardSlice sql parsed graph 5
+                assertBool "source rows kept" (all (`IntSet.member` kept) [3, 4])
+                when (label == "Set storage") (assertEqual label (IntSet.fromList [1 .. 5]) kept)
+                when (label == "CTE") (assertEqual label (IntSet.fromList [3, 4, 5]) kept)
         , testCase "relation-valued function arguments retain the definitions and rows" $
             forM_ functionReadCases \(label, stmts, _) -> do
                 let sql = BSC.unlines stmts
@@ -1139,6 +1184,13 @@ clickhouseSemanticTests =
             assertEqual "view and late insert" (IntSet.fromList [1 .. 4]) kept
             assertEqual "native" "7" =<< execClickHouseOrFail sql
             assertEqual "actual slice" "7" =<< execClickHouseOrFail cut
+        , testCase "named IN replays the Set, scalar, or CTE actually bound" $
+            forM_ namedInCases \(label, statements, expected) -> do
+                let sql = BSC.unlines statements
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 5
+                let (_, cut) = relaxedBackwardSlice sql parsed graph 5
+                assertEqual label expected =<< execClickHouseOrFail sql
+                assertEqual label expected =<< execClickHouseOrFail cut
         , testCase "ClickHouse relation-valued function arguments preserve native values" $
             forM_ functionReadCases \(label, stmts, expected) -> do
                 let sql = BSC.unlines stmts
