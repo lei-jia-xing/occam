@@ -293,6 +293,7 @@ data CatalogOp
       -- global effect barrier is relaxed. No routine body is executed here.
       RecordRoutineDDLOp
     | ReadPgRoutineBindingOp
+    | ReadRoutineNamesOp
     | ReadSqliteHeaderOp !(SqliteHeaderDatabase Ident) !SqliteHeaderField
     | WriteSqliteHeaderOp !(SqliteHeaderDatabase Ident) !SqliteHeaderField
     | ObserveSqliteTempStoreChangeOp

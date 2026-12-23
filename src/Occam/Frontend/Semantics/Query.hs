@@ -88,6 +88,7 @@ import Occam.Frontend.Context (
     IdentifierClass (..),
     canonicalIdent,
     canonicalIdentText,
+    clickHouseFunctionName,
     foldIdentText,
     indexOwnerRef,
     isVariableIdent,
@@ -1921,13 +1922,33 @@ visitRecordDefinition :: Located (NonEmpty (Located AST.FunctionRecordColumn)) -
 visitRecordDefinition =
     traverse_ (recordTypeName . locValue . AST.functionRecordColumnType . locValue) . locValue
 
+-- The lambda body is opaque: it can call a later-defined UDF or read
+-- rows that changed after a view expanded the lambda at bind time.
+observeClickHouseFunction :: AnalysisContext -> AST.Name -> VisitM ()
+observeClickHouseFunction ctx name
+    | Set.null names = pure ()
+    | Set.member Nothing names || maybe True ((`Set.member` names) . Just) (clickHouseFunctionName name) =
+        modify' (\s -> s {vsReadsLiveStorageCatalog = True})
+    | otherwise = pure ()
+    where
+        names = ctxClickHouseFunctionNames ctx
+
 visitFunctionArg :: Located AST.FunctionArg -> VisitM ()
 visitFunctionArg (L _ arg) = case arg of
-    AST.FunctionArgExpr e -> visitLocatedExpr e
+    AST.FunctionArgExpr e -> do
+        ctx <- gets vsContext
+        unless (Set.null (ctxClickHouseFunctionNames ctx)) $
+            forM_ (callbackName (locValue e)) (observeClickHouseFunction ctx)
+        visitLocatedExpr e
     AST.FunctionArgNamed _ e -> visitLocatedExpr e
     AST.FunctionArgVariadic e -> visitLocatedExpr e
     AST.FunctionArgNulls e _ -> visitLocatedExpr e
     AST.FunctionArgStar -> pure ()
+    where
+        -- Higher-order functions take a bare lambda name, e.g. arrayMap(f, xs).
+        callbackName (AST.ExprColumn name) = Just (locValue name)
+        callbackName (AST.ExprParen e) = callbackName (locValue e)
+        callbackName _ = Nothing
 
 visitFunctionCallArgs :: AST.FunctionCall -> VisitM ()
 visitFunctionCallArgs fn = do
@@ -2046,6 +2067,9 @@ visitLocatedExpr (L sp expr) = do
             modify' (\s -> s {vsSequences = Just (recordSequenceExpr ctx sp expr seqSt)})
     roots <- gets vsIgnoredFunctionRoots
     let ignoredFn = inIgnoredFunctionRoot roots sp
+    case expr of
+        AST.ExprCall (L _ fn) -> observeClickHouseFunction ctx (locValue (AST.functionName fn))
+        _ -> pure ()
     when
         ( postgresLiteralRegclassLookup ctx expr
             && not (maybe False (\st -> inIgnoredFunctionRoot (seqIgnoredRoots st) sp) mSeq)

@@ -19,6 +19,7 @@ module Occam.Frontend.Context (
 
     -- * AST identifier and object-name normalization
     unquoteNamePart,
+    clickHouseFunctionName,
     unquoteLiteral,
     canonicalIdent,
     canonicalIdentWith,
@@ -220,6 +221,8 @@ data AnalysisContext = AnalysisContext
     -- ^ Keep written column references in stored SQLite trigger reads, even alongside a whole-row read.
     , ctxDuckMacroNames :: !(Set (Core.DuckMacroKind, Core.Ident))
     -- ^ Candidate spellings only. The catalog resolves scope and lifetime.
+    , ctxClickHouseFunctionNames :: !(Set (Maybe Text))
+    -- ^ Possible opaque SQL lambdas in this script, not proof of a successful CREATE.
     , ctxDuckOnlyMacroDDL :: !Bool
     -- ^ All parsed routine DDL consists of catalog-tracked DuckDB macros.
     , ctxPureTableEnabled :: !Bool
@@ -251,6 +254,7 @@ makeAnalysisContext options source unitSpan tokens pureTableEnabled =
         , ctxSyntaxEdits = parseSyntaxEdits options
         , ctxSyntaxOnly = parseSyntaxOnly options
         , ctxDuckMacroNames = Set.empty
+        , ctxClickHouseFunctionNames = Set.empty
         , ctxDuckOnlyMacroDDL = False
         , ctxPureTableEnabled = pureTableEnabled
         }
@@ -385,6 +389,15 @@ namePartsWith rules cls (AST.Name parts)
         n = length parts
         foldPart !idx (L _ part) =
             canonicalIdentWith rules (if idx + 1 < n then IdentRelation else cls) part
+
+{- | ClickHouse binds both db.f() and `db.f`() to the single function name "db.f".
+A backslash escape can spell the same name differently; do not guess the decoded bytes.
+-}
+clickHouseFunctionName :: AST.Name -> Maybe Text
+clickHouseFunctionName (AST.Name parts) = do
+    let names = map (unquoteNamePart . locValue) parts
+    guard (not (any (T.any (== '\\')) names))
+    pure (T.intercalate "." names)
 
 -- | Context-bound version of 'namePartsWith'.
 nameParts :: AnalysisContext -> IdentifierClass -> AST.Name -> Maybe [Core.Ident]
