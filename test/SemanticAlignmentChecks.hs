@@ -5068,6 +5068,36 @@ duckdbSemanticTests =
                     ( assertEqual "physical output order, not source names" [[Number 7, Number 70, Number 3, Number 5]]
                         <=< execDuckOrFail
                     )
+        , testCase "physical and star MERGE inputs bind the live source shape" do
+            forM_ ["src", "(SELECT * FROM src) u"] $ \source ->
+                forM_ [("BY NAME", [Number 3, Number 7]), ("BY POSITION", [Number 7, Number 3])] $ \(mode, row) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE TABLE t(i INT,j INT);"
+                                , "CREATE TABLE src(j INT,i INT);"
+                                , "INSERT INTO src VALUES (7,3);"
+                                , "MERGE INTO t USING " <> source <> " ON false WHEN NOT MATCHED THEN INSERT " <> mode <> ";"
+                                , "SELECT i,j FROM t;"
+                                ]
+                    (parsed, graph, _, _) <- parseAndSlice DuckDB sql 5
+                    let (kept, cut) = relaxedBackwardSlice sql parsed graph 5
+                    assertEqual "source rows and target write survive" (IntSet.fromList [1 .. 5]) kept
+                    forM_ [sql, cut] (assertEqual "binding follows declared source order" [row] <=< execDuckOrFail)
+        , testCase "a computed scalar alias supplies its MERGE BY NAME column" do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(i INT,j INT);"
+                        , "CREATE TABLE src(j INT,i INT);"
+                        , "INSERT INTO src VALUES (7,3);"
+                        , "MERGE INTO t USING (SELECT j+1 AS j,i AS i FROM src) s ON false WHEN NOT MATCHED THEN INSERT BY NAME;"
+                        , "SELECT i,j FROM t;"
+                        ]
+            (parsed, graph, _, _) <- parseAndSlice DuckDB sql 5
+            let (kept, sliced) = relaxedBackwardSlice sql parsed graph 5
+            assertEqual "the computed expression keeps the source producer" (IntSet.fromList [1 .. 5]) kept
+            forM_
+                [sql, sliced]
+                (assertEqual "computed source was evaluated" [[Number 3, Number 8]] <=< execDuckOrFail)
         , testCase "a later SELECT retains both positional MERGEs on an unknown CTAS layout" do
             let sql =
                     BSC.unlines

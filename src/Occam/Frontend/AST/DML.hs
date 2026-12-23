@@ -31,15 +31,17 @@ module Occam.Frontend.AST.DML (
     dmlFilterWhere,
     dmlFilterExpressions,
     MergeStmt (..),
+    mergeShapeSource,
     MergeMatch (..),
     mergeMatchExpression,
     MergeClause (..),
     MergeAction (..),
 ) where
 
+import Control.Monad (guard)
 import Data.List.NonEmpty (NonEmpty)
-import Data.Maybe (maybeToList)
-import Occam.Core.Schema (SqliteErrorPolicy (..))
+import Data.Maybe (isNothing, maybeToList)
+import Occam.Core.Schema (InsertColumnOrder (..), SqliteErrorPolicy (..))
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.Span (Located (..))
@@ -64,10 +66,6 @@ data InsertStmt = InsertStmt
     , insertReturning :: ![Located SelectItem]
     , insertReplace :: !Bool
     }
-    deriving (Eq, Show)
-
--- | DuckDB column binding policy when explicitly requested.
-data InsertColumnOrder = InsertByName | InsertByPosition
     deriving (Eq, Show)
 
 -- | PostgreSQL identity override policy.
@@ -318,8 +316,33 @@ data MergeAction
     | MergeInsertByName ![NamePart]
     | MergeUpdateByPosition !Int
     | MergeInsertByPosition !Int
+    | MergeUpdateFrom !InsertColumnOrder
+    | MergeInsertFrom !InsertColumnOrder
     | MergeInsert ![Located NamePart] ![Located Expr]
     | MergeInsertDefaultValues
     | MergeDelete
     | MergeDoNothing
     deriving (Eq, Show)
+
+-- One physical relation supplies this shape. Its generation and writable
+-- target are bound by the catalog, never guessed from the SQL spelling.
+mergeShapeSource :: TableRef -> Maybe (Located Name)
+mergeShapeSource ref = do
+    plain ref
+    case locValue (tableRefSource ref) of
+        TableSourceName name -> pure name
+        TableSourceSubquery (L _ query) -> do
+            QueryBodySelect core <- pure (locValue (queryBody query))
+            [L _ (SelectItem (L _ ExprStar) Nothing _)] <- pure (selectItems core)
+            FromClause [L _ source] <- selectFrom core
+            plain source
+            TableSourceName name <- pure (locValue (tableRefSource source))
+            pure name
+        _ -> Nothing
+    where
+        plain source =
+            guard
+                ( null (tableRefJoins source)
+                    && isNothing (tableRefOrdinality source)
+                    && maybe True (null . aliasColumns . locValue) (tableRefAlias source)
+                )

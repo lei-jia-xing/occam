@@ -673,7 +673,11 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                 let readFacts = visitorReads visitor [] Core.ReadData
                     assigns =
                         concat [xs | L _ cl <- AST.mergeClauses m, AST.MergeUpdate xs <- [AST.mergeClauseAction cl]]
-                    arms = mapMaybe (mergeArm ctx . AST.mergeClauseAction . locValue) (AST.mergeClauses m)
+                    sourceRef = AST.mergeShapeSource (locValue (AST.mergeSource m)) >>= physical
+                    physical (L sp name)
+                        | isCteAt visitor sp = Nothing
+                        | otherwise = relationRef ctx name
+                    arms = mapMaybe (mergeArm ctx sourceRef . AST.mergeClauseAction . locValue) (AST.mergeClauses m)
                     -- An INSERT arm can also write omitted columns via defaults.
                     -- An update-only MERGE needs just its affected key groups.
                     insertKeys =
@@ -683,7 +687,16 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                     isInsert = \case
                         Core.MergeAdds {} -> True
                         Core.MergeAddsPosition {} -> True
+                        Core.MergeAddsFrom {} -> True
                         _ -> False
+                    sourceRows =
+                        [ Core.ReadFact ref Core.ReadData [] False
+                        | arm <- arms
+                        , Just ref <- case arm of
+                            Core.MergeSetsFrom _ input -> [input]
+                            Core.MergeAddsFrom _ input -> [input]
+                            _ -> []
+                        ]
                     dw =
                         Core.DataWrite
                             { Core.dataWriteTarget = target
@@ -692,7 +705,9 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                             , Core.dataWriteUnqualifiedColumns = []
                             , Core.dataWriteExplicitTargetGroups = []
                             , Core.dataWriteReads =
-                                insertKeys ++ readPartialAssignmentRoots ctx target (AST.mergeOnly m) assigns readFacts
+                                sourceRows
+                                    ++ insertKeys
+                                    ++ readPartialAssignmentRoots ctx target (AST.mergeOnly m) assigns readFacts
                             , Core.dataWriteOnly = AST.mergeOnly m
                             , Core.dataWriteOutput = returningOutput (AST.mergeReturning m)
                             }
@@ -720,13 +735,16 @@ returningOutput :: [a] -> Core.DmlOutput
 returningOutput [] = Core.NoDmlOutput
 returningOutput _ = Core.DmlReturning
 
-mergeArm :: AnalysisContext -> AST.MergeAction -> Maybe (Core.MergeArm Core.Ident)
-mergeArm ctx = \case
+mergeArm ::
+    AnalysisContext -> Maybe Core.NameRef -> AST.MergeAction -> Maybe (Core.MergeArm Core.Ident)
+mergeArm ctx sourceRef = \case
     AST.MergeUpdate assigns -> Just (Core.MergeSets (assignmentColumns ctx assigns))
     AST.MergeUpdateByName cols -> Just (Core.MergeSets (map (canonicalIdent ctx IdentColumn) cols))
     AST.MergeInsertByName cols -> Just (Core.MergeAdds (map (canonicalIdent ctx IdentColumn) cols))
     AST.MergeUpdateByPosition width -> Just (Core.MergeSetsPosition width)
     AST.MergeInsertByPosition width -> Just (Core.MergeAddsPosition width)
+    AST.MergeInsertFrom mode -> Just (Core.MergeAddsFrom mode sourceRef)
+    AST.MergeUpdateFrom mode -> Just (Core.MergeSetsFrom mode sourceRef)
     AST.MergeInsert cols _ -> Just (Core.MergeAdds (map (canonicalIdent ctx IdentColumn . locValue) cols))
     AST.MergeInsertDefaultValues -> Just (Core.MergeAdds [])
     AST.MergeDelete -> Just Core.MergeRemoves

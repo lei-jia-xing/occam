@@ -737,26 +737,9 @@ selectOutputColumns ctx sc = do
                 , isExpandingProjection (ctxDialect ctx) (locValue (AST.selectItemExpr si)) ->
                     Nothing
                 | isJust (AST.aliasPrefixColon al)
-                , not (knownScalarOutput (locValue (AST.selectItemExpr si))) ->
+                , not (AST.knownScalarOutput (locValue (AST.selectItemExpr si))) ->
                     Nothing
             _ -> canonicalIdent ctx IdentColumn . locValue <$> AST.writtenOutputName si
-
--- COLUMNS, UNNEST, and expressions containing them can produce more
--- than one output, even though the prefix spells only one name.
-knownScalarOutput :: AST.Expr -> Bool
-knownScalarOutput = \case
-    AST.ExprColumn _ -> True
-    AST.ExprLiteral _ -> True
-    AST.ExprNull -> True
-    AST.ExprBoolean _ -> True
-    AST.ExprParam _ _ -> True
-    AST.ExprTypedQueryParam {} -> True
-    AST.ExprUnary _ e -> knownScalarOutput (locValue e)
-    AST.ExprBinary _ a b -> knownScalarOutput (locValue a) && knownScalarOutput (locValue b)
-    AST.ExprCast _ e _ -> knownScalarOutput (locValue e)
-    AST.ExprParen e -> knownScalarOutput (locValue e)
-    AST.ExprArray values -> all (knownScalarOutput . locValue) values
-    _ -> False
 
 -- | Closed-world output columns of a 'AST.QueryBody'.
 queryBodyOutputColumns :: AnalysisContext -> AST.QueryBody -> Maybe [Core.Ident]
@@ -793,7 +776,7 @@ materializedOutputPeerFeatures ctx
                 | Just names <- selectOutputColumns ctx sc
                 , Set.size (Set.fromList names) == length names
                 , let exprs = [locValue (AST.selectItemExpr item) | L _ item <- AST.selectItems sc]
-                , all knownScalarOutput exprs ->
+                , all AST.knownScalarOutput exprs ->
                     [ (name, features)
                     | (name, expr) <- zip names exprs
                     , let features = explicitDuckPeerFeatures ctx expr

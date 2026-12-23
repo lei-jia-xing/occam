@@ -874,12 +874,9 @@ closedMergeOutput source = do
     guard (length aliases <= length names && HashSet.size (HashSet.fromList keys) == length keys)
     pure output
     where
-        scalarName item = case locValue (selectItemExpr item) of
-            ExprColumn _ -> writtenOutputName item
-            ExprLiteral _ -> writtenOutputName item
-            ExprBoolean _ -> writtenOutputName item
-            ExprNull -> writtenOutputName item
-            _ -> Nothing
+        scalarName item = do
+            guard (knownScalarOutput (locValue (selectItemExpr item)))
+            writtenOutputName item
 
 parseMergeClause :: TableRef -> P (Located MergeClause)
 parseMergeClause source = withLocated do
@@ -900,16 +897,19 @@ parseMergeClause source = withLocated do
     -- (with optional BY TARGET) has no target row. DO NOTHING fits either.
     let bySource = fromMaybe False selector
         hasTarget = matched || bySource
-        sourceNames tok =
-            maybe
-                (throwParse ParseUnsupported (locSpan tok) "MERGE needs a closed source projection")
-                (pure . map locValue)
-                (closedMergeOutput source)
-        barePosition make allowed tok = do
+        implicitAction byNames byPosition bySourceColumn pos tok =
+            case closedMergeOutput source of
+                Just names -> pure (if pos then byPosition (length names) else byNames (map locValue names))
+                Nothing
+                    | isJust (mergeShapeSource source) ->
+                        pure (bySourceColumn (if pos then InsertByPosition else InsertByName))
+                _ ->
+                    throwParse ParseUnsupported (locSpan tok) "MERGE needs a closed or catalog-bound source projection"
+        barePosition byNames byPosition bySourceColumn allowed tok = do
             available <- asksGrammar (dmlMergeByName . gramDml)
             unless (available && allowed) $
                 throwParse ParseUnexpectedToken (locSpan tok) "implicit MERGE action needs a visible source"
-            make . length <$> sourceNames tok
+            implicitAction byNames byPosition bySourceColumn True tok
         checkAction allowed tok message =
             when (restrictActions && not allowed) $
                 throwParse ParseUnexpectedToken (locSpan tok) message
@@ -924,13 +924,18 @@ parseMergeClause source = withLocated do
                     unless pos (expectWordCI "NAME" $> ())
                     unless (matched && isNothing selector) $
                         throwParse ParseUnexpectedToken (locSpan by) "implicit UPDATE requires WHEN MATCHED"
-                    names <- sourceNames by
-                    pure (if pos then MergeUpdateByPosition (length names) else MergeUpdateByName names)
+                    implicitAction MergeUpdateByName MergeUpdateByPosition MergeUpdateFrom pos by
                 Nothing -> do
                     set <- matchWordCI "SET"
                     if isJust set
                         then MergeUpdate <$> parseAssignmentList
-                        else barePosition MergeUpdateByPosition (matched && isNothing selector) tok
+                        else
+                            barePosition
+                                MergeUpdateByName
+                                MergeUpdateByPosition
+                                MergeUpdateFrom
+                                (matched && isNothing selector)
+                                tok
         onWordTok "INSERT" \tok -> do
             checkAction (not hasTarget) tok "INSERT requires NOT MATCHED BY TARGET"
             implicit <- asksGrammar (dmlMergeByName . gramDml)
@@ -940,8 +945,7 @@ parseMergeClause source = withLocated do
                     unless pos (expectWordCI "NAME" $> ())
                     when (bySource || (matched && isJust selector)) $
                         throwParse ParseUnexpectedToken (locSpan by) "implicit INSERT needs a visible source"
-                    names <- sourceNames by
-                    pure (if pos then MergeInsertByPosition (length names) else MergeInsertByName names)
+                    implicitAction MergeInsertByName MergeInsertByPosition MergeInsertFrom pos by
                 onWord "DEFAULT" (expectWordCI "VALUES" $> MergeInsertDefaultValues)
                 lift do
                     next <- peekToken
@@ -951,7 +955,13 @@ parseMergeClause source = withLocated do
                             columns <- parseOptionalColumnNames
                             _ <- expectWordCI "VALUES"
                             MergeInsert columns <$> parseParenList parseExpr
-                        else barePosition MergeInsertByPosition (not bySource && (not matched || isNothing selector)) tok
+                        else
+                            barePosition
+                                MergeInsertByName
+                                MergeInsertByPosition
+                                MergeInsertFrom
+                                (not bySource && (not matched || isNothing selector))
+                                tok
         onWordTok "DELETE" \tok -> do
             checkAction hasTarget tok "DELETE requires MATCHED or NOT MATCHED BY SOURCE"
             pure MergeDelete

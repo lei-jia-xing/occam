@@ -47,6 +47,7 @@ import Occam.Core.Schema (
     ExplicitWriteTargetGroup (..),
     ForeignKey (..),
     Ident (..),
+    InsertColumnOrder (..),
     MaterializedViewPopulation (..),
     MergeArm (..),
     Name (..),
@@ -153,6 +154,7 @@ import Occam.Dependency.State (
     ambiguousMutation,
     definedRelationKind,
     duckDBDeclaredColumns,
+    duckDBOutputOrder,
     duckDBReadOnlyCatalogBarrier,
     duckDBReadOnlyRelationBarrier,
     duckDBWritableOrder,
@@ -673,43 +675,71 @@ matchingTriggers catalog key tag =
 processDataWrite :: ScanState -> StatementId -> DataWrite -> State Eval ()
 processDataWrite scan sid write
     | MergeWrite arms <- dataWriteKind write
-    , any positional arms = do
+    , any deferred arms = do
         initial <- get
         let catalog = evalCatalog initial
             session = evalSession initial
             target = dataWriteTarget write
             keys = resolveRelationKeys session catalog target
+            liveShape shape ref = case resolveRelationKeys session catalog ref of
+                [key] -> lookupRelation catalog key >>= shape
+                _ -> Nothing
+            bindFrom order mode input = do
+                names <- input >>= liveShape duckDBOutputOrder
+                case mode of
+                    InsertByName | all (`elem` order) names -> Just names
+                    InsertByPosition | length order == length names -> Just order
+                    _ -> Nothing
             resolve order arm = case arm of
                 MergeSetsPosition n | length order == n -> Just (MergeSets order)
                 MergeAddsPosition n | length order == n -> Just (MergeAdds order)
+                MergeSetsFrom mode input -> MergeSets <$> bindFrom order mode input
+                MergeAddsFrom mode input -> MergeAdds <$> bindFrom order mode input
                 _
-                    | positional arm -> Nothing
+                    | deferred arm -> Nothing
                     | otherwise -> Just arm
-            resolved = case keys of
-                [key]
-                    | sessDefaultRelationSchema session == Just DuckDBMain ->
-                        lookupRelation catalog key >>= duckDBWritableOrder >>= \order -> traverse (resolve order) arms
-                _ -> Nothing
-        case resolved of
-            Just bound ->
+            resolved = liveShape duckDBWritableOrder target >>= \order -> traverse (resolve order) arms
+            process bound =
                 processBoundDataWrite
                     scan
                     sid
                     write {dataWriteKind = MergeWrite bound, dataWriteColumns = mergeArmColumns bound}
-            Nothing -> modify' $ \ev ->
-                addBarrier
-                    ( ScopedBarrier
-                        GlobalScope
-                        UnknownDMLBarrier
-                        (Just "MERGE position has unknown or mismatched target width")
-                    )
-                    $ addDeps (foldMap (\key -> relationTargetDeps session catalog key target) keys)
-                    $ Foldable.foldl' processRead ev (dataWriteReads write)
+            defaults bound =
+                forM_ (zip arms bound) \case
+                    (MergeAddsFrom {}, MergeAdds names) -> processDefaultSequenceWrites sid target names
+                    _ -> pure ()
+        case resolved of
+            Just bound -> process bound >> defaults bound
+            Nothing -> do
+                -- Failure to prove the source generation is not proof the
+                -- mutation never ran (e.g. a lexical CTE or a CTAS source).
+                when (any catalogArm arms) do
+                    let possible = map possibleArm arms
+                    process possible
+                    defaults possible
+                let scope = case keys of
+                        [key] | any catalogArm arms, Just _ <- lookupRelation catalog key -> RelationScope target
+                        _ -> GlobalScope
+                modify' $ \ev ->
+                    addBarrier
+                        ( ScopedBarrier
+                            scope
+                            UnknownDMLBarrier
+                            (Just "MERGE has unknown or mismatched source/target shape")
+                        )
+                        $ addDeps (foldMap (\key -> relationTargetDeps session catalog key target) keys)
+                        $ Foldable.foldl' processRead ev (dataWriteReads write)
     | otherwise = processBoundDataWrite scan sid write
     where
-        positional MergeSetsPosition {} = True
-        positional MergeAddsPosition {} = True
-        positional _ = False
+        deferred MergeSetsPosition {} = True
+        deferred MergeAddsPosition {} = True
+        deferred arm = catalogArm arm
+        catalogArm MergeAddsFrom {} = True
+        catalogArm MergeSetsFrom {} = True
+        catalogArm _ = False
+        possibleArm MergeAddsFrom {} = MergeAdds []
+        possibleArm MergeSetsFrom {} = MergeSets []
+        possibleArm arm = arm
 
 processBoundDataWrite :: ScanState -> StatementId -> DataWrite -> State Eval ()
 processBoundDataWrite scan sid write = do
@@ -1358,6 +1388,8 @@ mergeParentWrites = mapMaybe $ \case
     MergeAdds _ -> Nothing
     MergeAddsPosition _ -> Nothing
     MergeSetsPosition _ -> Nothing
+    MergeAddsFrom {} -> Nothing
+    MergeSetsFrom {} -> Nothing
     MergeSets columns -> Just (UpdateWrite UpdateFilteredRows, columns)
     MergeRemoves -> Just (DeleteWrite DeleteFilteredRows, [])
 

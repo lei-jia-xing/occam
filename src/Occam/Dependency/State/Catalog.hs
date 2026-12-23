@@ -34,6 +34,7 @@ module Occam.Dependency.State.Catalog (
     removeShapeColumns,
     renameShapeColumns,
     duckDBWritableOrder,
+    duckDBOutputOrder,
     RelationState (..),
     RuleRoutes (..),
     DuckMacroState (..),
@@ -241,15 +242,15 @@ renameShapeColumns f (OrderedColumns slots)
 renameShapeColumns f (UnorderedColumns names) = UnorderedColumns (Set.map f names)
 
 duckDBWritableOrder :: RelationState -> Maybe [Ident]
-duckDBWritableOrder relation = do
+duckDBWritableOrder relation =
+    filter (`Map.notMember` relGeneratedInputs relation) <$> duckDBOutputOrder relation
+
+-- The SELECT input includes generated columns; position-based writes do not.
+duckDBOutputOrder :: RelationState -> Maybe [Ident]
+duckDBOutputOrder relation = do
     _ <- duckDBDeclaredColumns relation
     case relColumnShape relation of
-        OrderedColumns slots ->
-            Just
-                ( map
-                    fst
-                    (sortOn snd (Map.toList (Map.withoutKeys slots (Map.keysSet (relGeneratedInputs relation)))))
-                )
+        OrderedColumns slots -> Just (map fst (sortOn snd (Map.toList slots)))
         UnorderedColumns _ -> Nothing
 
 ordinaryDeclaredColumns :: RelationState -> Maybe (Set Ident)

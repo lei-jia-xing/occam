@@ -33,6 +33,7 @@ module Occam.Frontend.AST.Query (
     MySQLSelectModifier (..),
     SelectItem (..),
     writtenOutputName,
+    knownScalarOutput,
     GroupByClause (..),
     GroupByKeys (..),
     GroupByExpansion (..),
@@ -365,6 +366,24 @@ writtenOutputName item = case selectItemAlias item of
             lastPart : _ -> Just lastPart
             [] -> Nothing
         _ -> Nothing
+
+{- | COLUMNS, UNNEST, and expressions containing them can produce more
+than one output, even though the prefix spells only one name.
+-}
+knownScalarOutput :: Expr -> Bool
+knownScalarOutput = \case
+    ExprColumn _ -> True
+    ExprLiteral _ -> True
+    ExprNull -> True
+    ExprBoolean _ -> True
+    ExprParam _ _ -> True
+    ExprTypedQueryParam {} -> True
+    ExprUnary _ e -> knownScalarOutput (locValue e)
+    ExprBinary _ a b -> knownScalarOutput (locValue a) && knownScalarOutput (locValue b)
+    ExprCast _ e _ -> knownScalarOutput (locValue e)
+    ExprParen e -> knownScalarOutput (locValue e)
+    ExprArray values -> all (knownScalarOutput . locValue) values
+    _ -> False
 
 {- | Explicit GROUP BY keys and any ClickHouse suffixes. Each suffix has its
 own span, even when TOTALS is written before the expansion.

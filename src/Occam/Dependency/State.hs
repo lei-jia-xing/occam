@@ -28,6 +28,7 @@ module Occam.Dependency.State (
     removeShapeColumns,
     renameShapeColumns,
     duckDBWritableOrder,
+    duckDBOutputOrder,
     RelationState (..),
     RuleRoutes (..),
     DuckMacroState (..),
