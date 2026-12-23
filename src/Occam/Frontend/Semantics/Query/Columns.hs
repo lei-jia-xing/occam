@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     explicitPeerSortKeys,
     ordinaryResultQueryTail,
     isPlainTableRef,
+    isBasePlainSelect,
     orderedSetInputs,
     queryBodyOutputColumns,
     queryPeerSortKeys,

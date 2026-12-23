@@ -10,6 +10,7 @@ module Occam.Dependency.Write (
     eventMatches,
     matchingTriggers,
     processDataWrite,
+    registerInsertRoute,
     processHistoryPurge,
     writeRelation,
     addViewWriteBarriers,
@@ -166,6 +167,7 @@ import Occam.Dependency.State (
     isTableCounter,
     lookupRelation,
     modifyCatalog,
+    nameLast,
     newRelation,
     relColumns,
     sqliteDeclaredColumns,
@@ -1077,6 +1079,9 @@ applyRelationWrite origin sid key kind columns only = do
                                     written
                                     (evalCatalog evalDeps)
                             }
+    case kind of
+        InsertWrite _ -> modify' (recordPossibleRoutedInsert sid key)
+        _ -> pure ()
     Foldable.traverse_ (\(triggerKey, _) -> expandTrigger sid policy triggerKey) matching
     applyForeignKeys sid key kind columns
     -- Fan out parent write to partition/inheritance children unless ONLY is specified.
@@ -1091,6 +1096,61 @@ applyRelationWrite origin sid key kind columns only = do
                 )
     when (isView && null insteadOf) $
         modify' (`addViewWriteBarriers` key)
+
+-- Keep evidence of possible insert producers, not a second MV lifecycle.
+-- A later DROP/RENAME may suppress native delivery. Retaining those events
+-- is sound; assuming every candidate delivered a row is not.
+registerInsertRoute :: StatementId -> NameRef -> NameRef -> NameRef -> Eval -> Eval
+registerInsertRoute sid view source target eval =
+    let key = relationFallbackKey (evalSession eval)
+        event = Set.singleton (key view, key target, sid)
+        stored = modifyCatalog (#catalogInsertRoutes %~ Map.insertWith Set.union (key source) event) eval
+     in addDeps (relationDefinitionDeps (evalCatalog eval) (key target)) stored
+
+recordPossibleRoutedInsert :: StatementId -> RelationKey -> Eval -> Eval
+recordPossibleRoutedInsert sid source eval
+    | Map.notMember source (catalogInsertRoutes initial) = eval
+    | otherwise = visit Set.empty [source] eval
+    where
+        initial = evalCatalog eval
+        visit _ [] result = result
+        visit seen (key : rest) result
+            | Set.member key seen = visit seen rest result
+            | otherwise =
+                let events = Map.findWithDefault Set.empty key (catalogInsertRoutes initial)
+                    destinations = [target | (_, target, _) <- Set.toList events]
+                 in visit (Set.insert key seen) (destinations ++ rest) (Foldable.foldl' (mark key) result events)
+        mark key result (view, target, declaration) =
+            let slots = [key, view, target]
+                -- A moved/released slot or an absent/younger object cannot
+                -- prove which route is live. Preserve its catalog history.
+                stable slot = case lookupRelation initial slot >>= relDefinition of
+                    Just def | def <= declaration -> not (moved slot)
+                    _ -> False
+                moved slot = case nameLast (relationKeyName slot) >>= (`Map.lookup` catalogNameHistory initial) of
+                    Just releases -> Map.member slot releases
+                    Nothing -> False
+                anchored
+                    | all stable slots =
+                        addDeps (Set.insert declaration (foldMap (relationDefinitionDeps initial) slots)) result
+                    | otherwise = addDeps (Set.singleton declaration) (anchorPrefix result)
+                stamp rel =
+                    rel
+                        { relDataWrites = Set.insert sid (relDataWrites rel)
+                        , relCardinalityWrites = Set.insert sid (relCardinalityWrites rel)
+                        }
+             in modifyCatalog (#catalogRelations %~ Map.adjust stamp target) anchored
+        -- One anchor spans all routes. Each new anchor needs only its
+        -- predecessor plus the interval since that predecessor, not a
+        -- quadratic collection of edges to the whole mutation history.
+        anchorPrefix result = case catalogRoutePrefixThrough (evalCatalog result) of
+            Just lastAnchor | lastAnchor == sid -> result
+            previous ->
+                let earlier = evalPriorCatalogChanges eval
+                    interval = case previous of
+                        Nothing -> earlier
+                        Just lastAnchor -> Set.insert lastAnchor (snd (Set.split lastAnchor earlier))
+                 in modifyCatalog (\catalog -> catalog {catalogRoutePrefixThrough = Just sid}) (addDeps interval result)
 
 {- | A default can allocate before conflict handling, even for a row that
 is subsequently skipped. Chain potential allocations by owner, not by row

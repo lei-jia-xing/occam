@@ -241,6 +241,7 @@ sqliteHeaderField = \case
 data CatalogOp
     = DefineTableOp !TableDef
     | DefineViewOp !ViewDef
+    | RegisterInsertRouteOp !NameRef !NameRef !NameRef
     | DefineIndexOp !IndexDef
     | DefineTriggerOp !TriggerDef
     | ChangeRuleOp !NameRef !Ident !RuleMutation

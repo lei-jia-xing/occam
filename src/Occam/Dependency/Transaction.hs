@@ -550,6 +550,11 @@ restoreCatalog sid snapshot current =
             { catalogRelations = rels
             , catalogMayHaveOnCommit = catalogMayHaveOnCommit snapshot || catalogMayHaveOnCommit current
             , catalogRelationsByLast = relsByLast
+            , -- Routes record potential producers, not proof of delivery.
+              -- Retain both histories when a transaction changes a route.
+              catalogInsertRoutes =
+                Map.unionWith Set.union (catalogInsertRoutes snapshot) (catalogInsertRoutes current)
+            , catalogRoutePrefixThrough = catalogRoutePrefixThrough snapshot
             , catalogCopiedDeps = catalogCopiedDeps snapshot
             , catalogNameHistory = catalogNameHistory snapshot
             , catalogGeneratedReleases = catalogGeneratedReleases snapshot

@@ -158,6 +158,7 @@ import Occam.Dependency.Write (
     processRead,
     processRefresh,
     processSequenceWrite,
+    registerInsertRoute,
  )
 import Occam.Facts (StatementFacts (..), StatementUnit (..))
 
@@ -580,6 +581,7 @@ processOp scan sid op =
     case op of
         DefineTableOp definition -> processDefineTable scan sid definition
         DefineViewOp definition -> processDefineView sid definition
+        RegisterInsertRouteOp view source dest -> modify' (registerInsertRoute sid view source dest)
         DefineIndexOp definition -> processDefineIndex scan sid definition
         DefineTriggerOp definition -> processDefineTrigger scan sid definition
         ChangeRuleOp owner name mutation -> modify' (changeRule sid owner name mutation)
