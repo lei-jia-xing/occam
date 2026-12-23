@@ -1701,14 +1701,36 @@ clickHouseFunctionNamed ctx names fn =
 -- trying to interpret ClickHouse constant expressions or escape syntax.
 clickHouseJoinTarget :: AnalysisContext -> AST.FunctionCall -> Maybe Core.NameRef
 clickHouseJoinTarget ctx fn = do
-    L _ (AST.FunctionArgExpr (L _ (AST.ExprLiteral lit@(AST.Literal LitString _)))) : _ <-
-        pure (AST.functionArgs fn)
-    raw <- decodeStringLiteral lit
-    let parts = T.splitOn "." raw
+    first : _ <- pure (AST.functionArgs fn)
+    raw <- clickHouseStringArg first
+    clickHousePhysicalTarget ctx (T.splitOn "." raw)
+
+-- hasColumnInTable takes separate database and table arguments, not one
+-- dotted name. Only its three-argument form unambiguously names local storage.
+clickHouseColumnTarget :: AnalysisContext -> AST.FunctionCall -> Maybe Core.NameRef
+clickHouseColumnTarget ctx fn = do
+    [db, table, _] <- pure (AST.functionArgs fn)
+    parts <- traverse clickHouseStringArg [db, table]
+    clickHousePhysicalTarget ctx parts
+
+clickHouseStringArg :: Located AST.FunctionArg -> Maybe Text
+clickHouseStringArg (L _ (AST.FunctionArgExpr (L _ (AST.ExprLiteral lit@(AST.Literal LitString _))))) =
+    decodeStringLiteral lit
+clickHouseStringArg _ = Nothing
+
+clickHousePhysicalTarget :: AnalysisContext -> [Text] -> Maybe Core.NameRef
+clickHousePhysicalTarget ctx parts = do
     guard
         (length parts <= 2 && all (\p -> not (T.null p) && T.all (\c -> isAlphaNum c || c == '_') p) parts)
     pure
         (relationFromParts ClickHouse (map (foldIdentText (ctxIdentRules ctx) IdentRelation False) parts))
+
+recordClickHouseLookup :: Core.ReadMode -> Maybe Core.NameRef -> VisitM ()
+recordClickHouseLookup mode = \case
+    Just ref ->
+        modify'
+            (\s -> s {vsImplicitRelationReads = Core.ReadFact ref mode [] False : vsImplicitRelationReads s})
+    Nothing -> modify' (\s -> s {vsReadsLiveStorageCatalog = True})
 
 duckMacroCall ::
     AnalysisContext -> Core.DuckMacroKind -> AST.FunctionCall -> Maybe Core.DuckMacroRef
@@ -2001,6 +2023,7 @@ visitNamedInSource ctx (L sp (AST.ExprColumn (L _ name))) =
                         s {vsImplicitRelationReads = Core.ReadFact ref Core.ReadData [] False : vsImplicitRelationReads s}
                     )
             _ -> pure ()
+visitNamedInSource ctx (L _ (AST.ExprParen inner)) = visitNamedInSource ctx inner
 visitNamedInSource _ _ = pure ()
 
 visitLocatedExpr :: Located AST.Expr -> VisitM ()
@@ -2036,13 +2059,20 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprCall (L _ fn)
             | not ignoredFn
             , clickHouseFunctionNamed ctx ["joinGet", "joinGetOrNull"] fn ->
-                case clickHouseJoinTarget ctx fn of
-                    Just ref ->
-                        modify'
-                            ( \s ->
-                                s {vsImplicitRelationReads = Core.ReadFact ref Core.ReadData [] False : vsImplicitRelationReads s}
-                            )
-                    Nothing -> modify' (\s -> s {vsReadsLiveStorageCatalog = True})
+                recordClickHouseLookup Core.ReadData (clickHouseJoinTarget ctx fn)
+        AST.ExprCall (L _ fn)
+            | not ignoredFn
+            , clickHouseFunctionNamed ctx ["hasColumnInTable"] fn ->
+                recordClickHouseLookup Core.ReadSchema (clickHouseColumnTarget ctx fn)
+        AST.ExprCall (L _ fn)
+            | not ignoredFn
+            , isUnmodifiedCall fn
+            , clickHouseFunctionNamed
+                ctx
+                ["in", "notIn", "globalIn", "globalNotIn", "nullIn", "notNullIn", "globalNullIn", "globalNotNullIn"]
+                fn
+            , [_, L _ (AST.FunctionArgExpr rhs)] <- AST.functionArgs fn ->
+                visitNamedInSource ctx rhs
         AST.ExprCall (L _ fn)
             | not ignoredFn
             , Just arg <- duckVariableLookupArg ctx fn ->
