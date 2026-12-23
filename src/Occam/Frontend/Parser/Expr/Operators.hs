@@ -30,6 +30,7 @@ import Occam.Frontend.Span (Located (..))
 import Occam.Parser.Grammar (
     ExprGrammar (..),
     GrammarProfile (..),
+    InRhsStyle (..),
     MySQLPipesMode (..),
     SymbolicOperatorStyle (..),
     isSupported,
@@ -105,7 +106,7 @@ peekInfixAt offset = runMaybeT (wordInfix <|> tokInfix)
                 Just (_, found) -> pure found
                 Nothing
                     | asciiEqCI "GLOBAL" raw
-                    , exprGlobalInSubquery grammar -> do
+                    , exprInRhsStyle grammar == InClickHouseNamed -> do
                         negated <- lift (wordIsAt (offset + 1) "NOT")
                         guard =<< lift (wordIsAt (offset + if negated then 2 else 1) "IN")
                         pure (predDesc (InfixIn negated InSubqueryGlobalWritten))

@@ -4389,6 +4389,21 @@ reviewedRegressions =
                     other -> assertFailure (show other)
                 assertRejected postgresqlProfile sql
             assertRejected clickhouseProfile "SELECT id NOT GLOBAL IN (SELECT id FROM allowed)"
+            forM_
+                [ ("IN", False, InLocal)
+                , ("NOT IN", True, InLocal)
+                , ("GLOBAL IN", False, InGlobal)
+                , ("GLOBAL NOT IN", True, InGlobal)
+                ]
+                \(op, n, placement) -> do
+                    let text = "id " <> op <> " allowed"
+                        sql = "SELECT " <> text
+                    expr <- singleSelectExpr clickhouseProfile sql
+                    case locValue expr of
+                        ExprBinary (OpNamedIn actual scope) _ (L _ (ExprColumn _)) -> do
+                            assertEqual "negation and placement" (n, placement) (actual, scope)
+                            assertSlice sql (locSpan expr) text
+                        other -> assertFailure (show other)
             let grammar = dialectGrammar clickhouseProfile
                 both =
                     clickhouseProfile

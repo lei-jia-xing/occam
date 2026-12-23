@@ -14,6 +14,7 @@ module Occam.Frontend.AST.Expr (
     IntervalModifier (..),
     UnaryOp (..),
     BinaryOp (..),
+    InPlacement (..),
     LikeOp (..),
     Quantifier (..),
     CastStyle (..),
@@ -195,10 +196,14 @@ data UnaryOp
     | UnaryFactorial
     deriving (Eq, Ord, Show)
 
+data InPlacement = InLocal | InGlobal
+    deriving (Eq, Ord, Show)
+
 -- | Binary operator; 'OpCustom' retains the original bytes of other operators.
 data BinaryOp
     = OpOr
     | OpAnd
+    | OpNamedIn !Bool !InPlacement
     | OpXor
     | OpEq
     | OpNotEq
