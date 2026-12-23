@@ -573,6 +573,8 @@ data Catalog = Catalog
     , catalogDomains :: !(Map Name DomainState)
     , catalogStatistics :: !(Map Name StatisticsState)
     , catalogSchemas :: !(Map Name DefinitionState)
+    , -- Possible DDL events are provenance, never proof of occupancy.
+      catalogDuckSchemaEvents :: !(Map Name DefinitionState)
     , catalogDuckMacros :: !(Map DuckMacroKind (Map RelationKey DuckMacroState))
     , catalogDuckAliases :: !(Map Ident (StatementId, Maybe StatementId))
     {- ^ Latest observed alias operation and explicit transaction close,
@@ -610,6 +612,7 @@ emptyCatalog =
         , catalogDomains = Map.empty
         , catalogStatistics = Map.empty
         , catalogSchemas = Map.empty
+        , catalogDuckSchemaEvents = Map.empty
         , catalogDuckMacros = Map.empty
         , catalogDuckAliases = Map.empty
         , catalogSequenceDefaultReleases = Map.empty

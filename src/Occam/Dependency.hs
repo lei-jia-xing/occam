@@ -95,6 +95,7 @@ import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.DuckMacro (defineMacro, dropMacro)
 import Occam.Dependency.Enforcement (referencedParentColumns)
 import Occam.Dependency.Query (
+    duckCatalogAliasDeps,
     fieldReadDeps,
     schemaAttachmentDeps,
     sqliteHeaderDeps,
@@ -794,8 +795,8 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
             Set.unions
                 [schemaAttachmentDeps resolutionSession schema | SchemaBarrierKey (Name [schema]) <- touchedKeys]
         duckAliasDeps =
-            Set.fromList
-                [ producer
+            Set.unions
+                [ duckCatalogAliasDeps resolutionCatalog alias
                 | SchemaBarrierKey (Name parts) <- touchedKeys
                 , -- alias.table can also name a local schema; retain the alias event
                 -- as a possible prerequisite, never as proof of the bound owner.
@@ -803,8 +804,6 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
                     [candidate] -> [candidate]
                     [candidate, _] -> [candidate]
                     _ -> []
-                , Just (event, exit) <- [Map.lookup alias (catalogDuckAliases resolutionCatalog)]
-                , producer <- event : catMaybes [exit]
                 ]
         detachedShadowDeps =
             Set.fromList

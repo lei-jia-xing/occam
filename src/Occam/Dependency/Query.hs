@@ -4,6 +4,7 @@ module Occam.Dependency.Query (
     relationNameDeps,
     relationTargetDeps,
     schemaAttachmentDeps,
+    duckCatalogAliasDeps,
     sqliteHeaderDeps,
     sqliteEponymousHeaderDeps,
     sqliteEponymousHeaderField,
@@ -308,6 +309,14 @@ sqliteEponymousHeaderDeps session catalog ref
          in sqliteHeaderDeps catalog SqliteMainHeader field
                 `Set.union` Set.fromList (mapMaybe (vacantRelationRelease catalog) (filter relevant oldSlots))
     | otherwise = Set.empty
+
+{- | An observed alias event and its transaction exit are evidence, not
+proof that an attachment succeeded or that a child object is still live.
+-}
+duckCatalogAliasDeps :: Catalog -> Ident -> Set StatementId
+duckCatalogAliasDeps catalog alias =
+    maybe Set.empty (\(event, exit) -> Set.fromList (event : catMaybes [exit])) $
+        Map.lookup alias (catalogDuckAliases catalog)
 
 schemaAttachmentDeps :: SessionState -> Ident -> Set StatementId
 schemaAttachmentDeps session schema =
@@ -2001,8 +2010,11 @@ resolveUsingIndex _ _ _ other = other
 -- | Resolve namespace prefix dependencies from catalog schemas.
 namespaceDeps :: Catalog -> [Ident] -> Set StatementId
 namespaceDeps catalog parts =
-    foldMap owner [Name (take count parts) | count <- [1 .. length parts]]
+    foldMap (\key -> owner key <> possible key) [Name (take count parts) | count <- [1 .. length parts]]
     where
+        possible name = case Map.lookup name (catalogDuckSchemaEvents catalog) of
+            Just state -> Set.fromList (catMaybes [definitionStatement state, definitionRestoredBy state])
+            Nothing -> Set.empty
         -- A missing search-path entry can be the result of a DROP.
         owner name = case Map.lookup name (catalogSchemas catalog) of
             Just state -> Set.fromList (catMaybes [definitionStatement state, definitionRestoredBy state])

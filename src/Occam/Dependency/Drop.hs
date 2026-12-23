@@ -12,6 +12,7 @@ module Occam.Dependency.Drop (
     removeRelationCascade,
     detachRelationBindings,
     duckDBSchemaHasKnownMembers,
+    possibleDuckSchemaChange,
     duckDBHasProvenTypeDependents,
 ) where
 
@@ -76,6 +77,7 @@ import Occam.Dependency.Query (
     foreignKeyParentKeys,
     indexRelationKey,
     mayDisambiguateGeneratedName,
+    namespaceDeps,
     ownedReleaseDeps,
     partitionChildrenOf,
     postgresBoundTypeCandidates,
@@ -108,6 +110,8 @@ import Occam.Dependency.Resolve (
     duckDBTemporarySchemaKey,
     duckDBTemporaryTypeKey,
     indexLookupPath,
+    possibleDuckRelationOwner,
+    possibleDuckSchemaKeys,
     postgresDomainTarget,
     postgresRowOwner,
     postgresRowTypeName,
@@ -676,6 +680,13 @@ dropRelation sid mode reference = do
         existing = filter (`Map.member` catalogRelations catalog) keys
     case existing of
         [] -> modify' (addTouch (RelationBarrierKey (relationFallbackKey session reference)))
+        _
+            | possibleDuckRelationOwner session reference ->
+                -- The mutation may be a no-op on a different owner.
+                let mark relation = relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)}
+                    held = Foldable.foldl' (\cat key -> modifyRelation key mark cat) catalog existing
+                    deps = foldMap (relationAllDeps session catalog) existing
+                 in modify' (\current -> (ambiguousMutation (addDeps deps current)) {evalCatalog = held})
         _ : _ : _ -> modify' ambiguousMutation
         [key]
             | Just barrier <- duckDBReadOnlyRelationBarrier eval key
@@ -1381,6 +1392,31 @@ removeDroppedColsStats mSid droppedCols hadTableRef relKey rel catalog =
                     ]
      in (c2 {catalogRelations = Map.insert relKey rel1 (catalogRelations c2)}, touches, relDeps)
 
+-- A possible owner must neither replace a known definition nor prove that
+-- any individual candidate exists. Chain events per candidate and reuse
+-- transactional restoration and normal schema/member dependencies.
+possibleDuckSchemaChange :: StatementId -> Name -> Eval -> Maybe Eval
+possibleDuckSchemaChange sid target eval
+    | Set.null keys = Nothing
+    | otherwise =
+        let deps =
+                foldMap
+                    ( \key ->
+                        namespaceDeps catalog (nameParts key)
+                            <> schemaContentsDeps session catalog (schemaContents catalog key)
+                    )
+                    keys
+            add events key = Map.insert key (DefinitionState (Just sid) Nothing) events
+            updated = Foldable.foldl' add (catalogDuckSchemaEvents catalog) keys
+            observed = addTouches (concatMap schemaTouchKeys (Set.toList keys)) (addDeps deps eval)
+         in Just $ case duckDBReadOnlyCatalogBarrier eval (any duckDBTemporarySchemaKey keys) of
+                Just barrier -> addBarrier barrier observed
+                Nothing -> observed {evalCatalog = catalog {catalogDuckSchemaEvents = updated}}
+    where
+        session = evalSession eval
+        catalog = evalCatalog eval
+        keys = possibleDuckSchemaKeys session target
+
 dropSchema :: StatementId -> DropMode -> Name -> State Eval ()
 dropSchema sid mode name =
     modify' $ \eval ->
@@ -1438,16 +1474,18 @@ dropSchema sid mode name =
                 | mode == DropCascade, possibleTypeDrop session catalog dropping typeCandidates = True
                 | otherwise =
                     sessDefaultRelationSchema session == Just PostgreSQLPublic && provisionalSchema catalog key contents
-         in case duckDBReadOnlyCatalogBarrier eval (duckDBTemporarySchemaKey key) of
-                -- Unlike a missing DROP TABLE/TYPE, DuckDB marks a schema
-                -- drop as a catalog write before testing IF EXISTS.
-                Just barrier -> addBarrier barrier eval1
-                Nothing
-                    | Just DuckDBMain <- sessDefaultRelationSchema session
-                    , Just detail <- duckDBSchemaDropFailure catalog key contents mode ->
-                        addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just detail)) eval1
-                    | uncertain -> ambiguousMutation eval1
-                    | otherwise -> eval1 {evalCatalog = catalog1}
+         in case possibleDuckSchemaChange sid name eval of
+                Just possible -> possible
+                Nothing -> case duckDBReadOnlyCatalogBarrier eval (duckDBTemporarySchemaKey key) of
+                    -- Unlike a missing DROP TABLE/TYPE, DuckDB marks a schema
+                    -- drop as a catalog write before testing IF EXISTS.
+                    Just barrier -> addBarrier barrier eval1
+                    Nothing
+                        | Just DuckDBMain <- sessDefaultRelationSchema session
+                        , Just detail <- duckDBSchemaDropFailure catalog key contents mode ->
+                            addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just detail)) eval1
+                        | uncertain -> ambiguousMutation eval1
+                        | otherwise -> eval1 {evalCatalog = catalog1}
 
 -- DuckDB refuses to drop built-in schemas or a nonempty schema under
 -- RESTRICT.

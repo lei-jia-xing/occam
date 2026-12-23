@@ -9,6 +9,7 @@ module Occam.Dependency.Session (
 ) where
 
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (Ident (..), Name (..), nameText)
@@ -24,10 +25,13 @@ import Occam.Core.Semantics (
     SessionValue (..),
  )
 import Occam.Core.Types (StatementId)
-import Occam.Dependency.Query (namespaceDeps)
+import Occam.Dependency.Query (duckCatalogAliasDeps, namespaceDeps)
 import Occam.Dependency.Resolve (canonicalSchemaName)
 import Occam.Dependency.State (
     BarrierKey (..),
+    Catalog (catalogSchemas),
+    DefinitionState (..),
+    DuckScope (..),
     Eval (..),
     SessionState (..),
     addBarrier,
@@ -66,15 +70,40 @@ applySessionEffects _ effects eval =
         applyEffect current (SetSqliteForeignKeys _)
             | evalTransactionActive current =
                 addDeps (boundaryDeps current) current
+        applyEffect current (SelectDuckSchema target) =
+            let session = evalSession current
+                local name = case Map.lookup (Name [name]) (catalogSchemas (evalCatalog current)) of
+                    Just slot -> isJust (definitionStatement slot)
+                    Nothing -> False
+                (next, deps) = case target of
+                    Just name
+                        | sessDuckScope session == StartupScope
+                        , name == Ident "main" || local name ->
+                            ( session {sessSearchPath = [SearchPathName (Name [name])], sessTxSearchPath = Nothing}
+                            , namespaceDeps (evalCatalog current) [name]
+                            )
+                    _ -> (uncertainSelection session target, foldMap (duckCatalogAliasDeps (evalCatalog current)) target)
+             in (addDeps deps current)
+                    { evalSession = next
+                    , evalTouches = Set.insert SessionBarrierKey (evalTouches current)
+                    , evalSessionTouched = True
+                    }
         applyEffect current effect@(SetSessionConfigKey key _) = applyKey current effect key
         applyEffect current effect@(ResetSessionConfigKey key) = applyKey current effect key
         applyEffect current effect =
             let session' = applySessionEffect effect (evalSession current)
                 deps = case effect of
-                    SetNamespace _ _ ->
-                        namespaceDeps
-                            (evalCatalog current)
-                            (nameParts (canonicalSchemaName session' (Name (effectiveNamespacePrefix session'))))
+                    SetNamespace _ prefix ->
+                        let catalog = evalCatalog current
+                            possibleAlias = case prefix of
+                                [owner, _]
+                                    | sessDefaultRelationSchema session' == Just DuckDBMain ->
+                                        duckCatalogAliasDeps catalog owner
+                                _ -> Set.empty
+                         in Set.union possibleAlias $
+                                namespaceDeps
+                                    catalog
+                                    (nameParts (canonicalSchemaName session' (Name (effectiveNamespacePrefix session'))))
                     SetSearchPath _ _ -> searchPathDeps current session'
                     SetSessionUser _ _ -> searchPathDeps current session'
                     ResetSessionUser _ -> searchPathDeps current session'
@@ -96,19 +125,43 @@ applySessionEffects _ effects eval =
         searchPathDeps current session =
             Set.unions [namespaceDeps (evalCatalog current) parts | Name parts <- effectiveSearchPath session]
 
+-- A bare selector can be a local schema, an attached catalog, or a failed
+-- selection preserving the old path. Preserve possible owners without
+-- interpreting the request as a successful switch.
+uncertainSelection :: SessionState -> Maybe Ident -> SessionState
+uncertainSelection session name =
+    let mainSchema = Name [Ident "main"]
+        old = case sessDuckScope session of
+            PossibleSchemas paths -> paths
+            _ ->
+                -- A rejected selector leaves the current owner intact. A
+                -- qualified USE stores it as a namespace, not a search path.
+                let prefix = effectiveNamespacePrefix session
+                 in Set.fromList (mainSchema : [Name prefix | not (null prefix)] ++ effectiveSearchPath session)
+        more = case name of
+            Nothing -> Set.empty
+            Just n ->
+                Set.fromList (Name [n] : Name [n, Ident "main"] : [Name [c, n] | Name [c, _] <- Set.toList old])
+     in session
+            { sessDuckScope = PossibleSchemas (old <> more)
+            , sessSearchPath = []
+            , sessTxSearchPath = Nothing
+            }
+
 -- | Purely apply one 'SessionEffect' transition to 'SessionState'.
 applySessionEffect :: SessionEffect -> SessionState -> SessionState
 applySessionEffect effect session =
     case effect of
+        SelectDuckSchema name -> uncertainSelection session name
         SetVariable scope name value ->
             setVariable scope (nameText name) value session
         SetSessionConfigKey key value -> setVariable ScopeSession key value session
         ResetSessionConfigKey key -> session {sessVariables = Map.delete key (sessVariables session)}
         SetSearchPath scope path ->
-            setSearchPath scope path session
+            (setSearchPath scope path session) {sessDuckScope = OtherScope}
         SetNamespace scope prefix ->
             case scope of
-                ScopeSession -> session {sessNamespacePrefix = prefix}
+                ScopeSession -> session {sessNamespacePrefix = prefix, sessDuckScope = OtherScope}
                 ScopeGlobal -> session
                 _ -> session {sessTxNamespacePrefix = Just prefix}
         SetSessionUser scope user ->

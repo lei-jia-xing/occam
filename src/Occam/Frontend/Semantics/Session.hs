@@ -467,7 +467,10 @@ useFacts ctx (L sp astName) baseFacts =
         Nothing ->
             appendFactBarriers
                 [unknownSessionBarrier (Just (TE.decodeUtf8 (unsafeSliceSource ctx sp)))]
-                baseFacts
+                ( case nameParts ctx IdentRelation astName of
+                    Just [part] | ctxDialect ctx == DuckDB -> appendFactSession [Core.SelectDuckSchema (Just part)] baseFacts
+                    _ -> baseFacts
+                )
 
 useNamespace :: AnalysisContext -> AST.Name -> Maybe [Core.Ident]
 useNamespace ctx astName = do
@@ -789,6 +792,19 @@ sessionText ctx expr = case exprValue ctx expr of
 setNamedVariableEffects :: AnalysisContext -> AST.SetScope -> [AST.Expr] -> Core.Name -> SetEffects
 setNamedVariableEffects ctx setScope values name =
     case lastVariableName name of
+        "schema"
+            | ctxDialect ctx == DuckDB
+            , contextScope setScope == Core.ScopeSession ->
+                let selected = case searchPathValue ctx values of
+                        Just (Core.SearchPathExplicit [Core.SearchPathName (Core.Name [part])]) -> Just part
+                        _ -> Nothing
+                 in sessionEffects
+                        [ Core.SetVariable
+                            Core.ScopeSession
+                            name
+                            (maybe Core.SessionDefault (exprValue ctx) (listToMaybe values))
+                        , Core.SelectDuckSchema selected
+                        ]
         "search_path" -> setSearchPathEffects ctx setScope values name
         key
             | key `elem` ["foreign_keys", "foreign_key_checks"] ->
@@ -848,6 +864,12 @@ setSearchPathEffects ctx setScope values name =
 setSearchPathAtScope :: AnalysisContext -> [AST.Expr] -> Core.SessionScope -> SetEffects
 setSearchPathAtScope ctx values effScope =
     case searchPathValue ctx values of
+        -- A single DuckDB component can denote a schema, a catalog, or a
+        -- failed switch. Use the same binder operation as USE/SET schema.
+        Just (Core.SearchPathExplicit [Core.SearchPathName (Core.Name [part])])
+            | ctxDialect ctx == DuckDB
+            , effScope == Core.ScopeSession ->
+                sessionEffects [Core.SelectDuckSchema (Just part)]
         Just path -> sessionEffects [Core.SetSearchPath effScope path]
         Nothing ->
             barrierEffects
