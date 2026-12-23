@@ -320,12 +320,23 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   UPSERT's `ON CONFLICT DO NOTHING` is
   not an inherited `OR IGNORE`, even without a conflict target. The
   `DO UPDATE` arm does force `ABORT` in an UPDATE trigger.
+- **SQLite INSERT/UPDATE OR ROLLBACK**: inside an explicit transaction or savepoint,
+  a conflict can roll back unrelated writes and leave later statements running
+  in autocommit. Occam does not evaluate row constraints to guess the outcome.
+  The first such statement records a transaction barrier; subsequent backward
+  slices retain the exact prefix through their observation, even if the write
+  actually succeeds. A later COMMIT does not prove that data histories agree.
+  In autocommit this fallback is unnecessary. Inside a transaction an explicit
+  UPDATE policy whose trigger can fire is also treated as uncertain: the trigger
+  may explicitly raise ROLLBACK. This is not an interpreter for table constraints.
 - **SQLite UPDATE OR IGNORE**: a constraint violation may skip one row without
   skipping the remaining updates. The graph keeps prior values of skipped rows,
   complete current target-row inputs (including inputs to CHECKs and generated
   values), and relevant unique-index history. It does not infer which individual
   rows succeed. Trigger-body conflict-policy inheritance is fenced conservatively
-  when the trigger can fire. Other `UPDATE OR` actions remain unsupported.
+  when the trigger can fire. ABORT and FAIL keep previous row inputs even
+  without WHERE: FAIL can retain successful updates before the error, while
+  ABORT undoes the statement. FAIL therefore also observes the scan order.
 - **DuckDB ASOF joins**: bare ASOF and ASOF INNER use inner matching; ASOF
   LEFT and ASOF RIGHT retain their respective outer direction. Both inputs
   and the ON or USING keys remain visible to dependency analysis. Views keep
@@ -860,7 +871,7 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
 - **`RETURNING *`**: an update can expose unassigned fields of the target. PostgreSQL also expands joined `FROM` or `USING` inputs on UPDATE, DELETE and MERGE; a qualified star can select just one side. In DuckDB and SQLite the bare star projects only the target row.
 - **PostgreSQL, DuckDB and SQLite UPSERT**: an INSERT with `ON CONFLICT ... DO UPDATE` records both a possible insert and a possible filtered update under the same statement. Only assignment targets from update arms are update columns; inserted columns and a lone `DO NOTHING` arm do not imply an update. The possible update uses the ordinary UPDATE trigger and foreign-key action analysis; the analyzer does not predict row conflicts. Explicit arbiter expressions read their input columns. Without an explicit key list (including PostgreSQL's named constraint form), conservatively consult all primary and unique keys. Only SQLite also consults implicit rowids. When a possible update has `RETURNING`, keep the stored row as well: the output can include fields omitted from both the input and assignment lists.
 - **DuckDB INSERT OR**: both `OR IGNORE` and `OR REPLACE` probe existing unique keys. Unlike SQLite, DuckDB's `OR REPLACE` updates supplied columns on conflict without deleting the row. A partial insert can therefore leave omitted values unchanged.
-- **SQLite REPLACE**: explicit `REPLACE` and `INSERT OR REPLACE` record a possible conflict delete before the insert, including foreign-key actions when enabled. The replaced table's DELETE triggers are possible unless `recursive_triggers` is known to be off; child cascade triggers are independent of that switch. Assignments to `recursive_triggers` retain their existing fence. This does not infer conflict policies from constraint declarations or model `UPDATE OR REPLACE`.
+- **SQLite REPLACE**: explicit `REPLACE` and `INSERT OR REPLACE` record a possible conflict delete before the insert, including foreign-key actions when enabled. The replaced table's DELETE triggers are possible unless `recursive_triggers` is known to be off; child cascade triggers are independent of that switch. Assignments to `recursive_triggers` retain their existing fence. Explicit `UPDATE OR REPLACE` keeps the corresponding conflict delete, scan order and column defaults. This does not infer implicit conflict policies from constraint declarations.
 - **Deferred foreign keys**: SQLite and PostgreSQL can satisfy an initially deferred key after the referencing write. Keep the transaction opener for that write, and the frame's mutations at its close (including an outer SQLite `RELEASE`). This conservatively includes other writes in the same frame, not unrelated reads or earlier transactions. A PostgreSQL write with no explicit opener can belong to an implicit batch and fences globally. Immediate checks and disabled enforcement do not use this rule.
 - **Relation DROP kind**: SQLite, DuckDB, and PostgreSQL reject a known relation of the wrong kind, even with IF EXISTS. Keep the rejection without applying the DROP in the dependency catalog. A name in an unrelated object namespace or an unknown external relation is not proof of that mismatch. An immediate non-optional DROP of the same explicitly scoped slot just released by a DROP retains the missing-object error; bare lookup and IF EXISTS do not establish that error. SQLite also retains it across catalog-transparent reads, including in modeled ALTER TABLE operations and table or column renames; this does not generalize to transaction closes or other intervening writes. Explicit main/temp DROP INDEX and DROP TRIGGER use the same read-only interval with their separate recorded object releases. An ordinary SQLite DROP of a table, view, or index also keeps a missing-object error when the exact shared table/view/index slot is known to be occupied by the other class. IF EXISTS suppresses this DROP error, and trigger names are not part of this shared slot. A live index also proves that modeled SQLite ALTER TABLE and rename operations cannot target a table in that exact slot. SQLite CREATE TRIGGER preserves failure for a proven missing explicitly qualified owner and for an ordinary duplicate trigger name in the resolved trigger schema. A legal conditional creation or a same-named trigger in a different schema does not imply duplication.
 - **SQLite DROP TABLE**: with foreign keys enabled, the implicit delete records child writes for supported referential actions. The dropped table's SQL triggers are removed before those actions; cascaded child triggers can still run. Reachable `RESTRICT` and `NO ACTION` checks remain fenced because success depends on live rows and deferral. With enforcement disabled, no child writes are inferred.

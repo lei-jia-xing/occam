@@ -38,10 +38,12 @@ import Occam.Core.Schema (
     SchemaDef (..),
     SequenceDef (..),
     SequenceWrite (..),
+    SqliteErrorPolicy (..),
     StatisticsDef (..),
     TableDef (..),
     TriggerRef (..),
     TypeDef (..),
+    UpdateScope (UpdateSqliteErrorRows, UpdateSqliteReplaceRows),
     ViewDef (..),
     WriteKind (..),
     mergeArmColumns,
@@ -244,6 +246,8 @@ dataWriteJson w =
 
 writeKindName :: WriteKind -> T.Text
 writeKindName (InsertWrite ConflictError) = "insert"
+writeKindName (InsertWrite ConflictExplicitRollback) = "insert-or-rollback"
+writeKindName (InsertWrite ConflictExplicitFail) = "insert-or-fail"
 writeKindName (InsertWrite ConflictExplicitError) = "insert"
 writeKindName (InsertWrite ConflictExplicitIgnore) = "insert-or-ignore"
 writeKindName (InsertWrite ConflictTargetlessIgnore) = "insert-or-ignore"
@@ -251,6 +255,11 @@ writeKindName (InsertWrite ConflictExplicitUpdate) = "insert-or-update"
 writeKindName (InsertWrite ConflictIgnore) = "insert-or-ignore"
 writeKindName (InsertWrite ConflictReplace) = "insert-or-replace"
 writeKindName (InsertWrite ConflictUpdate) = "insert-or-update"
+writeKindName (UpdateWrite UpdateSqliteReplaceRows) = "update-or-replace"
+writeKindName (UpdateWrite (UpdateSqliteErrorRows action)) = case action of
+    SqliteAbort -> "update-or-abort"
+    SqliteFail -> "update-or-fail"
+    SqliteRollback -> "update-or-rollback"
 writeKindName (UpdateWrite _) = "update"
 writeKindName (DeleteWrite DeleteReplaceConflictRows) = "delete-on-replace-conflict"
 writeKindName (DeleteWrite _) = "delete"

@@ -21,7 +21,7 @@ import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isJust, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
@@ -30,7 +30,8 @@ import Occam.Core.Schema (
     ColumnAlteration (..),
     ColumnDrop (..),
     ColumnNullabilityChange (SetColumnNotNull),
-    DataWrite,
+    ConflictAction (ConflictExplicitRollback),
+    DataWrite (dataWriteKind),
     DropObject (DropRelation),
     DropOp (dropObjects),
     ForeignKey (..),
@@ -41,6 +42,9 @@ import Occam.Core.Schema (
     ReadMode (ReadSchema),
     RelationKind (MaterializedViewRelation, TableRelation, ViewRelation),
     RenameOp (..),
+    SqliteErrorPolicy (SqliteRollback),
+    UpdateScope (UpdateSqliteErrorRows, UpdateSqliteIgnoreRows, UpdateSqliteReplaceRows),
+    WriteKind (InsertWrite, UpdateWrite),
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
@@ -53,6 +57,7 @@ import Occam.Core.Semantics (
     SemanticFacts (..),
     SessionInit,
     TxEffect (TxCommit),
+    possibleSqliteRollbackBarrier,
     postgresHistoryColumns,
  )
 import Occam.Core.Types (Statement (..), StatementId (..))
@@ -361,7 +366,13 @@ scanStatement capture priorState details (sid, facts) =
                 (factPreTx facts)
                 (factPostTx facts)
                 (recordWriteInputs (execState (processOps state3 sid effectiveOps) eval0))
-        eval1' = foldl' (flip addBarrier) eval1 effectiveBarriers
+        eval1' =
+            foldl'
+                (flip addBarrier)
+                eval1
+                ( effectiveBarriers
+                    ++ [possibleSqliteRollbackBarrier | uncertainNow, isNothing uncertainBefore]
+                )
         (eval2, sessionTouched) = applySessionEffects sid (factSession facts) eval1'
         state4 = evalToState eval2 state3
         state5 = settleAutocommit sid state3 state4
@@ -375,7 +386,7 @@ scanStatement capture priorState details (sid, facts) =
         -- ROLLBACK TO can undo a SET and COMMIT can remove a SET LOCAL.
         -- A later lookup needs this restoring statement, not only the SET.
         restoredSettings = not (null (factPostTx facts)) && scanSession state5 /= scanSession state6
-        (deps, state7, newBarrierEdges, hasBarrier, barrierActions) =
+        (ordinaryDeps, state7, newBarrierEdges, hasBarrier, barrierActions) =
             finalizeStatement
                 sid
                 eval3
@@ -383,7 +394,36 @@ scanStatement capture priorState details (sid, facts) =
                 (factReadsSessionConfig facts)
                 priorState
                 state6
-        state8 = finishStatement sid state7 {scanCatalogChanges = changes}
+        -- A failed OR ROLLBACK can remove unrelated objects and leave the
+        -- connection in autocommit. Later COMMIT/ROLLBACK need not reconverge
+        -- the two data histories. Do not speculate; keep an exact replay
+        -- prefix with one edge per subsequent statement, not a copied catalog.
+        uncertainBefore = scanUncertainRollbackTail priorState
+        uncertainNow = transactionActive state3 && any mayRollback effectiveOps
+        mayRollback (WriteDataOp w) = case dataWriteKind w of
+            InsertWrite ConflictExplicitRollback -> True
+            UpdateWrite (UpdateSqliteErrorRows SqliteRollback) -> True
+            -- A fired trigger can explicitly RAISE(ROLLBACK) regardless of
+            -- the outer policy. Do not interpret WHEN/row values to rule it out.
+            UpdateWrite scope
+                | not (Set.null (evalVisitedTriggers eval1)) -> case scope of
+                    UpdateSqliteErrorRows _ -> True
+                    UpdateSqliteIgnoreRows -> True
+                    UpdateSqliteReplaceRows -> True
+                    _ -> False
+            _ -> False
+        mayRollback _ = False
+        deps = case uncertainBefore of
+            Just previous -> Set.insert previous ordinaryDeps
+            Nothing | uncertainNow -> Set.union ordinaryDeps (scanPriorStatements priorState)
+            _ -> ordinaryDeps
+        state8 =
+            finishStatement
+                sid
+                state7
+                    { scanCatalogChanges = changes
+                    , scanUncertainRollbackTail = if isJust uncertainBefore || uncertainNow then Just sid else Nothing
+                    }
         -- Catalogs can expose data (row counts, sequence state), not
         -- just definitions. Include rollback and session visibility
         -- changes, but do not chain ordinary reads to one another.

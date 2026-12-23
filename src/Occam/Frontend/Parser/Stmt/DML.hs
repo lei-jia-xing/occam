@@ -396,12 +396,12 @@ parseMySQLDeleteModifiers = evalContT do
 parseGeneralUpdate :: ByteSpan -> Maybe (Located WithClause) -> P (Located UpdateStmt)
 parseGeneralUpdate start mWith = do
     orAction <- whenWordTok "OR" \orTok -> do
-        _ <- requireSupport (dmlUpdateOrIgnore . gramDml) (locSpan orTok) "UPDATE OR"
+        _ <- requireSupport (dmlUpdateOrConflict . gramDml) (locSpan orTok) "UPDATE OR"
         evalContT do
             onWord "IGNORE" (locatedSpanning (locSpan orTok) UpdateOrIgnore)
-            forM_ ["ROLLBACK", "ABORT", "FAIL", "REPLACE"] \action ->
-                onWordTok action \tok ->
-                    throwParse ParseUnsupported (locSpan tok) "only UPDATE OR IGNORE is modeled"
+            onWord "REPLACE" (locatedSpanning (locSpan orTok) UpdateOrReplace)
+            forM_ [("ROLLBACK", SqliteRollback), ("ABORT", SqliteAbort), ("FAIL", SqliteFail)] \(word, policy) ->
+                onWord word (locatedSpanning (locSpan orTok) (UpdateOrError policy))
             lift (unexpectedHere "expected a SQLite UPDATE conflict action")
     multiTableUpdate <- allowSupport (dmlMultiTableUpdate . gramDml)
     modifiers <- if multiTableUpdate then parseMySQLUpdateModifiers else pure []

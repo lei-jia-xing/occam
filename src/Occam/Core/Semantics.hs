@@ -17,6 +17,7 @@ module Occam.Core.Semantics (
     ObjectRef (..),
     BarrierScope (..),
     ScopedBarrier (..),
+    possibleSqliteRollbackBarrier,
     TriggerTiming (..),
     TriggerEvent (..),
     TriggerBody (..),
@@ -410,6 +411,16 @@ data ScopedBarrier = ScopedBarrier
     }
     deriving (Eq, Ord, Show, Generic)
     deriving anyclass (FromJSON, ToJSON)
+
+-- | The graph cannot decide whether an explicitly requested transaction rollback ran.
+possibleSqliteRollbackBarrier :: ScopedBarrier
+possibleSqliteRollbackBarrier =
+    ScopedBarrier
+        TransactionStateScope
+        UnsupportedTransactionBarrier
+        ( Just
+            "possible implicit SQLite transaction rollback; preserving the replay prefix for later observations"
+        )
 
 -- | Complete static dependency facts extracted for one parsed SQL statement.
 data SemanticFacts = SemanticFacts
