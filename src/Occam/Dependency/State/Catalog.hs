@@ -537,6 +537,10 @@ data Catalog = Catalog
     -- ^ Source definitions retained by copies, carried forward to replacements in the same slot.
     , catalogNameHistory :: !(Map Ident (Map RelationKey RelationNameEvent))
     -- ^ Latest move or release of either endpoint, indexed by final identifier.
+    , catalogInsertRoutes :: !(Map RelationKey (Set (RelationKey, RelationKey, StatementId)))
+    -- ^ Potential view and destination slots for an INSERT into the indexed source.
+    , catalogRoutePrefixThrough :: !(Maybe StatementId)
+    -- ^ Last routed writer already supporting the entire earlier catalog prefix.
     , catalogIndexes :: !(Map IndexKey IndexState)
     , catalogTriggers :: !(Map TriggerKey TriggerState)
     , catalogGeneratedReleases :: !(Map (Bool, [Ident]) StatementId)
@@ -577,6 +581,8 @@ emptyCatalog =
         , catalogRelationsByLast = Map.empty
         , catalogCopiedDeps = Set.empty
         , catalogNameHistory = Map.empty
+        , catalogInsertRoutes = Map.empty
+        , catalogRoutePrefixThrough = Nothing
         , catalogIndexes = Map.empty
         , catalogTriggers = Map.empty
         , catalogGeneratedReleases = Map.empty

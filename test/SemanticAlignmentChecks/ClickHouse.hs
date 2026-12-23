@@ -48,7 +48,7 @@ import Occam.Core (
     nameRefName,
     nameText,
  )
-import Occam.Dependency (DependencyGraph (graphBarrierActions, graphHasGlobalBarrier))
+import Occam.Dependency (DependencyGraph (graphBarrierActions, graphEdges, graphHasGlobalBarrier))
 import Occam.Facts (StatementUnit (unitParseError))
 import Occam.Frontend.Pipeline (parseFrontend)
 import Occam.Parser (
@@ -193,6 +193,44 @@ namedInCases =
                    , "INSERT INTO sales VALUES(1,1),(2,3);"
                    ]
 
+directRouteScript :: [ByteString] -> ByteString -> ByteString
+directRouteScript changes observation =
+    BSC.unlines $
+        [ "CREATE TABLE src(i UInt32) ENGINE=Memory;"
+        , "CREATE TABLE dst(i UInt32) ENGINE=Memory;"
+        , "CREATE MATERIALIZED VIEW mv TO dst AS SELECT * FROM src;"
+        ]
+            ++ changes
+            ++ [observation]
+
+directRouteCases :: [(String, [ByteString], T.Text)]
+directRouteCases =
+    [ ("initial source", [write], "1")
+    , ("renamed away", [move, "INSERT INTO moved VALUES(2);"], "")
+    , ("rename back", [move, back, write], "1")
+    , ("recreate source", ["DROP TABLE src;", source, write], "1")
+    , ("original moved, new source unbound", [move, source, write, "INSERT INTO moved VALUES(2);"], "")
+    , ("restore after occupied slot", [move, source, "DROP TABLE src;", back, write], "1")
+    ,
+        ( "new destination"
+        ,
+            [ write
+            , "RENAME TABLE dst TO old_dst;"
+            , "CREATE TABLE dst(i UInt32) ENGINE=Memory;"
+            , "INSERT INTO src VALUES(2);"
+            ]
+        , "2"
+        )
+    , ("remove view", [write, "DROP VIEW mv;", "INSERT INTO src VALUES(2);"], "1")
+    , ("rename view", ["RENAME TABLE mv TO moved_mv;", write], "1")
+    , ("truncate source", [write, "TRUNCATE TABLE src;", "INSERT INTO src VALUES(2);"], "1\n2")
+    ]
+    where
+        source = "CREATE TABLE src(i UInt32) ENGINE=Memory;"
+        move = "RENAME TABLE src TO moved;"
+        back = "RENAME TABLE moved TO src;"
+        write = "INSERT INTO src VALUES(1);"
+
 clickhouseMergeModelTests :: TestTree
 clickhouseMergeModelTests =
     testGroup
@@ -210,6 +248,31 @@ clickhouseMergeModelTests =
                 (length [() | DefineTableOp _ <- factOps facts])
             assertBool "all matching source definitions and writes stay" (all (`IntSet.member` deps) [1 .. 7])
             assertEqual "no syntax fallback" 1 (graphBarrierActions graph)
+        , testCase "simple routed insert touches dst but not an unrelated table" $ do
+            let updates =
+                    [ "CREATE TABLE noise(i UInt32) ENGINE=Memory;"
+                    , "INSERT INTO src VALUES(1);"
+                    , "INSERT INTO noise VALUES(3);"
+                    ]
+                check observed wanted = do
+                    let sql = directRouteScript updates observed
+                    (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 7
+                    let (kept, _) = relaxedBackwardSlice sql parsed graph 7
+                    assertEqual "literal relation support" (IntSet.fromList wanted) kept
+            check "SELECT i FROM dst;" [1, 2, 3, 5, 7]
+            check "SELECT i FROM noise;" [4, 6, 7]
+        , testCase "a moved and restored route shares the mutation prefix across writers" $ do
+            let count = 128
+                changes =
+                    ["RENAME TABLE src TO moved;", "RENAME TABLE moved TO src;"]
+                        ++ replicate count "INSERT INTO src VALUES(1);"
+                sql = directRouteScript changes "SELECT count() FROM dst;"
+                root = length changes + 4
+            (parsed, graph, _, _) <- parseAndSlice ClickHouse sql root
+            let (kept, _) = relaxedBackwardSlice sql parsed graph root
+                edges = sum (map Set.size (Map.elems (graphEdges graph)))
+            assertBool "all source inserts remain" (all (`IntSet.member` kept) [6 .. root - 1])
+            assertBool ("linear edge budget: " ++ show edges) (edges < 16 * count)
         , testCase "COLUMNS transformers keep their input and original projection" $
             forM_ matcherCases \(projection, _) -> do
                 let sql = matcherSQL projection
@@ -976,7 +1039,15 @@ clickhouseSemanticTests :: TestTree
 clickhouseSemanticTests =
     testGroup
         "ClickHouse 26.8 vs clickhouse local live semantic alignment"
-        [ testCase
+        [ testCase "direct materialized view destination preserves rename, recreation and source row history" $
+            forM_ directRouteCases \(label, changes, expected) -> do
+                let sql = directRouteScript changes "SELECT i FROM dst ORDER BY i;"
+                    root = length changes + 4
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql root
+                let (_, sliced) = relaxedBackwardSlice sql parsed graph root
+                assertEqual (label ++ " native") expected =<< execClickHouseOrFail sql
+                assertEqual (label ++ " slice") expected =<< execClickHouseOrFail sliced
+        , testCase
             "ClickHouse OPTIMIZE DEDUPLICATE BY native slice keeps an input write and OPTIMIZE through an existing view"
             $ do
                 forM_

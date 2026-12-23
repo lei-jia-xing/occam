@@ -110,7 +110,12 @@ import Occam.Frontend.Semantics.Query (
     visitorViewReadEffects,
     visitorViewSources,
  )
-import Occam.Frontend.Semantics.Query.Columns (materializedOutputPeerFeatures)
+import Occam.Frontend.Semantics.Query.Columns (
+    bareResultQueryTail,
+    isBasePlainSelect,
+    isPlainTableRef,
+    materializedOutputPeerFeatures,
+ )
 import Occam.Frontend.Semantics.Sequence (
     SequenceEffect (SeqMariaNext, SeqWrite),
     SequenceState (..),
@@ -843,6 +848,7 @@ createViewFacts analyzeStmt ctx visitor createStmt cv deferredSequences baseFact
         materialized = AST.createViewMaterialized cv
         population = createViewPopulation ctx cv
         sourceMode
+            | isJust (immediateInsertRoute ctx cv) = Core.ReadSchema
             | Just state <- population = Core.populationReadMode state
             | materialized = Core.ReadData
             | otherwise = Core.ReadSchema
@@ -914,14 +920,20 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewColumnLineage = lineage
                         , Core.viewConditionColumns = condCols
                         }
+                route = immediateInsertRoute ctx cv
+                routeOps =
+                    [ Core.RegisterInsertRouteOp (Core.NameRef name temporary) source destination
+                    | Just (source, destination) <- [route]
+                    ]
                 toBarrier =
                     [ Core.ScopedBarrier
                         Core.GlobalScope
                         Core.WriteThroughViewBarrier
                         (Just "unmodeled persistent CREATE VIEW ... TO routing")
                     | isJust (AST.createViewTo cv)
+                    , isNothing route
                     ]
-             in ([Core.DefineViewOp viewDef], opaqueBarriers ++ toBarrier)
+             in (Core.DefineViewOp viewDef : routeOps, opaqueBarriers ++ toBarrier)
         Nothing ->
             ( []
             ,
@@ -931,6 +943,30 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                     (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.createViewName cv)))))
                 ]
             )
+
+-- Only a synchronous direct star projection installs this route. Unknown
+-- sources, filters, POPULATE and refreshable forms keep their existing fence.
+immediateInsertRoute :: AnalysisContext -> AST.CreateView -> Maybe (Core.NameRef, Core.NameRef)
+immediateInsertRoute ctx cv
+    | ctxDialect ctx == ClickHouse
+    , AST.createViewMaterialized cv
+    , not (AST.createViewPopulate cv || AST.createViewIfNotExists cv)
+    , null (AST.createViewColumns cv)
+    , null (AST.createViewSettings cv)
+    , Just (L _ target) <- AST.createViewTo cv
+    , AST.ViewBodyQuery (L _ query) <- AST.createViewBody cv
+    , isNothing (AST.queryWith query)
+    , bareResultQueryTail query
+    , AST.QueryBodySelect sc <- locValue (AST.queryBody query)
+    , isBasePlainSelect sc
+    , [L _ item] <- AST.selectItems sc
+    , AST.ExprStar <- locValue (AST.selectItemExpr item)
+    , isNothing (AST.selectItemAlias item)
+    , Just (AST.FromClause [L _ tr]) <- AST.selectFrom sc
+    , isPlainTableRef tr && null (AST.tableRefJoins tr)
+    , AST.TableSourceName (L _ source) <- locValue (AST.tableRefSource tr) =
+        (,) <$> relationRef ctx source <*> relationRef ctx target
+    | otherwise = Nothing
 
 viewColumnEffects ::
     AnalysisContext ->

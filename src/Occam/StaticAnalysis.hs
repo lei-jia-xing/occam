@@ -528,6 +528,7 @@ opTargetNames :: CatalogOp -> [Name]
 opTargetNames = \case
     DefineTableOp td -> [tableName td]
     DefineViewOp vd -> [viewName vd]
+    RegisterInsertRouteOp {} -> []
     DefineIndexOp idx -> indexRefNames (indexRef idx) ++ [nameRefName (indexTable idx)]
     ChangeRuleOp owner _ _ -> [nameRefName owner]
     DefineTriggerOp tr -> triggerRefNames (triggerRef tr) ++ [nameRefName (triggerTable tr)]
