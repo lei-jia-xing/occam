@@ -30,6 +30,7 @@ module Occam.Core.Semantics (
     dmlEventTarget,
     mapDmlTarget,
     CatalogOp (..),
+    DuckAttachmentEvent (..),
     SqliteHeaderField (..),
     SqliteHeaderDatabase (..),
     sqliteHeaderField,
@@ -237,6 +238,12 @@ sqliteHeaderField = \case
     "application_id" -> Just SqliteApplicationId
     _ -> Nothing
 
+{- | Source category, never the identity of the mounted database. Even a
+repeated attachment attempt can fail and leave the old owner in place.
+-}
+data DuckAttachmentEvent = FreshMemoryMount | PossibleStoredMount | Unmount
+    deriving (Eq, Show, Generic)
+
 -- | DDL or schema catalog operation emitted by a single SQL statement.
 data CatalogOp
     = DefineTableOp !TableDef
@@ -260,7 +267,7 @@ data CatalogOp
     | {- | Evidence for an explicit DuckDB catalog alias, not proof that
       an ATTACH/DETACH succeeded or that a particular generation is live.
       -}
-      ObserveDuckCatalogAlias !Ident
+      ObserveDuckCatalogAlias !DuckAttachmentEvent !(Maybe Ident)
     | ObserveDuckCatalogChoice
     | -- Candidate session definitions and removal attempts; unlike a catalog
       -- object, the prepared name is not restored by a DuckDB transaction.

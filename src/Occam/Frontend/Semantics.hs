@@ -669,10 +669,14 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
                     Core.ScopedBarrier (Core.RelationScope target) Core.UnknownAlterBarrier (Just "OPTIMIZE TABLE")
                         : addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)
              in (appendFactOps ops (replaceFactBarriers barriers baseFacts), False)
-    AST.StatementAttach (L _ (AST.AttachDatabase _ (Just (L _ part)) _ _))
-        | ctxDialect ctx == DuckDB -> duckAlias [] part
+    AST.StatementAttach (L _ (AST.AttachDatabase (L _ source) alias _ _))
+        | ctxDialect ctx == DuckDB ->
+            let kind = case source of
+                    AST.ExprLiteral lit | decodeStringLiteral lit == Just ":memory:" -> Core.FreshMemoryMount
+                    _ -> Core.PossibleStoredMount
+             in duckAlias kind [] (locValue <$> alias)
     AST.StatementDetach (L _ (AST.DetachDatabase (L _ (AST.Name [L _ part])) _))
-        | ctxDialect ctx == DuckDB -> duckAlias [Core.ReadDuckCatalogChoice] part
+        | ctxDialect ctx == DuckDB -> duckAlias Core.Unmount [Core.ReadDuckCatalogChoice] (Just part)
     AST.StatementAttach (L _ (AST.AttachDatabase (L _ sourceExpr) (Just (L _ aliasPart)) _ _))
         | ctxDialect ctx == SQLite
         , Just alias <- sqliteAttachAlias ctx sourceExpr aliasPart ->
@@ -828,7 +832,7 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
             nameFromAST ctx IdentOther name
                 `elem` [Just (Core.Name [Core.Ident "schema"]), Just (Core.Name [Core.Ident "search_path"])]
         isChoiceTarget _ = False
-        duckAlias readsChoice part =
+        duckAlias kind readsChoice part =
             ( appendFactBarriers
                 [ Core.ScopedBarrier
                     Core.GlobalScope
@@ -836,7 +840,7 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
                     (Just (TE.decodeUtf8 (unitSource ctx)))
                 ]
                 ( appendFactOps
-                    (readsChoice ++ [Core.ObserveDuckCatalogAlias (canonicalIdent ctx IdentRelation part)])
+                    (readsChoice ++ [Core.ObserveDuckCatalogAlias kind (canonicalIdent ctx IdentRelation <$> part)])
                     baseFacts
                 )
             , False

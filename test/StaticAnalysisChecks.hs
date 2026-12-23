@@ -378,6 +378,12 @@ tests =
             check ["ATTACH ':memory:' AS ignored;", attach, create, observation] [2, 3, 4]
             check [attach, "BEGIN;", "DETACH aux;", "ROLLBACK;", attach, create, observation] [1 .. 7]
             check [attach, "CREATE TABLE aux.t AS SELECT 71 AS i;", "SELECT i FROM aux.t;"] [1 .. 3]
+            forM_
+                [ ("CREATE SEQUENCE aux.main.s START 41;", "SELECT nextval('aux.main.s');")
+                , ("CREATE TYPE aux.main.colour AS ENUM ('blue','green');", "SELECT 'green'::aux.main.colour;")
+                ]
+                $ \(define, observe) ->
+                    check ["ATTACH ':memory:' AS ignored;", attach, define, observe] [2, 3, 4]
             check [attach, "BEGIN;", attach, "COMMIT;", create, observation] [1 .. 6]
             check [attach, "USE aux;", "DETACH aux;", create, observation] [1 .. 5]
             forM_ ["SET schema='aux.main';", "SET search_path='aux.main';"] $ \setter ->
@@ -392,6 +398,34 @@ tests =
                 ]
                 [1 .. 6]
             check ["ATTACH '/missing/db' AS aux (READ_ONLY);", attach, create, observation] [1 .. 4]
+            check
+                [ "ATTACH 'd.db' AS old;"
+                , "CREATE TABLE old.t AS SELECT 41 k;"
+                , "CREATE TABLE unrelated(k INT);"
+                , "DETACH old;"
+                , "ATTACH './d.db' AS fresh;"
+                , "SELECT k FROM fresh.t;"
+                ]
+                [1, 2, 4, 5, 6]
+            check
+                [ "ATTACH 'd.db' AS old;"
+                , "CREATE TYPE old.main.colour AS ENUM ('green');"
+                , "DETACH old;"
+                , "ATTACH './d.db';"
+                , "SELECT 'green'::d.main.colour;"
+                ]
+                [1 .. 5]
+            check
+                [ "ATTACH 'd.db' AS old;"
+                , "CREATE TABLE old.t AS SELECT 41 k;"
+                , "DETACH old;"
+                , "BEGIN;"
+                , "ATTACH './d.db';"
+                , "ROLLBACK;"
+                , "SELECT k FROM d.main.t;"
+                ]
+                [1 .. 7]
+
             check
                 ["CREATE SCHEMA aux;", "CREATE TABLE aux.t AS SELECT 41 AS i;", "SELECT i FROM aux.t;"]
                 [1 .. 3]
