@@ -18,6 +18,7 @@ module Occam.Dependency.Resolve (
     creationCollision,
     sequenceFallbackKey,
     resolveRelationKeys,
+    resolveDuckMacroKeys,
     resolvePostgresRelationAtDefinition,
     childSchemaParent,
     resolvePermanentRelationKeys,
@@ -58,6 +59,7 @@ import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
     ConstraintRef (..),
+    DuckMacroRef (..),
     ForeignKey (..),
     ForeignKeyParentBinding (..),
     Ident (..),
@@ -486,6 +488,11 @@ withCreationCandidates session ref candidates resolved
          in
             key : filter (/= key) (candidates part (key : path))
     | otherwise = resolved
+
+resolveDuckMacroKeys :: SessionState -> Catalog -> DuckMacroRef -> [RelationKey]
+resolveDuckMacroKeys session catalog (DuckMacroRef kind ref) =
+    let entries = Map.findWithDefault Map.empty kind . catalogDuckMacros
+     in resolveNamespacedKeys True entries (\_ _ -> []) relationFallbackKey session catalog ref
 
 -- | Resolve all matching permanent and temporary relation keys in the catalog.
 resolveRelationKeys :: SessionState -> Catalog -> NameRef -> [RelationKey]

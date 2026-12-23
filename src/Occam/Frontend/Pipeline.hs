@@ -9,6 +9,7 @@ module Occam.Frontend.Pipeline (
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Vector (Vector)
@@ -37,6 +38,7 @@ import Occam.Frontend.Context (
     identifierRulesFor,
     literalIdentifierPart,
     makeAnalysisContext,
+    nameFromASTWith,
     unwrapExplainAnalyze,
  )
 import Occam.Frontend.Edits (StatementEditPlan (..), statementEditPlan)
@@ -87,7 +89,8 @@ and analysis passes.
   preserving lexical-error suffix units and extending trailing unparsed EOF units
   to the end of the source.
 * Disables @ctxPureTableEnabled@ script-wide whenever any routine DDL or parse/lex
-  error appears anywhere in the script.
+  error appears anywhere in the script. DuckDB macro bodies may still
+  classify unshadowed builtins when every routine definition is a known macro.
 * Sets 'unitCannotProduceResult' via the strict allowlist
   'statementCannotProduceResult' (forced 'False' whenever any lexical or parse
   error is present).
@@ -226,8 +229,33 @@ buildUnits ::
     Bool ->
     [PendingUnit] ->
     Either ParserError [(StatementUnit, ColumnInput)]
-buildUnits options profile sql hasLexError pureTableEnabled = go 0 1 []
+buildUnits options profile sql hasLexError pureTableEnabled pending = go 0 1 [] pending
     where
+        macroNames
+            | parseDialect options /= DuckDB || pureTableEnabled = Set.empty
+            | otherwise =
+                Set.fromList
+                    [ (if AST.createMacroTable macro then Core.TableMacro else Core.ScalarMacro, ident)
+                    | PendingUnit {pendingResult = Right (AST.StatementCreate (L _ create))} <- pending
+                    , AST.CreateMacroObject macro <- [locValue (AST.createObject create)]
+                    , Just ident <-
+                        [nameFromASTWith rules IdentRelation (locValue (AST.createMacroName macro)) >>= Core.nameLast]
+                    ]
+        rules = identifierRulesFor DuckDB (parseServerConfig options)
+
+        -- A macro body is traversed to bind reads, without executing it.
+        -- Resolve possible shadowing calls separately, so an ordinary
+        -- aggregate in the body need not fence the entire script.
+        macroOnly = not hasLexError && all (either (const False) known . pendingResult) pending
+        known stmt = macroDefinition stmt || dropMacroDefinition stmt || not (mayChangeRoutineDefinitions stmt)
+        macroDefinition (AST.StatementCreate (L _ create)) = case locValue (AST.createObject create) of
+            AST.CreateMacroObject _ -> True
+            _ -> False
+        macroDefinition _ = False
+        dropMacroDefinition (AST.StatementDrop (L _ dropStmt)) =
+            locValue (AST.dropObject dropStmt) `elem` [AST.DropMacro, AST.DropTableMacro]
+        dropMacroDefinition _ = False
+
         !sqlLen = BS.length sql
 
         go _ _ acc [] = Right (reverse acc)
@@ -270,12 +298,16 @@ buildUnits options profile sql hasLexError pureTableEnabled = go 0 1 []
                 let !start = pendingStart unit
                     !end = pendingEnd unit
                     ctx =
-                        makeAnalysisContext
+                        ( makeAnalysisContext
                             options
                             sql
                             (ByteSpan start end)
                             (pendingTokens unit)
-                            pureTableEnabled
+                            (pureTableEnabled || (parseDialect options == DuckDB && macroDefinition rawStmt && macroOnly))
+                        )
+                            { ctxDuckMacroNames = macroNames
+                            , ctxDuckOnlyMacroDDL = parseDialect options == DuckDB && macroOnly
+                            }
                     stmt = unwrapExplainAnalyze rawStmt
                     sem = statementSemantics ctx stmt
                     plan

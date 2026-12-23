@@ -9,6 +9,7 @@ module Occam.Frontend.Semantics.Query (
     TableSource (..),
     runAnalysisVisitor,
     visitorViewReadEffects,
+    defaultMacroCalls,
     visitorRelations,
     visitorFieldCandidates,
     visitorReads,
@@ -38,6 +39,7 @@ module Occam.Frontend.Semantics.Query (
 ) where
 
 import Control.Monad (
+    filterM,
     foldM_,
     forM_,
     guard,
@@ -88,9 +90,11 @@ import Occam.Frontend.Context (
     foldIdentText,
     indexOwnerRef,
     isVariableIdent,
+    literalRelationName,
     nameParts,
     relationFromParts,
     relationRef,
+    splitIdentifierList,
     unquoteNamePart,
  )
 import Occam.Frontend.Lexer (LiteralKind (LitNumber, LitString))
@@ -150,6 +154,14 @@ import Occam.Frontend.Semantics.Query.Lineage
 import Occam.Frontend.Semantics.Query.Relations
 import Occam.Frontend.Semantics.Query.State
 import Occam.Frontend.Semantics.Query.Types
+
+-- Reuse the normal expression visitor: calls inside casts, operators, and
+-- arguments are still part of the default bound for this one column.
+defaultMacroCalls :: AnalysisContext -> Located AST.Expr -> [Core.DuckMacroCall]
+defaultMacroCalls ctx expr
+    | ctxDialect ctx == DuckDB && not (Set.null (ctxDuckMacroNames ctx)) =
+        vsDuckMacroCalls (execState (visitLocatedExpr expr) (initialVisitorState ctx False [] [] Nothing))
+    | otherwise = []
 
 -- | Run the scoped AST visitor over a top-level statement.
 runAnalysisVisitor ::
@@ -1582,6 +1594,7 @@ visitorViewReadEffects visitor =
     Set.fromList
         ( [Core.SamplePhysicalOrder | vsDuckDBTableSample visitor]
             ++ [Core.ObserveLiveCatalog | vsReadsLiveStorageCatalog visitor]
+            ++ map Core.ExpandDuckMacro (vsDuckMacroCalls visitor)
         )
 
 -- Keep the same conservative catalog-read dependency as information_schema
@@ -1633,10 +1646,57 @@ clickHouseJoinTarget ctx fn = do
     pure
         (relationFromParts ClickHouse (map (foldIdentText (ctxIdentRules ctx) IdentRelation False) parts))
 
+duckMacroCall ::
+    AnalysisContext -> Core.DuckMacroKind -> AST.FunctionCall -> Maybe Core.DuckMacroRef
+duckMacroCall ctx kind fn = do
+    guard (not (Set.null (ctxDuckMacroNames ctx)) && isUnmodifiedCall fn)
+    ref <- relationRef ctx (locValue (AST.functionName fn))
+    let name = Core.nameRefName ref
+    part <- Core.nameLast name
+    guard (Core.nameParts name /= [Core.Ident "system", Core.Ident "main", part])
+    guard ((kind, part) `Set.member` ctxDuckMacroNames ctx)
+    pure (Core.DuckMacroRef kind ref)
+
+recordMacroCall :: Core.DuckMacroCall -> VisitM ()
+recordMacroCall ref = modify' (\s -> s {vsDuckMacroCalls = ref : vsDuckMacroCalls s})
+
+-- query_table accepts a literal name or a list of names. Never evaluate
+-- SQL to manufacture a name. Whitespace outside quotes is significant
+-- here, unlike search_path entries parsed by literalRelationName.
+duckQueryTable :: AnalysisContext -> AST.FunctionCall -> Maybe (Bool, [Core.NameRef])
+duckQueryTable ctx fn = do
+    guard (ctxDialect ctx == DuckDB && isUnmodifiedCall fn)
+    let name =
+            map (canonicalIdentText ctx IdentOther . locValue) (AST.nameParts (locValue (AST.functionName fn)))
+    guard
+        ( name
+            `elem` [ ["query_table"]
+                   , ["main", "query_table"]
+                   , ["system", "query_table"]
+                   , ["system", "main", "query_table"]
+                   ]
+        )
+    targets <- case map locValue (AST.functionArgs fn) of
+        [AST.FunctionArgExpr (L _ (AST.ExprArray xs))] -> names xs
+        [AST.FunctionArgExpr (L _ (AST.ExprArray xs)), AST.FunctionArgExpr (L _ (AST.ExprBoolean _))] -> names xs
+        [AST.FunctionArgExpr arg] -> pure <$> target arg
+        _ -> Nothing
+    pure (name == ["system", "query_table"], targets)
+    where
+        names xs = guard (not (null xs)) >> traverse target xs
+        target (L _ (AST.ExprLiteral lit@(AST.Literal LitString _))) = do
+            txt <- decodeStringLiteral lit
+            parts <- splitIdentifierList '.' txt
+            guard (length parts <= 3 && all (\p -> T.strip p == p && not (T.any (== '\0') p)) parts)
+            Core.Name identifiers <- literalRelationName (ctxIdentRules ctx) txt
+            pure (relationFromParts DuckDB identifiers)
+        target _ = Nothing
+
 visitTableFunction :: AnalysisContext -> AST.FunctionCall -> VisitM (Maybe [Text])
 visitTableFunction ctx fn = do
     let fnName = locValue (AST.functionName fn)
         fnNameSpan = locSpan (AST.functionName fn)
+        macro = duckMacroCall ctx Core.TableMacro fn
         fnArgs = map locValue (AST.functionParamArgs fn ++ AST.functionArgs fn)
         paths = extractPathsFromFunctionArgs fnArgs
         ignored = modify' (\s -> s {vsIgnoredRelationSpans = fnNameSpan : vsIgnoredRelationSpans s})
@@ -1664,6 +1724,27 @@ visitTableFunction ctx fn = do
                 _ -> pure ()
     case () of
         _
+            | Just (needsNamespaceLookup, targets) <- duckQueryTable ctx fn -> do
+                -- system can name both the built-in catalog and a user schema.
+                -- A stored view must repeat this lookup at read time too.
+                when needsNamespaceLookup $ modify' (\s -> s {vsReadsLiveStorageCatalog = True})
+                let physical ref
+                        | Core.nameRefTemp ref = pure True
+                        | otherwise = do
+                            let lexical = case Core.nameParts (Core.nameRefName ref) of
+                                    [Core.Ident "main", table] -> [table]
+                                    parts -> parts
+                            (== LookupRelation) <$> cteBindingAt lexical (spanStart fnNameSpan)
+                inputs <- filterM physical targets
+                case macro of
+                    Just ref -> recordMacroCall (Core.DuckMacroCall ref (Just inputs)) >> ignored
+                    Nothing -> do
+                        if ctxPureTableEnabled ctx then ignored else unmodeled
+                        let facts = [Core.ReadFact ref Core.ReadData [] False | ref <- inputs]
+                        modify' (\s -> s {vsImplicitRelationReads = facts ++ vsImplicitRelationReads s})
+                pure Nothing
+            | Just ref <- macro ->
+                recordMacroCall (Core.DuckMacroCall ref Nothing) >> ignored $> Nothing
             | Just (target, knownSchema) <- sqliteMetadataFunctionTarget ctx fn -> do
                 if knownSchema then ignored else unmodeled
                 modify'
@@ -1817,8 +1898,20 @@ visitLocatedExpr :: Located AST.Expr -> VisitM ()
 visitLocatedExpr (L sp expr) = do
     ctx <- gets vsContext
     mSeq <- gets vsSequences
-    forM_ mSeq \seqSt ->
-        modify' (\s -> s {vsSequences = Just (recordSequenceExpr ctx sp expr seqSt)})
+    let macro = case expr of
+            AST.ExprCall (L _ fn) -> (`Core.DuckMacroCall` Nothing) <$> duckMacroCall ctx Core.ScalarMacro fn
+            -- DuckDB binds container membership via contains(rhs,lhs).
+            -- Written tuple/subquery IN does not call this overload.
+            AST.ExprBinary (AST.OpInExpression _) _ _
+                | ctxDialect ctx == DuckDB
+                , (Core.ScalarMacro, Core.Ident "contains") `Set.member` ctxDuckMacroNames ctx ->
+                    let ref = Core.NameRef (Core.Name [Core.Ident "contains"]) False
+                     in Just (Core.DuckMacroCall (Core.DuckMacroRef Core.ScalarMacro ref) (Just []))
+            _ -> Nothing
+    case macro of
+        Just ref -> recordMacroCall ref
+        Nothing -> forM_ mSeq \seqSt ->
+            modify' (\s -> s {vsSequences = Just (recordSequenceExpr ctx sp expr seqSt)})
     roots <- gets vsIgnoredFunctionRoots
     let ignoredFn = inIgnoredFunctionRoot roots sp
     when
@@ -1854,7 +1947,7 @@ visitLocatedExpr (L sp expr) = do
         _ -> pure ()
     case expr of
         AST.ExprCall (L _ fn)
-            | not ignoredFn && not (isPureDeterministicCallInCtx ctx fn) ->
+            | not ignoredFn && isNothing macro && not (isPureDeterministicCallInCtx ctx fn) ->
                 modify' (\s -> s {vsHasFunction = True})
         AST.ExprSpecialFunc sc
             | not ignoredFn && not (isSpecialFuncPureDeterministic ctx sc) ->
@@ -1971,7 +2064,7 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprQuantified _ _ l r -> visitLocatedExpr l >> visitLocatedExpr r
         AST.ExprArray xs -> traverse_ visitLocatedExpr xs
         AST.ExprArrayQuery (L _ q) -> visitOrderObservingQuery ctx q
-        AST.ExprStruct pairs -> forM_ pairs \(k, v) -> visitLocatedExpr k >> visitLocatedExpr v
+        AST.ExprKeyValues _ pairs -> forM_ pairs \(k, v) -> visitLocatedExpr k >> visitLocatedExpr v
         AST.ExprTuple xs -> traverse_ visitLocatedExpr xs
         -- SQLite scalar and row-value expressions use the first row,
         -- unlike the distinct EXISTS and IN constructors.

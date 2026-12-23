@@ -73,6 +73,7 @@ import Occam.Parser.Grammar (
     CollationStyle (..),
     ExprGrammar (..),
     GrammarProfile (..),
+    InRhsStyle (..),
     IndexGrammar (..),
     IntervalStyle (..),
     NamedArgStyle (..),
@@ -308,23 +309,27 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
         when negated (void (expectWordCI "NOT"))
         _ <- expectWordCI "IN"
         next <- peekToken
-        shorthand <- asksGrammar (exprSqliteInTable . gramExpr)
-        predicate <-
-            if not global && shorthand && next /= Just TokLParen
-                then ExprInSubquery negated InSubqueryTableShorthand lhs <$> inSubqueryP parseSqliteInTable
-                else inParens do
-                    isQuery <- queryStartsAt 0
-                    if isQuery
-                        then ExprInSubquery negated origin lhs <$> parseQueryHook WrappedOperand
-                        else do
-                            when global (unexpectedHere "expected a subquery for GLOBAL IN")
-                            mClose <- peekToken
-                            items <- case mClose of
-                                Just TokRParen -> do
-                                    _ <- requireSupport (exprEmptyInList . gramExpr) (locSpan lhs) "empty IN () list"
-                                    pure []
-                                _ -> parseCommaSeparated parseExpr
-                            pure (ExprInList negated lhs items)
+        style <- asksGrammar (exprInRhsStyle . gramExpr)
+        predicate <- case (global, next, style) of
+            (False, tok, InSqliteTable)
+                | tok /= Just TokLParen ->
+                    ExprInSubquery negated InSubqueryTableShorthand lhs <$> inSubqueryP parseSqliteInTable
+            (False, tok, InDuckExpression)
+                | tok /= Just TokLParen ->
+                    ExprBinary (OpInExpression negated) lhs <$> parseExprPrecWithin endsHere (precCompare + 1)
+            _ -> inParens do
+                isQuery <- queryStartsAt 0
+                if isQuery
+                    then ExprInSubquery negated origin lhs <$> parseQueryHook WrappedOperand
+                    else do
+                        when global (unexpectedHere "expected a subquery for GLOBAL IN")
+                        mClose <- peekToken
+                        items <- case mClose of
+                            Just TokRParen -> do
+                                _ <- requireSupport (exprEmptyInList . gramExpr) (locSpan lhs) "empty IN () list"
+                                pure []
+                            _ -> parseCommaSeparated parseExpr
+                        pure (ExprInList negated lhs items)
         locatedSpanning (locSpan lhs) predicate
     InfixLike negated likeOp -> do
         when negated (void (expectWordCI "NOT"))
@@ -496,7 +501,7 @@ parsePrefix endsHere minPrec = do
             TokLBracket -> parseBracketExpr
             TokLBrace ->
                 asksGrammar (exprBraceStyle . gramExpr) >>= \case
-                    BraceExprDuckStruct -> parseStructLiteral
+                    BraceExprDuckStruct -> parseKeyValues StructLiteral
                     BraceExprClickHouseParameter -> parseClickHouseValueParameter
                     -- Preserve the existing diagnostic for other profiles.
                     BraceExprNone -> do
@@ -548,6 +553,12 @@ parseWordExpr endsHere minPrec sp raw
     | asciiEqCI "LAMBDA" raw =
         asksGrammar (exprLambdaKeyword . gramExpr) >>= maybe parseNameOrLambda parseKeywordLambda
     | asciiEqCI "EXISTS" raw = withLocated parseExistsExpr
+    | asciiEqCI "MAP" raw = do
+        style <- asksGrammar (exprBraceStyle . gramExpr)
+        next <- peekTokAt 1
+        if style == BraceExprDuckStruct && fmap locValue next == Just TokLBrace
+            then parseKeyValues MapLiteral
+            else parseNameOrLambda
     | asciiEqCI "ARRAY" raw = do
         mNext <- peekTokAt 1
         case mNext of
@@ -1204,18 +1215,19 @@ parseBracketArrayItems = do
     _ <- expectTok TokRBracket
     pure items
 
--- | DuckDB struct literal @{ 'k': expr, ... }@.
-parseStructLiteral :: P (Located Expr)
-parseStructLiteral = withLocated do
+-- | DuckDB struct and MAP literals share the brace-delimited field grammar.
+parseKeyValues :: KeyValueKind -> P (Located Expr)
+parseKeyValues kind = withLocated do
+    when (kind == MapLiteral) (void (expectWordCI "MAP"))
     _ <- expectTok TokLBrace
     mClose <- peekToken
     fields <- case mClose of
         Just TokRBrace -> pure []
-        _ -> parseCommaSeparated parseStructField
+        _ -> parseCommaSeparated parseKeyValue
     _ <- expectTok TokRBrace
-    pure (ExprStruct fields)
+    pure (ExprKeyValues kind fields)
     where
-        parseStructField = do
+        parseKeyValue = do
             key <- parseExpr
             _ <- expectTok TokColon
             val <- parseExpr

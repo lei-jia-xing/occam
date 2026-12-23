@@ -211,6 +211,19 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   follow the actual lexical CTE bindings to the query bodies visited in
   the same analysis. Preserve the conservative all-input fallback when a
   bound body is unavailable, for example in a separate CTE writer visit.
+- **DuckDB macro and table function calls** keep the visible scalar or
+  table macro definition and follow its input relations when the call
+  runs, including through an ordinary view. Because a replacement can
+  fail to bind, a slice may retain an earlier definition and its live
+  inputs. Binding a macro does not itself advance a sequence; calls
+  track literal sequence effects at the invoking statement.
+  A container expression on
+  the right of `IN` or `NOT IN` can invoke a user-defined `contains`.
+  Parenthesized lists retain their own NULL and binding rules.
+  For `query_table`, a literal table name or a list of literal names
+  selects live inputs, subject to CTE and macro shadowing. Computed
+  names and unresolved calls remain conservative. The slicer does
+  not evaluate SQL to obtain a table name.
 - **Matching source order in DuckDB 2.0.1**: a tie in ASOF can change
   which right-hand row is returned. UPDATE FROM and repeated matched
   MERGE UPDATE can likewise expose which source row supplies a value.

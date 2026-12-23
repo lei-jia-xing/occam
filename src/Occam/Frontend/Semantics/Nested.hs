@@ -503,7 +503,7 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot Nothing (0 :: Int)
                 collectExpr depth l acc
                     & collectExpr depth r
             AST.ExprArray xs -> collectLocatedExprs depth xs acc
-            AST.ExprStruct pairs ->
+            AST.ExprKeyValues _ pairs ->
                 Foldable.foldl'
                     (\acc' (L _ k, L _ v) -> collectExpr depth v (collectExpr depth k acc'))
                     acc

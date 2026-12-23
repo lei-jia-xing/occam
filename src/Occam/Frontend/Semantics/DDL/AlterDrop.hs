@@ -58,6 +58,7 @@ import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
     classifyQueryReadMode,
+    defaultMacroCalls,
     extractViewLineage,
     provesConstantRowProjection,
     queryOutputColumns,
@@ -86,6 +87,11 @@ dropFacts ctx stmt baseFacts = case locValue (AST.dropObject stmt) of
     AST.DropTrigger ->
         recordDropOrBarrier ctx stmt Core.DropRestrict False (dropTriggerObjects ctx stmt) baseFacts
     objKind
+        | ctxDialect ctx == DuckDB
+        , objKind `elem` [AST.DropMacro, AST.DropTableMacro]
+        , Just targets <- traverse (relationRef ctx . locValue) (AST.dropNames stmt) ->
+            let kind = if objKind == AST.DropTableMacro then Core.TableMacro else Core.ScalarMacro
+             in appendFactOps (map (Core.DropDuckMacroOp . Core.DuckMacroRef kind) targets) baseFacts
         | objKind `elem` [AST.DropPolicy, AST.DropRule] ->
             case AST.dropOnTable stmt >>= relationRef ctx . locValue of
                 Just target ->
@@ -510,6 +516,9 @@ alterChange ctx visitor table actionSpan renameRequirement action =
                         | ctxDialect ctx == DuckDB
                         , Just (SeqWrite ref) <- sequenceExprEffect ctx expr ->
                             Core.ReplaceColumnDefault (Core.BindSequenceDefault ref)
+                    AST.AlterSetDefault arg
+                        | calls@(_ : _) <- defaultMacroCalls ctx arg ->
+                            Core.ReplaceColumnDefault (Core.BindMacroDefault calls)
                     AST.AlterSetDefault {} -> defaultChange
                     AST.AlterDropDefault -> defaultChange
                     _ -> Core.OtherColumnAlteration

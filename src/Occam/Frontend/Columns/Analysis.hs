@@ -734,7 +734,7 @@ collectStmtStars profile rules = walkStmt Set.empty
                     ]
             AST.ExprQuantified _ _ (L _ l) (L _ r) -> combineStar [walkExpr ctes l, walkExpr ctes r]
             AST.ExprArray xs -> combineStar [walkExpr ctes (locValue x) | x <- xs]
-            AST.ExprStruct xs ->
+            AST.ExprKeyValues _ xs ->
                 combineStar (concat [[walkExpr ctes (locValue a), walkExpr ctes (locValue b)] | (a, b) <- xs])
             AST.ExprTuple xs -> combineStar [walkExpr ctes (locValue x) | x <- xs]
             AST.ExprSubquery (L _ q) -> walkQuery ctes q

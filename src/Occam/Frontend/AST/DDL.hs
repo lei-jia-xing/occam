@@ -592,6 +592,7 @@ data DropObject
     | DropPolicy
     | DropRule
     | DropMacro
+    | DropTableMacro
     | DropDomain
     | DropType
     | DropDictionary

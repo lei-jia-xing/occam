@@ -51,6 +51,7 @@ module Occam.Parser.Grammar (
     StarModifierStyle (..),
     IntervalStyle (..),
     BraceExprStyle (..),
+    InRhsStyle (..),
     ExprGrammar (..),
     CollationStyle (..),
     SymbolicOperatorStyle (..),
@@ -682,6 +683,10 @@ or a string locale attached to a ClickHouse query ORDER BY item.
 data CollationStyle = CollationExpressionName | CollationClickHouseOrderLocale
     deriving (Eq, Ord, Show)
 
+-- | Meaning of a non-parenthesized IN operand.
+data InRhsStyle = InParensOnly | InSqliteTable | InDuckExpression
+    deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
 -- | Mutually exclusive expressions starting with an opening brace.
 data BraceExprStyle
     = BraceExprNone
@@ -702,7 +707,7 @@ data ExprGrammar = ExprGrammar
     , exprCompositeWildcard :: !Support
     , exprColonEqAssign :: !Support
     , exprGlobalInSubquery :: !Bool
-    , exprSqliteInTable :: !Bool
+    , exprInRhsStyle :: !InRhsStyle
     , exprEmptyInList :: !Support
     , exprCharsetStringIntroducer :: !Support
     , exprLambdaArrow :: !Support
@@ -1319,7 +1324,7 @@ defaultBaseGrammar =
                 , exprCompositeWildcard = Unsupported
                 , exprColonEqAssign = Unsupported
                 , exprGlobalInSubquery = False
-                , exprSqliteInTable = False
+                , exprInRhsStyle = InParensOnly
                 , exprEmptyInList = Unsupported
                 , exprCharsetStringIntroducer = Unsupported
                 , exprLambdaArrow = Unsupported

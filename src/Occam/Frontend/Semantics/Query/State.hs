@@ -81,6 +81,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsStoredPeerInputs = []
         , vsMySQLTableAccess = []
         , vsMariaDBSystemTime = []
+        , vsDuckMacroCalls = []
         , vsHasFunction = False
         , vsSqliteLike = False
         , vsObjectAliasCast = False

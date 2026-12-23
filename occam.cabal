@@ -128,6 +128,7 @@ library
     Occam.Dependency.Barrier
     Occam.Dependency.Define
     Occam.Dependency.Drop
+    Occam.Dependency.DuckMacro
     Occam.Dependency.Enforcement
     Occam.Dependency.Query
     Occam.Dependency.Rename
@@ -439,6 +440,7 @@ test-suite occam-test
     ReductionChecks.SyntaxAndColumnChecks
     SemanticAlignmentChecks
     SemanticAlignmentChecks.ClickHouse
+    SemanticAlignmentChecks.DuckDB
     SemanticAlignmentChecks.SliceAssertions
     SqliteOracleChecks
     StaticAnalysisChecks

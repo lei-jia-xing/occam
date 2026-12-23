@@ -51,6 +51,7 @@ deriving instance Data Literal
 deriving instance Data ParamKind
 deriving instance Data Expr
 deriving instance Data InSubqueryOrigin
+deriving instance Data KeyValueKind
 deriving instance Data IntervalModifier
 deriving instance Data UnaryOp
 deriving instance Data BinaryOp

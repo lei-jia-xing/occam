@@ -52,6 +52,8 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isSpace)
 import Data.Maybe (fromMaybe)
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -216,6 +218,10 @@ data AnalysisContext = AnalysisContext
     -- ^ Skip semantic dependency extraction when only syntax edits are needed (ignored when 'ctxColumnIR' is True).
     , ctxSqliteValidationReads :: !Bool
     -- ^ Keep written column references in stored SQLite trigger reads, even alongside a whole-row read.
+    , ctxDuckMacroNames :: !(Set (Core.DuckMacroKind, Core.Ident))
+    -- ^ Candidate spellings only. The catalog resolves scope and lifetime.
+    , ctxDuckOnlyMacroDDL :: !Bool
+    -- ^ All parsed routine DDL consists of catalog-tracked DuckDB macros.
     , ctxPureTableEnabled :: !Bool
     -- ^ Whether pure built-in functions may lift routine fences; disabled script-wide on any routine DDL or parse error.
     }
@@ -244,6 +250,8 @@ makeAnalysisContext options source unitSpan tokens pureTableEnabled =
         , ctxSqliteValidationReads = False
         , ctxSyntaxEdits = parseSyntaxEdits options
         , ctxSyntaxOnly = parseSyntaxOnly options
+        , ctxDuckMacroNames = Set.empty
+        , ctxDuckOnlyMacroDDL = False
         , ctxPureTableEnabled = pureTableEnabled
         }
     where

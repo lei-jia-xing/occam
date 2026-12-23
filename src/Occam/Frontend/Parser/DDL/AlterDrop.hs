@@ -84,6 +84,7 @@ dropTargetKind = \case
     DropPolicy -> ObjPolicy
     DropRule -> ObjRule
     DropMacro -> ObjMacro
+    DropTableMacro -> ObjMacro
     DropDomain -> ObjDomain
     DropType -> ObjType
     DropDictionary -> ObjDictionary
@@ -247,7 +248,10 @@ parseDropObjectWord upper objTok =
             "CONVERSION" -> step ObjConversion DropConversion
             "POLICY" -> step ObjPolicy DropPolicy
             "RULE" -> step ObjRule DropRule
-            "MACRO" -> step ObjMacro DropMacro
+            "MACRO" -> do
+                _ <- step ObjMacro DropMacro
+                table <- isJust <$> matchWordCI "TABLE"
+                pure (if table then DropTableMacro else DropMacro)
             "DOMAIN" -> step ObjDomain DropDomain
             "TYPE" -> step ObjType DropType
             "DICTIONARY" -> step ObjDictionary DropDictionary

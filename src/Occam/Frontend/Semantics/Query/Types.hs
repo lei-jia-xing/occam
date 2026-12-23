@@ -129,6 +129,7 @@ data VisitorState = VisitorState
     , vsStoredPeerInputs :: ![(ByteSpan, StoredPeerUse)]
     , vsMySQLTableAccess :: ![ByteSpan]
     , vsMariaDBSystemTime :: ![ByteSpan]
+    , vsDuckMacroCalls :: ![Core.DuckMacroCall]
     , vsHasFunction :: !Bool
     , vsSqliteLike :: !Bool
     , vsObjectAliasCast :: !Bool

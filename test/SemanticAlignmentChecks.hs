@@ -83,6 +83,7 @@ import Occam.Proposals (buildRelaxedGraph)
 import Occam.Slicer (backwardSliceFast)
 import Occam.StaticAnalysis (SliceDirection (SliceBackward), staticSliceSQL)
 import SemanticAlignmentChecks.ClickHouse qualified as ClickHouse
+import SemanticAlignmentChecks.DuckDB (duckdbSliceTests)
 import SemanticAlignmentChecks.SliceAssertions (
     parseAndSlice,
     relaxedBackwardSlice,
@@ -96,7 +97,8 @@ tests :: TestTree
 tests =
     testGroup
         "Multi-engine semantic alignment"
-        [ catalogSourceTests
+        [ duckdbSliceTests Nothing
+        , catalogSourceTests
         , catalogHistoryTests
         , temporaryIndexTests
         , viewNameTests
@@ -4960,7 +4962,8 @@ duckdbSemanticTests :: TestTree
 duckdbSemanticTests =
     testGroup
         "DuckDB 2.0.1 live semantic alignment"
-        [ updateReturningTests DuckDB (Just execDuckOrFail)
+        [ duckdbSliceTests (Just execDuckOrFail)
+        , updateReturningTests DuckDB (Just execDuckOrFail)
         , conflictReturningTests DuckDB (Just execDuckOrFail)
         , testCase "DuckDB a temporary index with the same name cannot steal the conflict key" $ do
             let sql =
