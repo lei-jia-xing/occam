@@ -411,19 +411,6 @@ data TruncateStmt = TruncateStmt
     }
     deriving (Eq, Ord, Show)
 
--- | DuckDB PIVOT/UNPIVOT statement.
-data PivotStmt = PivotStmt
-    { pivotIsUnpivot :: !Bool
-    , pivotSource :: !(Located TableRef)
-    , pivotOn :: ![Located Expr]
-    , pivotIn :: ![Located Expr]
-    , pivotUsing :: ![Located SelectItem]
-    , pivotGroupBy :: ![Located Expr]
-    , pivotIntoName :: !(Maybe (Located NamePart))
-    , pivotIntoValue :: !(Maybe (Located NamePart))
-    }
-    deriving (Eq, Show)
-
 -- | ClickHouse/MySQL OPTIMIZE TABLE statement.
 data OptimizeStmt = OptimizeStmt
     { optimizeTable :: !(Located Name)

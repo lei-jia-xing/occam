@@ -5046,6 +5046,60 @@ duckdbSemanticTests =
         "DuckDB 2.0.1 live semantic alignment"
         [ duckdbSliceTests (Just execDuckOrFail)
         , updateReturningTests DuckDB (Just execDuckOrFail)
+        , testCase "fixed PIVOT aggregate aliases keep grouping and positional column order" $
+            forM_ ["AS p ORDER BY p.id", "AS p(i,zz,a2,b2) ORDER BY i"] $ \suffix -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(id INT,k VARCHAR,v INT,z INT);"
+                            , "INSERT INTO t VALUES (1,'a',10,7),(1,'b',20,7),(2,'c',30,8);"
+                            , "SELECT p.* FROM t PIVOT(sum(v) AS sales FOR k IN ('a','b' AS bb)) " <> suffix <> ";"
+                            ]
+                (parsed, _, _, cut) <- parseAndSlice DuckDB sql 3
+                assertBool "not a fallback" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                forM_
+                    [sql, cut]
+                    ( assertEqual
+                        "actual mapping"
+                        [[Number 1, Number 7, Number 10, Number 20], [Number 2, Number 8, Null, Null]]
+                        <=< execDuckOrFail
+                    )
+        , testCase "nested simplified PIVOT and UNPIVOT retain their input without guessing dynamic outputs" $ do
+            let setup =
+                    [ "CREATE TABLE t(id INT, k VARCHAR, v INT, z INT);"
+                    , "INSERT INTO t VALUES (1,'a',10,7),(1,'b',20,7),(2,'c',30,8);"
+                    , "CREATE TABLE unrelated(i INT);"
+                    ]
+            forM_
+                [
+                    ( "SELECT p.* FROM (PIVOT t ON k USING sum(v) AS sales) p ORDER BY id;"
+                    , [[Number 1, Number 7, Number 10, Number 20, Null], [Number 2, Number 8, Null, Null, Number 30]]
+                    )
+                ,
+                    ( "SELECT kind, val FROM (UNPIVOT t ON v,z INTO NAME kind VALUE val) u WHERE id=2 ORDER BY kind;"
+                    , [[String "v", Number 30], [String "z", Number 8]]
+                    )
+                ]
+                $ \(query, expected) -> do
+                    let sql = BSC.unlines (setup ++ [query])
+                    (parsed, _, _, cut) <- parseAndSlice DuckDB sql 4
+                    assertBool "no parse fallback" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertBool "unrelated table is not required" (not ("unrelated" `BSC.isInfixOf` cut))
+                    forM_ [sql, cut] (assertEqual (show query) expected <=< execDuckOrFail)
+        , testCase "standard fixed PIVOT and UNPIVOT preserve original issue rows"
+            $ forM_
+                [ ("SELECT * FROM (SELECT 'a' AS k,1 AS v) s PIVOT(sum(v) FOR k IN ('a'));", [[Number 1]])
+                ,
+                    ( "SELECT * FROM (VALUES (1,2),(3,4)) t(a,b) UNPIVOT(v FOR k IN (a AS aa,b AS bb));"
+                    , [[String "aa", Number 1], [String "bb", Number 2], [String "aa", Number 3], [String "bb", Number 4]]
+                    )
+                ]
+            $ \(query, expected) -> do
+                let sql = BSC.unlines ["CREATE TABLE noise(x INT);", query]
+                (parsed, _, _, cut) <- parseAndSlice DuckDB sql 2
+                assertBool
+                    "no fallback to unknown statement"
+                    (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                forM_ [sql, cut] (assertEqual (show query) expected <=< execDuckOrFail)
         , conflictReturningTests DuckDB (Just execDuckOrFail)
         , testCase "positional MERGE follows altered declaration order and skips a generated slot" $
             forM_ ["INSERT", "INSERT BY POSITION"] $ \action -> do

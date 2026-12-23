@@ -17,7 +17,7 @@ module Occam.Frontend.Parser.Stmt.DML (
     parseUse,
 ) where
 
-import Control.Monad (forM_, guard, unless, when)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Data.ByteString.Char8 qualified as BSC
@@ -30,13 +30,12 @@ import Occam.Frontend.AST.DML
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.AST.Statement (Statement (..))
-import Occam.Frontend.Context (unquoteNamePart)
 import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query
+import Occam.Frontend.Parser.Query.Output (closedMergeOutput)
 import Occam.Frontend.Span (ByteSpan, Located (..), spanIsEmpty)
-import Occam.Parser.Dialect (CaseFolding (FoldAsciiLower), applyCaseFolding)
 import Occam.Parser.Grammar (
     AssignmentTargetStyle (..),
     DmlGrammar (..),
@@ -859,24 +858,6 @@ parseMergeClauses :: TableRef -> P [Located MergeClause]
 parseMergeClauses source = (:) <$> clause <*> manyWhile (wordIsCurrent "WHEN") clause
     where
         clause = parseMergeClause source
-
--- A derived relation's column aliases replace a prefix of its output.
--- DuckDB uniquifies repeated names; defer those instead of naming the wrong target.
-closedMergeOutput :: TableRef -> Maybe [Located NamePart]
-closedMergeOutput source = do
-    guard (null (tableRefJoins source) && isNothing (tableRefOrdinality source))
-    TableSourceSubquery (L _ query) <- pure (locValue (tableRefSource source))
-    QueryBodySelect core <- pure (locValue (queryBody query))
-    names <- traverse (scalarName . locValue) (selectItems core)
-    let aliases = maybe [] (aliasColumns . locValue) (tableRefAlias source)
-        output = aliases ++ drop (length aliases) names
-        keys = map (applyCaseFolding FoldAsciiLower . unquoteNamePart . locValue) output
-    guard (length aliases <= length names && HashSet.size (HashSet.fromList keys) == length keys)
-    pure output
-    where
-        scalarName item = do
-            guard (knownScalarOutput (locValue (selectItemExpr item)))
-            writtenOutputName item
 
 parseMergeClause :: TableRef -> P (Located MergeClause)
 parseMergeClause source = withLocated do

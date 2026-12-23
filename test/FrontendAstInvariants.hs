@@ -112,6 +112,8 @@ deriving instance Data GroupByExpansion
 deriving instance Data GroupByQuantifier
 deriving instance Data FromClause
 deriving instance Data RowsFromItem
+deriving instance Data UnpivotSpec
+deriving instance Data FixedPivotSpec
 deriving instance Data FunctionRecordColumn
 deriving instance Data TableRef
 deriving instance Data MariaDBSystemTime

@@ -1569,6 +1569,28 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
     case src of
         AST.TableSourceLateral (L _ inner) ->
             visitTableSource True factorIdx onlyFlag mAlias (L srcSpan inner)
+        AST.TableSourceSimplifiedPivot (L _ p) -> do
+            parent <- currentAliasScope
+            withLocalBindings parent $ \_ -> visitPivot p
+            recordAliasOpt mAlias Nothing
+        AST.TableSourceFixedPivot inner inputAlias spec -> do
+            parent <- currentAliasScope
+            withLocalBindings parent $ \_ -> do
+                visitTableSource lateral factorIdx onlyFlag inputAlias inner
+                recordStars ctx [StarAll]
+                visitLocatedExpr (AST.fixedPivotAggregate spec)
+            case mAlias of
+                Nothing -> recordOpaqueNamedAlias "__unnamed_pivot"
+                Just (L _ written) -> recordAlias written Nothing
+        AST.TableSourceUnpivot inner inputAlias _ -> do
+            parent <- currentAliasScope
+            withLocalBindings parent $ \_ -> do
+                visitTableSource lateral factorIdx onlyFlag inputAlias inner
+                recordStars ctx [StarAll]
+            -- The transform hides its input alias even without an explicit alias.
+            case mAlias of
+                Nothing -> recordOpaqueNamedAlias "__unnamed_pivot"
+                Just (L _ written) -> recordAlias written Nothing
         AST.TableSourceName name -> recordNamedRelation LookupRelation factorIdx onlyFlag mAlias name
         AST.TableSourceFunction (L _ fn) -> do
             visitTableFunction ctx fn >>= recordAliasOpt mAlias

@@ -170,6 +170,9 @@ parseTableSample style source alias = case style of
             case locValue source of
                 TableSourceParens _ -> invalidSource tok
                 TableSourceLateral _ -> invalidSource tok
+                TableSourceUnpivot {} -> invalidSource tok
+                TableSourceSimplifiedPivot {} -> invalidSource tok
+                TableSourceFixedPivot {} -> invalidSource tok
                 TableSourceValues _ | isNothing alias -> invalidSource tok
                 _ -> pure ()
             sample <- parseDuckDBSampleSpec

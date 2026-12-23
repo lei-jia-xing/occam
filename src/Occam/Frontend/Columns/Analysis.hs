@@ -651,6 +651,27 @@ collectStmtStars profile rules = walkStmt Set.empty
                     )
             AST.TableSourceSubquery (L _ q) -> (aliasedEntries mAlias, walkQuery ctes q)
             AST.TableSourceLateral (L _ inner) -> collectTableSource ctes mAlias inner
+            AST.TableSourceSimplifiedPivot (L _ p) ->
+                let (entries, acc) = collectTableRef ctes (locValue (AST.pivotSource p))
+                 in ( aliasedEntries mAlias
+                    , combineStar
+                        ( acc
+                            : ([nr | BaseFrom nr _ <- entries], False)
+                            : map (walkExpr ctes . locValue) (AST.pivotExpressions p)
+                        )
+                    )
+            AST.TableSourceFixedPivot (L _ inner) inputAlias spec ->
+                let (entries, acc) = collectTableSource ctes inputAlias inner
+                 in ( aliasedEntries mAlias
+                    , combineStar
+                        [ acc
+                        , ([nr | BaseFrom nr _ <- entries], False)
+                        , walkExpr ctes (locValue (AST.fixedPivotAggregate spec))
+                        ]
+                    )
+            AST.TableSourceUnpivot (L _ inner) inputAlias _ ->
+                let (entries, acc) = collectTableSource ctes inputAlias inner
+                 in (aliasedEntries mAlias, combineStar [acc, ([nr | BaseFrom nr _ <- entries], False)])
             AST.TableSourceParens fc ->
                 let (entries, acc) = collectFrom ctes fc
                  in (entries, combineStar [acc, ([], projParenAliasedSourceComposite projection && isJust mAlias)])

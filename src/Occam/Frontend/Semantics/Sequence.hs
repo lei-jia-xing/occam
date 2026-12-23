@@ -584,6 +584,14 @@ visitQuerySeq ctx q st0 =
             AST.TableSourceSpecialFunc _ exprs -> foldl' (\a (L s e) -> visitExprSeq ctx s e a) acc exprs
             AST.TableSourceParens fc -> visitFromSeq acc fc
             AST.TableSourceLateral (L _ inner) -> visitTableSourceSeq acc inner
+            AST.TableSourceSimplifiedPivot (L _ p) ->
+                foldl'
+                    (\a (L sp e) -> visitExprSeq ctx sp e a)
+                    (visitTableRefSeq acc (locValue (AST.pivotSource p)))
+                    (AST.pivotExpressions p)
+            AST.TableSourceFixedPivot (L _ inner) _ spec ->
+                let L sp e = AST.fixedPivotAggregate spec in visitExprSeq ctx sp e (visitTableSourceSeq acc inner)
+            AST.TableSourceUnpivot (L _ inner) _ _ -> visitTableSourceSeq acc inner
         visitSampleSeq acc smp =
             foldl' (\a (L s expr) -> visitExprSeq ctx s expr a) acc (AST.tableSampleExpressions smp)
         visitJoinSeq acc (L _ j) =
