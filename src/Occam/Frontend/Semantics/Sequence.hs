@@ -309,7 +309,7 @@ recordSequenceExpr ctx sp expr st = case sequenceExprEffect ctx expr of
         plainLiteral AST.ExprLiteral {} = True
         plainLiteral _ = False
 
--- | Extract sequence effects for evaluated DDL statements (CTAS, matviews, ADD COLUMN DEFAULT).
+-- | Extract sequence effects for evaluated DDL statements (CTAS, matviews, ADD COLUMN DEFAULT, DuckDB TYPE USING).
 sequenceEffectsForStatement :: AnalysisContext -> AST.Statement -> SequenceState
 sequenceEffectsForStatement ctx stmt = case stmt of
     AST.StatementCreate (L _ create) -> case locValue (AST.createObject create) of
@@ -329,6 +329,8 @@ sequenceEffectsForStatement ctx stmt = case stmt of
     where
         visitAlterAction st (L _ action) = case action of
             AST.AlterAddColumn _ cols _ -> foldl' (visitColDefaults ctx) st cols
+            AST.AlterAlterColumn _ (AST.AlterType _ (Just (L sp expr)))
+                | ctxDialect ctx == DuckDB -> visitExprSeq ctx sp expr st
             _ -> st
 
 -- Both engines require the sequence when defining a DEFAULT, without

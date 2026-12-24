@@ -100,6 +100,34 @@ duckdbSliceTests replay =
                 [seqStmt, tick, nested, "CREATE TABLE observed AS SELECT nested() AS i;", obs]
                 [1 .. 5]
                 [[Number 41]]
+        , testCase "ALTER COLUMN TYPE USING rewrites rows and evaluates sequences and macros" do
+            let seqStmt = "CREATE SEQUENCE s START 40;"
+                table = "CREATE TABLE t(x INTEGER);"
+                insert = "INSERT INTO t VALUES (7),(8),(9);"
+                using = "ALTER TABLE t ALTER COLUMN x SET DATA TYPE BIGINT USING nextval('s');"
+                obs = "SELECT currval('s');"
+                rows = "SELECT x FROM t ORDER BY x;"
+            checkSlice [seqStmt, table, insert, using, obs] [1 .. 5] [[Number 42]]
+            checkSlice [seqStmt, table, insert, using, rows] [1 .. 5] [[Number 40], [Number 41], [Number 42]]
+            checkSlice
+                [ seqStmt
+                , table
+                , insert
+                , "CREATE MACRO tick() AS nextval('s');"
+                , "ALTER TABLE t ALTER x TYPE BIGINT USING tick();"
+                , obs
+                ]
+                [1 .. 6]
+                [[Number 42]]
+            checkSlice
+                [ table
+                , insert
+                , "CREATE TABLE unrelated(y INT);"
+                , "ALTER TABLE t ALTER COLUMN x SET TYPE BIGINT USING x + 1;"
+                , rows
+                ]
+                [1, 2, 4, 5]
+                [[Number 8], [Number 9], [Number 10]]
         , testCase "live catalogs retain deferred sequence writes but not pure or schema-only reads" do
             let seqStmt = "CREATE SEQUENCE s START 17;"
                 tick = "CREATE MACRO tick() AS nextval('s');"
