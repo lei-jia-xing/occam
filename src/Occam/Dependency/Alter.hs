@@ -1134,7 +1134,8 @@ applyAddColumn session sid key (catalog, relation) addition =
                     }
         installed = installColumnInputs session catalog sid relation stored
         withOldParts
-            | StoredReadDefault OnInsert inputs <- columnDefault stored
+            | sessDefaultRelationSchema session /= Just DuckDBMain
+            , StoredReadDefault OnInsert inputs <- columnDefault stored
             , not freshWithoutWrites =
                 -- An ADD can leave pre-existing parts without a stored value.
                 -- Keep the same expression's possible read-time inputs.

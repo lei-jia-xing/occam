@@ -374,8 +374,7 @@ columnDefinition ctx col =
                 | Just (timing, ref) <- pgDefaultSequence ctx expr ->
                     (nn, Core.PgSequenceDefault timing ref, gen, refs, cons)
                 | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, refs, cons)
-                | ctxDialect ctx == ClickHouse
-                , let effects = storedColumnReads ctx arg
+                | let effects = storedColumnReads ctx arg
                 , not (Set.null effects) ->
                     (nn, Core.StoredReadDefault Core.OnInsert effects, gen, refs, cons)
                 | hd == Core.AutoIncrementDefault -> acc

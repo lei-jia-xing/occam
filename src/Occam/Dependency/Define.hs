@@ -41,6 +41,8 @@ import Occam.Core.Schema (
     CheckAlterPolicy (..),
     ColumnDef (..),
     ColumnDefault (..),
+    ColumnReadInput (StoredObservation),
+    ColumnReadTiming (OnInsert),
     ColumnStorageFeature (..),
     Constraint (..),
     DomainDef (..),
@@ -81,7 +83,7 @@ import Occam.Core.Schema (
     ViewColumnLineage (..),
     ViewDef (..),
     ViewInsertProjection (..),
-    ViewReadEffect (ObserveLiveCatalog),
+    ViewReadEffect (ObserveLiveCatalog, WriteStoredSequence),
     mysqlDefaultEngineSetting,
     nameText,
     scanOrderReadCandidate,
@@ -361,18 +363,22 @@ installColumnInputs session catalog sid relation column =
                     OwnedSequenceDefault -> Set.insert (columnName column) (relOwnedSequenceColumns relation)
                     _ -> relOwnedSequenceColumns relation
             , relColumnReadEffects = case columnDefault column of
-                StoredReadDefault timing effects ->
-                    Map.insertWith
-                        Set.union
-                        (columnName column)
-                        (Set.map (timing,) effects)
-                        (relColumnReadEffects relation)
+                StoredReadDefault timing effects
+                    | let delayed = Set.filter (not . isBoundWrite) effects
+                    , not (Set.null delayed) ->
+                        Map.insertWith
+                            Set.union
+                            (columnName column)
+                            (Set.map (timing,) delayed)
+                            (relColumnReadEffects relation)
                 -- A MODIFY can fail or retain the old default; these are possible reads.
                 _ -> relColumnReadEffects relation
             , relBoundDefaultSequences = case columnDefault column of
-                BoundSequenceDefault ref -> bindDefaultSequence session catalog (columnName column) ref relation
                 LateMariaSequenceDefault ref -> bindLateMariaDefault session catalog (columnName column) ref relation
-                _ -> Map.delete (columnName column) (relBoundDefaultSequences relation)
+                _
+                    | not (null boundWrites) ->
+                        bindDefaultSequences session catalog (columnName column) boundWrites relation
+                    | otherwise -> Map.delete (columnName column) (relBoundDefaultSequences relation)
             , relPossibleDefaultSequences = case columnDefault column of
                 DuckMacroDefault calls -> bindMacroDefault session catalog (columnName column) calls relation
                 _ -> Map.delete (columnName column) (relPossibleDefaultSequences relation)
@@ -385,6 +391,18 @@ installColumnInputs session catalog sid relation column =
                     _ -> Map.delete (columnName column) (relSequenceDefaults relation)
             }
     where
+        -- Unlike virtual generated columns, DuckDB DEFAULT sequence calls
+        -- bind during definition, even when nested inside scalar expressions.
+        boundWrites = case columnDefault column of
+            BoundSequenceDefault ref -> [ref]
+            StoredReadDefault OnInsert effects
+                | sessDefaultRelationSchema session == Just DuckDBMain ->
+                    [ sequenceWriteTarget write
+                    | StoredObservation (WriteStoredSequence write) <- Set.toList effects
+                    ]
+            _ -> []
+        isBoundWrite (StoredObservation (WriteStoredSequence write)) = sequenceWriteTarget write `elem` boundWrites
+        isBoundWrite _ = False
         installPg = case columnDefault column of
             PgSequenceDefault timing ref -> installPgDefault session catalog (columnName column) timing ref
             _ -> id
@@ -440,13 +458,24 @@ bindDefaultSequence ::
     NameRef ->
     RelationState ->
     Map.Map Ident (Set DefaultSequenceBinding)
-bindDefaultSequence session catalog column target relation =
+bindDefaultSequence session catalog column target = bindDefaultSequences session catalog column [target]
+
+bindDefaultSequences ::
+    SessionState ->
+    Catalog ->
+    Ident ->
+    [NameRef] ->
+    RelationState ->
+    Map.Map Ident (Set DefaultSequenceBinding)
+bindDefaultSequences session catalog column targets relation =
     Map.insert column owners (relBoundDefaultSequences relation)
     where
         owners =
-            foldMap
-                (\(key, origin) -> Set.singleton (BoundSequenceSlot key origin))
-                (boundDuckDBSequence session catalog target)
+            Set.fromList
+                [ BoundSequenceSlot key origin
+                | target <- targets
+                , (key, origin) <- maybeToList (boundDuckDBSequence session catalog target)
+                ]
 
 -- MariaDB validates the sequence during definition, then stores the name
 -- in that definition's current database. A later execution rebinds that
@@ -654,7 +683,7 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
             then recordForeignKeyRemovals session sid key catalog installed
             else installed
 
--- MySQL-family LIKE copies index definitions and generated expressions
+-- MySQL-family LIKE copies indexes, generated expressions and defaults
 -- at creation, not rows, foreign keys, triggers, or future source DDL.
 mysqlLikeSnapshot ::
     StatementId ->
@@ -668,6 +697,7 @@ mysqlLikeSnapshot sid target catalog source initial =
         { relGeneratedInputs = relGeneratedInputs source
         , relDefaultInputs = relDefaultInputs source
         , relColumnStorageFeatures = relColumnStorageFeatures source
+        , relBoundDefaultSequences = relBoundDefaultSequences source
         , relSequenceDefaults = TableCounter sid <$ relSequenceDefaults source
         , relRollbackPolicy = policy
         }
