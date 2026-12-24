@@ -10,8 +10,6 @@ module Occam.Dependency.Define (
     bindMacroDefault,
     bindLateMariaDefault,
     installPgDefault,
-    resolvedSourceKeys,
-    unresolvedSourceRefs,
     installInFreeSqliteSlot,
     processDefineTable,
     processDefineView,
@@ -268,44 +266,21 @@ tableConstraintValues definition =
            , foreignKey <- columnReferences column
            ]
 
-resolvedSourceKeysWith ::
-    (SessionState -> Catalog -> NameRef -> [RelationKey]) ->
-    SessionState ->
+{- | A source with candidate names but no live relation is still unresolved.
+Tables and views select different lookup scopes, but share this decision.
+-}
+classifySources ::
+    (NameRef -> [RelationKey]) ->
     Catalog ->
     [ReadFact] ->
-    Set RelationKey
-resolvedSourceKeysWith resolveFn session catalog readFacts =
-    Set.fromList
-        [ key
-        | readFact <- readFacts
-        , key <- resolveFn session catalog (readSource readFact)
-        , Map.member key (catalogRelations catalog)
-        ]
-
--- | Resolve read-fact sources to currently present relation keys.
-resolvedSourceKeys :: SessionState -> Catalog -> [ReadFact] -> Set RelationKey
-resolvedSourceKeys = resolvedSourceKeysWith resolveRelationKeys
-
-unresolvedSourceRefsWith ::
-    (SessionState -> Catalog -> NameRef -> [RelationKey]) ->
-    SessionState ->
-    Catalog ->
-    [ReadFact] ->
-    Set NameRef
-unresolvedSourceRefsWith resolveFn session catalog readFacts =
-    Set.fromList
-        [ readSource readFact
-        | readFact <- readFacts
-        , null
-            [ key
-            | key <- resolveFn session catalog (readSource readFact)
-            , Map.member key (catalogRelations catalog)
-            ]
-        ]
-
--- | Return read-fact names that do not resolve to a present relation.
-unresolvedSourceRefs :: SessionState -> Catalog -> [ReadFact] -> Set NameRef
-unresolvedSourceRefs = unresolvedSourceRefsWith resolveRelationKeys
+    (Set RelationKey, Set NameRef)
+classifySources resolve catalog = foldMap classify
+    where
+        classify fact =
+            let ref = readSource fact
+             in case filter (`Map.member` catalogRelations catalog) (resolve ref) of
+                    [] -> (Set.empty, Set.singleton ref)
+                    keys -> (Set.fromList keys, Set.empty)
 
 -- Tables, views, indexes
 
@@ -590,7 +565,8 @@ definedTableRelation sid frameId session catalog key definition unresolved copie
         , relDeferredReadEffects = if observesCatalog then Set.singleton ObserveLiveCatalog else Set.empty
         , relSqliteStorage = tableSqliteStorage definition
         , relSqliteVirtualModule = tableSqliteVirtualModule definition
-        , relSources = resolvedSourceKeys session catalog (tableSources definition)
+        , relSources =
+            fst (classifySources (resolveRelationKeys session catalog) catalog (tableSources definition))
         , relUnresolvedSources = unresolved
         , relSourceReads = tableSources definition
         , relFromQuery = tableFromQuery definition
@@ -1044,8 +1020,9 @@ processDefineTable scan sid definition =
                 addTouches
                     (concatMap relationTouchKeys (key : boundDuckParents))
                     (addDeps deps evalReads)
-            unresolved = unresolvedSourceRefs session catalog (tableSources definition)
-            missingLikeSources = unresolvedSourceRefs session catalog likeReads
+            missingSources = snd . classifySources (resolveRelationKeys session catalog) catalog
+            unresolved = missingSources (tableSources definition)
+            missingLikeSources = missingSources likeReads
             eval2 =
                 addUnresolvedSourceBarriers
                     "table"
@@ -1387,12 +1364,11 @@ processDefineView sid definition =
                         )
                         evalReads
                     )
-            unresolved = unresolvedSourceRefsWith resolveSource session catalog (viewSources definition)
+            (sources, unresolved) = classifySources (resolveSource session catalog) catalog (viewSources definition)
             eval2 = addUnresolvedSourceBarriers "view" (viewName definition) unresolved eval1
             kind
                 | viewMaterialized definition = MaterializedViewRelation
                 | otherwise = ViewRelation
-            sources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
             projection = bindInsertProjection catalog sources definition
             relation =
                 (newRelation kind)
