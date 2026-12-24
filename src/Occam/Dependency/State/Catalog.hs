@@ -118,9 +118,9 @@ import Occam.Core.Schema (
     nameLast,
  )
 import Occam.Core.Semantics (
+    DefaultSelection,
     SqliteHeaderDatabase,
     SqliteHeaderField,
-    SuppliedColumns,
     TriggerBody,
     TriggerEvent,
     TriggerTiming,
@@ -363,8 +363,8 @@ data RuleRoute = RuleRoute
     , ruleEffect :: !RuleEffect
     , ruleDestination :: !(RelationKey, StatementId)
     , ruleReads :: ![RuleRead]
-    , ruleDefaults :: ![SuppliedColumns]
-    -- ^ Supplied columns of each default evaluation on the destination.
+    , ruleDefaults :: ![DefaultSelection]
+    -- ^ Column selection of each default evaluation on the destination.
     }
     deriving (Eq, Ord, Show)
 

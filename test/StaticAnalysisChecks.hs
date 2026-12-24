@@ -313,6 +313,38 @@ tests =
                     parsed <- parseOrFail dialect ("SELECT " <> expr <> ";")
                     let ops = concatMap (maybe [] (factOps . factSemantics) . unitFacts) (parsedUnits parsed)
                     assertEqual (show dialect <> ": " <> BSC.unpack expr) (dialect == MariaDB) (any mariaEffect ops)
+        , testCase "MySQL MERGE storage routes preserve live reads and member writes, not ordinary engines" $ do
+            let a = "CREATE TABLE a(x INT) ENGINE=MyISAM;"
+                ordinary = "CREATE TABLE m(x INT) ENGINE=MyISAM;"
+                route = "CREATE TABLE m(x INT) ENGINE=MRG_MyISAM UNION=(a) INSERT_METHOD=FIRST;"
+                insertM = "INSERT INTO m VALUES(7);"
+                countA = "SELECT COUNT(*) FROM a;"
+                check dialect rows root want = do
+                    let sql = BSC.unlines rows
+                    parsed <- parseOrFail dialect sql
+                    let units = parsedUnits parsed
+                        statements = map unitStatement units
+                        session = parsedInitialSession parsed
+                        (graph, _, _, _) = analyzeStatementsForLint session units
+                        relaxed = buildRelaxedGraph session statements graph
+                        (kept, _) = staticSliceSQL sql statements relaxed SliceBackward (IntSet.singleton root)
+                    assertBool "all statements modeled by the parser" (not (any (isJust . unitParseError) units))
+                    assertEqual (show rows) want (map (unStatementId . stmtId) kept)
+            forM_ [MySQL, MariaDB] \d -> do
+                check d [a, route, insertM, countA] 4 [1 .. 4]
+                check d [a, route, "INSERT INTO a VALUES(7);", "SELECT * FROM m;"] 4 [1 .. 4]
+                check
+                    d
+                    [a, ordinary, "ALTER TABLE m ENGINE=MERGE UNION=(a) INSERT_METHOD LAST;", insertM, countA]
+                    5
+                    [1 .. 5]
+                let implicit = "CREATE TABLE m(x INT) UNION=(a) INSERT_METHOD=LAST;"
+                check d [a, "SET SESSION default_storage_engine=MERGE;", implicit, insertM, countA] 5 [1 .. 5]
+                check d [a, countA, route, insertM] 2 [1, 2]
+                forM_
+                    [ordinary, "CREATE TABLE m(x INT) ENGINE=InnoDB;", "CREATE TABLE m(x INT) ENGINE=MyISAM UNION=(a);"]
+                    \table ->
+                        check d [a, table, insertM, countA] 4 [1, 4]
         , testCase "MariaDB previous sequence value follows NEXT and executed defaults only" $ do
             let def = "CREATE SEQUENCE s START WITH 70 CACHE 1;"
                 unrelated = "CREATE TABLE noise(i INT);"

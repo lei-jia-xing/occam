@@ -975,6 +975,7 @@ parseTableOption = withLocated do
     where
         optionValueWords =
             [ "ENGINE"
+            , "INSERT_METHOD"
             , "CHARSET"
             , "COLLATE"
             , "AUTO_INCREMENT"

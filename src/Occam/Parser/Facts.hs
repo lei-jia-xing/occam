@@ -378,6 +378,7 @@ barrierReasonName reason = case reason of
     MariaDBRowCountBarrier -> "MariaDBRowCountBarrier"
     MariaDBRowsExaminedBarrier -> "MariaDBRowsExaminedBarrier"
     MariaDBAnonymousBlockBarrier -> "MariaDBAnonymousBlockBarrier"
+    MySQLMergeTableBarrier -> "MySQLMergeTableBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
     UnmodeledMergeEngineSourcesBarrier -> "UnmodeledMergeEngineSourcesBarrier"
 

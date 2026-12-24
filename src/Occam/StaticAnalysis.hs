@@ -60,7 +60,12 @@ import Occam.Core.Schema (
     nameText,
  )
 import Occam.Core.Semantics (
-    BarrierReason (MariaDBAnonymousBlockBarrier, UnknownDDLBarrier, UnknownStatementBarrier),
+    BarrierReason (
+        MariaDBAnonymousBlockBarrier,
+        MySQLMergeTableBarrier,
+        UnknownDDLBarrier,
+        UnknownStatementBarrier
+    ),
     CatalogOp (..),
     ScopedBarrier (barrierReason),
     SemanticFacts (factBarriers, factOps),
@@ -337,6 +342,7 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
             UnknownStatementBarrier -> True
             UnknownDDLBarrier -> True
             MariaDBAnonymousBlockBarrier -> True
+            MySQLMergeTableBarrier -> True
             _ -> False
 
         stmtList = map unitStatement units
@@ -575,7 +581,7 @@ opTargetNames = \case
     CheckCatalogWriteOp _ -> []
     WriteDataOp dw -> [nameRefName (dataWriteTarget dw)]
     PurgeMariaDBHistoryOp target _ -> [nameRefName target]
-    EvaluateDefaultsExcept _ _ -> []
+    EvaluateColumnDefaults _ _ -> []
     WriteSequenceOp sw -> [nameRefName (sequenceWriteTarget sw)]
     MayAdvancePgSequenceOp target -> [nameRefName target]
     AdvanceMariaSequenceOp target -> [nameRefName target]

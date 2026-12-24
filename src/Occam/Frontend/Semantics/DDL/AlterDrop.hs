@@ -7,7 +7,7 @@ module Occam.Frontend.Semantics.DDL.AlterDrop (
 ) where
 
 import Data.Foldable qualified as Foldable
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -39,6 +39,7 @@ import Occam.Frontend.Semantics.DDL.Create (
     indexRef,
     indexSchemaPlacement,
     mysqlEngineOption,
+    mysqlMergeTableBarrier,
     nonUniqueIndexConstraint,
     qualifyRename,
     triggerRef,
@@ -257,7 +258,9 @@ alterRelationFacts ctx visitor stmt baseFacts = case relationRef ctx (locValue (
             ]
             baseFacts
     Just table ->
-        let (changes, ops, barriers) = Foldable.foldl' (stepAction table) ([], [], []) (AST.alterActions stmt)
+        let options = [opt | L _ (AST.AlterTableOption (L _ opt)) <- AST.alterActions stmt]
+            route = maybeToList (mysqlMergeTableBarrier ctx options)
+            (changes, ops, barriers) = Foldable.foldl' (stepAction table) ([], [], route) (AST.alterActions stmt)
             alterOp =
                 [ Core.AlterTableOp
                     (Core.AlterTable table requiredKind (AST.alterOnly stmt) (AST.alterIfExists stmt) changes)

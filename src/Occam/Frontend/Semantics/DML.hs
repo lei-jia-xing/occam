@@ -36,6 +36,7 @@ import Occam.Frontend.Context (
     unquoteNamePart,
     unsafeSliceSource,
  )
+import Occam.Frontend.Semantics.Builtin (isUnmodifiedCall)
 import Occam.Frontend.Semantics.Expr (
     conflictExprColumns,
     duplicateExprColumns,
@@ -136,10 +137,12 @@ insertInputColumns ctx ins = case AST.insertSource ins of
     _ -> map (canonicalIdent ctx IdentColumn . locValue) (AST.insertColumns ins)
 
 assignmentColumns :: AnalysisContext -> [Located AST.Assignment] -> [Core.Ident]
-assignmentColumns ctx assigns =
+assignmentColumns ctx = assignmentNames ctx . concatMap (AST.assignmentTargetNames . locValue)
+
+assignmentNames :: AnalysisContext -> [Located AST.Name] -> [Core.Ident]
+assignmentNames ctx names =
     [ col
-    | L _ asgn <- assigns
-    , target <- AST.assignmentTargetNames asgn
+    | target <- names
     , Just name <- [nameFromAST ctx IdentColumn (locValue target)]
     , Just col <- [listToMaybe (reverse (Core.nameParts name))]
     ]
@@ -270,6 +273,36 @@ defaultReads :: Core.NameRef -> [Core.Ident] -> [Core.ReadFact]
 defaultReads target columns =
     [Core.ReadFact target Core.ReadColumnDefaults (dedupPreserve columns) False | not (null columns)]
 
+-- Unlike an INSERT, UPDATE through a PostgreSQL view evaluates the
+-- written view column's own default (or NULL), not a base-table default.
+assignmentDefaultEffects ::
+    AnalysisContext -> Core.NameRef -> [Located AST.Assignment] -> [Core.CatalogOp]
+assignmentDefaultEffects ctx target assignments
+    | ctxDialect ctx == PostgreSQL =
+        [ Core.EvaluateColumnDefaults target (Core.DefaultsAssigned columns)
+        | let columns = dedupPreserve (assignmentNames ctx (concatMap (writtenDefaults . locValue) assignments))
+        , not (null columns)
+        ]
+    | otherwise = []
+    where
+        writtenDefaults asgn = case (locValue (AST.assignTarget asgn), locValue (AST.assignValue asgn)) of
+            (AST.AssignColumn (L _ (AST.AssignName name)), AST.ExprDefault) -> [name]
+            (AST.AssignRow names, expr)
+                | Just values <- rowValues expr
+                , length names == length values ->
+                    [name | (L _ (AST.AssignName name), L _ AST.ExprDefault) <- zip names values]
+            _ -> []
+        rowValues (AST.ExprTuple values) = Just values
+        rowValues (AST.ExprCall (L _ fn))
+            | isUnmodifiedCall fn
+            , [L _ part] <- AST.nameParts (locValue (AST.functionName fn))
+            , not (AST.namePartQuoted part)
+            , canonicalIdent ctx IdentOther part == Core.Ident "row" =
+                traverse rowArgument (AST.functionArgs fn)
+        rowValues _ = Nothing
+        rowArgument (L _ (AST.FunctionArgExpr value)) = Just value
+        rowArgument _ = Nothing
+
 -- | Merge nested facts and outer writes in their CTE-sensitive execution order.
 mergeNestedWithWrites ::
     Bool -> [Core.SemanticFacts] -> [Core.CatalogOp] -> Core.SemanticFacts -> Core.SemanticFacts
@@ -292,9 +325,9 @@ insertDefaultEffects ctx target ins named
                     positions [i | (i, values) <- zip [0 ..] (transpose rows), allSupplied rows values]
             []
                 | ctxDialect ctx == ClickHouse && all (\row -> not (null row) && not (any mayUseDefault row)) rows ->
-                    [Core.EvaluateDefaultsExcept target Core.AllOrdinaryColumns]
+                    [Core.EvaluateColumnDefaults target (Core.DefaultsExcept Core.AllOrdinaryColumns)]
             [] ->
-                [ Core.EvaluateDefaultsExcept target (Core.SuppliedNames [])
+                [ Core.EvaluateColumnDefaults target (Core.DefaultsExcept (Core.SuppliedNames []))
                 | any (\row -> null row || any mayUseDefault row) rows
                 ]
             _ ->
@@ -314,8 +347,8 @@ insertDefaultEffects ctx target ins named
         _ -> []
     where
         expands = isExpandingProjection PostgreSQL . locValue . AST.selectItemExpr . locValue
-        use cols = [Core.EvaluateDefaultsExcept target (Core.SuppliedNames cols)]
-        positions indices = [Core.EvaluateDefaultsExcept target (Core.SuppliedPositions indices)]
+        use cols = [Core.EvaluateColumnDefaults target (Core.DefaultsExcept (Core.SuppliedNames cols))]
+        positions indices = [Core.EvaluateColumnDefaults target (Core.DefaultsExcept (Core.SuppliedPositions indices))]
         allSupplied rows values = length rows == length values && not (any mayUseDefault values)
         mayUseDefault value
             | ctxDialect ctx == ClickHouse = not (isNonNullScalarLiteral (locValue value))
@@ -442,7 +475,11 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         ]
                     facts1 =
                         appendFactOps
-                            (insertEffects ++ insertDefaultEffects ctx target ins insertedColumns ++ updates)
+                            ( insertEffects
+                                ++ insertDefaultEffects ctx target ins insertedColumns
+                                ++ updates
+                                ++ assignmentDefaultEffects ctx target updateAssignments
+                            )
                             (appendFactBarriers partitionBarriers (appendUnmodeledBarriers visitor excluded baseFacts))
                  in mergeNested facts1 nested
 
@@ -540,8 +577,9 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                 ++ [Core.ReadFact ref Core.ReadUniqueConflictKeys [] onlyFlag | mysqlIgnore]
                     writes =
                         concat
-                            [ writeEffects sqliteReplace $
-                                Core.DataWrite
+                            [ writeEffects
+                                sqliteReplace
+                                ( Core.DataWrite
                                     { Core.dataWriteTarget = ref
                                     , Core.dataWriteKind = Core.UpdateWrite scope
                                     , Core.dataWriteColumns = cols
@@ -558,6 +596,8 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                     , Core.dataWriteOnly = onlyFlag
                                     , Core.dataWriteOutput = returningOutput (AST.updateReturning upd)
                                     }
+                                )
+                                ++ assignmentDefaultEffects ctx ref (AST.updateAssignments upd)
                             | (src, _, cols, unqualCols, explicitColumns) <- attributed
                             , let onlyFlag = tsOnly src
                                   (writtenDefaults, unqualifiedDefaults) = splitCols src defaults
@@ -746,7 +786,7 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                             , Core.dataWriteOutput = returningOutput (AST.mergeReturning m)
                             }
                     defaultOps =
-                        [ Core.EvaluateDefaultsExcept target (Core.SuppliedNames supplied)
+                        [ Core.EvaluateColumnDefaults target (Core.DefaultsExcept (Core.SuppliedNames supplied))
                         | ctxDialect ctx == DuckDB
                         , L _ clause <- AST.mergeClauses m
                         , supplied <- case AST.mergeClauseAction clause of
@@ -762,7 +802,10 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                                 | any ((== AST.ExprDefault) . locValue) vals -> [[]]
                             _ -> []
                         ]
-                    facts1 = appendFactOps (Core.WriteDataOp dw : defaultOps) (appendUnmodeledBarriers visitor [] baseFacts)
+                    facts1 =
+                        appendFactOps
+                            (Core.WriteDataOp dw : defaultOps ++ assignmentDefaultEffects ctx target assigns)
+                            (appendUnmodeledBarriers visitor [] baseFacts)
                  in mergeNested facts1 nested
 
 returningOutput :: [a] -> Core.DmlOutput

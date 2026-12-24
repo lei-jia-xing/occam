@@ -361,7 +361,7 @@ parseOtherAlter = do
     validatePgRelationName table
     parseOptionalOnCluster
     actions <- case objectKind of
-        AlterObjectTable -> parseCommaSeparated parseAlterAction
+        AlterObjectTable -> concat <$> parseCommaSeparated parseAlterGroup
         AlterObjectView -> (: []) <$> parseAlterViewAction
         AlterObjectType -> parseAlterTypeActions
         AlterObjectDomain -> (: []) <$> parseAlterDomainAction
@@ -390,6 +390,26 @@ parseOtherAlter = do
         _ -> pure ()
     pure (AlterStmt objectKind ifExists only table actions settings)
     where
+        -- MySQL-family table options form one ALTER action group, even
+        -- without commas. ALGORITHM and LOCK are separate ALTER actions.
+        parseAlterGroup = do
+            action <- parseAlterAction
+            case locValue action of
+                AlterTableOption (L _ opt)
+                    | L _ key : _ <- tableOptionName opt
+                    , not (standaloneOption (namePartRaw key)) -> do
+                        optionWords <- asksGrammar (alterTableOptionWords . gramAlter)
+                        (action :) <$> moreTableOptions optionWords
+                _ -> pure [action]
+        moreTableOptions optionWords =
+            currentHeadWord >>= \case
+                Just key
+                    | Set.member (asciiUpperBS key) optionWords
+                    , not (standaloneOption key) -> do
+                        option <- withLocated (AlterTableOption <$> parseTableOption)
+                        (option :) <$> moreTableOptions optionWords
+                _ -> pure []
+        standaloneOption = wordIn ["ALGORITHM", "LOCK"]
         isPgStandaloneRename (L _ (AlterRenameTable _)) = True
         isPgStandaloneRename (L _ (AlterRenameColumn _ _)) = True
         isPgStandaloneRename _ = False
