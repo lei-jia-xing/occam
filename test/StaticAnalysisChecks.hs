@@ -542,7 +542,33 @@ tests =
                         , ins
                         ]
                     ]
-            forM_ (cases ++ insertActions ++ mutations ++ routes) $ \(statements, expected) -> do
+                -- Firing replays the action's default evaluation and the
+                -- history sensitivity of its bound reads.
+                effects =
+                    [ routedTo
+                        "SELECT c FROM hist;"
+                        [ "CREATE TABLE hist(c text);"
+                        , "CREATE TABLE lookup(i int);"
+                        , "INSERT INTO lookup VALUES(1);"
+                        , onInsert "DO ALSO INSERT INTO hist SELECT x.ctid::text FROM lookup x"
+                        , "BEGIN;"
+                        , "UPDATE lookup SET i=2;"
+                        , "ROLLBACK;"
+                        , "UPDATE lookup SET i=3;"
+                        , ins
+                        ]
+                    , routedTo
+                        "SELECT last_value FROM s;"
+                        [ "CREATE SEQUENCE s;"
+                        , "CREATE TABLE hist(i bigint DEFAULT pg_catalog.nextval('s'::regclass));"
+                        , onInsert "DO ALSO INSERT INTO hist DEFAULT VALUES"
+                        , ins
+                        ]
+                    ]
+                routedTo final body =
+                    let rows = ["CREATE TABLE unrelated(i int);", tab] ++ body ++ [final]
+                     in (rows, [2 .. length rows])
+            forM_ (effects ++ cases ++ insertActions ++ mutations ++ routes) $ \(statements, expected) -> do
                 let sql = BSC.unlines statements
                 parsed <- parseOrFail PostgreSQL sql
                 let units = parsedUnits parsed

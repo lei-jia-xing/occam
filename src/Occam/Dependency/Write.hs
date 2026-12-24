@@ -148,6 +148,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationState (..),
     RuleEffect (..),
+    RuleRead (..),
     RuleRoute (..),
     ScanState (scanCatalogChanges, scanTransactions),
     SequenceKey (..),
@@ -669,6 +670,26 @@ processReadWith enclosing resolveRelKeys eval readFact =
                 ]
             & finishRead session relationKeys sequenceKeys readFact
 
+{- | Replay a read whose relation was bound earlier, as by CREATE RULE.
+Use the bound key, never the current spelling, but otherwise apply the
+effects of 'processRead', including its history-sensitive barriers.
+-}
+processBoundRead :: RelationKey -> ReadFact -> Eval -> Eval
+processBoundRead key readFact eval =
+    let session = evalSession eval
+        catalog = evalCatalog eval
+        keys = [key | Map.member key (catalogRelations catalog)]
+        viewEffects = liveRelationReadEffects Nothing session catalog (readMode readFact) keys
+     in Foldable.foldl' (replayStoredReadEffect (readMode readFact)) eval viewEffects
+            & applyRelationReads Nothing (\_ _ -> keys) session catalog readFact keys
+            & addReadBarriers (historySensitiveInputBarriers Nothing session catalog readFact keys)
+            & addReadBarriers (unresolvedReadBarriers session catalog readFact keys)
+            & addReadBarriers
+                [ populationBarrier k "scan of an unpopulated materialized view"
+                | sessViewSourceBinding session == BindViewRelations
+                , k <- Set.toList (unpopulatedReadSources catalog (readMode readFact) keys)
+                ]
+
 -- Trigger matching
 
 -- | Normalized DML operation discriminant used for trigger firing lookup.
@@ -1026,18 +1047,34 @@ writeRelationWithOutput output sid key kind columns only = do
                             RuleUpdate -> UpdateWrite UpdateFilteredRows
                             RuleDelete -> DeleteWrite DeleteFilteredRows
                         readRows source = relationReadDeps session catalog source ReadData [] False
-                        inputs
-                            | ruleHasUnboundSource route || not (all live (ruleSources route)) = evalPriorCatalogChanges current
-                            | otherwise = foldMap (readRows . fst) (ruleSources route)
+                        -- Replay each read with its mode and columns, so a
+                        -- locator or positional input keeps its history
+                        -- barriers. Read the bound relation, not the name.
+                        -- An unbound or stale source can observe anything.
+                        replay eval' (RuleRead binding fact) = case binding of
+                            Just bound@(k, _) | live bound -> processBoundRead k fact eval'
+                            _ -> addDeps (evalPriorCatalogChanges eval') (processRead eval' fact)
+                        beforeWrite f eval' = (f eval' {evalCatalog = catalog}) {evalCatalog = evalCatalog eval'}
                     when (live (ruleDestination route)) $ do
                         -- Two actions may reach the same destination with
                         -- different sources. Always record both sets of reads.
-                        modify' (addDeps inputs)
+                        modify' (beforeWrite (\eval' -> Foldable.foldl' replay eval' (ruleReads route)))
                         when (tag /= TagInsert) (modify' (addDeps (relationReadDeps session catalog key ReadData [] only)))
                         when (ruleEffect route /= RuleInsert) (modify' (addDeps (readRows target)))
+                        -- Firing evaluates the destination's defaults, which
+                        -- can advance a sequence even if the row write is a
+                        -- revisit of the same destination.
+                        forM_ (ruleDefaults route) (writeDefaultSequences unboundMariaDefault sid [target])
                         unless (Set.member (target, writeSignature action []) (evalVisitedWrites current)) $
                             writeRelation sid target action [] False
         _ -> pure ()
+    where
+        -- Rules exist only in PostgreSQL; a MariaDB default cannot reach here.
+        unboundMariaDefault _ =
+            modify'
+                ( addBarrier
+                    (ScopedBarrier GlobalScope UnsupportedExpressionBarrier (Just "MariaDB default in a rewrite rule"))
+                )
 
 -- | Referential actions write rows transitively, but need not fire SQL triggers.
 data WriteOrigin = SqlWrite !DmlOutput | ForeignKeyAction deriving (Eq)
@@ -1429,10 +1466,23 @@ processDmlEvent sid event = do
 processDefaultSequenceWrites :: ScanState -> StatementId -> NameRef -> [Ident] -> State Eval ()
 processDefaultSequenceWrites scan sid target supplied = do
     eval <- get
+    writeDefaultSequences
+        (processMariaSequenceUse scan sid True)
+        sid
+        (resolveRelationKeys (evalSession eval) (evalCatalog eval) target)
+        supplied
+
+{- | Evaluate the defaults of already resolved relations, except the
+supplied columns. The callback handles a late-bound MariaDB sequence.
+-}
+writeDefaultSequences ::
+    (NameRef -> State Eval ()) -> StatementId -> [RelationKey] -> [Ident] -> State Eval ()
+writeDefaultSequences lateMaria sid targets supplied = do
+    eval <- get
     let catalog = evalCatalog eval
         keys =
             [ binding
-            | key <- resolveRelationKeys (evalSession eval) catalog target
+            | key <- targets
             , Just relation <- [lookupRelation catalog key]
             , defaults <- [relBoundDefaultSequences relation, relPossibleDefaultSequences relation]
             , (column, bindings) <- Map.toList defaults
@@ -1471,7 +1521,7 @@ processDefaultSequenceWrites scan sid target supplied = do
                         )
                     )
             | otherwise ->
-                processMariaSequenceUse scan sid True name
+                lateMaria name
 
 -- | Record one sequence write and whether it survives transaction rollback.
 recordSequenceWrite :: StatementId -> Bool -> SequenceState -> SequenceState

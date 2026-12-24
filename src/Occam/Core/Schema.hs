@@ -212,7 +212,7 @@ data ReadFact = ReadFact
     , readOnly :: !Bool
     -- ^ PostgreSQL @ONLY@: skip partition/inheritance children.
     }
-    deriving (Eq, Show)
+    deriving (Eq, Ord, Show)
 
 -- | Storage\/definition class of a catalog relation.
 data RelationKind = TableRelation | ViewRelation | MaterializedViewRelation

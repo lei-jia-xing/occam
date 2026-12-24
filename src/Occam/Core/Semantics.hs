@@ -218,11 +218,12 @@ data TriggerDef = TriggerDef
     }
     deriving (Eq, Show)
 
-{- | A typed rule action, including the referenced OLD/NEW columns.
+{- | A typed rule action, including the referenced OLD/NEW columns and the
+supplied columns of each default evaluation on the destination.
 An unknown replacement cannot prove that a previous route disappeared.
 -}
 data RuleAction
-    = RuleWrite !TriggerEvent !DataWrite ![Ident]
+    = RuleWrite !TriggerEvent !DataWrite ![Ident] ![[Ident]]
     | RuleNoAction
     | RuleUnmodeled
     deriving (Eq, Show)

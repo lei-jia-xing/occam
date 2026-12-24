@@ -31,6 +31,8 @@ module Occam.Dependency.State (
     duckDBOutputOrder,
     RelationState (..),
     RuleRoute (..),
+    RuleRead (..),
+    ruleSources,
     RuleEffect (..),
     ruleBindings,
     DuckMacroState (..),

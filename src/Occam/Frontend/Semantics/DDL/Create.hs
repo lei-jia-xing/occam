@@ -1629,9 +1629,13 @@ ruleAction ctx rule predicateReads actionFacts
     , Just (L _ statement) <- AST.createRuleAction rule
     , supported tag statement
     , Just facts <- actionFacts
-    , [write] <- [w | Core.WriteDataOp w <- Core.factOps facts] =
+    , [write] <- [w | Core.WriteDataOp w <- Core.factOps facts]
+    , defaults <- [(dst, supplied) | Core.EvaluateDefaultsExcept dst supplied <- Core.factOps facts]
+    , all ((== Core.dataWriteTarget write) . fst) defaults =
+        -- Keep each read's mode and columns: firing replays its history
+        -- sensitivity, and the destination's defaults can advance sequences.
         let inputs = predicateReads ++ [r | Core.ReadOp r <- Core.factOps facts] ++ Core.dataWriteReads write
-         in Core.RuleWrite tag write {Core.dataWriteReads = inputs} (rowColumns statement)
+         in Core.RuleWrite tag write {Core.dataWriteReads = inputs} (rowColumns statement) (map snd defaults)
     | otherwise = Core.RuleUnmodeled
     where
         event

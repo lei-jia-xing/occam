@@ -119,6 +119,7 @@ import Occam.Dependency.State (
     RelationNameEvent (DropOnly),
     RelationState (..),
     RuleEffect (..),
+    RuleRead (..),
     RuleRoute (..),
     ScanState (..),
     SessionState (..),
@@ -577,7 +578,7 @@ changeRule sid owner name mutation eval
         boundRelation ref = case resolvePostgresRelationAtDefinition (evalSession eval) catalog ref of
             [key] -> (key,) <$> (lookupRelation catalog key >>= relDefinition)
             _ -> Nothing
-        bindAction relation (RuleWrite event write inputs) = do
+        bindAction relation (RuleWrite event write inputs defaults) = do
             destination@(key, _) <- boundRelation (dataWriteTarget write)
             target <- lookupRelation catalog key
             effect <- case dataWriteKind write of
@@ -585,11 +586,11 @@ changeRule sid owner name mutation eval
                 UpdateWrite {} -> Just RuleUpdate
                 DeleteWrite {} -> Just RuleDelete
                 _ -> Nothing
-            let refs = map (boundRelation . readSource) (dataWriteReads write)
+            let inputReads = [RuleRead (boundRelation (readSource r)) r | r <- dataWriteReads write]
                 columns = filter (`notElem` (Ident "ctid" : postgresHistoryColumns)) inputs
             if invalidColumns relation columns || invalidColumns target (dataWriteColumns write)
                 then Nothing
-                else Just (RuleRoute event effect destination (Set.fromList (catMaybes refs)) (any isNothing refs))
+                else Just (RuleRoute event effect destination inputReads defaults)
         bindAction _ _ = Nothing
         invalidColumns rel cols =
             relKind rel == TableRelation

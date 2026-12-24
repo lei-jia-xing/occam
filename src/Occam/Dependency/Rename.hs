@@ -102,6 +102,7 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
+    RuleRead (..),
     RuleRoute (..),
     ScanState,
     SequenceKey (..),
@@ -680,7 +681,7 @@ updateViewSources sid session resolutionCatalog oldKey newKey catalog =
         moveRule route =
             route
                 { ruleDestination = moveTarget (ruleDestination route)
-                , ruleSources = Set.map moveTarget (ruleSources route)
+                , ruleReads = [r {ruleReadBinding = moveTarget <$> ruleReadBinding r} | r <- ruleReads route]
                 }
         updateSources srcs
             | Set.member oldKey srcs = Set.insert newKey (Set.delete oldKey srcs)
