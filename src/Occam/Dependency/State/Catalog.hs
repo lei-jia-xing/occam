@@ -90,6 +90,8 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import GHC.Generics (Generic)
 import Occam.Core.Schema (
+    ColumnReadInput,
+    ColumnReadTiming,
     ColumnStorageFeature,
     Constraint (..),
     DeleteScope,
@@ -403,7 +405,7 @@ data RelationState = RelationState
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
     , relDefaultInputs :: !(Map Ident (Set Ident))
-    , relDefaultReadEffects :: !(Map Ident (Set ViewReadEffect))
+    , relColumnReadEffects :: !(Map Ident (Set (ColumnReadTiming, ColumnReadInput)))
     , relBoundDefaultSequences :: !(Map Ident (Set DefaultSequenceBinding))
     , relPossibleDefaultSequences :: !(Map Ident (Set DefaultSequenceBinding))
     -- ^ Candidate macro effects at INSERT; not proof for DROP CASCADE.
@@ -696,7 +698,7 @@ newRelation kind =
         , relGeneratedInputs = Map.empty
         , relDefaultInputs = Map.empty
         , relPossibleDefaultSequences = Map.empty
-        , relDefaultReadEffects = Map.empty
+        , relColumnReadEffects = Map.empty
         , relBoundDefaultSequences = Map.empty
         , relOwnedSequenceColumns = Set.empty
         , relSequenceDefaults = Map.empty

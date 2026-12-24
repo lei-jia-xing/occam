@@ -256,7 +256,7 @@ data DuckAttachmentEvent = FreshMemoryMount | PossibleStoredMount | Unmount
 {- | Inputs supplied by every row. Positional inputs are zero-based and
 acquire their target names only once the target is resolved.
 -}
-data SuppliedColumns = SuppliedNames ![Ident] | SuppliedPositions ![Int]
+data SuppliedColumns = SuppliedNames ![Ident] | SuppliedPositions ![Int] | AllOrdinaryColumns
     deriving (Eq, Ord, Show)
 
 -- | DDL or schema catalog operation emitted by a single SQL statement.

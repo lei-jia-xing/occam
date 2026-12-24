@@ -98,7 +98,7 @@ import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
     classifyQueryReadMode,
-    clickHouseDefaultReads,
+    clickHouseColumnReads,
     defaultMacroCalls,
     extractViewLineage,
     provesConstantRowProjection,
@@ -329,6 +329,9 @@ columnDefinition ctx col =
             AST.ColumnConstraintDefault (L _ expr)
                 | ctxDialect ctx `elem` [MySQL, MariaDB] -> exprColumns ctx expr
             _ -> []
+        stored timing expr = case clickHouseColumnReads ctx expr of
+            effects | not (Set.null effects) -> Core.StoredReadDefault timing effects
+            _ -> Core.ValueDefault
         step colName mConstraintName acc@(nn, hd, gen, refs, cons) (L _ cc) = case cc of
             AST.ColumnConstraintNamed (L _ namePart) inner ->
                 step colName (Just (canonicalIdent ctx IdentOther namePart)) acc (L (ByteSpan 0 0) inner)
@@ -357,17 +360,17 @@ columnDefinition ctx col =
                 | Just (timing, ref) <- pgDefaultSequence ctx expr ->
                     (nn, Core.PgSequenceDefault timing ref, gen, refs, cons)
                 | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, refs, cons)
-                | let effects = clickHouseDefaultReads ctx arg
+                | let effects = clickHouseColumnReads ctx arg
                 , not (Set.null effects) ->
-                    (nn, Core.StoredReadDefault effects, gen, refs, cons)
+                    (nn, Core.StoredReadDefault Core.OnInsert effects, gen, refs, cons)
                 | hd == Core.AutoIncrementDefault -> acc
                 | otherwise -> (nn, Core.ValueDefault, gen, refs, cons)
             AST.ColumnConstraintGenerated _ _ -> (nn, Core.ValueDefault, True, refs, cons)
             AST.ColumnConstraintGeneratedRow _ -> (nn, Core.ValueDefault, True, refs, cons)
             AST.ColumnConstraintIdentity _ _ -> (nn, identityDefault, True, refs, cons)
             AST.ColumnConstraintEphemeral mDef -> (nn, if isJust mDef then Core.ValueDefault else hd, gen, refs, cons)
-            AST.ColumnConstraintMaterialized _ -> (nn, Core.ValueDefault, True, refs, cons)
-            AST.ColumnConstraintAlias _ -> (nn, Core.ValueDefault, True, refs, cons)
+            AST.ColumnConstraintMaterialized expr -> (nn, stored Core.OnInsert expr, True, refs, cons)
+            AST.ColumnConstraintAlias expr -> (nn, stored Core.OnRead expr, True, refs, cons)
             AST.ColumnConstraintPrimaryKey _ ->
                 ( nn || ctxDialect ctx /= SQLite
                 , hd

@@ -422,6 +422,47 @@ clickhouseMergeModelTests =
                     (BSC.unpack insert)
                     needed
                     (IntSet.member 4 (fst (relaxedBackwardSlice sql parsed graph 6)))
+        , testCase "ClickHouse virtual and stored columns observe Join inputs at different times" $ do
+            let cases =
+                    [ ("ALIAS", True, "computed", True)
+                    , ("ALIAS", False, "computed", True)
+                    , ("ALIAS", False, "k", False)
+                    , ("MATERIALIZED", True, "computed", True)
+                    , ("MATERIALIZED", False, "computed", False)
+                    ]
+            forM_ cases \(kind, early, observed, needed) -> do
+                let lookupWrite = "INSERT INTO default.j VALUES (1,9);"
+                    sourceWrite = "INSERT INTO default.src VALUES (1);"
+                    sql =
+                        BSC.unlines $
+                            [ "CREATE TABLE default.j(k UInt64,v UInt64) ENGINE=Join(ANY,LEFT,k);"
+                            , "CREATE TABLE default.src(k UInt64,computed UInt64 "
+                                <> kind
+                                <> " joinGet('default.j','v',k)) ENGINE=Memory;"
+                            ]
+                                ++ (if early then [lookupWrite, sourceWrite] else [sourceWrite, lookupWrite])
+                                ++ ["SELECT " <> observed <> " FROM default.src;"]
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 5
+                assertBool (BSC.unpack sql) (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertEqual
+                    (BSC.unpack sql)
+                    needed
+                    (IntSet.member (if early then 3 else 4) (fst (relaxedBackwardSlice sql parsed graph 5)))
+        , testCase "stored columns read virtual inputs during insertion" $ do
+            forM_ ["DEFAULT", "MATERIALIZED"] \kind -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE default.j(k UInt64,v UInt64) ENGINE=Join(ANY,LEFT,k);"
+                            , "CREATE TABLE default.src(k UInt64,a UInt64 ALIAS joinGet('default.j','v',k),b UInt64 "
+                                <> kind
+                                <> " a) ENGINE=Memory;"
+                            , "ALTER TABLE default.src RENAME COLUMN a TO c;"
+                            , "INSERT INTO default.j VALUES(1,9);"
+                            , "INSERT INTO default.src(k) VALUES(1);"
+                            , "SELECT b FROM default.src;"
+                            ]
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 6
+                assertBool (BSC.unpack sql) (IntSet.member 4 (fst (relaxedBackwardSlice sql parsed graph 6)))
         , testCase "a materialized-view insert can evaluate its destination column default" $ do
             let sql =
                     BSC.unlines

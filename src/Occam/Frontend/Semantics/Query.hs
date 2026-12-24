@@ -11,7 +11,7 @@ module Occam.Frontend.Semantics.Query (
     visitorViewReadEffects,
     visitorReadsCatalog,
     defaultMacroCalls,
-    clickHouseDefaultReads,
+    clickHouseColumnReads,
     visitorRelations,
     visitorFieldCandidates,
     visitorReads,
@@ -116,6 +116,7 @@ import Occam.Frontend.Semantics.Expr (
     ProjectionStar (..),
     collectExprColParts,
     columnSelector,
+    exprColumns,
     hasInputOrderObservingCall,
     hasSQLiteBareAggregateRow,
     hasSQLiteBareGroupedRow,
@@ -171,14 +172,17 @@ defaultMacroCalls ctx expr
         vsDuckMacroCalls (execState (visitLocatedExpr expr) (initialVisitorState ctx False [] [] Nothing))
     | otherwise = []
 
--- ClickHouse expands a SQL lambda when binding the column, but its
--- storage inputs are observed each time an INSERT evaluates the default.
-clickHouseDefaultReads :: AnalysisContext -> Located AST.Expr -> Set.Set Core.ViewReadEffect
-clickHouseDefaultReads ctx expr
+-- ClickHouse binds a column expression during DDL; its storage reads occur
+-- when the engine evaluates the expression, not just when it is bound.
+clickHouseColumnReads :: AnalysisContext -> Located AST.Expr -> Set.Set Core.ColumnReadInput
+clickHouseColumnReads ctx expr
     | ctxDialect ctx == ClickHouse =
         let visitor = execState (visitLocatedExpr expr) (initialVisitorState ctx False [] [] Nothing)
-         in visitorViewReadEffects visitor []
-                `Set.union` Set.fromList (map Core.ObserveStoredRelation (vsImplicitRelationReads visitor))
+            stored =
+                visitorViewReadEffects visitor []
+                    `Set.union` Set.fromList (map Core.ObserveStoredRelation (vsImplicitRelationReads visitor))
+         in Set.map Core.StoredObservation stored
+                `Set.union` Set.fromList (map Core.LocalColumn (exprColumns ctx (locValue expr)))
     | otherwise = Set.empty
 
 -- | Run the scoped AST visitor over a top-level statement.
