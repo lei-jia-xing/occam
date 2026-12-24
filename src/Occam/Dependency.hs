@@ -31,7 +31,7 @@ import Occam.Core.Schema (
     ColumnDrop (..),
     ColumnNullabilityChange (SetColumnNotNull),
     ConflictAction (ConflictExplicitRollback),
-    DataWrite (dataWriteKind, dataWriteTarget),
+    DataWrite (dataWriteColumns, dataWriteKind, dataWriteReads, dataWriteTarget),
     DropObject (DropRelation),
     DropOp (dropObjects),
     ForeignKey (..),
@@ -44,7 +44,7 @@ import Occam.Core.Schema (
     RenameOp (..),
     SqliteErrorPolicy (SqliteRollback),
     UpdateScope (UpdateSqliteErrorRows, UpdateSqliteIgnoreRows, UpdateSqliteReplaceRows),
-    WriteKind (InsertWrite, UpdateWrite),
+    WriteKind (DeleteWrite, InsertWrite, UpdateWrite),
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
@@ -120,7 +120,9 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (DropOnly),
     RelationState (..),
-    RuleRoutes (..),
+    RuleEffect (..),
+    RuleRead (..),
+    RuleRoute (..),
     ScanState (..),
     SessionState (..),
     TriggerKey (..),
@@ -141,6 +143,7 @@ import Occam.Dependency.State (
     recordWriteInputs,
     relColumns,
     rememberInputs,
+    ruleBindings,
     transactionActive,
  )
 import Occam.Dependency.State.Catalog (expireStorageProofs)
@@ -565,43 +568,43 @@ Do not use that history as proof that a restricted DROP cannot execute.
 -}
 changeRule :: StatementId -> NameRef -> Ident -> RuleMutation -> Eval -> Eval
 changeRule sid owner name mutation eval
-    | Just (key, _) <- boundTable owner =
-        let remembered = maybe eval (\(_, generation) -> recordExternalInputs key (Set.singleton generation) eval) binding
+    | Just (key, _) <- boundRelation owner
+    , Just relation <- lookupRelation catalog key
+    , relKind relation `elem` [TableRelation, ViewRelation] =
+        let routes = relRuleRoutes relation
+            (changed, remembered) = case mutation of
+                RemoveRule -> (Map.delete name routes, eval)
+                SetRule action -> case bindAction relation action of
+                    Nothing -> (routes, eval)
+                    Just route ->
+                        ( Map.insertWith Set.union name (Set.singleton route) routes
+                        , recordExternalInputs key (Set.map snd (ruleBindings route)) eval
+                        )
+            update rel = rel {relRuleRoutes = changed, relSchemaWrites = Set.insert sid (relSchemaWrites rel)}
          in remembered {evalCatalog = modifyRelation key update (evalCatalog remembered)}
     | otherwise = eval
     where
         catalog = evalCatalog eval
-        boundTable ref = case resolvePostgresRelationAtDefinition (evalSession eval) catalog ref of
-            [key]
-                | Just rel <- lookupRelation catalog key
-                , relKind rel == TableRelation ->
-                    (key,) <$> relDefinition rel
+        boundRelation ref = case resolvePostgresRelationAtDefinition (evalSession eval) catalog ref of
+            [key] -> (key,) <$> (lookupRelation catalog key >>= relDefinition)
             _ -> Nothing
-        binding = case mutation of
-            SetRule (RuleAppend _ dst _ _) -> boundTable dst
-            _ -> Nothing
-        update rel =
-            let rules = relRuleInserts rel
-                changed = case mutation of
-                    RemoveRule -> Map.delete name rules
-                    SetRule action
-                        | RuleAppend _ _ inputs outputs <- action
-                        , Just (dst, _) <- binding
-                        , Just target <- lookupRelation catalog dst
-                        , invalidColumns rel (filter (`notElem` (Ident "ctid" : postgresHistoryColumns)) inputs)
-                            || invalidColumns target outputs ->
-                            rules
-                        | RuleAppend {} <- action, Nothing <- binding -> rules
-                        | otherwise ->
-                            let old = Map.lookup name rules
-                                may =
-                                    maybe Set.empty ruleMayAppend old <> case (action, binding) of
-                                        (RuleAppend tag _ _ _, Just target) -> Set.singleton (tag, target)
-                                        _ -> Set.empty
-                             in if Set.null may then rules else Map.insert name (RuleRoutes may) rules
-             in rel {relRuleInserts = changed, relSchemaWrites = Set.insert sid (relSchemaWrites rel)}
+        bindAction relation (RuleWrite event write inputs defaults) = do
+            destination@(key, _) <- boundRelation (dataWriteTarget write)
+            target <- lookupRelation catalog key
+            effect <- case dataWriteKind write of
+                InsertWrite {} -> Just RuleInsert
+                UpdateWrite {} -> Just RuleUpdate
+                DeleteWrite {} -> Just RuleDelete
+                _ -> Nothing
+            let inputReads = [RuleRead (boundRelation (readSource r)) r | r <- dataWriteReads write]
+                columns = filter (`notElem` (Ident "ctid" : postgresHistoryColumns)) inputs
+            if invalidColumns relation columns || invalidColumns target (dataWriteColumns write)
+                then Nothing
+                else Just (RuleRoute event effect destination inputReads defaults)
+        bindAction _ _ = Nothing
         invalidColumns rel cols =
-            not (relFromQuery rel || relOpaqueLike rel)
+            relKind rel == TableRelation
+                && not (relFromQuery rel || relOpaqueLike rel)
                 && Set.null (relCreationFallbacks rel)
                 && Set.null (relInheritParents rel)
                 && Set.null (relPartitionParents rel)

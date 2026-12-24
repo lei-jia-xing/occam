@@ -155,7 +155,6 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
-    RuleRoutes (..),
     ScanState,
     SequenceKey (..),
     SequenceState (..),
@@ -188,6 +187,7 @@ import Occam.Dependency.State (
     recordOwnedRelease,
     recordRelationNameEvent,
     removeShapeColumns,
+    ruleBindings,
  )
 import Occam.Dependency.State.Catalog (recordDetachedColumnDeps)
 import Occam.Dependency.Write (applyParentActions)
@@ -269,8 +269,8 @@ processDrop scan sid dropOp = do
         uncertainRuleDependency targets (owner, relation) =
             Set.notMember owner targets
                 && any
-                    (any (\(_, target) -> Set.member (fst target) targets) . ruleMayAppend)
-                    (relRuleInserts relation)
+                    (any (any ((`Set.member` targets) . fst) . ruleBindings))
+                    (relRuleRoutes relation)
         dropTarget (DropRelation reference TableRelation)
             | dropImplicitDelete dropOp = dropSqliteTable sid reference
         dropTarget object = dropOne sid (dropMode dropOp) object
@@ -403,16 +403,16 @@ markResolutionChange session sid dropped catalog =
                 marked {relSchemaWrites = Set.insert sid (relSchemaWrites marked)}
             | otherwise = marked
             where
-                releasedRules = Map.mapMaybe releaseRoute (relRuleInserts relation)
+                releasedRules = Map.mapMaybe releaseRoute (relRuleRoutes relation)
                 releaseRoute routes
                     | Set.null remaining = Nothing
-                    | otherwise = Just (RuleRoutes remaining)
+                    | otherwise = Just remaining
                     where
-                        remaining = Set.filter ((/= dropped) . fst . snd) (ruleMayAppend routes)
+                        remaining = Set.filter (all ((/= dropped) . fst) . ruleBindings) routes
                 beforeViews
-                    | releasedRules /= relRuleInserts relation =
+                    | releasedRules /= relRuleRoutes relation =
                         relation
-                            { relRuleInserts = releasedRules
+                            { relRuleRoutes = releasedRules
                             , relSchemaWrites = Set.insert sid (relSchemaWrites relation)
                             }
                     | otherwise = relation

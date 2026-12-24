@@ -36,7 +36,11 @@ module Occam.Dependency.State.Catalog (
     duckDBWritableOrder,
     duckDBOutputOrder,
     RelationState (..),
-    RuleRoutes (..),
+    RuleRoute (..),
+    RuleRead (..),
+    ruleSources,
+    RuleEffect (..),
+    ruleBindings,
     DuckMacroState (..),
     DefaultSequenceBinding (..),
     IndexState (..),
@@ -79,7 +83,7 @@ module Occam.Dependency.State.Catalog (
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -339,11 +343,36 @@ data BarrierKey
     | MariaSequencePreviousKey !SequenceKey !StatementId
     deriving (Eq, Ord, Show)
 
--- | Possible append targets cannot by themselves prove that DROP fails.
-newtype RuleRoutes = RuleRoutes
-    { ruleMayAppend :: Set (TriggerEvent, (RelationKey, StatementId))
+-- | A conditional action can affect rows without replacing all of them.
+data RuleEffect = RuleInsert | RuleUpdate | RuleDelete
+    deriving (Eq, Ord, Show)
+
+-- | Relations bind at CREATE RULE, but their data is read at firing.
+data RuleRoute = RuleRoute
+    { ruleEvent :: !TriggerEvent
+    , ruleEffect :: !RuleEffect
+    , ruleDestination :: !(RelationKey, StatementId)
+    , ruleReads :: ![RuleRead]
+    , ruleDefaults :: ![[Ident]]
+    -- ^ Supplied columns of each default evaluation on the destination.
     }
-    deriving (Eq, Show)
+    deriving (Eq, Ord, Show)
+
+{- | A read of a rule action or predicate, with its definition-time binding.
+'Nothing' means the source did not bind to a tracked relation. The fact
+keeps the mode and columns, so firing can replay history-sensitive reads.
+-}
+data RuleRead = RuleRead
+    { ruleReadBinding :: !(Maybe (RelationKey, StatementId))
+    , ruleReadFact :: !ReadFact
+    }
+    deriving (Eq, Ord, Show)
+
+ruleSources :: RuleRoute -> Set (RelationKey, StatementId)
+ruleSources route = Set.fromList (mapMaybe ruleReadBinding (ruleReads route))
+
+ruleBindings :: RuleRoute -> Set (RelationKey, StatementId)
+ruleBindings route = Set.insert (ruleDestination route) (ruleSources route)
 
 -- | Tracked catalog metadata and defining statement IDs for a relation.
 data RelationState = RelationState
@@ -375,7 +404,7 @@ data RelationState = RelationState
     -- ^ PostgreSQL ownership survives changing a column's default.
     , relSequenceDefaults :: !(Map Ident AllocationOwner)
     -- ^ Current column to stable origin, independent of later renames.
-    , relRuleInserts :: !(Map Ident RuleRoutes)
+    , relRuleRoutes :: !(Map Ident (Set RuleRoute))
     , relDataWrites :: !(Set StatementId)
     , relCardinalityWrites :: !(Set StatementId)
     , relScanOrderWrites :: !(Set StatementId)
@@ -659,7 +688,7 @@ newRelation kind =
         , relBoundDefaultSequences = Map.empty
         , relOwnedSequenceColumns = Set.empty
         , relSequenceDefaults = Map.empty
-        , relRuleInserts = Map.empty
+        , relRuleRoutes = Map.empty
         , relDataWrites = Set.empty
         , relCardinalityWrites = Set.empty
         , relScanOrderWrites = Set.empty

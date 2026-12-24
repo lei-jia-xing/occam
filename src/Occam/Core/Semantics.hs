@@ -220,9 +220,12 @@ data TriggerDef = TriggerDef
     }
     deriving (Eq, Show)
 
--- | Bound row-producing actions; an unknown replacement is not a deletion.
+{- | A typed rule action, including the referenced OLD/NEW columns and the
+supplied columns of each default evaluation on the destination.
+An unknown replacement cannot prove that a previous route disappeared.
+-}
 data RuleAction
-    = RuleAppend !TriggerEvent !NameRef ![Ident] ![Ident]
+    = RuleWrite !TriggerEvent !DataWrite ![Ident] ![[Ident]]
     | RuleNoAction
     | RuleUnmodeled
     deriving (Eq, Show)
