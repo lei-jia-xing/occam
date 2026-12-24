@@ -42,6 +42,7 @@ import Occam.Core.Schema (
     ColumnDefaultTracking (..),
     ColumnDrop (..),
     ColumnNullabilityChange (..),
+    ColumnReadInput (..),
     ColumnStorageFeature (SortPeersCanDifferInResult),
     Constraint (..),
     ConstraintValidity (..),
@@ -1207,7 +1208,7 @@ applyDropColumn session key (catalog, relation) column cascade =
                 , relColumnWrites = Map.delete column (relColumnWrites relation)
                 , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
                 , relDefaultInputs = Map.delete column (relDefaultInputs relation)
-                , relDefaultReadEffects = Map.delete column (relDefaultReadEffects relation)
+                , relColumnReadEffects = Map.delete column (relColumnReadEffects relation)
                 , relOwnedSequenceColumns = Set.delete column (relOwnedSequenceColumns relation)
                 , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
                 , relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
@@ -1222,6 +1223,7 @@ applyDropColumn session key (catalog, relation) column cascade =
             any
                 (any (Set.member column) . Map.delete column)
                 [relGeneratedInputs relation, relDefaultInputs relation]
+                || any (any ((== LocalColumn column) . snd)) (Map.delete column (relColumnReadEffects relation))
      in if usedByExpression || (not cascade && dceHasExternalDependents effects)
             then (catalog, relation)
             else (catalog2, relation1)

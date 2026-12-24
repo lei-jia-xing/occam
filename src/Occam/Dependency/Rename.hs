@@ -21,6 +21,7 @@ import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
+    ColumnReadInput (..),
     Constraint (..),
     DmlEvent (..),
     ForeignKey (..),
@@ -478,7 +479,8 @@ renameRelationColumns from to sid relation =
         , relColumnWrites = renameColMap Set.union (relColumnWrites relation)
         , relOwnedSequenceColumns = Set.map renameIdent (relOwnedSequenceColumns relation)
         , relPossibleDefaultSequences = renameColMap Set.union (relPossibleDefaultSequences relation)
-        , relDefaultReadEffects = renameColMap Set.union (relDefaultReadEffects relation)
+        , relColumnReadEffects =
+            renameColMap Set.union (Map.map (Set.map (second renameInput)) (relColumnReadEffects relation))
         , relBoundDefaultSequences = renameColMap Set.union (relBoundDefaultSequences relation)
         , relSequenceDefaults = renameColMap const (relSequenceDefaults relation)
         , relGeneratedInputs =
@@ -499,6 +501,8 @@ renameRelationColumns from to sid relation =
         renameIdent name
             | name == from = to
             | otherwise = name
+        renameInput (LocalColumn name) = LocalColumn (renameIdent name)
+        renameInput observation = observation
         renameColMap :: forall a. (a -> a -> a) -> Map.Map Ident a -> Map.Map Ident a
         renameColMap mergeFn m =
             maybe

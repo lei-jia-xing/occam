@@ -290,6 +290,9 @@ insertDefaultEffects ctx target ins named
             []
                 | ctxDialect ctx == PostgreSQL ->
                     positions [i | (i, values) <- zip [0 ..] (transpose rows), allSupplied rows values]
+            []
+                | ctxDialect ctx == ClickHouse && all (\row -> not (null row) && not (any mayUseDefault row)) rows ->
+                    [Core.EvaluateDefaultsExcept target Core.AllOrdinaryColumns]
             [] ->
                 [ Core.EvaluateDefaultsExcept target (Core.SuppliedNames [])
                 | any (\row -> null row || any mayUseDefault row) rows

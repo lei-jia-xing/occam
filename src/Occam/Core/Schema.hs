@@ -29,6 +29,8 @@ module Occam.Core.Schema (
     ColumnDef (..),
     ColumnStorageFeature (..),
     ColumnDefault (..),
+    ColumnReadTiming (..),
+    ColumnReadInput (..),
     PgSequenceReference (..),
     TableDef (..),
     StorageReadOrigin (..),
@@ -302,13 +304,18 @@ later allocations even when the affected rows no longer exist.
 data PgSequenceReference = PgRegclassReference | PgInferredReference | PgTextReference
     deriving (Eq, Show)
 
+data ColumnReadTiming = OnInsert | OnRead deriving (Eq, Ord, Show)
+
+data ColumnReadInput = LocalColumn !Ident | StoredObservation !ViewReadEffect
+    deriving (Eq, Ord, Show)
+
 data ColumnDefault
     = NoColumnDefault
     | ValueDefault
     | BoundSequenceDefault !NameRef
     | PgSequenceDefault !PgSequenceReference !NameRef
     | DuckMacroDefault ![DuckMacroCall]
-    | StoredReadDefault !(Set ViewReadEffect)
+    | StoredReadDefault !ColumnReadTiming !(Set ColumnReadInput)
     | LateMariaSequenceDefault !NameRef
     | OwnedSequenceDefault
     | AutoIncrementDefault

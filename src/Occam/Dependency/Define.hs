@@ -356,10 +356,15 @@ installColumnInputs session catalog sid relation column =
                 case columnDefault column of
                     OwnedSequenceDefault -> Set.insert (columnName column) (relOwnedSequenceColumns relation)
                     _ -> relOwnedSequenceColumns relation
-            , relDefaultReadEffects = case columnDefault column of
-                StoredReadDefault effects -> Map.insertWith Set.union (columnName column) effects (relDefaultReadEffects relation)
+            , relColumnReadEffects = case columnDefault column of
+                StoredReadDefault timing effects ->
+                    Map.insertWith
+                        Set.union
+                        (columnName column)
+                        (Set.map (timing,) effects)
+                        (relColumnReadEffects relation)
                 -- A MODIFY can fail or retain the old default; these are possible reads.
-                _ -> relDefaultReadEffects relation
+                _ -> relColumnReadEffects relation
             , relBoundDefaultSequences = case columnDefault column of
                 BoundSequenceDefault ref -> bindDefaultSequence session catalog (columnName column) ref relation
                 LateMariaSequenceDefault ref -> bindLateMariaDefault session catalog (columnName column) ref relation
@@ -477,7 +482,7 @@ definedTableRelation ::
 definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike =
     ( foldl'
         (installColumnInputs session catalog sid)
-        (newRelation TableRelation) {relDefaultReadEffects = copiedDefaultReads}
+        (newRelation TableRelation) {relColumnReadEffects = copiedDefaultReads}
         (tableColumns definition)
     )
         { relDefinition = Just sid
@@ -520,7 +525,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         copiedDefaultReads =
             Map.unionsWith
                 Set.union
-                [ relDefaultReadEffects source
+                [ relColumnReadEffects source
                 | TableLike ref LikeDefaultReadSnapshot <- tableLike definition
                 , key <- resolveRelationKeys session catalog ref
                 , Just source <- [lookupRelation catalog key]

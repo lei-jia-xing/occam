@@ -40,6 +40,8 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
     ColumnConflictEffect (..),
+    ColumnReadInput (..),
+    ColumnReadTiming (..),
     ConflictAction (..),
     Constraint (ColumnConflictConstraint),
     DataWrite (..),
@@ -250,10 +252,15 @@ processMacroCall = callMacro processRead write replayStoredReadEffect
 -- Binding a DuckDB view can re-infer its output type from a live variable.
 -- Do not execute a deferred sequence write merely to describe that type.
 replayStoredReadEffect :: ReadMode -> Eval -> ViewReadEffect -> Eval
-replayStoredReadEffect mode current = \case
+replayStoredReadEffect = replayReadEffect Set.empty
+
+replayReadEffect :: Set ReadFact -> ReadMode -> Eval -> ViewReadEffect -> Eval
+replayReadEffect seen mode current = \case
     ReadDuckVariable name -> addBarrier (userVariableReadBarrier name) current
     ExpandDuckMacro call -> processMacroCall mode call current
-    ObserveStoredRelation fact -> processRead current fact
+    ObserveStoredRelation fact
+        | Set.member fact seen -> current
+        | otherwise -> processReadFrom (Set.insert fact seen) Nothing resolveRelationKeys current fact
     ObserveLiveCatalog
         | mode == ReadSchema -> current
         | otherwise -> addDeps (evalPriorCatalogChanges current) current
@@ -336,19 +343,23 @@ sqliteLiveSource session ref =
 -- Ordinary views sample physical order or observe the live catalog at the
 -- point of use. Materialized views are snapshots; do not follow them.
 liveRelationReadEffects ::
-    Maybe RelationKey -> SessionState -> Catalog -> ReadMode -> [RelationKey] -> Set ViewReadEffect
-liveRelationReadEffects _ session _ ReadSchema _ | sessDefaultRelationSchema session /= Just DuckDBMain = Set.empty
-liveRelationReadEffects parent session catalog _ keys = go Set.empty [(parent, key) | key <- keys]
+    Maybe RelationKey -> SessionState -> Catalog -> ReadFact -> [RelationKey] -> Set ViewReadEffect
+liveRelationReadEffects _ session _ ReadFact {readMode = ReadSchema} _ | sessDefaultRelationSchema session /= Just DuckDBMain = Set.empty
+liveRelationReadEffects parent session catalog fact keys = go Set.empty [(parent, key, requested) | key <- keys]
     where
+        requested
+            | readMode fact `elem` [ReadSchema, ReadRowCount, ReadRowExistence] = Just Set.empty
+            | null (readColumns fact) = Nothing
+            | otherwise = Just (Set.fromList (readColumns fact))
         go _ [] = Set.empty
-        go seen (entry@(enclosing, key) : rest)
+        go seen (entry@(enclosing, key, columns) : rest)
             | Set.notMember entry seen
             , Just rel <- lookupRelation catalog key = case relKind rel of
                 ViewRelation ->
-                    let sources = viewSourceRequirementsIn enclosing session catalog key rel Nothing
-                        next = [(viewScope enclosing key, source) | source <- Map.keys sources]
-                        mayObserveDatabase fact =
-                            let ref = readSource fact
+                    let sources = viewSourceRequirementsIn enclosing session catalog key rel columns
+                        next = [(viewScope enclosing key, source, needed) | (source, needed) <- Map.toList sources]
+                        mayObserveDatabase source =
+                            let ref = readSource source
                                 bound = storedViewSourceKeysIn enclosing session catalog key rel ref
                              in maybe False sqliteLiveDatabaseSource (nameLast (nameRefName ref)) && not (any liveShadow bound)
                         liveShadow k = case lookupRelation catalog k of
@@ -369,7 +380,11 @@ liveRelationReadEffects parent session catalog _ keys = go Set.empty [(parent, k
                             | relProvenLocalStorage rel && not (storageProofCurrent catalog rel) =
                                 Set.singleton ObserveLiveCatalog
                             | otherwise = relDeferredReadEffects rel
-                     in Set.union effects (go seen rest)
+                        selected = fromMaybe (Map.keysSet (relColumnReadEffects rel)) columns
+                        virtual
+                            | Map.null (relColumnReadEffects rel) = Set.empty
+                            | otherwise = columnEffects rel OnRead selected
+                     in Set.unions [effects, virtual, go seen rest]
                 _ -> go seen rest
             | otherwise = go seen rest
 
@@ -635,7 +650,16 @@ processReadWith ::
     Eval ->
     ReadFact ->
     Eval
-processReadWith enclosing resolveRelKeys eval readFact =
+processReadWith = processReadFrom Set.empty
+
+processReadFrom ::
+    Set ReadFact ->
+    Maybe RelationKey ->
+    (SessionState -> Catalog -> NameRef -> [RelationKey]) ->
+    Eval ->
+    ReadFact ->
+    Eval
+processReadFrom seen enclosing resolveRelKeys eval readFact =
     let session = evalSession eval
         catalog = evalCatalog eval
         relationKeys =
@@ -646,7 +670,7 @@ processReadWith enclosing resolveRelKeys eval readFact =
             filter
                 (`Map.member` catalogSequences catalog)
                 (resolveSequenceKeys session catalog (readSource readFact))
-        viewEffects = liveRelationReadEffects enclosing session catalog (readMode readFact) relationKeys
+        viewEffects = liveRelationReadEffects enclosing session catalog readFact relationKeys
         ref = readSource readFact
         mayVisitTemp = case nameRefName ref of
             Name [_] -> True
@@ -661,7 +685,7 @@ processReadWith enclosing resolveRelKeys eval readFact =
                 || sqliteLiveSource session ref =
                 eval {evalNeedsReplayPrefix = True}
             | otherwise = eval
-     in Foldable.foldl' (replayStoredReadEffect (readMode readFact)) observed viewEffects
+     in Foldable.foldl' (replayReadEffect seen (readMode readFact)) observed viewEffects
             & applyRelationReads enclosing (resolveRelKeys session) session catalog readFact relationKeys
             & applySequenceReads catalog readFact sequenceKeys
             & addReadBarriers (historySensitiveInputBarriers enclosing session catalog readFact relationKeys)
@@ -682,7 +706,7 @@ processBoundRead key readFact eval =
     let session = evalSession eval
         catalog = evalCatalog eval
         keys = [key | Map.member key (catalogRelations catalog)]
-        viewEffects = liveRelationReadEffects Nothing session catalog (readMode readFact) keys
+        viewEffects = liveRelationReadEffects Nothing session catalog readFact keys
      in Foldable.foldl' (replayStoredReadEffect (readMode readFact)) eval viewEffects
             & applyRelationReads Nothing (\_ _ -> keys) session catalog readFact keys
             & addReadBarriers (historySensitiveInputBarriers Nothing session catalog readFact keys)
@@ -1255,9 +1279,15 @@ recordPossibleRoutedInsert sid source eval
                         { relDataWrites = Set.insert sid (relDataWrites rel)
                         , relCardinalityWrites = Set.insert sid (relCardinalityWrites rel)
                         }
-                -- The route carries no projection or non-null proof.
+                -- A route carries neither source column demand nor a target non-null proof.
+                sourceEffects =
+                    maybe
+                        Set.empty
+                        (\rel -> columnEffects rel OnRead (Map.keysSet (relColumnReadEffects rel)))
+                        (lookupRelation initial key)
+                projected = Foldable.foldl' (replayStoredReadEffect ReadData) anchored sourceEffects
                 observed =
-                    maybe anchored (\rel -> readColumnDefaults rel Set.empty anchored) (lookupRelation initial target)
+                    maybe projected (\rel -> readColumnDefaults rel Set.empty projected) (lookupRelation initial target)
              in modifyCatalog (#catalogRelations %~ Map.adjust stamp target) observed
         -- One anchor spans all routes. Each new anchor needs only its
         -- predecessor plus the interval since that predecessor, not a
@@ -1465,10 +1495,31 @@ processDmlEvent sid event = do
 -- Sequences
 -- ----------------------------------------------------------------------------
 
+-- An expression reads a virtual input even if the expression itself is materialized.
+-- A stored input already has a value; there is no read-time computation to follow.
+columnEffects :: RelationState -> ColumnReadTiming -> Set Ident -> Set ViewReadEffect
+columnEffects relation phase selected = go Set.empty [(phase, col) | col <- Set.toList selected]
+    where
+        go _ [] = Set.empty
+        go seen (key@(whenRead, col) : rest)
+            | Set.member key seen = go seen rest
+            | otherwise =
+                let inputs =
+                        [ input
+                        | (timing, input) <- Set.toList (Map.findWithDefault Set.empty col (relColumnReadEffects relation))
+                        , timing == whenRead
+                        ]
+                    next = [(OnRead, name) | LocalColumn name <- inputs]
+                    external = Set.fromList [effect | StoredObservation effect <- inputs]
+                 in external `Set.union` go (Set.insert key seen) (next ++ rest)
+
 readColumnDefaults :: RelationState -> Set Ident -> Eval -> Eval
 readColumnDefaults relation supplied ev =
     Foldable.foldl' (replayStoredReadEffect ReadData) ev $
-        Set.unions (Map.elems (Map.withoutKeys (relDefaultReadEffects relation) supplied))
+        columnEffects
+            relation
+            OnInsert
+            (Map.keysSet (relColumnReadEffects relation) `Set.difference` supplied)
 
 -- Resolve the table at execution; the default binding describes how its
 -- dialect finds the sequence. For MariaDB this is a may-write dependency:
@@ -1550,6 +1601,10 @@ defaultInputs catalog = go Set.empty
             | Set.member key seen = []
             | Just relation <- lookupRelation catalog key =
                 let provided = case inputs of
+                        AllOrdinaryColumns
+                            | Just _ <- declaredColumnOrder relation ->
+                                Map.keysSet (Map.difference (relColumnReadEffects relation) (relGeneratedInputs relation))
+                            | otherwise -> Set.empty
                         SuppliedNames names -> Set.fromList names
                         SuppliedPositions indices ->
                             let positions = Set.fromList indices
