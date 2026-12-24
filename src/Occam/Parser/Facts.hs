@@ -349,6 +349,7 @@ barrierReasonName reason = case reason of
     UnknownDMLBarrier -> "UnknownDMLBarrier"
     UnknownDropBarrier -> "UnknownDropBarrier"
     UnknownAlterBarrier -> "UnknownAlterBarrier"
+    StorageMaintenanceBarrier -> "StorageMaintenanceBarrier"
     UnknownViewBarrier -> "UnknownViewBarrier"
     UnknownIndexBarrier -> "UnknownIndexBarrier"
     UnknownTriggerBarrier -> "UnknownTriggerBarrier"
@@ -379,6 +380,7 @@ barrierReasonName reason = case reason of
     MariaDBRowsExaminedBarrier -> "MariaDBRowsExaminedBarrier"
     MariaDBAnonymousBlockBarrier -> "MariaDBAnonymousBlockBarrier"
     MySQLMergeTableBarrier -> "MySQLMergeTableBarrier"
+    SQLiteExecutionModeBarrier -> "SQLiteExecutionModeBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"
     UnmodeledMergeEngineSourcesBarrier -> "UnmodeledMergeEngineSourcesBarrier"
 

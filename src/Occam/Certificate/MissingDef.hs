@@ -246,6 +246,7 @@ isOpaqueDdlBarrier sb =
             UnknownAlterBarrier -> True
             UnknownViewBarrier -> True
             UnknownSessionEffectBarrier -> True
+            SQLiteExecutionModeBarrier -> True
             UnsupportedTriggerBodyBarrier -> True
             OpaqueTriggerBodyBarrier -> True
             _ -> False
@@ -260,6 +261,7 @@ isOpaqueTxBarrier sb =
             SyntaxErrorBarrier -> True
             UnknownStatementBarrier -> True
             UnknownSessionEffectBarrier -> True
+            SQLiteExecutionModeBarrier -> True
             UnsupportedTransactionBarrier -> True
             _ -> False
 

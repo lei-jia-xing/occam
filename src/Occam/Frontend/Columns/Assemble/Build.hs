@@ -335,6 +335,7 @@ barrierIsGlobalSchemaMutation facts = any check (Core.factBarriers facts)
                 Core.UnknownRelationBarrier -> True
                 Core.UnknownTruncateBarrier -> True
                 Core.UnknownSessionEffectBarrier -> True
+                Core.SQLiteExecutionModeBarrier -> True
                 Core.UnsupportedTransactionBarrier -> True
                 Core.UnknownStatementBarrier ->
                     Core.barrierDetail b /= Just "unmodeled routine or deferred expression effects"

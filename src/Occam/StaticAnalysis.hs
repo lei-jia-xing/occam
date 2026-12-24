@@ -63,6 +63,7 @@ import Occam.Core.Semantics (
     BarrierReason (
         MariaDBAnonymousBlockBarrier,
         MySQLMergeTableBarrier,
+        SQLiteExecutionModeBarrier,
         UnknownDDLBarrier,
         UnknownStatementBarrier
     ),
@@ -343,6 +344,7 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
             UnknownDDLBarrier -> True
             MariaDBAnonymousBlockBarrier -> True
             MySQLMergeTableBarrier -> True
+            SQLiteExecutionModeBarrier -> True
             _ -> False
 
         stmtList = map unitStatement units

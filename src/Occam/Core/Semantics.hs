@@ -414,6 +414,7 @@ data BarrierReason
     | UnknownDMLBarrier
     | UnknownDropBarrier
     | UnknownAlterBarrier
+    | StorageMaintenanceBarrier
     | UnknownViewBarrier
     | UnknownIndexBarrier
     | UnknownTriggerBarrier
@@ -444,6 +445,7 @@ data BarrierReason
     | MariaDBRowsExaminedBarrier
     | MariaDBAnonymousBlockBarrier
     | MySQLMergeTableBarrier
+    | SQLiteExecutionModeBarrier
     | UnmodeledRelationSourceBarrier
     | UnmodeledMergeEngineSourcesBarrier
     deriving (Eq, Ord, Show, Generic)

@@ -319,8 +319,31 @@ pragmaFacts ctx stmt baseFacts =
                 pragmaBarrierResult
                     (Just (TE.decodeUtf8 (unitSource ctx)))
                     (appendFactSession [Core.SetSqliteRecursiveTriggers (pragmaBool value)] baseFacts)
+            -- These modes can change whether writes succeed and whether a
+            -- transaction closes. Defer also resets on implicit execution.
+            -- Preserve the replay rather than guess the resulting catalog.
+            | ctxDialect ctx == SQLite
+            , name `elem` ["query_only", "defer_foreign_keys"]
+            , isJust mValue ->
+                ( appendFactBarriers
+                    [Core.ScopedBarrier Core.GlobalScope Core.SQLiteExecutionModeBarrier (Just name)]
+                    baseFacts
+                , False
+                )
+            | ctxDialect ctx == SQLite
+            , name `elem` ["query_only", "defer_foreign_keys"]
+            , isNothing mValue ->
+                (appendFactOps [Core.ReadCatalogOp | isNothing (sqlitePragmaQualifier stmt)] baseFacts, False)
             | name `elem` ["recursive_triggers", "defer_foreign_keys"] && isNothing mValue ->
                 pragmaInertResult baseFacts
+            -- A qualified connection flag still resolves its schema prefix.
+            -- Keep possible attachment history outside main/temp.
+            | ctxDialect ctx == SQLite
+            , name == "read_uncommitted" ->
+                ( appendFactOps [Core.ReadCatalogOp | isNothing (sqlitePragmaQualifier stmt)] $
+                    appendFactBarriers [sessionConfigBarrier name | isJust mValue] baseFacts
+                , False
+                )
             -- LIKE's override persists across rollback and changes
             -- determinism metadata as well as case sensitivity.
             | ctxDialect ctx == SQLite
