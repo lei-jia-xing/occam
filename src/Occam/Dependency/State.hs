@@ -419,6 +419,7 @@ data Eval = Eval
     { evalCurrentStatement :: !StatementId
     , evalPriorCatalogChanges :: !(Set StatementId)
     -- ^ Shared scan frontier for a direct or deferred live catalog read.
+    , evalWroteSequence :: !Bool
     , evalNeedsReplayPrefix :: !Bool
     , evalDeps :: !(Set StatementId)
     , evalTouches :: !(Set BarrierKey)
@@ -449,6 +450,7 @@ initialEval sid state =
     Eval
         { evalCurrentStatement = sid
         , evalPriorCatalogChanges = scanCatalogChanges state
+        , evalWroteSequence = False
         , evalNeedsReplayPrefix = False
         , evalDeps = Set.empty
         , evalTouches = Set.empty

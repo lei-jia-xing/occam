@@ -204,8 +204,14 @@ analyzeStatement ctx stmt
                     AST.StatementCreate (L _ create)
                         | AST.CreateViewObject {} <- locValue (AST.createObject create) -> True
                     _ -> False
+            duckStoredView =
+                ctxDialect ctx == DuckDB && case stmt of
+                    AST.StatementCreate (L _ create)
+                        | AST.CreateViewObject cv <- locValue (AST.createObject create) ->
+                            not (AST.createViewMaterialized cv)
+                    _ -> False
             needSharedSeqs = case stmt of
-                AST.StatementCreate _ -> schemaOnlyMatView || macroDefinition || mariaStoredView
+                AST.StatementCreate _ -> schemaOnlyMatView || macroDefinition || mariaStoredView || duckStoredView
                 AST.StatementExecute _ -> ctxDialect ctx == DuckDB
                 AST.StatementQuery _ -> True
                 AST.StatementPivot _ -> True
@@ -233,7 +239,7 @@ analyzeStatement ctx stmt
                 Nothing -> sequenceEffectsForStatement ctx stmt
             seqTransactional = semSequenceTransactional (dialectSemantics (ctxProfile ctx))
             seqOps
-                | schemaOnlyMatView || macroDefinition || mariaStoredView =
+                | schemaOnlyMatView || macroDefinition || mariaStoredView || duckStoredView =
                     [ Core.ReadOp (Core.ReadFact s Core.ReadSchema [] False)
                     | s <-
                         dedupPreserve
