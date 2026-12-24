@@ -44,6 +44,7 @@ module Occam.Dependency.State.Catalog (
     RuleEffect (..),
     ruleBindings,
     DuckMacroState (..),
+    DefaultSequenceAccess (..),
     DefaultSequenceBinding (..),
     IndexState (..),
     TriggerState (..),
@@ -510,9 +511,13 @@ data TriggerState = TriggerState
     }
     deriving (Eq, Show)
 
+-- | A bound DEFAULT may observe or advance the same sequence generation.
+data DefaultSequenceAccess = ReadDefaultSequence | AdvanceDefaultSequence
+    deriving (Eq, Ord, Show, Generic)
+
 -- | Default target lifetime differs between the supported engines.
 data DefaultSequenceBinding
-    = BoundSequenceSlot !SequenceKey !StatementId
+    = BoundSequenceSlot !DefaultSequenceAccess !SequenceKey !StatementId
     | LateMariaSequenceName !NameRef
     | EarlyPgSequenceOrigin !SequenceKey !StatementId
     | LatePgSequenceName !NameRef

@@ -1673,6 +1673,14 @@ visitorViewReadEffects visitor sources =
                             && visitorReadsCatalog visitor sources
                        )
                ]
+            -- SQLite metadata calls contain catalog-name literals, not
+            -- identifiers rewritten by ALTER TABLE RENAME. Reobserve those
+            -- names at execution time, including a recreated old name.
+            ++ [ Core.ObserveStoredRelation fact
+               | ctxDialect (vsContext visitor) == SQLite
+               , fact <- vsImplicitRelationReads visitor
+               , Core.readMode fact == Core.ReadSchema
+               ]
             ++ map Core.ExpandDuckMacro (vsDuckMacroCalls visitor)
             ++ [ Core.ReadDuckVariable name
                | ctxDialect (vsContext visitor) == DuckDB
@@ -1941,21 +1949,28 @@ sqliteMetadataFunctionTarget :: AnalysisContext -> AST.FunctionCall -> Maybe (Co
 sqliteMetadataFunctionTarget ctx fn
     | ctxDialect ctx == SQLite
     , isUnmodifiedCall fn
-    , [L _ name] <- AST.nameParts (locValue (AST.functionName fn))
+    , L _ name : reversedQualifiers <- reverse (AST.nameParts (locValue (AST.functionName fn)))
+    , length reversedQualifiers <= 1
     , T.toLower (unquoteNamePart name)
-        `elem` ["pragma_table_info", "pragma_table_xinfo", "pragma_index_list"] =
+        `elem` ["pragma_table_info", "pragma_table_xinfo", "pragma_index_list", "pragma_foreign_key_list"] =
         case map locValue (AST.functionArgs fn) of
             [arg] -> do
                 nameRef <- relationFromParts SQLite . pure <$> metadataName arg
-                pure (nameRef, True)
+                pure (nameRef, knownModuleScope)
             [arg, schemaArg] -> do
                 schema@(Core.Ident schemaName) <- metadataName schemaArg
                 nameRef <- relationFromParts SQLite . (schema :) . pure <$> metadataName arg
                 -- Keep the existing fallback for potentially external schemas.
-                pure (nameRef, schemaName `elem` ["main", "temp"])
+                pure (nameRef, knownModuleScope && schemaName `elem` ["main", "temp"])
             _ -> Nothing
     | otherwise = Nothing
     where
+        -- The function qualifier chooses the module lookup, not the schema
+        -- of the table named in its argument; only the second argument does.
+        knownModuleScope = case AST.nameParts (locValue (AST.functionName fn)) of
+            [_] -> True
+            [L _ qualifier, _] -> T.toLower (unquoteNamePart qualifier) `elem` ["main", "temp"]
+            _ -> False
         metadataName (AST.FunctionArgExpr (L _ (AST.ExprLiteral lit@(AST.Literal LitString _)))) = do
             name <- decodeStringLiteral lit
             if T.null name || T.any (== '\0') name || "sqlite_" `T.isPrefixOf` T.toLower name

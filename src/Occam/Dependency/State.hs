@@ -38,6 +38,7 @@ module Occam.Dependency.State (
     RuleEffect (..),
     ruleBindings,
     DuckMacroState (..),
+    DefaultSequenceAccess (..),
     DefaultSequenceBinding (..),
     -- | State for one index definition, its owning relation, and key columns.
     IndexState (..),

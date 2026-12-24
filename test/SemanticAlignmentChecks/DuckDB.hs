@@ -17,7 +17,52 @@ duckdbSliceTests :: Maybe (ByteString -> IO [[Value]]) -> TestTree
 duckdbSliceTests replay =
     testGroup
         "DuckDB static slice replay"
-        [ testCase "DuckDB composed defaults bind sequences and read live variables when used" do
+        [ testCase "DuckDB sequence defaults retain owner bindings for reads and advances" do
+            let schemaSetup =
+                    [ "CREATE SCHEMA a;"
+                    , "CREATE SCHEMA b;"
+                    , "CREATE SEQUENCE a.s START 17;"
+                    , "CREATE SEQUENCE b.s START 71;"
+                    ]
+                seed =
+                    [ "CREATE TABLE a.seed AS SELECT nextval('a.s') AS v;"
+                    , "CREATE TABLE b.seed AS SELECT nextval('b.s') AS v;"
+                    ]
+                checkBinding statements required expected = do
+                    let sql = BSC.unlines statements
+                        root = length statements
+                    (parsed, graph, _, _) <- parseAndSlice DuckDB sql root
+                    assertEqual (BSC.unpack sql) (replicate root Nothing) (map unitParseError (parsedUnits parsed))
+                    let (kept, sliced) = relaxedBackwardSlice sql parsed graph root
+                    forM_ required $ \idx -> assertBool (BSC.unpack sql) (IntSet.member idx kept)
+                    forM_ replay $ \execute -> forM_ [sql, sliced] $ \source ->
+                        assertEqual (BSC.unpack source) expected =<< execute source
+            forM_ ["nextval('s')", "nextval('s')+1"] $ \expr ->
+                checkBinding
+                    ( schemaSetup
+                        ++ seed
+                        ++ [ "USE b;"
+                           , "CREATE TABLE a.z(i INT DEFAULT " <> expr <> ");"
+                           , "USE a;"
+                           , "INSERT INTO a.z DEFAULT VALUES;"
+                           , "SELECT currval('a.s');"
+                           ]
+                    )
+                    [3, 5, 8, 10]
+                    [[Number 18]]
+            checkBinding
+                ( schemaSetup
+                    ++ seed
+                    ++ [ "USE a;"
+                       , "CREATE TABLE z(i INT DEFAULT currval('s'));"
+                       , "USE b;"
+                       , "INSERT INTO a.z DEFAULT VALUES;"
+                       , "SELECT i FROM a.z;"
+                       ]
+                )
+                [3, 5, 8, 10]
+                [[Number 17]]
+        , testCase "DuckDB composed defaults bind sequences and read live variables when used" do
             checkSlice
                 [ "CREATE SEQUENCE s START 17;"
                 , "CREATE TABLE seed AS SELECT nextval('s') AS v;"

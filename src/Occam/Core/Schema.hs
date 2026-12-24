@@ -880,6 +880,7 @@ data ColumnDefaultTracking
     = TrackDefaultChange
     | PossiblePgDefaultChange
     | DropPgDefault
+    | DropDuckDefault
     | UntrackedDefaultChange
     | BindSequenceDefault !NameRef
     | BindMacroDefault ![DuckMacroCall]

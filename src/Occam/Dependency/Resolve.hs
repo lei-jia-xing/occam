@@ -31,6 +31,7 @@ module Occam.Dependency.Resolve (
     duckOwnerNamespaceNames,
     resolveSequenceKeys,
     boundDuckDBSequence,
+    boundDuckDBDefaultSequence,
     boundPgSequence,
     tableSequenceOwner,
     tableSchemaIndexKey,
@@ -58,10 +59,11 @@ module Occam.Dependency.Resolve (
     resolveObjectKeys,
 ) where
 
+import Control.Applicative ((<|>))
 import Control.Monad (guard)
 import Data.List (find, unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
     ConstraintRef (..),
@@ -754,6 +756,36 @@ boundDuckDBSequence session catalog ref = do
             (resolveNamespacedKeys True catalogSequences (\_ _ -> []) sequenceFallbackKey session catalog ref)
     generation <- Map.lookup key (catalogSequences catalog) >>= sequenceDefinition
     pure (key, generation)
+
+-- DuckDB table defaults prefer a temporary sequence, then the table's
+-- owner namespace and main, before the active path. Temporary tables
+-- use the active path. Use the same lookup when binding or evaluating.
+boundDuckDBDefaultSequence ::
+    SessionState -> Catalog -> RelationKey -> NameRef -> Maybe (SequenceKey, StatementId)
+boundDuckDBDefaultSequence session catalog owner ref
+    | relationKeyTemp owner = ordinary
+    | PossibleSchemas {} <- sessDuckScope session = ordinary
+    | Just (key, _) <- ordinary, sequenceKeyTemp key = ordinary
+    | NameRef (Name [Ident "memory", _]) False <- ref
+    , Name [schema, _] <- relationKeyName owner =
+        boundDuckDBSequence
+            session
+                { sessNamespacePrefix = [Ident "memory", schema]
+                , sessTxNamespacePrefix = Nothing
+                , sessDuckScope = OtherScope
+                }
+            catalog
+            ref
+    | otherwise = local <|> ordinary
+    where
+        ordinary = boundDuckDBSequence session catalog ref
+        local =
+            listToMaybe
+                (mapMaybe liveGeneration (duckViewOwnerNames (Just owner) ref))
+        liveGeneration name = do
+            let key = SequenceKey False name
+            generation <- Map.lookup key (catalogSequences catalog) >>= sequenceDefinition
+            pure (key, generation)
 
 -- A PostgreSQL DEFAULT binds only a proven namespace candidate, not
 -- the broad same-suffix fallback used to retain possible immediate reads.

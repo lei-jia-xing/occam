@@ -123,6 +123,7 @@ import Occam.Dependency.Query (
     relationTargetDeps,
     relationWriteDeps,
     sequenceAccessDeps,
+    sequenceAccessDepsWith,
     sqliteEponymousHeaderDeps,
     sqliteEponymousHeaderField,
     sqliteExactRelationSlotHasIndex,
@@ -135,6 +136,7 @@ import Occam.Dependency.Query (
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
+    boundDuckDBDefaultSequence,
     duckViewOwnerNames,
     possibleDuckRelationOwner,
     relationFallbackKey,
@@ -150,6 +152,7 @@ import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (..),
     ConstraintState (..),
+    DefaultSequenceAccess (..),
     DefaultSequenceBinding (..),
     Eval (..),
     OwnedKey (OwnedSequence),
@@ -1246,7 +1249,7 @@ recordPossibleRoutedInsert sid source eval
                 observed =
                     maybe
                         projected
-                        (\rel -> readInsertExpressions rel Set.empty projected)
+                        (\rel -> readInsertExpressions Nothing rel Set.empty projected)
                         (lookupRelation initial target)
              in modifyCatalog (#catalogRelations %~ Map.adjust stamp target) observed
         -- One anchor spans all routes. Each new anchor needs only its
@@ -1473,10 +1476,15 @@ columnEffects relation phase selected = go Set.empty [(phase, col) | col <- Set.
                     external = Set.fromList [effect | StoredObservation effect <- inputs]
                  in external `Set.union` go (Set.insert key seen) (next ++ rest)
 
-readInsertExpressions :: RelationState -> Set Ident -> Eval -> Eval
-readInsertExpressions relation supplied ev =
-    Foldable.foldl' (replayStoredReadEffect ReadData) ev (defaults `Set.union` checks)
+readInsertExpressions :: Maybe RelationKey -> RelationState -> Set Ident -> Eval -> Eval
+readInsertExpressions owner relation supplied ev =
+    Foldable.foldl' replay ev (defaults `Set.union` checks)
     where
+        replay
+            | Just key <- owner
+            , sessDefaultRelationSchema (evalSession ev) == Just DuckDBMain =
+                replayDuckDefaultSequence key
+            | otherwise = replayStoredReadEffect ReadData
         checks
             | sessDefaultRelationSchema (evalSession ev) == Just DuckDBMain = Set.empty
             | otherwise = checkExpressionEffects relation (evalCatalog ev)
@@ -1485,6 +1493,31 @@ readInsertExpressions relation supplied ev =
                 relation
                 OnInsert
                 (Map.keysSet (relColumnReadEffects relation) `Set.difference` supplied)
+
+-- Use exactly the same owner/path search as definition binding, but on the
+-- current catalog. The bound slots retain the DDL dependency separately.
+replayDuckDefaultSequence :: RelationKey -> Eval -> ViewReadEffect -> Eval
+replayDuckDefaultSequence owner current effect =
+    case effect of
+        ReadDuckSequence ref -> observe ref Nothing
+        WriteStoredSequence write -> observe (sequenceWriteTarget write) (Just write)
+        _ -> replayStoredReadEffect ReadData current effect
+    where
+        catalog = evalCatalog current
+        session = evalSession current
+        resolve restored ref = maybe [] (pure . fst) (boundDuckDBDefaultSequence session restored owner ref)
+        observe ref write =
+            case boundDuckDBDefaultSequence session catalog owner ref of
+                Just (key, _) ->
+                    let target = NameRef (sequenceKeyName key) (sequenceKeyTemp key)
+                        anchored = addDeps (sequenceAccessDepsWith resolve session catalog ref key ReadData) current
+                     in case write of
+                            Just operation ->
+                                execState
+                                    (writeResolvedSequence (evalCurrentStatement current) operation {sequenceWriteTarget = target} key)
+                                    anchored
+                            Nothing -> applySequenceReads catalog (ReadFact target ReadData [] False) [key] anchored
+                Nothing -> replayViewReadEffect Set.empty ReadData current (Just owner, effect)
 
 -- CHECK reads are not defaults: even an explicitly supplied value may
 -- cause the engine to evaluate a stored observation.
@@ -1557,18 +1590,18 @@ evaluateColumnDefaults lateMaria sid targets selection = do
             , Set.notMember column provided
             , binding <- Set.toList bindings
             ]
-    forM_ inputs $ \(_, relation, provided) -> modify' (readInsertExpressions relation provided)
+    forM_ inputs $ \(key, relation, provided) -> modify' (readInsertExpressions (Just key) relation provided)
     -- The view binds the source, but its current default may have been
     -- installed or renamed after CREATE VIEW.
     unless (null keys) $
         modify' (addDeps (foldMap (\(key, _, _) -> relationDefinitionDeps catalog key) inputs))
     forM_ (Set.fromList keys) \case
-        BoundSequenceSlot key generation ->
+        BoundSequenceSlot access key generation ->
             when ((Map.lookup key (catalogSequences catalog) >>= sequenceDefinition) == Just generation) $
-                writeResolvedSequence
-                    sid
-                    (SequenceWrite (NameRef (sequenceKeyName key) (sequenceKeyTemp key)) False)
-                    key
+                let target = NameRef (sequenceKeyName key) (sequenceKeyTemp key)
+                 in case access of
+                        AdvanceDefaultSequence -> writeResolvedSequence sid (SequenceWrite target False) key
+                        ReadDefaultSequence -> modify' (applySequenceReads catalog (ReadFact target ReadData [] False) [key])
         LatePgSequenceName name -> processPossiblePgAdvance sid name
         EarlyPgSequenceOrigin hint origin ->
             let matches state = sequenceOrigin state == Just origin

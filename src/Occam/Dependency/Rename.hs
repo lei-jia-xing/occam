@@ -279,6 +279,7 @@ processRename _ sid eval _ (RenameColumnOp table from to only) =
                         (lookupRelation cat member)
                 renamed =
                     Set.foldl' renameOwn (renameCatalogColumns sid session currentCatalog group renameColumn) group
+                        & markSqliteForeignKeyRewrites sid session currentCatalog group (Just from)
                 problem
                     | Just SQLiteMain <- sessDefaultRelationSchema session =
                         sqliteColumnRenameFailure relation from to
@@ -425,6 +426,7 @@ renameRelationWith sid resolveFn requiredKind eval from to placement =
                         & updateTriggerRelations sid session currentCatalog oldKey newKey
                         & updateViewSources sid session currentCatalog oldKey newKey
                         & updateForeignKeyParents session currentCatalog oldKey newKey
+                        & markSqliteForeignKeyRewrites sid session currentCatalog (Set.singleton oldKey) Nothing
                         & updatePartitionParents session currentCatalog oldKey newKey
                         & recordRelationNameEvent oldKey (CoupledName sid)
                         & releaseRowType session sid oldKey
@@ -731,6 +733,31 @@ updateViewSources sid session resolutionCatalog oldKey newKey catalog =
                 updateRead readFact
                     | oldKey `elem` sourceKeys (readSource readFact) = readFact {readSource = newReference}
                     | otherwise = readFact
+
+-- SQLite rewrites the child's stored REFERENCES text when the parent is
+-- renamed (table or column). A case-only rename leaves canonical identifiers
+-- equal but its stored spelling is observable. Mark the existing typed
+-- foreign-key owners, rather than comparing canonical constraint values.
+-- A renamed child itself is already recorded by the ordinary relation rename.
+markSqliteForeignKeyRewrites ::
+    StatementId -> SessionState -> Catalog -> Set.Set RelationKey -> Maybe Ident -> Catalog -> Catalog
+markSqliteForeignKeyRewrites sid session before parents column after
+    | sessDefaultRelationSchema session /= Just SQLiteMain = after
+    | otherwise = after {catalogRelations = Set.foldl' mark (catalogRelations after) children}
+    where
+        children =
+            Set.fromList
+                [ child
+                | (state, foreignKey) <- Map.elems (catalogForeignKeys before)
+                , let child = constraintStateTable state
+                , any (`Set.member` parents) (foreignKeyParentKeys session before child foreignKey)
+                , maybe True (`elem` foreignKeyParentColumns foreignKey) column
+                ]
+        mark relations key =
+            Map.adjust
+                (\relation -> relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)})
+                key
+                relations
 
 updateForeignKeyParents ::
     SessionState ->

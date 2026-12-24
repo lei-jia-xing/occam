@@ -585,6 +585,10 @@ alterChange ctx visitor table actionSpan stmt action =
                         | ctxDialect ctx == PostgreSQL
                         , [_] <- AST.alterActions stmt ->
                             Core.ReplaceColumnDefault Core.DropPgDefault
+                    AST.AlterDropDefault
+                        | ctxDialect ctx == DuckDB
+                        , [_] <- AST.alterActions stmt ->
+                            Core.ReplaceColumnDefault Core.DropDuckDefault
                     AST.AlterDropDefault | ctxDialect ctx == PostgreSQL -> Core.ReplaceColumnDefault Core.PossiblePgDefaultChange
                     AST.AlterSetDefault {} | ctxDialect ctx == PostgreSQL -> Core.ReplaceColumnDefault Core.PossiblePgDefaultChange
                     AST.AlterSetDefault {} -> defaultChange

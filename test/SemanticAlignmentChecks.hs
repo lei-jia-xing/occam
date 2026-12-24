@@ -4353,6 +4353,54 @@ sqliteSemanticTests =
             case result of
                 Left _ -> pure ()
                 Right rows -> assertFailure ("expected native FK rejection, got " <> show rows)
+        , testCase "SQLite legacy ALTER rename preserves the actual rewritten definition" $ do
+            forM_ ["legacy_alter_table", "main.legacy_alter_table"] \mode -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE t(x);"
+                            , "INSERT INTO t VALUES(17);"
+                            , "CREATE VIEW v AS SELECT x FROM t;"
+                            , "BEGIN;"
+                            , "PRAGMA " <> mode <> "=ON;"
+                            , "ROLLBACK;"
+                            , "ALTER TABLE t RENAME TO r;"
+                            , "CREATE TABLE t(x);"
+                            , "INSERT INTO t VALUES(29);"
+                            , "SELECT x FROM v;"
+                            ]
+                (_, _, deps, sliceSql) <- parseAndSlice SQLite sql 10
+                assertBool
+                    "keeps mode and late name reuse"
+                    (IntSet.isSubsetOf (IntSet.fromList [5, 7, 8, 9, 10]) deps)
+                assertEqual "original native rows" [[Number 29]] =<< execSqliteOrFail sql
+                assertEqual "slice replays legacy mode" [[Number 29]] =<< execSqliteOrFail sliceSql
+        , testCase "SQLite foreign-key PRAGMAs keep child metadata and parent renames" $ do
+            let setup =
+                    [ "CREATE TABLE p(x);"
+                    , "CREATE TABLE c(k REFERENCES p(x));"
+                    , "CREATE TABLE noise(n);"
+                    , "INSERT INTO c VALUES(1);"
+                    ]
+            forM_ ["PRAGMA foreign_key_list(c);", "SELECT \"table\" FROM pragma_foreign_key_list('c');"] \root -> do
+                let sql = BSC.unlines (setup ++ [root])
+                (_, graph, deps, sliceSql) <- parseAndSlice SQLite sql 5
+                assertBool "literal FK metadata needs no global barrier" (not (graphHasGlobalBarrier graph))
+                assertBool
+                    "keeps child definition, excludes noise and row write"
+                    (IntSet.member 2 deps && IntSet.notMember 3 deps && IntSet.notMember 4 deps)
+                native <- execSqliteOrFail sql
+                assertEqual "literal FK metadata round trips" native =<< execSqliteOrFail sliceSql
+            forM_
+                [ ("ALTER TABLE p RENAME TO q;", "SELECT \"table\" FROM pragma_foreign_key_list('c');", "q")
+                , ("ALTER TABLE p RENAME COLUMN x TO y;", "SELECT \"to\" FROM pragma_foreign_key_list('c');", "y")
+                , ("ALTER TABLE p RENAME COLUMN x TO X;", "SELECT \"to\" FROM pragma_foreign_key_list('c');", "X")
+                ]
+                \(rename, root, expected) -> do
+                    let sql = BSC.unlines (take 2 setup ++ [rename, root])
+                    (_, _, deps, sliceSql) <- parseAndSlice SQLite sql 4
+                    assertBool "retains child schema rewrite" (IntSet.member 3 deps)
+                    assertEqual "original native FK metadata" [[String expected]] =<< execSqliteOrFail sql
+                    assertEqual "slice retains FK schema rewrite" [[String expected]] =<< execSqliteOrFail sliceSql
         , testCase "SQLite table-valued PRAGMAs retain schema and index producers, not rows" $ do
             let setup =
                     [ "CREATE TABLE t(x);"

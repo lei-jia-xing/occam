@@ -9,6 +9,7 @@ module Occam.Dependency.Query (
     sqliteEponymousHeaderDeps,
     sqliteEponymousHeaderField,
     sequenceAccessDeps,
+    sequenceAccessDepsWith,
     createReleaseDeps,
     renameReleaseDeps,
     ownedReleaseDeps,
@@ -46,6 +47,7 @@ module Occam.Dependency.Query (
     duckDBHasBoundForeignKeyChild,
     duckDBBoundForeignKeyChildren,
     duckDBSequenceDefaultOwners,
+    duckDBPossibleSequenceDefaultOwners,
     duckDBHasOwnedForeignKeyColumn,
     duckDBUpdateOrderImpact,
     relationStatisticsDeps,
@@ -248,7 +250,19 @@ that key if restored. Resolution only inspects membership, not values.
 -}
 sequenceAccessDeps ::
     SessionState -> Catalog -> NameRef -> SequenceKey -> ReadMode -> Set StatementId
-sequenceAccessDeps session catalog ref key mode = case Map.lookup key entries of
+sequenceAccessDeps session = sequenceAccessDepsWith (resolveSequenceKeys session) session
+
+-- The restored-shadow proof must use the lookup that bound the expression,
+-- not a newly qualified spelling of the resulting slot.
+sequenceAccessDepsWith ::
+    (Catalog -> NameRef -> [SequenceKey]) ->
+    SessionState ->
+    Catalog ->
+    NameRef ->
+    SequenceKey ->
+    ReadMode ->
+    Set StatementId
+sequenceAccessDepsWith resolve session catalog ref key mode = case Map.lookup key entries of
     Nothing -> Set.empty
     Just state ->
         Set.unions
@@ -259,7 +273,7 @@ sequenceAccessDeps session catalog ref key mode = case Map.lookup key entries of
                 | (old, sid) <- releases
                 , Map.notMember old entries
                 , let restored = catalog {catalogSequences = Map.insert old state entries}
-                , resolveSequenceKeys session restored ref == [old]
+                , resolve restored ref == [old]
                 ]
             ]
     where
@@ -933,13 +947,31 @@ sequence generation, not a conservative spelling-based read candidate.
 -}
 duckDBSequenceDefaultOwners ::
     SessionState -> Catalog -> SequenceKey -> StatementId -> [RelationKey]
-duckDBSequenceDefaultOwners session catalog key generation
+duckDBSequenceDefaultOwners = duckDBSequenceDefaultOwnersBy relBoundDefaultSequences
+
+-- A possibly surviving default is evidence for retaining an attempted
+-- mutation, not proof that DuckDB rejects it.
+duckDBPossibleSequenceDefaultOwners ::
+    SessionState -> Catalog -> SequenceKey -> StatementId -> [RelationKey]
+duckDBPossibleSequenceDefaultOwners = duckDBSequenceDefaultOwnersBy relPossibleDefaultSequences
+
+duckDBSequenceDefaultOwnersBy ::
+    (RelationState -> Map.Map Ident (Set DefaultSequenceBinding)) ->
+    SessionState ->
+    Catalog ->
+    SequenceKey ->
+    StatementId ->
+    [RelationKey]
+duckDBSequenceDefaultOwnersBy bindings session catalog key generation
     | sessDefaultRelationSchema session == Just DuckDBMain =
         [ owner
         | (owner, rel) <- Map.toList (catalogRelations catalog)
-        , any (Set.member (BoundSequenceSlot key generation)) (relBoundDefaultSequences rel)
+        , any (any ownsGeneration) (bindings rel)
         ]
     | otherwise = []
+    where
+        ownsGeneration (BoundSequenceSlot _ boundKey boundGeneration) = boundKey == key && boundGeneration == generation
+        ownsGeneration _ = False
 
 {- | Only a live external child with a fixed parent binding proves an
 obstructed DuckDB catalog replacement. Do not re-resolve a spelling
