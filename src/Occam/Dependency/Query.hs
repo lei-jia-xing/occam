@@ -178,7 +178,6 @@ import Occam.Dependency.State (
     ConstraintKey (..),
     ConstraintState (..),
     DefaultSequenceBinding (..),
-    DefinitionState (..),
     DomainState (..),
     Eval (
         evalCatalog,
@@ -221,7 +220,13 @@ import Occam.Dependency.State (
     recordRelationNameEvent,
     relColumns,
  )
-import Occam.Dependency.State.Catalog (recordDetachedColumnDeps)
+import Occam.Dependency.State.Catalog (
+    definitionStateDeps,
+    indexOrigins,
+    recordDetachedColumnDeps,
+    sequenceOrigins,
+    triggerOrigins,
+ )
 
 -- Relation dependency queries
 
@@ -266,7 +271,7 @@ sequenceAccessDepsWith resolve session catalog ref key mode = case Map.lookup ke
     Nothing -> Set.empty
     Just state ->
         Set.unions
-            [ Set.fromList (catMaybes [sequenceDefinition state, sequenceRestoredBy state])
+            [ sequenceOrigins state
             , if mode == ReadSchema then Set.empty else sequenceWrites state
             , Set.fromList
                 [ sid
@@ -296,9 +301,7 @@ sequenceAccessDepsWith resolve session catalog ref key mode = case Map.lookup ke
 sqliteHeaderDeps ::
     Catalog -> SqliteHeaderDatabase StatementId -> SqliteHeaderField -> Set StatementId
 sqliteHeaderDeps catalog database field =
-    case Map.lookup (database, field) (catalogSqliteHeaders catalog) of
-        Nothing -> Set.empty
-        Just old -> Set.fromList (catMaybes [definitionStatement old, definitionRestoredBy old])
+    foldMap definitionStateDeps (Map.lookup (database, field) (catalogSqliteHeaders catalog))
 
 -- After normal binding found no relation, these two eponymous SQLite
 -- tables observe main, even with an explicit schema qualifier. A dropped
@@ -853,7 +856,7 @@ constraintColumnsOf constraint =
 relationIndexDeps :: Catalog -> RelationState -> Set StatementId
 relationIndexDeps catalog relation =
     Set.unions
-        [ Set.fromList (catMaybes [indexDefinition index, indexRestoredBy index])
+        [ indexOrigins index
         | key <- Set.toList (relIndexes relation)
         , Just index <- [Map.lookup key (catalogIndexes catalog)]
         ]
@@ -1222,7 +1225,7 @@ relationTriggerDeps catalog relation =
 triggerStateDeps :: TriggerState -> Set StatementId
 triggerStateDeps trigger =
     triggerRewrites trigger
-        `Set.union` Set.fromList (catMaybes [triggerDefinition trigger, triggerRestoredBy trigger])
+        `Set.union` triggerOrigins trigger
 
 {- | Sources that SQLite validates when altering a table. A DML target
 list is not a read, and a star names no particular source column.
@@ -2058,12 +2061,10 @@ namespaceDeps :: Catalog -> [Ident] -> Set StatementId
 namespaceDeps catalog parts =
     foldMap (\key -> owner key <> possible key) [Name (take count parts) | count <- [1 .. length parts]]
     where
-        possible name = case Map.lookup name (catalogDuckSchemaEvents catalog) of
-            Just state -> Set.fromList (catMaybes [definitionStatement state, definitionRestoredBy state])
-            Nothing -> Set.empty
+        possible name = foldMap definitionStateDeps (Map.lookup name (catalogDuckSchemaEvents catalog))
         -- A missing search-path entry can be the result of a DROP.
         owner name = case Map.lookup name (catalogSchemas catalog) of
-            Just state -> Set.fromList (catMaybes [definitionStatement state, definitionRestoredBy state])
+            Just state -> definitionStateDeps state
             Nothing -> maybe Set.empty Set.singleton (Map.lookup (OwnedSchema name) (catalogOwnedReleases catalog))
 
 schemaPrefixDeps :: Catalog -> Name -> Set StatementId

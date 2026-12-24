@@ -10,8 +10,6 @@ module Occam.Dependency.Define (
     bindMacroDefault,
     bindLateMariaDefault,
     installPgDefault,
-    resolvedSourceKeys,
-    unresolvedSourceRefs,
     installInFreeSqliteSlot,
     processDefineTable,
     processDefineView,
@@ -34,7 +32,7 @@ import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable (for_)
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -249,15 +247,18 @@ import Occam.Dependency.State (
     setColumnStorageFeatures,
     viewInsertRoutes,
  )
-import Occam.Dependency.State.Catalog (startTrackingStorage, storageProofCurrent)
+import Occam.Dependency.State.Catalog (
+    definitionStateDeps,
+    indexOrigins,
+    sequenceOrigins,
+    startTrackingStorage,
+    storageProofCurrent,
+    triggerOrigins,
+ )
 import Occam.Dependency.Write (processRead, processReadWith)
 import Optics.Core ((%~), (&))
 
 -- Shared definition helpers
-
--- | Collect dependencies from a definition statement and its last rollback.
-definitionDeps :: Maybe StatementId -> Maybe StatementId -> Set StatementId
-definitionDeps definition restoredBy = Set.fromList (catMaybes [definition, restoredBy])
 
 -- | Combine table-level constraints with inline column foreign-key constraints.
 tableConstraintValues :: TableDef -> [Constraint]
@@ -268,44 +269,21 @@ tableConstraintValues definition =
            , foreignKey <- columnReferences column
            ]
 
-resolvedSourceKeysWith ::
-    (SessionState -> Catalog -> NameRef -> [RelationKey]) ->
-    SessionState ->
+{- | A source with candidate names but no live relation is still unresolved.
+Tables and views select different lookup scopes, but share this decision.
+-}
+classifySources ::
+    (NameRef -> [RelationKey]) ->
     Catalog ->
     [ReadFact] ->
-    Set RelationKey
-resolvedSourceKeysWith resolveFn session catalog readFacts =
-    Set.fromList
-        [ key
-        | readFact <- readFacts
-        , key <- resolveFn session catalog (readSource readFact)
-        , Map.member key (catalogRelations catalog)
-        ]
-
--- | Resolve read-fact sources to currently present relation keys.
-resolvedSourceKeys :: SessionState -> Catalog -> [ReadFact] -> Set RelationKey
-resolvedSourceKeys = resolvedSourceKeysWith resolveRelationKeys
-
-unresolvedSourceRefsWith ::
-    (SessionState -> Catalog -> NameRef -> [RelationKey]) ->
-    SessionState ->
-    Catalog ->
-    [ReadFact] ->
-    Set NameRef
-unresolvedSourceRefsWith resolveFn session catalog readFacts =
-    Set.fromList
-        [ readSource readFact
-        | readFact <- readFacts
-        , null
-            [ key
-            | key <- resolveFn session catalog (readSource readFact)
-            , Map.member key (catalogRelations catalog)
-            ]
-        ]
-
--- | Return read-fact names that do not resolve to a present relation.
-unresolvedSourceRefs :: SessionState -> Catalog -> [ReadFact] -> Set NameRef
-unresolvedSourceRefs = unresolvedSourceRefsWith resolveRelationKeys
+    (Set RelationKey, Set NameRef)
+classifySources resolve catalog = foldMap classify
+    where
+        classify fact =
+            let ref = readSource fact
+             in case filter (`Map.member` catalogRelations catalog) (resolve ref) of
+                    [] -> (Set.empty, Set.singleton ref)
+                    keys -> (Set.fromList keys, Set.empty)
 
 -- Tables, views, indexes
 
@@ -317,7 +295,7 @@ objectSchemaDeps session catalog name
     , isNothing (effectiveCurrentUser session)
     , SearchPathCurrentUser `elem` configuredSearchPath session =
         foldMap
-            (\d -> definitionDeps (definitionStatement d) (definitionRestoredBy d))
+            definitionStateDeps
             (catalogSchemas catalog)
             `Set.union` Set.fromList [sid | (OwnedSchema _, sid) <- Map.toList (catalogOwnedReleases catalog)]
     | otherwise = schemaPrefixDeps catalog name
@@ -590,7 +568,8 @@ definedTableRelation sid frameId session catalog key definition unresolved copie
         , relDeferredReadEffects = if observesCatalog then Set.singleton ObserveLiveCatalog else Set.empty
         , relSqliteStorage = tableSqliteStorage definition
         , relSqliteVirtualModule = tableSqliteVirtualModule definition
-        , relSources = resolvedSourceKeys session catalog (tableSources definition)
+        , relSources =
+            fst (classifySources (resolveRelationKeys session catalog) catalog (tableSources definition))
         , relUnresolvedSources = unresolved
         , relSourceReads = tableSources definition
         , relFromQuery = tableFromQuery definition
@@ -1044,8 +1023,9 @@ processDefineTable scan sid definition =
                 addTouches
                     (concatMap relationTouchKeys (key : boundDuckParents))
                     (addDeps deps evalReads)
-            unresolved = unresolvedSourceRefs session catalog (tableSources definition)
-            missingLikeSources = unresolvedSourceRefs session catalog likeReads
+            missingSources = snd . classifySources (resolveRelationKeys session catalog) catalog
+            unresolved = missingSources (tableSources definition)
+            missingLikeSources = missingSources likeReads
             eval2 =
                 addUnresolvedSourceBarriers
                     "table"
@@ -1387,12 +1367,11 @@ processDefineView sid definition =
                         )
                         evalReads
                     )
-            unresolved = unresolvedSourceRefsWith resolveSource session catalog (viewSources definition)
+            (sources, unresolved) = classifySources (resolveSource session catalog) catalog (viewSources definition)
             eval2 = addUnresolvedSourceBarriers "view" (viewName definition) unresolved eval1
             kind
                 | viewMaterialized definition = MaterializedViewRelation
                 | otherwise = ViewRelation
-            sources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
             projection = bindInsertProjection catalog sources definition
             relation =
                 (newRelation kind)
@@ -1619,10 +1598,7 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
     modify' $ \current ->
         let existing = Map.lookup indexKey (catalogIndexes (evalCatalog current))
             existingDeps =
-                maybe
-                    Set.empty
-                    (\state -> definitionDeps (indexDefinition state) (indexRestoredBy state))
-                    existing
+                foldMap indexOrigins existing
             ownerName = case indexKey of
                 NamedIndexKey name -> name
                 TableIndexKey table _ -> relationKeyName table
@@ -1848,10 +1824,7 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
     modify' $ \current ->
         let existing = Map.lookup triggerKey (catalogTriggers (evalCatalog current))
             existingDeps =
-                maybe
-                    Set.empty
-                    (\state -> definitionDeps (triggerDefinition state) (triggerRestoredBy state))
-                    existing
+                foldMap triggerOrigins existing
             ownerName = case triggerKey of
                 NamedTriggerKey name -> name
                 TableTriggerKey table _ -> relationKeyName table
@@ -1920,11 +1893,7 @@ processDefineSequence sid definition =
             fallbacks = creationFallbacks session catalog ref
             existing = Map.lookup key (catalogSequences catalog)
             existingDeps =
-                maybe
-                    Set.empty
-                    ( \existingState -> definitionDeps (sequenceDefinition existingState) (sequenceRestoredBy existingState)
-                    )
-                    existing
+                foldMap sequenceOrigins existing
             state =
                 SequenceState
                     { sequenceDefinition = Just sid
@@ -2307,10 +2276,7 @@ processDefineSchema sid definition =
             occupied = internalMain || isJust (existing >>= definitionStatement)
             creationError detail = addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just detail))
             existingDeps =
-                maybe
-                    Set.empty
-                    (\state -> definitionDeps (definitionStatement state) (definitionRestoredBy state))
-                    existing
+                foldMap definitionStateDeps existing
             installSchema
                 | Just barrier <- duckDBReadOnlyCatalogBarrier eval (duckDBTemporarySchemaKey name) =
                     addBarrier barrier

@@ -51,6 +51,11 @@ module Occam.Dependency.State.Catalog (
     SequenceState (..),
     ConstraintState (..),
     DefinitionState (..),
+    definitionOrigins,
+    indexOrigins,
+    triggerOrigins,
+    sequenceOrigins,
+    definitionStateDeps,
     TypeState (..),
     DomainState (..),
     StatisticsState (..),
@@ -86,7 +91,7 @@ module Occam.Dependency.State.Catalog (
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (catMaybes, isJust, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -548,6 +553,22 @@ data DefinitionState = DefinitionState
     , definitionRestoredBy :: !(Maybe StatementId)
     }
     deriving (Eq, Show)
+
+-- | The declaration and the rollback that restored it, not subsequent writes.
+definitionOrigins :: Maybe StatementId -> Maybe StatementId -> Set StatementId
+definitionOrigins definition restoredBy = Set.fromList (catMaybes [definition, restoredBy])
+
+definitionStateDeps :: DefinitionState -> Set StatementId
+definitionStateDeps st = definitionOrigins (definitionStatement st) (definitionRestoredBy st)
+
+indexOrigins :: IndexState -> Set StatementId
+indexOrigins st = definitionOrigins (indexDefinition st) (indexRestoredBy st)
+
+triggerOrigins :: TriggerState -> Set StatementId
+triggerOrigins st = definitionOrigins (triggerDefinition st) (triggerRestoredBy st)
+
+sequenceOrigins :: SequenceState -> Set StatementId
+sequenceOrigins st = definitionOrigins (sequenceDefinition st) (sequenceRestoredBy st)
 
 -- | Tracked catalog metadata for a named user-defined type.
 data TypeState = TypeState
