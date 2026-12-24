@@ -442,6 +442,30 @@ clickhouseMergeModelTests =
                     (BSC.unpack insert)
                     needed
                     (IntSet.member 4 (fst (relaxedBackwardSlice sql parsed graph 6)))
+        , testCase "ClickHouse added defaults bind lookup schema and read old parts lazily" $ do
+            forM_
+                [ (True, "SELECT v FROM t ORDER BY x;", True)
+                , (False, "SELECT v FROM t ORDER BY x;", False)
+                , (True, "SELECT count(*) FROM t;", False)
+                ]
+                $ \(hasOldParts, query, needsLateWrite) -> do
+                    let stmts =
+                            [ "CREATE TABLE j(k UInt64,n UInt64) ENGINE=Join(ANY,LEFT,k);"
+                            , "CREATE TABLE t(x UInt64) ENGINE=MergeTree PARTITION BY x ORDER BY x;"
+                            ]
+                                ++ ["INSERT INTO t VALUES (1);" | hasOldParts]
+                                ++ [ "ALTER TABLE t ADD COLUMN v UInt64 DEFAULT joinGet('default.j','n',x);"
+                                   , "INSERT INTO t(x) VALUES (2);"
+                                   , "INSERT INTO j VALUES (1,9),(2,12);"
+                                   , query
+                                   ]
+                        sql = BSC.unlines stmts
+                        root = length stmts
+                    (parsed, graph, _, _) <- parseAndSlice ClickHouse sql root
+                    assertBool (BSC.unpack sql) (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    let sliced = fst (relaxedBackwardSlice sql parsed graph root)
+                    assertBool "ADD COLUMN binds the Join schema" (IntSet.member 1 sliced)
+                    assertEqual (BSC.unpack sql) needsLateWrite (IntSet.member (root - 1) sliced)
         , testCase "ClickHouse virtual and stored columns observe Join inputs at different times" $ do
             let cases =
                     [ ("ALIAS", True, "computed", True)

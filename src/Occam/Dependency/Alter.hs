@@ -40,10 +40,12 @@ import Occam.Core.Schema (
     ColumnAddition (..),
     ColumnAlteration (..),
     ColumnDef (..),
+    ColumnDefault (StoredReadDefault),
     ColumnDefaultTracking (..),
     ColumnDrop (..),
     ColumnNullabilityChange (..),
     ColumnReadInput (..),
+    ColumnReadTiming (..),
     ColumnStorageFeature (SortPeersCanDifferInResult),
     Constraint (..),
     ConstraintValidity (..),
@@ -177,6 +179,8 @@ import Occam.Dependency.State (
     setColumnStorageFeatures,
     sqliteDeclaredColumns,
  )
+
+import Occam.Dependency.State.Catalog (storageProofCurrent)
 
 -- Constraint columns
 
@@ -1126,8 +1130,27 @@ applyAddColumn session sid key (catalog, relation) addition =
                     { columnStorageFeatures =
                         columnStorageFeatures column ++ alterAliasPeerFeatures session catalog key alias
                     }
+        installed = installColumnInputs session catalog sid relation stored
+        withOldParts
+            | StoredReadDefault OnInsert inputs <- columnDefault stored
+            , not freshWithoutWrites =
+                -- An ADD can leave pre-existing parts without a stored value.
+                -- Keep the same expression's possible read-time inputs.
+                installed
+                    { relColumnReadEffects =
+                        Map.insertWith
+                            Set.union
+                            (columnName stored)
+                            (Set.map (OnRead,) inputs)
+                            (relColumnReadEffects installed)
+                    }
+            | otherwise = installed
+        freshWithoutWrites =
+            storageProofCurrent catalog relation
+                && Set.null (relDataWrites relation)
+                && not (relFromQuery relation)
      in ( catalog1
-        , (installColumnInputs session catalog sid relation stored)
+        , withOldParts
             { relColumnShape = appendShapeColumn (columnName column) (relColumnShape relation)
             , relConstraints = Set.union keys (relConstraints relation)
             }

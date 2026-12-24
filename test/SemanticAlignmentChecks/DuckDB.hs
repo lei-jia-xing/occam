@@ -17,7 +17,29 @@ duckdbSliceTests :: Maybe (ByteString -> IO [[Value]]) -> TestTree
 duckdbSliceTests replay =
     testGroup
         "DuckDB static slice replay"
-        [ testCase "scalar and table macros bind separate definitions and live inputs" do
+        [ testCase "stored generated expressions and checks observe live execution" do
+            let prefix = ["CREATE SEQUENCE s START 17;", "CREATE TABLE seed AS SELECT nextval('s') AS v;"]
+                generated = "CREATE TABLE z(i INTEGER, x BIGINT GENERATED ALWAYS AS (nextval('s')));"
+                checked = "CREATE TABLE z(i INTEGER CHECK(nextval('s') > 0));"
+                insert = "INSERT INTO z(i) VALUES(1);"
+                observe = "SELECT currval('s');"
+            forM_ [generated, checked] $ \definition ->
+                checkSlice (prefix ++ [definition, insert, observe]) [1 .. 5] [[Number 19]]
+            checkSlice
+                (prefix ++ [generated, insert, "CREATE TABLE snap AS SELECT x FROM z;", observe])
+                [1 .. 6]
+                [[Number 20]]
+        , testCase "a virtual generated column reads the current DuckDB variable" do
+            checkSlice
+                [ "SET VARIABLE hi=3;"
+                , "CREATE TABLE z(i INTEGER, x INTEGER GENERATED ALWAYS AS (getvariable('hi')::INTEGER));"
+                , "INSERT INTO z(i) VALUES(1);"
+                , "SET VARIABLE hi=71;"
+                , "SELECT x FROM z;"
+                ]
+                [1 .. 5]
+                [[Number 71]]
+        , testCase "scalar and table macros bind separate definitions and live inputs" do
             let inc = "CREATE MACRO inc(x) AS x + 1;"
                 noise = "CREATE TABLE unrelated(id INT);"
                 call = "SELECT inc(4);"

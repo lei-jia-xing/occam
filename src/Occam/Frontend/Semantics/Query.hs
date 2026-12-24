@@ -9,9 +9,10 @@ module Occam.Frontend.Semantics.Query (
     TableSource (..),
     runAnalysisVisitor,
     visitorViewReadEffects,
+    visitorDuckSequenceReadEffects,
     visitorReadsCatalog,
     defaultMacroCalls,
-    clickHouseColumnReads,
+    storedColumnReads,
     visitorRelations,
     visitorFieldCandidates,
     visitorReads,
@@ -149,13 +150,18 @@ import Occam.Frontend.Semantics.Pure (
     typeNameCoreRefs,
  )
 import Occam.Frontend.Semantics.Sequence (
-    SequenceState (seqIgnoredRoots),
+    SequenceState (seqIgnoredRoots, seqReads, seqWrites),
     inIgnoredFunctionRoot,
+    initialSequenceState,
     isPostgresObjectCast,
     recordSequenceExpr,
  )
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 
+import Occam.Parser.Dialect (
+    DialectProfile (dialectSemantics),
+    SemanticsProfile (semSequenceTransactional),
+ )
 import Occam.Parser.Types (SQLDialect (..))
 
 import Occam.Frontend.Semantics.Query.Columns
@@ -172,15 +178,16 @@ defaultMacroCalls ctx expr
         vsDuckMacroCalls (execState (visitLocatedExpr expr) (initialVisitorState ctx False [] [] Nothing))
     | otherwise = []
 
--- ClickHouse binds a column expression during DDL; its storage reads occur
--- when the engine evaluates the expression, not just when it is bound.
-clickHouseColumnReads :: AnalysisContext -> Located AST.Expr -> Set.Set Core.ColumnReadInput
-clickHouseColumnReads ctx expr
-    | ctxDialect ctx == ClickHouse =
-        let visitor = execState (visitLocatedExpr expr) (initialVisitorState ctx False [] [] Nothing)
+-- Stored expressions bind during DDL but observe their inputs when evaluated.
+storedColumnReads :: AnalysisContext -> Located AST.Expr -> Set.Set Core.ColumnReadInput
+storedColumnReads ctx expr
+    | ctxDialect ctx `elem` [ClickHouse, DuckDB] =
+        let sequences = if ctxDialect ctx == DuckDB then Just (initialSequenceState []) else Nothing
+            visitor = execState (visitLocatedExpr expr) (initialVisitorState ctx False [] [] sequences)
             stored =
                 visitorViewReadEffects visitor []
                     `Set.union` Set.fromList (map Core.ObserveStoredRelation (vsImplicitRelationReads visitor))
+                    `Set.union` visitorDuckSequenceReadEffects visitor
          in Set.map Core.StoredObservation stored
                 `Set.union` Set.fromList (map Core.LocalColumn (exprColumns ctx (locValue expr)))
     | otherwise = Set.empty
@@ -1671,6 +1678,24 @@ visitorViewReadEffects visitor sources =
                , name <- map Just (vsUserVars visitor) ++ [Nothing | vsUnknownUserVarRead visitor]
                ]
         )
+
+-- The same sequence effects can be delayed by either a stored query or a
+-- stored column. Binding-only observations do not execute these writes.
+visitorDuckSequenceReadEffects :: VisitorState -> Set.Set Core.ViewReadEffect
+visitorDuckSequenceReadEffects visitor =
+    Set.fromList
+        [ effect
+        | ctxDialect ctx == DuckDB
+        , state <- maybeToList (vsSequences visitor)
+        , effect <-
+            map Core.ReadDuckSequence (seqReads state)
+                ++ [ Core.WriteStoredSequence
+                        (Core.SequenceWrite ref (semSequenceTransactional (dialectSemantics (ctxProfile ctx))))
+                   | ref <- seqWrites state
+                   ]
+        ]
+    where
+        ctx = vsContext visitor
 
 -- The caller has excluded the definition target and lexical names from these inputs.
 visitorReadsCatalog :: VisitorState -> [Core.ReadFact] -> Bool

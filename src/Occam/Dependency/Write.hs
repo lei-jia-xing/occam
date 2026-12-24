@@ -477,7 +477,10 @@ liveRelationReadEffects parent session catalog fact keys = go Set.empty [(parent
                         virtual
                             | Map.null (relColumnReadEffects rel) = Set.empty
                             | otherwise = columnEffects rel OnRead selected
-                     in Set.union (Set.map (Nothing,) (Set.union effects virtual)) (go seen rest)
+                        scoped effect
+                            | sessDefaultRelationSchema session == Just DuckDBMain = (Just key, effect)
+                            | otherwise = (Nothing, effect)
+                     in Set.unions [Set.map (Nothing,) effects, Set.map scoped virtual, go seen rest]
                 _ -> go seen rest
             | otherwise = go seen rest
 
@@ -1312,6 +1315,10 @@ applyRelationWrite origin sid key kind columns only = do
                                     written
                                     (evalCatalog evalDeps)
                             }
+    -- DuckDB evaluates virtual generated columns and CHECK expressions on
+    -- row writes, even when every physical input was explicitly supplied.
+    when (sessDefaultRelationSchema session == Just DuckDBMain && duckStoredWrite kind) $
+        modify' (readDuckStoredWrite key relation)
     case kind of
         InsertWrite _ -> modify' (recordPossibleRoutedInsert sid key)
         _ -> pure ()
@@ -1613,23 +1620,44 @@ readInsertExpressions :: RelationState -> Set Ident -> Eval -> Eval
 readInsertExpressions relation supplied ev =
     Foldable.foldl' (replayStoredReadEffect ReadData) ev (defaults `Set.union` checks)
     where
+        checks
+            | sessDefaultRelationSchema (evalSession ev) == Just DuckDBMain = Set.empty
+            | otherwise = checkExpressionEffects relation (evalCatalog ev)
         defaults =
             columnEffects
                 relation
                 OnInsert
                 (Map.keysSet (relColumnReadEffects relation) `Set.difference` supplied)
-        -- CHECK reads are not defaults: even an explicitly supplied value
-        -- may cause the engine to evaluate a stored observation.
+
+-- CHECK reads are not defaults: even an explicitly supplied value may
+-- cause the engine to evaluate a stored observation.
+checkExpressionEffects :: RelationState -> Catalog -> Set ViewReadEffect
+checkExpressionEffects relation catalog =
+    Set.fromList [effect | StoredObservation effect <- Set.toList inputs]
+        `Set.union` columnEffects relation OnRead (Set.fromList [column | LocalColumn column <- Set.toList inputs])
+    where
         inputs =
             Set.unions
                 [ effects
                 | key <- Set.toList (relConstraints relation)
-                , Just state <- [Map.lookup key (catalogConstraints (evalCatalog ev))]
+                , Just state <- [Map.lookup key (catalogConstraints catalog)]
                 , CheckConstraint _ _ _ effects <- [constraintValue state]
                 ]
-        checks =
-            Set.fromList [effect | StoredObservation effect <- Set.toList inputs]
-                `Set.union` columnEffects relation OnRead (Set.fromList [column | LocalColumn column <- Set.toList inputs])
+
+duckStoredWrite :: WriteKind -> Bool
+duckStoredWrite = \case
+    InsertWrite _ -> True
+    UpdateWrite _ -> True
+    MergeWrite arms -> any (/= MergeRemoves) arms
+    _ -> False
+
+readDuckStoredWrite :: RelationKey -> RelationState -> Eval -> Eval
+readDuckStoredWrite key relation ev =
+    Foldable.foldl' (replayViewReadEffect Set.empty ReadData) ev (Set.map (Just key,) effects)
+    where
+        effects =
+            columnEffects relation OnRead (Map.keysSet (relGeneratedInputs relation))
+                `Set.union` checkExpressionEffects relation (evalCatalog ev)
 
 -- Resolve the table at execution; the default binding describes how its
 -- dialect finds the sequence. For MariaDB this is a may-write dependency:
