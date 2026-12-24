@@ -3,9 +3,11 @@
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    # Newer Cabal tool closure only; keep the project/compiler/release pin.
+    nixpkgs-tools.url = "github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6";
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, nixpkgs-tools }:
     let
       supportedSystems = [
         "x86_64-linux"
@@ -66,7 +68,7 @@
           # Haskell per-module workflow has not been validated.
           buildTools =
             if pkgs.stdenv.hostPlatform.isLinux
-            then pkgs.callPackage ./nix/buck2-tools.nix { }
+            then pkgs.callPackage ./nix/buck2-tools.nix { toolPkgs = nixpkgs-tools.legacyPackages.${system}; }
             else [ pkgs.cabal-install ];
           baseInputs = with pkgs; [
             ghc
