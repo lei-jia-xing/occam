@@ -4,7 +4,9 @@
 module Occam.Dependency.Define (
     tableConstraintValues,
     installColumnInputs,
+    retainBoundDefaultSchemaDeps,
     bindDefaultSequence,
+    clearDefaultReadEffects,
     bindMacroDefault,
     bindLateMariaDefault,
     installPgDefault,
@@ -83,7 +85,7 @@ import Occam.Core.Schema (
     ViewColumnLineage (..),
     ViewDef (..),
     ViewInsertProjection (..),
-    ViewReadEffect (ObserveLiveCatalog, WriteStoredSequence),
+    ViewReadEffect (ObserveLiveCatalog, ReadDuckSequence, WriteStoredSequence),
     mysqlDefaultEngineSetting,
     nameText,
     scanOrderReadCandidate,
@@ -167,6 +169,7 @@ import Occam.Dependency.Query (
  )
 import Occam.Dependency.Resolve (
     CreationObject (..),
+    boundDuckDBDefaultSequence,
     boundDuckDBSequence,
     boundPgSequence,
     canonicalSchemaName,
@@ -201,6 +204,7 @@ import Occam.Dependency.State (
     Catalog (..),
     ColumnShape (..),
     ConstraintState (..),
+    DefaultSequenceAccess (..),
     DefaultSequenceBinding (..),
     DefinitionState (..),
     DomainState (..),
@@ -352,8 +356,8 @@ tableDefinitionDeps session catalog key definition existing =
 expression reads them only when the assignment asks for the default.
 -}
 installColumnInputs ::
-    SessionState -> Catalog -> StatementId -> RelationState -> ColumnDef -> RelationState
-installColumnInputs session catalog sid relation column =
+    SessionState -> Catalog -> RelationKey -> StatementId -> RelationState -> ColumnDef -> RelationState
+installColumnInputs session catalog owner sid relation column =
     installPg $
         (setColumnStorageFeatures (columnName column) (columnStorageFeatures column) relation)
             { relGeneratedInputs = install (columnGenerated column) (relGeneratedInputs relation)
@@ -363,21 +367,15 @@ installColumnInputs session catalog sid relation column =
                     OwnedSequenceDefault -> Set.insert (columnName column) (relOwnedSequenceColumns relation)
                     _ -> relOwnedSequenceColumns relation
             , relColumnReadEffects = case columnDefault column of
-                StoredReadDefault timing effects
-                    | let delayed = Set.filter (not . isBoundWrite) effects
-                    , not (Set.null delayed) ->
-                        Map.insertWith
-                            Set.union
-                            (columnName column)
-                            (Set.map (timing,) delayed)
-                            (relColumnReadEffects relation)
+                StoredReadDefault timing effects -> storedEffects timing effects
+                BoundSequenceDefault ref -> storedEffects OnInsert (Set.singleton (sequenceWriteInput ref))
                 -- A MODIFY can fail or retain the old default; these are possible reads.
                 _ -> relColumnReadEffects relation
             , relBoundDefaultSequences = case columnDefault column of
                 LateMariaSequenceDefault ref -> bindLateMariaDefault session catalog (columnName column) ref relation
                 _
-                    | not (null boundWrites) ->
-                        bindDefaultSequences session catalog (columnName column) boundWrites relation
+                    | not (null boundSequences) ->
+                        bindDefaultSequences session catalog owner (columnName column) boundSequences relation
                     | otherwise -> Map.delete (columnName column) (relBoundDefaultSequences relation)
             , relPossibleDefaultSequences = case columnDefault column of
                 DuckMacroDefault calls -> bindMacroDefault session catalog (columnName column) calls relation
@@ -391,22 +389,27 @@ installColumnInputs session catalog sid relation column =
                     _ -> Map.delete (columnName column) (relSequenceDefaults relation)
             }
     where
-        -- Unlike virtual generated columns, DuckDB DEFAULT sequence calls
-        -- bind during definition, even when nested inside scalar expressions.
-        boundWrites = case columnDefault column of
-            BoundSequenceDefault ref -> [ref]
+        -- DuckDB registers DEFAULT dependencies at definition, while a
+        -- later evaluation can choose a new name binding (e.g. temp shadow).
+        storedEffects timing effects =
+            Map.insertWith
+                Set.union
+                (columnName column)
+                (Set.map (timing,) effects)
+                (relColumnReadEffects relation)
+        boundSequences = case columnDefault column of
+            BoundSequenceDefault ref -> [(AdvanceDefaultSequence, ref)]
             StoredReadDefault OnInsert effects
                 | sessDefaultRelationSchema session == Just DuckDBMain ->
-                    [ sequenceWriteTarget write
-                    | StoredObservation (WriteStoredSequence write) <- Set.toList effects
-                    ]
+                    mapMaybe sequenceEffect (Set.toList effects)
             _ -> []
-        isBoundWrite (StoredObservation (WriteStoredSequence write)) = sequenceWriteTarget write `elem` boundWrites
-        isBoundWrite _ = False
+        sequenceEffect (StoredObservation (WriteStoredSequence write)) = Just (AdvanceDefaultSequence, sequenceWriteTarget write)
+        sequenceEffect (StoredObservation (ReadDuckSequence ref)) = Just (ReadDefaultSequence, ref)
+        sequenceEffect _ = Nothing
         installPg = case columnDefault column of
             PgSequenceDefault timing ref -> installPgDefault session catalog (columnName column) timing ref
             _ -> id
-        assignOwner owner = Map.insert (columnName column) owner (relSequenceDefaults relation)
+        assignOwner sequenceOwner = Map.insert (columnName column) sequenceOwner (relSequenceDefaults relation)
         inputs = columnValueInputs column
         -- A generated constant is still a generated column. Keep its
         -- empty input set so metadata operations can tell the difference.
@@ -430,7 +433,7 @@ bindMacroDefault session catalog column calls relation =
         owners =
             Set.fromList
                 ( mapMaybe
-                    (fmap (uncurry BoundSequenceSlot) . boundDuckDBSequence session catalog)
+                    (fmap (uncurry (BoundSequenceSlot AdvanceDefaultSequence)) . boundDuckDBSequence session catalog)
                     (defaultSequenceCandidates session catalog calls)
                 )
 
@@ -454,28 +457,79 @@ installPgDefault session catalog column timing target rel =
 bindDefaultSequence ::
     SessionState ->
     Catalog ->
+    RelationKey ->
     Ident ->
     NameRef ->
     RelationState ->
-    Map.Map Ident (Set DefaultSequenceBinding)
-bindDefaultSequence session catalog column target = bindDefaultSequences session catalog column [target]
+    RelationState
+bindDefaultSequence session catalog owner column target relation =
+    relation
+        { relBoundDefaultSequences =
+            bindDefaultSequences session catalog owner column [(AdvanceDefaultSequence, target)] relation
+        , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
+        , relColumnReadEffects =
+            Map.insertWith
+                Set.union
+                column
+                (Set.singleton (OnInsert, sequenceWriteInput target))
+                (relColumnReadEffects relation)
+        }
+
+sequenceWriteInput :: NameRef -> ColumnReadInput
+sequenceWriteInput ref = StoredObservation (WriteStoredSequence (SequenceWrite ref False))
+
+-- A proven DEFAULT replacement changes only its insert-time observations.
+clearDefaultReadEffects ::
+    Ident -> RelationState -> Map.Map Ident (Set (ColumnReadTiming, ColumnReadInput))
+clearDefaultReadEffects column relation =
+    Map.update keepReads column (relColumnReadEffects relation)
+    where
+        keepReads effects =
+            let retained = Set.filter ((/= OnInsert) . fst) effects
+             in if Set.null retained then Nothing else Just retained
 
 bindDefaultSequences ::
     SessionState ->
     Catalog ->
+    RelationKey ->
     Ident ->
-    [NameRef] ->
+    [(DefaultSequenceAccess, NameRef)] ->
     RelationState ->
     Map.Map Ident (Set DefaultSequenceBinding)
-bindDefaultSequences session catalog column targets relation =
+bindDefaultSequences session catalog owner column targets relation =
     Map.insert column owners (relBoundDefaultSequences relation)
     where
         owners =
             Set.fromList
-                [ BoundSequenceSlot key origin
-                | target <- targets
-                , (key, origin) <- maybeToList (boundDuckDBSequence session catalog target)
+                [ BoundSequenceSlot access key origin
+                | (access, target) <- targets
+                , (key, origin) <- maybeToList (boundDuckDBDefaultSequence session catalog owner target)
                 ]
+
+-- Retain schema inputs when a definition itself is the slice target,
+-- not just when a later row evaluates the DEFAULT.
+retainBoundDefaultSchemaDeps :: RelationKey -> Eval -> Eval
+retainBoundDefaultSchemaDeps owner current =
+    addTouches (concatMap sequenceTouchKeys (Set.toList keys)) $
+        addDeps (foldMap schemaDeps keys) current
+    where
+        catalog = evalCatalog current
+        session = evalSession current
+        keys =
+            Set.fromList
+                [ key
+                | Just relation <- [lookupRelation catalog owner]
+                , bindings <- Map.elems (relBoundDefaultSequences relation)
+                , BoundSequenceSlot _ key generation <- Set.toList bindings
+                , (Map.lookup key (catalogSequences catalog) >>= sequenceDefinition) == Just generation
+                ]
+        schemaDeps key =
+            sequenceAccessDeps
+                session
+                catalog
+                (NameRef (sequenceKeyName key) (sequenceKeyTemp key))
+                key
+                ReadSchema
 
 -- MariaDB validates the sequence during definition, then stores the name
 -- in that definition's current database. A later execution rebinds that
@@ -507,14 +561,15 @@ definedTableRelation ::
     Maybe Int ->
     SessionState ->
     Catalog ->
+    RelationKey ->
     TableDef ->
     Set NameRef ->
     [RelationState] ->
     Bool ->
     RelationState
-definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike =
+definedTableRelation sid frameId session catalog key definition unresolved copies opaqueLike =
     ( foldl'
-        (installColumnInputs session catalog sid)
+        (installColumnInputs session catalog key sid)
         (newRelation TableRelation) {relColumnReadEffects = copiedDefaultReads}
         (tableColumns definition)
     )
@@ -567,8 +622,8 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
                 Set.union
                 [ relColumnReadEffects source
                 | TableLike ref LikeStoredReadSnapshot <- tableLike definition
-                , key <- resolveRelationKeys session catalog ref
-                , Just source <- [lookupRelation catalog key]
+                , sourceKey <- resolveRelationKeys session catalog ref
+                , Just source <- [lookupRelation catalog sourceKey]
                 ]
         -- Resolve against the pre-creation catalog. A renamed storage
         -- moves with its relation state; a replacement gets fresh evidence.
@@ -644,7 +699,7 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
                         _ -> objectsFreed
             | otherwise = catalog
         catalog1 = insertRelation key (newRelation TableRelation) (clearRelationObjects key released)
-        declared = definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike
+        declared = definedTableRelation sid frameId session catalog key definition unresolved copies opaqueLike
         initial =
             declared
                 { relPossibleTypes = Set.unions [relPossibleTypes declared, outputTypes, copiedOutputTypes]
@@ -1012,20 +1067,21 @@ processDefineTable scan sid definition =
                 resolveNamedOutputTypes session catalog outputRefs
             installTable =
                 let installed =
-                        modifyCatalog
-                            ( carryCopiedRelationName sid (tableOrReplace definition) TableRelation existing
-                                . installDefinedTable
-                                    sid
-                                    (evalFrameId eval)
-                                    session
-                                    key
-                                    definition
-                                    unresolved
-                                    copies
-                                    opaqueLike
-                                    (Set.union outputTypes outputDomains, outputColumnTypes, outputColumnDomains)
-                            )
-                            (addDeps outputTypeDeps (recordExternalInputs key parentDeps (recordCopiedInputs key eval3)))
+                        retainBoundDefaultSchemaDeps key $
+                            modifyCatalog
+                                ( carryCopiedRelationName sid (tableOrReplace definition) TableRelation existing
+                                    . installDefinedTable
+                                        sid
+                                        (evalFrameId eval)
+                                        session
+                                        key
+                                        definition
+                                        unresolved
+                                        copies
+                                        opaqueLike
+                                        (Set.union outputTypes outputDomains, outputColumnTypes, outputColumnDomains)
+                                )
+                                (addDeps outputTypeDeps (recordExternalInputs key parentDeps (recordCopiedInputs key eval3)))
                  in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
                         then
                             addBarrier

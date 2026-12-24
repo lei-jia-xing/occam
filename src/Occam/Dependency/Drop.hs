@@ -73,6 +73,7 @@ import Occam.Dependency.Query (
     domainStateDeps,
     duckDBBoundForeignKeyChildren,
     duckDBHasBoundForeignKeyChild,
+    duckDBPossibleSequenceDefaultOwners,
     duckDBSequenceDefaultOwners,
     exactReleasedObjectStillVacant,
     exactReleasedRelationStillVacant,
@@ -958,6 +959,10 @@ dropSequence sid mode reference =
                         let session = evalSession eval
                             generation = sequenceDefinition state
                             boundOwners = foldMap (duckDBSequenceDefaultOwners session catalog key) generation
+                            possibleOwners =
+                                filter
+                                    (`notElem` boundOwners)
+                                    (foldMap (duckDBPossibleSequenceDefaultOwners session catalog key) generation)
                             releaseDeps = generation >>= \gen -> Map.lookup (key, gen) (catalogSequenceDefaultReleases catalog)
                             base =
                                 eval
@@ -965,11 +970,33 @@ dropSequence sid mode reference =
                                     & addTouches (sequenceTouchKeys key)
                                     & addDeps (sequenceAccessDeps session catalog reference key ReadData)
                             dropIt = modifyCatalog (releaseNamedObject session sid (OwnedSequence key) . deleteSequence key)
+                            notePossible current
+                                | null possibleOwners = current
+                                | otherwise =
+                                    current
+                                        & addDeps (foldMap (relationDefinitionDeps catalog) possibleOwners)
+                                        & addTouches (concatMap relationTouchKeys possibleOwners)
+                                        & addBarrier
+                                            ( ScopedBarrier
+                                                (ObjectScope (ObjectSequence reference))
+                                                UnknownDropBarrier
+                                                (Just "DuckDB DROP SEQUENCE may have a bound column default")
+                                            )
+                                        & modifyCatalog
+                                            (\cat -> foldl' (\acc owner -> modifyRelation owner markSchema acc) cat possibleOwners)
+                            markSchema rel = rel {relSchemaWrites = Set.insert sid (relSchemaWrites rel)}
+                            attempted =
+                                modifyCatalog $ \cat ->
+                                    cat
+                                        { catalogSequences = Map.adjust (\st -> st {sequenceRestoredBy = Just sid}) key (catalogSequences cat)
+                                        }
                          in case (mode, boundOwners) of
                                 (_, _)
                                     | Just PostgreSQLPublic <- sessDefaultRelationSchema session
                                     , Just origin <- sequenceOrigin state ->
                                         pgDropSequence sid mode key origin base dropIt
+                                (_, [])
+                                    | not (null possibleOwners) -> attempted (notePossible base)
                                 (_, []) -> dropIt base
                                 (DropRestrict, _) ->
                                     base
@@ -986,7 +1013,7 @@ dropSequence sid mode reference =
                                     let group = reachableRelations (duckDBBoundForeignKeyChildren session catalog) boundOwners
                                         mark cat owner = markResolutionChange session sid owner cat
                                         remove cat = removeRelationGroup session DropCascade group (Set.foldl' mark cat group)
-                                     in base
+                                     in notePossible base
                                             & addDeps (foldMap (relationDefinitionDeps catalog) group)
                                             & addTouches (concatMap relationTouchKeys (Set.toList group))
                                             & modifyCatalog remove
@@ -1055,8 +1082,10 @@ detachRelationBindings session sid before after catalog =
         columnBindings rel =
             Set.fromList
                 [ (col, binding)
-                | (col, refs) <- Map.toList (relBoundDefaultSequences rel)
-                , BoundSequenceSlot key gen <- Set.toList refs
+                | (col, refs) <-
+                    Map.toList
+                        (Map.unionWith Set.union (relBoundDefaultSequences rel) (relPossibleDefaultSequences rel))
+                , BoundSequenceSlot _ key gen <- Set.toList refs
                 , let binding = (key, gen)
                 ]
         releases = Foldable.foldl' mark (catalogSequenceDefaultReleases catalog) (removed columnBindings)

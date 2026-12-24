@@ -76,9 +76,11 @@ import Occam.Dependency.Define (
     bindLateMariaDefault,
     bindMacroDefault,
     boundTypeHasResultPeers,
+    clearDefaultReadEffects,
     installColumnInputs,
     installPgDefault,
     resolveTypeOrDomainDeps,
+    retainBoundDefaultSchemaDeps,
  )
 import Occam.Dependency.Drop (
     InsertBindingDrop (SourceColumns),
@@ -755,8 +757,13 @@ alterRelationKey session sid only changes foreignKeyDeps key =
             -- An ALTER that adds a reference can retain the old parent
             -- through the child even after the constraint is removed.
             releasedState =
-                recordExternalInputs key (foreignKeyDeps `Set.union` validationDeps) $
-                    (addDeps prior current1) {evalCatalog = releasedCatalog}
+                retainNewDefaultBindings $
+                    recordExternalInputs key (foreignKeyDeps `Set.union` validationDeps) $
+                        (addDeps prior current1) {evalCatalog = releasedCatalog}
+            retainNewDefaultBindings
+                | relBoundDefaultSequences relation2 /= relBoundDefaultSequences relation =
+                    retainBoundDefaultSchemaDeps key
+                | otherwise = id
             -- A generated constraint name can depend on an otherwise
             -- unrelated relation claiming its first spelling. The name
             -- in DROP alone cannot identify or reconstruct that history.
@@ -1132,7 +1139,7 @@ applyAddColumn session sid key (catalog, relation) addition =
                     { columnStorageFeatures =
                         columnStorageFeatures column ++ alterAliasPeerFeatures session catalog key alias
                     }
-        installed = installColumnInputs session catalog sid relation stored
+        installed = installColumnInputs session catalog key sid relation stored
         withOldParts
             | sessDefaultRelationSchema session /= Just DuckDBMain
             , StoredReadDefault OnInsert inputs <- columnDefault stored
@@ -1528,7 +1535,7 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                     column
                     (storage ++ alterAliasPeerFeatures session catalog key alias)
                     withoutType
-            ReplaceColumnDefinition definition -> installColumnInputs session catalog sid withoutType definition
+            ReplaceColumnDefinition definition -> installColumnInputs session catalog key sid withoutType definition
             AddColumnIdentity ->
                 relation
                     { relOwnedSequenceColumns = Set.insert column (relOwnedSequenceColumns relation)
@@ -1545,7 +1552,7 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                             then Map.delete column (relDefaultInputs relation)
                             else Map.insert column (Set.fromList refs) (relDefaultInputs relation)
                     }
-            ReplaceColumnDefault PossiblePgDefaultChange -> preservePgDefault
+            ReplaceColumnDefault PossiblePgDefaultChange -> preservePossibleDefault
             ReplaceColumnDefault DropPgDefault
                 | relKind relation `elem` [TableRelation, ViewRelation]
                 , hasDeclaredColumn relation column
@@ -1557,43 +1564,58 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                         , relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
                         , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
                         }
-                | otherwise -> preservePgDefault
-            ReplaceColumnDefault (BindMacroDefault calls) ->
-                relation
-                    { relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
-                    , relPossibleDefaultSequences = bindMacroDefault session catalog column calls relation
-                    }
-            ReplaceColumnDefault (BindSequenceDefault ref) ->
-                relation
-                    { relBoundDefaultSequences = bindDefaultSequence session catalog column ref relation
-                    , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
-                    }
-            ReplaceColumnDefault (BindPgDefault timing ref) ->
-                let proposed = installPgDefault session catalog column timing ref relation
-                    at field rel = Map.findWithDefault Set.empty column (field rel)
-                    previous = at relBoundDefaultSequences relation
-                    next = at relBoundDefaultSequences proposed
-                    certain = Set.intersection previous next
-                    alternatives =
-                        Set.unions
-                            [previous, next, at relPossibleDefaultSequences relation, at relPossibleDefaultSequences proposed]
-                 in proposed
-                        { relBoundDefaultSequences = Map.insert column certain (relBoundDefaultSequences proposed)
-                        , relPossibleDefaultSequences =
-                            Map.insert column (Set.difference alternatives certain) (relPossibleDefaultSequences proposed)
+                | otherwise -> preservePossibleDefault
+            ReplaceColumnDefault DropDuckDefault
+                | relKind relation == TableRelation
+                , hasDeclaredColumn relation column
+                , Map.notMember column (relGeneratedInputs relation) ->
+                    relation
+                        { relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
+                        , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
+                        , relColumnReadEffects = clearDefaultReadEffects column relation
                         }
+                | otherwise -> preservePossibleDefault
+            ReplaceColumnDefault (BindMacroDefault calls) ->
+                mergePossibleReplacement $
+                    relation
+                        { relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
+                        , relPossibleDefaultSequences = bindMacroDefault session catalog column calls relation
+                        }
+            ReplaceColumnDefault (BindSequenceDefault ref) ->
+                let proposed = bindDefaultSequence session catalog key column ref relation
+                 in if hasPriorDefaultEffects then mergePossibleReplacement proposed else proposed
+            ReplaceColumnDefault (BindPgDefault timing ref) ->
+                mergePossibleReplacement (installPgDefault session catalog column timing ref relation)
             ReplaceColumnDefault (BindLateMariaDefault ref) ->
                 relation {relBoundDefaultSequences = bindLateMariaDefault session catalog column ref relation}
-            ReplaceColumnDefault UntrackedDefaultChange ->
-                relation
-                    { relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
-                    , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
-                    }
+            ReplaceColumnDefault UntrackedDefaultChange -> preservePossibleDefault
             ChangeColumnNullability _ -> relation
             OtherColumnAlteration -> relation
+        hasPriorDefaultEffects =
+            not
+                ( all
+                    Set.null
+                    [ at relBoundDefaultSequences relation
+                    , at relPossibleDefaultSequences relation
+                    ]
+                )
+                || Map.member column (relColumnReadEffects relation)
+        at field rel = Map.findWithDefault Set.empty column (field rel)
+        mergePossibleReplacement proposed =
+            let previous = at relBoundDefaultSequences relation
+                next = at relBoundDefaultSequences proposed
+                certain = Set.intersection previous next
+                alternatives =
+                    Set.unions
+                        [previous, next, at relPossibleDefaultSequences relation, at relPossibleDefaultSequences proposed]
+             in proposed
+                    { relBoundDefaultSequences = Map.insert column certain (relBoundDefaultSequences proposed)
+                    , relPossibleDefaultSequences =
+                        Map.insert column (Set.difference alternatives certain) (relPossibleDefaultSequences proposed)
+                    }
         -- The binder or another action in the same statement can reject
         -- a replacement. Preserve the old lineage as possible, not certain.
-        preservePgDefault =
+        preservePossibleDefault =
             relation
                 { relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
                 , relPossibleDefaultSequences =

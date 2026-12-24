@@ -294,7 +294,7 @@ pragmaFacts ctx stmt baseFacts =
             , Core.sqliteLiveDatabasePragma name ->
                 (appendFactOps [Core.ReadCatalogOp] baseFacts, False)
             | ctxDialect ctx == SQLite
-            , name `elem` ["table_info", "table_xinfo"]
+            , name `elem` ["table_info", "table_xinfo", "foreign_key_list"]
             , Just (metaOp, knownScope) <- sqliteTablePragmaOp ctx stmt ->
                 if knownScope
                     then (appendFactOps [metaOp] baseFacts, False)
@@ -320,10 +320,11 @@ pragmaFacts ctx stmt baseFacts =
                     (Just (TE.decodeUtf8 (unitSource ctx)))
                     (appendFactSession [Core.SetSqliteRecursiveTriggers (pragmaBool value)] baseFacts)
             -- These modes can change whether writes succeed and whether a
-            -- transaction closes. Defer also resets on implicit execution.
+            -- transaction closes or whether a rename rewrites stored definitions.
+            -- Defer also resets on implicit execution.
             -- Preserve the replay rather than guess the resulting catalog.
             | ctxDialect ctx == SQLite
-            , name `elem` ["query_only", "defer_foreign_keys"]
+            , name `elem` ["query_only", "defer_foreign_keys", "legacy_alter_table"]
             , isJust mValue ->
                 ( appendFactBarriers
                     [Core.ScopedBarrier Core.GlobalScope Core.SQLiteExecutionModeBarrier (Just name)]
@@ -331,7 +332,7 @@ pragmaFacts ctx stmt baseFacts =
                 , False
                 )
             | ctxDialect ctx == SQLite
-            , name `elem` ["query_only", "defer_foreign_keys"]
+            , name `elem` ["query_only", "defer_foreign_keys", "legacy_alter_table"]
             , isNothing mValue ->
                 (appendFactOps [Core.ReadCatalogOp | isNothing (sqlitePragmaQualifier stmt)] baseFacts, False)
             | name `elem` ["recursive_triggers", "defer_foreign_keys"] && isNothing mValue ->
