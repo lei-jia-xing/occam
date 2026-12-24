@@ -754,7 +754,7 @@ mysqlAndMariaDbTests =
                 [ AlterTableOp
                         (AlterTable _ Nothing _ _ [AlterColumn (Ident "a") _ [] False (ReplaceColumnDefinition def)])
                     ] ->
-                    assertEqual "counter" AutoIncrementDefault (columnDefault def)
+                        assertEqual "counter" AutoIncrementDefault (columnDefault def)
                 other -> assertFailure (show other)
         , testCase "MariaDB and MySQL ALTER TABLE ALGORITHM=INPLACE scopes barrier to target relation" do
             mapM_
