@@ -1,5 +1,5 @@
 {
-  "intra_statement": false,
+  "scope": "statements",
   "statement_order": "bisect",
   "strategy": "full",
   "unrestricted": true

@@ -39,10 +39,15 @@ import Data.Aeson.Encoding qualified as Encoding
 import Data.Aeson.Key qualified as Key
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Char (isPrint, ord)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
+import Numeric (showHex)
 import Occam.Core.Oracle (OracleOutcome (..))
 import Occam.Oracle.Process (
     OracleContext (..),
@@ -55,8 +60,7 @@ import Occam.Oracle.Process (
     parseDirectCommand,
     resolveExecutable,
     resolveShellCommand,
-    runProcessGroup,
-    runProcessGroupWithStart,
+    runProcessGroupWithStderr,
     tryIOException,
     withCandidateWorkdir,
  )
@@ -118,7 +122,16 @@ observeExternalOracleDetailedWithContext ::
     OracleContext ->
     ByteString ->
     IO OracleObservationDetails
-observeExternalOracleDetailedWithContext onOracleStarted cfg@OracleConfig {..} context sql
+observeExternalOracleDetailedWithContext = observeWithDiagnostic Nothing
+
+observeWithDiagnostic ::
+    Maybe (IORef Text) ->
+    IO () ->
+    OracleConfig ->
+    OracleContext ->
+    ByteString ->
+    IO OracleObservationDetails
+observeWithDiagnostic diagnostic onOracleStarted cfg@OracleConfig {..} context sql
     | oracleTimeoutMicros <= 0 = do
         started <- getMonotonicTimeNSec
         finishOracleObservation started OracleTimedOut 0 Nothing
@@ -129,7 +142,7 @@ observeExternalOracleDetailedWithContext onOracleStarted cfg@OracleConfig {..} c
                 pure (oracleTimeoutMicros - elapsedMicros started now)
         attempt <-
             tryIOException $
-                withCandidateWorkdir (runOracleInWorkdir onOracleStarted cfg context sql remainingMicros)
+                withCandidateWorkdir (runOracleInWorkdir diagnostic onOracleStarted cfg context sql remainingMicros)
         case attempt of
             Left err -> finishOracleObservation started (OracleIOFailed (T.pack (show err))) 0 Nothing
             Right (observation, resetElapsed, oracleElapsed) ->
@@ -148,6 +161,7 @@ finishOracleObservation started observation resetElapsed oracleElapsed = do
             }
 
 runOracleInWorkdir ::
+    Maybe (IORef Text) ->
     IO () ->
     OracleConfig ->
     OracleContext ->
@@ -155,26 +169,27 @@ runOracleInWorkdir ::
     IO Int ->
     FilePath ->
     IO (OracleObservation, Int, Maybe Int)
-runOracleInWorkdir onOracleStarted OracleConfig {..} context sql remainingMicros workDir = do
+runOracleInWorkdir diagnostic onOracleStarted OracleConfig {..} context sql remainingMicros workDir = do
     let childEnv = candidateEnvironmentWith context workDir
     (resetResult, resetElapsed) <-
-        runOracleResetStep oracleResetCommand context childEnv remainingMicros
+        runOracleResetStep diagnostic oracleResetCommand context childEnv remainingMicros
     case resetResult of
         Left err -> pure (OracleIOFailed (T.pack (show err)), resetElapsed, Nothing)
         Right Nothing -> pure (OracleTimedOut, resetElapsed, Nothing)
         Right (Just code)
             | code /= ExitSuccess -> pure (OracleResetFailed, resetElapsed, Nothing)
             | otherwise ->
-                runOracleCommandStep onOracleStarted context childEnv sql remainingMicros resetElapsed
+                runOracleCommandStep diagnostic onOracleStarted context childEnv sql remainingMicros resetElapsed
 
 runOracleResetStep ::
+    Maybe (IORef Text) ->
     Maybe String ->
     OracleContext ->
     [(String, String)] ->
     IO Int ->
     IO (Either IOException (Maybe ExitCode), Int)
-runOracleResetStep Nothing _ _ _ = pure (Right (Just ExitSuccess), 0)
-runOracleResetStep (Just command) context childEnv remainingMicros = do
+runOracleResetStep _ Nothing _ _ _ = pure (Right (Just ExitSuccess), 0)
+runOracleResetStep diagnostic (Just command) context childEnv remainingMicros = do
     resetStarted <- getMonotonicTimeNSec
     remaining <- remainingMicros
     result <-
@@ -182,11 +197,20 @@ runOracleResetStep (Just command) context childEnv remainingMicros = do
             then pure (Right Nothing)
             else do
                 let resetProc = maybe (shell command) cmdSpecToProcess (contextResetSpec context)
-                tryIOException $ runProcessGroup remaining (resetProc {env = Just childEnv}) BS.empty
+                tryIOException $
+                    snd
+                        <$> runDiagnosticProcess
+                            diagnostic
+                            "Reset command"
+                            (pure ())
+                            remaining
+                            (resetProc {env = Just childEnv})
+                            BS.empty
     resetEnded <- getMonotonicTimeNSec
     pure (result, elapsedMicros resetStarted resetEnded)
 
 runOracleCommandStep ::
+    Maybe (IORef Text) ->
     IO () ->
     OracleContext ->
     [(String, String)] ->
@@ -194,7 +218,7 @@ runOracleCommandStep ::
     IO Int ->
     Int ->
     IO (OracleObservation, Int, Maybe Int)
-runOracleCommandStep onOracleStarted context childEnv sql remainingMicros resetElapsed = do
+runOracleCommandStep diagnostic onOracleStarted context childEnv sql remainingMicros resetElapsed = do
     oracleStarted <- getMonotonicTimeNSec
     remaining <- remainingMicros
     if remaining <= 0
@@ -203,7 +227,13 @@ runOracleCommandStep onOracleStarted context childEnv sql remainingMicros resetE
             let cmdProcess = cmdSpecToProcess (contextCmdSpec context)
             oracleResult <-
                 tryIOException $
-                    runProcessGroupWithStart onOracleStarted remaining (cmdProcess {env = Just childEnv}) sql
+                    runDiagnosticProcess
+                        diagnostic
+                        "Oracle command"
+                        onOracleStarted
+                        remaining
+                        (cmdProcess {env = Just childEnv})
+                        sql
             oracleEnded <- getMonotonicTimeNSec
             let oracleElapsed = elapsedMicros oracleStarted oracleEnded
                 obs = case oracleResult of
@@ -214,6 +244,43 @@ runOracleCommandStep onOracleStarted context childEnv sql remainingMicros resetE
                     Right (True, _) -> Just oracleElapsed
                     _ -> Nothing
             pure (obs, resetElapsed, mOracleElapsed)
+
+-- Capture only the initial attempt, not rejected candidates in the search.
+runDiagnosticProcess ::
+    Maybe (IORef Text) ->
+    Text ->
+    IO () ->
+    Int ->
+    CreateProcess ->
+    ByteString ->
+    IO (Bool, Maybe ExitCode)
+runDiagnosticProcess Nothing _ = runProcessGroupWithStderr Nothing
+runDiagnosticProcess (Just diagnostic) label = \onStarted micros command input -> do
+    captured <- newIORef BS.empty
+    result@(_, exitCode) <- runProcessGroupWithStderr (Just captured) onStarted micros command input
+    stderrBytes <- readIORef captured
+    let summary = case exitCode of
+            Nothing -> label <> " timed out"
+            Just ExitSuccess -> ""
+            Just (ExitFailure code) -> label <> " exited with code " <> T.pack (show code)
+        stderrText = T.strip (TE.decodeUtf8With lenientDecode stderrBytes)
+        suffix = if BS.length stderrBytes == 4096 then " (stderr limited to 4096 bytes)" else ""
+        message =
+            if T.null summary || T.null stderrText
+                then summary
+                else summary <> "; stderr: " <> quoteStderr stderrText <> suffix
+    writeIORef diagnostic message
+    pure result
+
+-- Preserve localized diagnostics; never emit terminal controls or format chars.
+quoteStderr :: Text -> Text
+quoteStderr text = "\"" <> T.concatMap escape text <> "\""
+    where
+        escape '"' = "\\\""
+        escape '\\' = "\\\\"
+        escape c
+            | isPrint c = T.singleton c
+            | otherwise = "\\u{" <> T.pack (showHex (ord c) "") <> "}"
 
 -- | Return 'True' iff an external oracle process exited with status 0.
 oracleObservationMatches :: OracleObservation -> Bool
@@ -332,11 +399,17 @@ prepareOracleWithContext ::
 prepareOracleWithContext cfg context sql
     | oracleTimeoutMicros cfg <= 0 = pure (Left "--timeout must be positive")
     | otherwise = do
-        details <- observeExternalOracleDetailedWithContext (pure ()) cfg context sql
+        diagnostic <- newIORef ""
+        details <- observeWithDiagnostic (Just diagnostic) (pure ()) cfg context sql
+        captured <- readIORef diagnostic
+        let describe fallback = if T.null captured then fallback else captured
         pure $ case detailedObservation details of
             OracleFinished ExitSuccess -> Right details
-            OracleFinished _ -> Left "Initial input does not satisfy the oracle predicate."
-            _ -> Left ("Initial oracle failed: " <> T.pack (show (detailedObservation details)))
+            OracleFinished _ ->
+                Left ("Initial input does not satisfy the oracle predicate. " <> describe "Oracle command failed")
+            OracleTimedOut -> Left (describe "Initial oracle timed out")
+            OracleResetFailed -> Left (describe "Reset command failed")
+            OracleIOFailed err -> Left ("Could not execute initial oracle: " <> err)
 
 -- | Only an explicit zero exit status accepts a candidate.
 runExternalOracle :: OracleConfig -> ByteString -> IO Bool

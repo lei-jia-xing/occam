@@ -15,6 +15,7 @@ module Occam.Oracle.Process (
     resolveShellCommand,
     runProcessGroup,
     runProcessGroupWithStart,
+    runProcessGroupWithStderr,
     tryIOException,
     withCandidateWorkdir,
 ) where
@@ -45,7 +46,7 @@ import Control.Exception (
  )
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Word (Word64)
 import System.Directory (
     doesFileExist,
@@ -250,24 +251,56 @@ runProcessGroupWithStart ::
     CreateProcess ->
     ByteString ->
     IO (Bool, Maybe ExitCode)
-runProcessGroupWithStart onStarted timeoutMicros command input
+runProcessGroupWithStart = runProcessGroupWithStderr Nothing
+
+{- | Optional bounded stderr capture for initial predicate diagnostics only.
+Drain the entire pipe so verbose predicates cannot deadlock; retain 4096 bytes.
+-}
+runProcessGroupWithStderr ::
+    Maybe (IORef ByteString) ->
+    IO () ->
+    Int ->
+    CreateProcess ->
+    ByteString ->
+    IO (Bool, Maybe ExitCode)
+runProcessGroupWithStderr capture onStarted timeoutMicros command input
     | timeoutMicros <= 0 = pure (False, Nothing)
     | otherwise =
         withNullOutput \nullOut nullErr ->
             mask \restore ->
-                withCreateProcess (process nullOut nullErr) \mbIn _ _ ph ->
+                withCreateProcess (process nullOut nullErr) \mbIn _ mbErr ph ->
                     maybe
                         (throwIO (InvariantViolation "Missing oracle process pipes"))
-                        (\hIn -> runOwnedProcess restore onStarted timeoutMicros input hIn ph)
+                        ( \hIn ->
+                            case (capture, mbErr) of
+                                (Just ref, Just hErr) -> withWorker (drainStderr ref hErr) \join -> do
+                                    result <- runOwnedProcess restore onStarted timeoutMicros input hIn ph
+                                    -- An escaped descendant must not extend the deadline indefinitely.
+                                    _ <- timeout 100000 join
+                                    pure result
+                                _ -> runOwnedProcess restore onStarted timeoutMicros input hIn ph
+                        )
                         mbIn
     where
         process nullOut nullErr =
             command
                 { std_in = CreatePipe
                 , std_out = nullOut
-                , std_err = nullErr
+                , std_err = maybe nullErr (const CreatePipe) capture
                 , create_group = createProcessGroup
                 }
+
+drainStderr :: IORef ByteString -> Handle -> IO ()
+drainStderr ref hErr = do
+    hSetBinaryMode hErr True
+    let loop = do
+            chunk <- BS.hGetSome hErr 4096
+            unless (BS.null chunk) $ do
+                modifyIORef'
+                    ref
+                    (\prefix -> if BS.length prefix == 4096 then prefix else BS.take 4096 (prefix <> chunk))
+                loop
+    loop
 
 runOwnedProcess ::
     (IO (Maybe ExitCode) -> IO (Maybe ExitCode)) ->

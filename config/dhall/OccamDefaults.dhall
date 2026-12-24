@@ -7,10 +7,9 @@ let defaults
       , jobs = 1
       , strategy = T.Strategy.full
       , statement_order = T.StatementOrder.bisect
-      , column_mode = T.ColumnMode.off
+      , scope = T.Scope.statements
       , slicing = True
       , closure = True
-      , intra_statement = False
       , ast_batching = False
       , unrestricted = True
       , cache = True
@@ -26,10 +25,9 @@ let emptyConfig
       , strategy = None T.Strategy
       , slicing = None Bool
       , closure = None Bool
-      , intra_statement = None Bool
+      , scope = None T.Scope
       , statement_order = None T.StatementOrder
       , ast_batching = None Bool
-      , column_mode = None T.ColumnMode
       , unrestricted = None Bool
       , cache = None Bool
       , timeout = None Double
@@ -83,25 +81,14 @@ let statementOrderText =
           }
           o
 
--- Project the harness profiles' paired settings onto one cumulative CLI scope.
 let scopeFlags =
       \(cfg : T.OccamConfig) ->
-        let syntaxScope =
-              merge
-                { None = "syntax"
-                , Some =
-                    \(m : T.ColumnMode) ->
-                      merge { off = "syntax", atomic = "syntax+columns" } m
-                }
-                cfg.column_mode
-
-        in  merge
-              { None = [] : List Text
-              , Some =
-                  \(syntax : Bool) ->
-                    [ "--scope", if syntax then syntaxScope else "statements" ]
-              }
-              cfg.intra_statement
+        merge
+          { None = [] : List Text
+          , Some = \(scope : T.Scope) ->
+              [ "--scope", merge { statements = "statements", syntax = "syntax", `syntax+columns` = "syntax+columns" } scope ]
+          }
+          cfg.scope
 
 let optTextFlag =
       \(flag : Text) ->

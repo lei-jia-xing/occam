@@ -38,7 +38,9 @@ occam case.sql -d postgresql --oracle './interesting.sh' \
 ```
 
 Your command receives candidate SQL on stdin. Exit zero means “keep this
-candidate”; a nonzero command exit rejects it. Add `--reset './reset-db.sh'`
+candidate”; a nonzero command exit rejects it. If the initial check fails,
+Occam reports the exit status and a bounded stderr excerpt (up to 4096 bytes).
+Add `--reset './reset-db.sh'`
 if each attempt needs fresh database state. Occam does not detect a crash
 or isolate your database for you. See the
 [execution contract](docs/ARCHITECTURE.md#oracle-and-process-contract)
@@ -47,10 +49,9 @@ ready-made predicates and resets.
 
 Both modes take a file or `-` for stdin. Reduced SQL goes to stdout unless
 you set `--out PATH`. With `--in-place`, Occam replaces the input and keeps a
-`.bak` copy; both files retain the original permissions. If the budget runs
-out, replacement can write the last accepted checkpoint even when fresh
-validation did not finish. On exit 124, check stderr for the checkpoint
-destination and validation status. A validated checkpoint still means the
+`.bak` copy; both files retain the original permissions. If the budget runs out before fresh validation succeeds, the input and backup
+are left unchanged. Use `--out PATH` instead to retain a provisional checkpoint.
+On exit 124, check stderr for the output destination and validation status. A validated checkpoint still means the
 search stopped early. The final oracle attempt count includes the initial
 check and fresh validation, matching `oracle_attempts` in `--stats`.
 `--no-cache` disables saved candidate verdicts, including DDMin's feedback.
@@ -116,7 +117,10 @@ Neither operation runs an oracle.
 | Choose what can change | `--scope statements` (default) deletes statements; `--scope syntax` also simplifies them; `--scope syntax+columns` also removes linked columns and values |
 | Change the statement search order | `--statement-order ranked` also tries subset candidates; `full` defaults to `bisect` |
 | Bound work and record what happened | `--timeout` per check (default 10 s), `--budget` total wall time, `--max-oracle-executions` physical calls, `--stats FILE` JSON |
-| Use a checked-in configuration | `--config FILE` (JSON; e.g. `config/generated/profiles/`); CLI overrides it |
+| Use a checked-in configuration | `--config FILE` (JSON; e.g. `config/generated/profiles/`); CLI overrides it; use `"scope": "syntax+columns"` for syntax and column reduction |
+
+Overriding a profile with `--strategy ddmin-only` or `--strategy audit-only`
+uses statement-only scope. An explicit incompatible `--scope` is rejected.
 
 Check `occam --help` for a one-screen guide, `--help-all` for all flags, `--list-dialects` for script dialects,
 `--list-strategies` for search options, or

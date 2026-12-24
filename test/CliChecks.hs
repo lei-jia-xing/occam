@@ -122,6 +122,9 @@ runOccamCLIWithStdin cliArgs stdinData = do
         then readProcessWithExitCode "cabal" (["run", "-v0", "occam", "--"] ++ cliArgs) stdinData
         else readProcessWithExitCode bin cliArgs stdinData
 
+assertContains :: String -> String -> String -> IO ()
+assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
+
 withCLIInput :: BS.ByteString -> (FilePath -> FilePath -> IO a) -> IO a
 withCLIInput sql action =
     bracket create cleanup $ \input -> do
@@ -281,7 +284,6 @@ explainSliceTests =
                 assertEqual "input is unchanged" "SELECT 1;" =<< BS.readFile input
         ]
     where
-        assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
         success args sql = do
             (code, out, err) <- runOccamCLIWithStdin args sql
             assertEqual ("read-only diagnostic failed: " ++ err) ExitSuccess code
@@ -478,7 +480,6 @@ dumpDependenciesTests =
                             pairs
                                 <> Set.fromList
                                     [(a, c) | (a, b) <- Set.toList pairs, (b', c) <- Set.toList pairs, b == b']
-        assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
         success args sql = do
             (code, dot, err) <- runOccamCLIWithStdin args sql
             assertEqual ("DOT export failed: " ++ err) ExitSuccess code
@@ -1062,14 +1063,42 @@ staticSliceAndLintTests =
             assertContains "missing action lists reduce flags" "no action specified" mErr
             assertContains "missing action hint mentions static flags" "--slice, --lint" mErr
         ]
-    where
-        assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
 
 tests :: TestTree
 tests =
     testGroup
         "CLI predicate contract"
         [ traceCliTests
+        , testCase "initial predicate rejection reports bounded stderr and exit code" $ do
+            (code, _, err) <-
+                runOccamCLIWithStdin ["-", "-d", "sqlite", "-c", "printf 'bad setup' >&2; exit 37"] "SELECT 1;"
+            assertEqual err (ExitFailure 1) code
+            assertContains "predicate status" "exited with code 37" err
+            assertContains "predicate stderr" "bad setup" err
+            (localizedCode, _, localizedErr) <-
+                runOccamCLIWithStdin ["-", "-d", "sqlite", "-c", "printf '中文\\033[31m' >&2; exit 37"] "SELECT 1;"
+            assertEqual localizedErr (ExitFailure 1) localizedCode
+            assertContains "printable Unicode" "中文" localizedErr
+            assertContains "escaped ANSI escape" "\\u{1b}[31m" localizedErr
+            assertBool "raw control in diagnostic" ('\ESC' `notElem` localizedErr)
+            (resetCode, _, resetErr) <-
+                runOccamCLIWithStdin
+                    ["-", "-d", "sqlite", "-c", "true", "--reset", "printf 'bad reset' >&2; exit 41"]
+                    "SELECT 1;"
+            assertEqual resetErr (ExitFailure 1) resetCode
+            assertContains "reset status" "Reset command exited with code 41" resetErr
+            assertContains "reset stderr" "bad reset" resetErr
+            (timeoutCode, _, timeoutErr) <-
+                runOccamCLIWithStdin ["-", "-d", "sqlite", "-c", "sleep 2", "--timeout", "1"] "SELECT 1;"
+            assertEqual timeoutErr (ExitFailure 1) timeoutCode
+            assertContains "timeout" "Oracle command timed out" timeoutErr
+            (largeCode, _, largeErr) <-
+                runOccamCLIWithStdin
+                    ["-", "-d", "sqlite", "-c", "awk 'BEGIN { for(i=0;i<100000;i++) printf \"x\" }' >&2; exit 37"]
+                    "SELECT 1;"
+            assertEqual largeErr (ExitFailure 1) largeCode
+            assertContains "bounded stderr" "stderr limited to 4096 bytes" largeErr
+            assertBool "diagnostic exceeds bound" (length largeErr < 5000)
         , testCase "CLI refuses rejected or signaled initial predicates" $
             mapM_
                 ( \extra ->
@@ -1514,7 +1543,6 @@ tests =
                         assertEqual (show flags) (ExitFailure 2, "") (code, out)
                 assertEqual "oracle ran before validation" "" =<< BSC.readFile calls
         , testCase "quick guide fits a terminal; full help lists every public option" $ do
-            let assertContains label needle actual = assertBool (label ++ ": " ++ actual) (needle `isInfixOf` actual)
             (code, guide, diagnostics) <- runOccamCLI ["--help"]
             assertEqual "help" (ExitSuccess, "") (code, diagnostics)
             assertBool
@@ -1541,7 +1569,7 @@ tests =
             assertContains "error points to help" "--help" badErr
             (helpCode, helpOut, _) <- runOccamCLI ["--help-all"]
             assertEqual "full help" ExitSuccess helpCode
-            assertContains "in-place budget caveat" "unvalidated checkpoint" (unwords (words helpOut))
+            assertContains "in-place budget caveat" "only after final validation" (unwords (words helpOut))
             assertBool "Internal options are not public" (not ("--dump-facts" `isInfixOf` helpOut))
             assertBool "removed --time-limit alias leaked into help" (not ("time-limit" `isInfixOf` helpOut))
             assertBool "removed --max-evals alias leaked into help" (not ("max-evals" `isInfixOf` helpOut))
@@ -1618,6 +1646,9 @@ tests =
                     assertEqual "default timeout" (Just (Number 10)) (Map.lookup "timeout" defaults)
                     assertEqual "default jobs" (Just (Number 1)) (Map.lookup "jobs" defaults)
                     assertEqual "no default dialect" Nothing (Map.lookup "dialect" defaults)
+                    assertEqual "default scope" (Just (String "statements")) (Map.lookup "scope" defaults)
+                    assertEqual "removed column_mode" Nothing (Map.lookup "column_mode" defaults)
+                    assertEqual "removed intra_statement" Nothing (Map.lookup "intra_statement" defaults)
                     assertEqual "default strategy" (Just (String "full")) (Map.lookup "strategy" defaults)
                     assertEqual
                         "default statement_order"
@@ -1783,6 +1814,19 @@ tests =
                 assertEqual ("--out input must exit 2: " ++ err) (ExitFailure 2) code
                 inputAfter <- BS.readFile input
                 assertEqual "input file changed" "SELECT 1; SELECT 2;" inputAfter
+        , testCase "CLI preserves original and existing backup on incomplete validation" $
+            withCLIInput "SELECT 1;\nSELECT 2;\nSELECT 3;\n" $ \input _ -> do
+                let backup = input ++ ".bak"
+                BS.writeFile backup "existing backup"
+                flip finally (removeFile backup) $
+                    forM_ ["2", "3"] $ \limit -> do
+                        (code, _, err) <-
+                            runOccamCLI
+                                [input, "-d", "sqlite", "-c", "grep -q 'SELECT 3'", "--max-oracle-executions", limit, "--in-place"]
+                        assertEqual err (ExitFailure 124) code
+                        assertContains "unchanged notice" "input and backup unchanged" err
+                        BS.readFile input >>= assertEqual "input bytes" "SELECT 1;\nSELECT 2;\nSELECT 3;\n"
+                        BS.readFile backup >>= assertEqual "backup bytes" "existing backup"
         , testCase "CLI preserves input and backup permissions for in-place output" $
             withCLIInput "SELECT 1; SELECT 2;" $ \input _ -> do
                 let backup = input ++ ".bak"
@@ -2043,6 +2087,49 @@ tests =
                             "wrong error for --stats - with stdout"
                             ("--stats - cannot be combined" `isInfixOf` errText)
                 forM_ mIn hClose
+        , testCase "scope config roundtrips defaults and reports effective scope in stats" $ do
+            let check config override expected =
+                    withCLIInput config $ \cfg outFile -> do
+                        (code, out, err) <-
+                            runOccamCLIWithStdin
+                                ( [ "-"
+                                  , "-d"
+                                  , "sqlite"
+                                  , "--config"
+                                  , cfg
+                                  , "--result-oracle"
+                                  , "--out"
+                                  , outFile
+                                  , "--stats"
+                                  , "-"
+                                  , "--quiet"
+                                  ]
+                                    ++ override
+                                )
+                                "SELECT 1;"
+                        assertEqual err ExitSuccess code
+                        case (eitherDecodeStrict' (BSC.pack out) >>= parseEither (withObject "stats" (.: "reduction_settings"))) ::
+                                Either String (Map.Map String Value) of
+                            Left decodeErr -> assertFailure decodeErr
+                            Right settings -> do
+                                assertEqual "effective scope" (Just (String expected)) (Map.lookup "scope" settings)
+                                assertEqual "retired column_mode" Nothing (Map.lookup "column_mode" settings)
+                                assertEqual "retired intra_statement" Nothing (Map.lookup "intra_statement" settings)
+            forM_ ["statements", "syntax", "syntax+columns"] $ \scope ->
+                check (BSC.pack ("{\"scope\":" ++ show scope ++ "}")) [] (T.pack scope)
+            check "{\"scope\":\"syntax+columns\"}" ["--scope", "statements"] "statements"
+            fullProfile <- BS.readFile "config/generated/profiles/ours-full.json"
+            forM_ ["ddmin-only", "audit-only"] $ \strategy -> do
+                check fullProfile ["--strategy", strategy] "statements"
+            (defaultsCode, defaults, defaultsErr) <- runOccamCLI ["--print-defaults"]
+            assertEqual defaultsErr ExitSuccess defaultsCode
+            check (BSC.pack defaults) [] "statements"
+            forM_ ["{\"column_mode\":\"off\"}", "{\"intra_statement\":false}"] $ \old ->
+                withCLIInput old $ \config _ -> do
+                    (code, _, err) <-
+                        runOccamCLIWithStdin ["-", "-d", "sqlite", "--config", config, "--lint", "json"] "SELECT 1;"
+                    assertEqual err (ExitFailure 2) code
+                    assertContains "retired key error" "Unknown --config key" err
         , testCase "--print-defaults matches Dhall-compiled config/generated/occam_defaults.json" $ do
             (pCode, pOut, pErr) <- runOccamCLI ["--print-defaults"]
             assertEqual ("--print-defaults failed: " ++ pErr) ExitSuccess pCode

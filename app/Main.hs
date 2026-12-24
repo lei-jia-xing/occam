@@ -9,7 +9,7 @@ import Data.ByteString.Lazy qualified as BSL
 import Data.Text qualified as T
 import Occam.Logger (LogFormat (..))
 import Occam.Parser (SQLDialect (..), dialectName)
-import Occam.Reducer (columnModeName, configErrorMessage, statementSearchPolicyName)
+import Occam.Reducer (configErrorMessage, statementSearchPolicyName)
 import Options (
     Action (..),
     RawOptions (..),
@@ -20,6 +20,7 @@ import Options (
     getSpecified,
     logFormatName,
     parseConfigPatch,
+    scopeName,
     strategyName,
     validateCliOptions,
  )
@@ -80,10 +81,9 @@ runAction ActionPrintDefaults = do
                 , "jobs" .= getSpecified (rawJobs opts)
                 , "strategy" .= strategyName (getSpecified (rawStrategy opts))
                 , "statement_order" .= statementSearchPolicyName (getSpecified (rawStatementOrder opts))
-                , "column_mode" .= columnModeName (getSpecified (rawColumnMode opts))
+                , "scope" .= scopeName (getSpecified (rawIntraStatement opts)) (getSpecified (rawColumnMode opts))
                 , "slicing" .= getSpecified (rawSlicing opts)
                 , "closure" .= getSpecified (rawClosure opts)
-                , "intra_statement" .= getSpecified (rawIntraStatement opts)
                 , "ast_batching" .= getSpecified (rawAstBatching opts)
                 , "unrestricted" .= getSpecified (rawUnrestricted opts)
                 , "cache" .= getSpecified (rawCache opts)

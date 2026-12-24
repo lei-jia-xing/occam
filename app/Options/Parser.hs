@@ -13,7 +13,7 @@ import Data.Text qualified as T
 import Occam qualified
 
 import Occam.Parser (dialectName)
-import Occam.Reducer (ColumnMode (..), ConfigError (..), StatementSearchPolicy, configErrorMessage)
+import Occam.Reducer (ConfigError (..), StatementSearchPolicy, configErrorMessage)
 import Options (
     Action (..),
     DumpDepsMode,
@@ -30,6 +30,7 @@ import Options (
     parseLogFormat,
     parseLogLevel,
     parseSQLDialectConfig,
+    parseScope,
     parseSliceDirection,
     parseStatementOrder,
     parseStrategy,
@@ -139,7 +140,7 @@ baseOptionsParser =
             "in-place"
             "no-in-place"
             (Just 'i')
-            "Replace input and keep a .bak backup. On budget exhaustion this can write an unvalidated checkpoint."
+            "Replace input only after final validation and keep a .bak backup."
             "Disable in-place replacement"
             (getSpecified (rawInPlace defaultRawOptions))
         <*> optional
@@ -410,17 +411,13 @@ scopeParser =
             <> metavar "LEVEL"
             <> help
                 "statements (default), syntax (also rewrite statements), syntax+columns (also drop linked columns)"
-            <> completeWith (map fst levels)
+            <> completeWith ["statements", "syntax", "syntax+columns"]
         )
         <|> pure id
     where
-        levels =
-            [ ("statements", set False ColumnOff)
-            , ("syntax", set True ColumnOff)
-            , ("syntax+columns", set True ColumnAtomic)
-            ]
-        set syntax columns opts = opts {rawIntraStatement = Explicit syntax, rawColumnMode = Explicit columns}
-        readScope name = maybe (Left "Expected statements, syntax, or syntax+columns") Right (lookup name levels)
+        readScope name = do
+            (syntax, columns) <- either (Left . T.unpack . configErrorMessage) Right (parseScope name)
+            pure (\opts -> opts {rawIntraStatement = Explicit syntax, rawColumnMode = Explicit columns})
 
 parseJobs :: String -> Either String Int
 parseJobs s = case reads s of
