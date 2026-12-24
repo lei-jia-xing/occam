@@ -315,6 +315,8 @@ data CatalogOp
     | -- SQLite pager maintenance can modify physical database state without
       -- a relation write. Preserve its history even after barrier relaxation.
       RecordSqliteStorageMutationOp
+    | -- In-place VACUUM may renumber implicit row identifiers.
+      RecordSqliteVacuumOp !Ident
     | -- An opaque routine CREATE/DROP is a catalog mutation even when its
       -- global effect barrier is relaxed. No routine body is executed here.
       RecordRoutineDDLOp

@@ -75,7 +75,7 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Drop (removeRelationCascade)
 import Occam.Dependency.State (
-    BarrierKey (RelationBarrierKey),
+    BarrierKey (RelationBarrierKey, SqliteFailedVacuumKey),
     Catalog (..),
     ConstraintKey,
     ConstraintState (..),
@@ -197,7 +197,16 @@ applyTxEffects sid effects state = foldl' step (state, Set.empty) effects
                                     Nothing -> scanDuckDBClosedTransactions next
                             }
                     | otherwise = next
-             in (tracked, maybe deps (`Set.insert` deps) (prerequisite current effect))
+                required = prerequisite current effect
+                -- A failed VACUUM does not change rows, but dropping the
+                -- failing statement at a rollback loses its observed error.
+                failureDeps = case (effect, required) of
+                    (TxRollbackAll, Just opener) -> vacuumFailures opener
+                    (TxRollbackTo _, Just opener) -> vacuumFailures opener
+                    _ -> Set.empty
+                vacuumFailures opener =
+                    snd (Set.split opener (Map.findWithDefault Set.empty SqliteFailedVacuumKey (scanTouchers current)))
+             in (tracked, maybe deps (`Set.insert` deps) required <> failureDeps)
         -- A selected opener must not nest inside an independently retained
         -- BEGIN. Select only the previous real close; it selects its own
         -- opener, so the chain is linear and keeps no transaction bodies.

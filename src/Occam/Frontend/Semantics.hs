@@ -777,7 +777,14 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
             visitor
             vac
             ( appendFactOps
-                [Core.RecordSqliteStorageMutationOp | ctxDialect ctx == SQLite, isNothing (AST.vacuumInto vac)]
+                [ Core.RecordSqliteVacuumOp schema
+                | ctxDialect ctx == SQLite
+                , isNothing (AST.vacuumInto vac)
+                , schema <- case AST.vacuumSchema vac of
+                    Nothing -> [Core.Ident "main"]
+                    Just (L _ (AST.Name [L _ part])) -> [canonicalIdent ctx IdentRelation part]
+                    _ -> []
+                ]
                 baseFacts
             )
         , False

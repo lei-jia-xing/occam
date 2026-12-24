@@ -43,6 +43,8 @@ import Occam.Core.Schema (
     RelationKind (MaterializedViewRelation, TableRelation, ViewRelation),
     RenameOp (..),
     SqliteErrorPolicy (SqliteRollback),
+    SqliteRowLayout (SqliteRowidTable),
+    SqliteTableStorage (sqliteStorageRowLayout),
     UpdateScope (UpdateSqliteErrorRows, UpdateSqliteIgnoreRows, UpdateSqliteReplaceRows),
     WriteKind (DeleteWrite, InsertWrite, UpdateWrite),
  )
@@ -103,8 +105,10 @@ import Occam.Dependency.Enforcement (foreignKeyParentKeys, referencedParentColum
 import Occam.Dependency.Query (
     duckCatalogAliasDeps,
     fieldReadDeps,
+    relationIndexDeps,
     schemaAttachmentDeps,
     sqliteHeaderDeps,
+    sqlitePhysicalKeyColumns,
     sqliteTriggerValidationSources,
     storedViewSourceKeys,
  )
@@ -688,6 +692,40 @@ processOp scan sid op =
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
         RecordSqliteStorageMutationOp -> pure ()
+        RecordSqliteVacuumOp schema -> modify' \eval ->
+            let catalog = evalCatalog eval
+                inSchema (RelationKey temporary (Name parts))
+                    | temporary = False
+                    | otherwise = case parts of
+                        [_] -> schema == Ident "main"
+                        [owner, _] -> schema == owner
+                        _ -> False
+                rewrite key rel
+                    | inSchema key
+                    , Just storage <- relSqliteStorage rel
+                    , sqliteStorageRowLayout storage == SqliteRowidTable =
+                        let
+                            -- Keep the index configuration at VACUUM time, even
+                            -- if its indexes are subsequently removed.
+                            evidence =
+                                Set.insert
+                                    sid
+                                    ( Set.unions
+                                        [ relationIndexDeps catalog rel
+                                        , relDroppedCheckingIndexes rel
+                                        , relDroppedOtherIndexes rel
+                                        ]
+                                    )
+                            writes = Map.fromSet (const evidence) (sqlitePhysicalKeyColumns catalog rel)
+                         in
+                            rel {relColumnWrites = Map.unionWith Set.union writes (relColumnWrites rel)}
+                    | otherwise = rel
+                boundary = foldMap Set.singleton (evalTransactionBoundary eval)
+                observed = if evalTransactionActive eval then addTouch SqliteFailedVacuumKey eval else eval
+             in addDeps (boundary <> schemaAttachmentDeps (evalSession eval) schema) $
+                    observed
+                        { evalCatalog = catalog {catalogRelations = Map.mapWithKey rewrite (catalogRelations catalog)}
+                        }
         CursorHistoryOp -> modify' (addDeps (cursorHistoryDeps scan))
         -- A view or function can hide a sequence write in the portal query.
         -- No previously observed cursor makes this a no-op. Do not claim to
