@@ -684,6 +684,7 @@ processOp scan sid op =
              in if null keys || any mayAllocate keys then addTouch LastInsertIdHistoryKey eval else eval
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
+        RecordSqliteStorageMutationOp -> pure ()
         CursorHistoryOp -> modify' (addDeps (cursorHistoryDeps scan))
         -- A view or function can hide a sequence write in the portal query.
         -- No previously observed cursor makes this a no-op. Do not claim to

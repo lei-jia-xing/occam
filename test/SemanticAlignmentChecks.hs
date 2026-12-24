@@ -4479,6 +4479,36 @@ sqliteSemanticTests =
                 [1 .. 6]
             forM_ ["pragma_quick_check", "pragma_integrity_check"] \observer ->
                 check [create, write, "SELECT * FROM " <> observer <> ";"] [1 .. 3]
+        , testCase "SQLite pager observations retain mutation history, respecting source shadowing" $ do
+            let check rows want = do
+                    let sql = BSC.unlines rows
+                        root = length rows
+                    (parsed, graph, _, _) <- parseAndSlice SQLite sql root
+                    let (kept, _) = relaxedBackwardSlice sql parsed graph root
+                    assertEqual (show rows) want (IntSet.toList kept)
+                create = "CREATE TABLE t(b BLOB);"
+                grow = "INSERT INTO t VALUES(zeroblob(65536));"
+                release = "DELETE FROM t;"
+                page = "SELECT page_count FROM pragma_page_count;"
+                free = "SELECT freelist_count FROM pragma_freelist_count;"
+                view = "CREATE TEMP VIEW p AS SELECT page_count AS n FROM pragma_page_count;"
+            forM_ [page, "PRAGMA page_count;", "SELECT page_count FROM pragma_page_count();"] \root ->
+                check [create, grow, "SELECT 42;", root] [1, 2, 4]
+            forM_ [free, "PRAGMA freelist_count;"] \root ->
+                check [create, grow, release, root] [1 .. 4]
+            check [create, view, grow, "SELECT n FROM p;"] [1 .. 4]
+            check [create, grow, "DROP TABLE t;", free] [1 .. 4]
+            check [create, grow, release, "VACUUM;", free] [1 .. 5]
+            check [create, grow, "VACUUM;", "SELECT count(*) FROM t;"] [1, 2, 4]
+            check ["PRAGMA auto_vacuum=FULL;", create, grow, release, free] [1 .. 5]
+            check
+                ["PRAGMA auto_vacuum=INCREMENTAL;", create, grow, release, "PRAGMA incremental_vacuum(1000);", free]
+                [1 .. 6]
+            forM_ ["ANALYZE;", "PRAGMA optimize=0x10002;"] \maintain ->
+                check [create, "CREATE INDEX i ON t(b);", grow, maintain, page] [1 .. 5]
+            check [create, "BEGIN;", grow, "ROLLBACK;", page] [1 .. 5]
+            check [create, grow, "CREATE TEMP TABLE pragma_page_count(page_count);", page] [3, 4]
+            check [create, grow, "WITH pragma_page_count(page_count) AS (VALUES(666)) " <> page] [3]
         , testCase "SQLite invoked FTS5 tables retain their own rows, including builtin-name collisions" $ do
             forM_ [("docs", "docs"), ("docs", "main.docs"), ("json_each", "json_each")] \(name, source) -> do
                 let sql =

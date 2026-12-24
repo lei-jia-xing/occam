@@ -283,7 +283,7 @@ pragmaFacts ctx stmt baseFacts =
                 && semPragmaForeignKeyPolicy (dialectSemantics (ctxProfile ctx)) == PragmaForeignKeySqlite ->
                 pragmaInertResult baseFacts
             | ctxDialect ctx == SQLite
-            , Core.sqliteCheckPragma name ->
+            , Core.sqliteLiveDatabasePragma name ->
                 (appendFactOps [Core.ReadCatalogOp] baseFacts, False)
             | ctxDialect ctx == SQLite
             , name `elem` ["table_info", "table_xinfo"]
@@ -340,6 +340,11 @@ pragmaFacts ctx stmt baseFacts =
                         pragmaBarrierResult
                             (Just (TE.decodeUtf8 (unitSource ctx)))
                             (appendFactOps [Core.ObserveSqliteTempStoreChangeOp] baseFacts)
+            | ctxDialect ctx == SQLite
+            , name `elem` ["incremental_vacuum", "optimize"] || (name == "auto_vacuum" && isJust mValue) ->
+                pragmaBarrierResult
+                    (Just (TE.decodeUtf8 (unitSource ctx)))
+                    (appendFactOps [Core.RecordSqliteStorageMutationOp] baseFacts)
             | name `elem` ["journal_mode", "synchronous", "cache_size", "page_size"] ->
                 pragmaStorageFacts ctx name mValue baseFacts
             | otherwise ->

@@ -607,7 +607,12 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
     AST.StatementRenameTable (L _ renames) ->
         (renameTableFacts ctx renames baseFacts, False)
     AST.StatementAnalyze (L _ an) ->
-        (analyzeFacts ctx an baseFacts, False)
+        ( analyzeFacts
+            ctx
+            an
+            (appendFactOps [Core.RecordSqliteStorageMutationOp | ctxDialect ctx == SQLite] baseFacts)
+        , False
+        )
     AST.StatementSet (L _ setStmt) ->
         ( setFacts
             analyzeStatement
@@ -757,7 +762,17 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
     AST.StatementComment (L _ cmt) ->
         (commentFacts ctx cmt baseFacts, False)
     AST.StatementVacuum (L _ vac) ->
-        (vacuumFacts analyzeStatement ctx visitor vac baseFacts, False)
+        ( vacuumFacts
+            analyzeStatement
+            ctx
+            visitor
+            vac
+            ( appendFactOps
+                [Core.RecordSqliteStorageMutationOp | ctxDialect ctx == SQLite, isNothing (AST.vacuumInto vac)]
+                baseFacts
+            )
+        , False
+        )
     AST.StatementReindex (L _ rdx) ->
         (reindexFacts ctx rdx baseFacts, False)
     AST.StatementDescribe (L _ desc) ->
