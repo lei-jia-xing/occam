@@ -436,7 +436,14 @@ sqliteStorageReader (Ident name) = name == "dbstat"
 -- they cannot be used in CREATE VIRTUAL TABLE ... USING.
 sqliteLiveDatabasePragma :: Text -> Bool
 sqliteLiveDatabasePragma name =
-    name `elem` ["foreign_key_check", "integrity_check", "quick_check", "page_count", "freelist_count"]
+    name
+        `elem` [ "foreign_key_check"
+               , "integrity_check"
+               , "quick_check"
+               , "page_count"
+               , "freelist_count"
+               , "schema_version"
+               ]
 
 sqliteLiveDatabaseSource :: Ident -> Bool
 sqliteLiveDatabaseSource ident@(Ident name) =
