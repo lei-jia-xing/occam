@@ -512,7 +512,7 @@ resolveRepoBinary (Just explicit) _ binName = runExceptT do
     p' <- liftIO (expandTilde explicit)
     ok <- liftIO (isExecutableFile p')
     if ok
-        then pure p'
+        then liftIO (Dir.makeAbsolute p')
         else throwE (binName <> " executable not found or not executable: " <> explicit)
 resolveRepoBinary Nothing envVar binName = runExceptT do
     mEnv <- liftIO (lookupEnv envVar)
@@ -521,7 +521,7 @@ resolveRepoBinary Nothing envVar binName = runExceptT do
             p' <- liftIO (expandTilde p)
             ok <- liftIO (isExecutableFile p')
             if ok
-                then pure p'
+                then liftIO (Dir.makeAbsolute p')
                 else throwE (envVar <> " points to missing/non-executable binary: " <> p)
         _ -> do
             mFound <-
@@ -532,18 +532,19 @@ resolveRepoBinary Nothing envVar binName = runExceptT do
                 ( throwE
                     ("Could not locate " <> binName <> " executable; pass --" <> binName <> "-bin or set " <> envVar)
                 )
-                pure
+                (liftIO . Dir.makeAbsolute)
                 mFound
     where
         findViaSiblings = do
             exe <- liftIO getExecutablePath
             let dirs = splitDirectories exe
+                cabalCandidate = joinPath (replaceSub binName dirs)
                 candidates =
                     [ takeDirectory exe </> binName
                     , takeDirectory (takeDirectory (takeDirectory exe)) </> binName </> binName
-                    , joinPath (replaceSub binName dirs)
-                    , "dist" </> "build" </> binName </> binName
                     ]
+                        <> [cabalCandidate | cabalCandidate /= exe]
+                        <> ["dist" </> "build" </> binName </> binName]
             MaybeT (findFirstCandidate candidates)
 
         findViaCabal = do
