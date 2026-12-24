@@ -134,6 +134,22 @@ duckdbSliceTests replay =
             assertBool "the read of a.v can advance a.s" (IntSet.member 10 kept)
             forM_ replay $ \execute -> forM_ [sql, sliced] $ \source ->
                 assertEqual (BSC.unpack source) [[Number 17]] =<< execute source
+        , testCase "attached macro creation binds its inputs before direct calls use the reader namespace" do
+            checkSlice
+                [ "ATTACH ':memory:' AS other;"
+                , "CREATE SCHEMA q;"
+                , "CREATE SCHEMA other.q;"
+                , "CREATE SEQUENCE q.s START 17;"
+                , "CREATE SEQUENCE other.q.s START 91;"
+                , "CREATE MACRO q.tick() AS nextval('q.s');"
+                , "USE other.q;"
+                , "CREATE MACRO tick() AS nextval('q.s');"
+                , "USE memory.main;"
+                , "SELECT other.q.tick();"
+                , "SELECT currval('memory.q.s');"
+                ]
+                ([1 .. 5] ++ [7 .. 11])
+                [[Number 17]]
         , testCase "a macro in a column DEFAULT writes only when the insert requests it" do
             let seqStmt = "CREATE SEQUENCE s START 41;"
                 tick = "CREATE MACRO tick() AS nextval('s');"
