@@ -5090,10 +5090,31 @@ grammarGapTests =
                 assertRejected prof "RESET ALL"
             assertRejected mysqlProfile "RESET @search_path"
             assertRejected mysqlProfile "RESET @@global.foreign_key_checks"
+        , testCase "ClickHouse ALTER CHECK IF NOT EXISTS preserves its guarded declaration" $ do
+            let conditional = "ALTER TABLE t ADD CONSTRAINT IF NOT EXISTS c CHECK k>0"
+            forM_ [(True, conditional), (False, "ALTER TABLE t ADD CONSTRAINT c CHECK k>0")] \(guarded, sql) -> do
+                parsed <- parseSingleChecked clickhouseProfile sql
+                case alterActionsOf parsed of
+                    [AlterAddConstraint actual (L _ (TableConstraintCheck (Just (L _ name)) _))] -> do
+                        assertEqual "conditional" guarded actual
+                        assertEqual "name" "c" (namePartRaw name)
+                    other -> assertFailure ("unexpected CHECK declaration: " <> show other)
+            -- IF is also an unquoted constraint name, in both dialects.
+            forM_ [postgresqlProfile, clickhouseProfile] \profile -> do
+                ordinary <- parseSingleChecked profile "ALTER TABLE t ADD CONSTRAINT if CHECK(k>0)"
+                case alterActionsOf ordinary of
+                    [AlterAddConstraint False (L _ (TableConstraintCheck (Just (L _ name)) _))] ->
+                        assertEqual "ordinary name" "if" (namePartRaw name)
+                    other -> assertFailure ("unexpected ordinary declaration: " <> show other)
+            assertRejected clickhouseProfile "ALTER TABLE t ADD CONSTRAINT IF NOT EXISTS CHECK k>0"
+            assertRejected postgresqlProfile conditional
+            assertRejected
+                clickhouseProfile
+                "CREATE TABLE t(k UInt64, CONSTRAINT IF NOT EXISTS c CHECK k>0) ENGINE=Memory"
         , testCase "PostgreSQL ALTER TABLE USING INDEX, INHERIT/NO INHERIT, OWNER TO, SET LOGGED/UNLOGGED" $ do
             pk <- parseSingleChecked postgresqlProfile "ALTER TABLE s.t ADD PRIMARY KEY USING INDEX t_idx"
             case alterActionsOf pk of
-                [AlterAddConstraint (L _ (TableConstraintUsingIndex Nothing True (L _ idx)))] ->
+                [AlterAddConstraint False (L _ (TableConstraintUsingIndex Nothing True (L _ idx)))] ->
                     assertEqual "index name" "t_idx" (namePartRaw idx)
                 other -> assertFailure ("unexpected USING INDEX action: " <> show other)
             uq <-
@@ -5101,7 +5122,7 @@ grammarGapTests =
                     postgresqlProfile
                     "ALTER TABLE t ADD CONSTRAINT c1 UNIQUE USING INDEX u_idx DEFERRABLE"
             case alterActionsOf uq of
-                [AlterAddConstraint (L _ (TableConstraintUsingIndex (Just (L _ cname)) False (L _ idx)))] -> do
+                [AlterAddConstraint False (L _ (TableConstraintUsingIndex (Just (L _ cname)) False (L _ idx)))] -> do
                     assertEqual "constraint name" "c1" (namePartRaw cname)
                     assertEqual "index name" "u_idx" (namePartRaw idx)
                 other -> assertFailure ("unexpected UNIQUE USING INDEX action: " <> show other)

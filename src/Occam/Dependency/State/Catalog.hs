@@ -91,6 +91,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import GHC.Generics (Generic)
 import Occam.Core.Schema (
+    CheckAlterPolicy,
     ColumnReadInput,
     ColumnReadTiming,
     ColumnStorageFeature,
@@ -397,6 +398,7 @@ data RelationState = RelationState
     , relViewSourceReleases :: !(Set StatementId)
     -- ^ Releases of actual SQLite view sources, even after the name is reused.
     , relProvenLocalStorage :: !Bool
+    , relCheckAlterPolicy :: !(Maybe CheckAlterPolicy)
     , relDeferredReadEffects :: !(Set ViewReadEffect)
     , relColumnShape :: !ColumnShape
     , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
@@ -697,6 +699,7 @@ newRelation kind =
         , relViewBindDeps = Set.empty
         , relViewSourceReleases = Set.empty
         , relProvenLocalStorage = False
+        , relCheckAlterPolicy = Nothing
         , relDeferredReadEffects = Set.empty
         , relColumnShape = UnorderedColumns Set.empty
         , relColumnStorageFeatures = Map.empty

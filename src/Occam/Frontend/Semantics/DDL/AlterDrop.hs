@@ -510,7 +510,9 @@ alterChange ctx visitor table actionSpan stmt action =
                 ]
             , []
             )
-        AST.AlterAddConstraint (L _ tc) -> addConstraint tc (constraintFromTable ctx tc)
+        -- Both a rejected duplicate ClickHouse CHECK and a skipped conditional
+        -- ADD keep the old constraint; the catalog transition is shared.
+        AST.AlterAddConstraint _ (L _ tc) -> addConstraint tc (constraintFromTable ctx tc)
         AST.AlterAddNotValid (L _ tc) -> addConstraint tc (constraintFromTable ctx tc >>= notValid)
         AST.AlterValidateConstraint (L _ name) ->
             ([Core.ValidateConstraint (canonicalIdent ctx IdentOther name)], [], [])
@@ -687,7 +689,7 @@ alterChange ctx visitor table actionSpan stmt action =
                     unknownAlter
                     (\constraint -> ([Core.AddConstraint constraint], checkTypeOps, []))
                     value
-        notValid (Core.CheckConstraint name columns _) = Just (Core.CheckConstraint name columns Core.ConstraintNotValid)
+        notValid (Core.CheckConstraint name columns _ inputs) = Just (Core.CheckConstraint name columns Core.ConstraintNotValid inputs)
         notValid (Core.ForeignKeyConstraint fk) = Just (Core.ForeignKeyConstraint fk {Core.foreignKeyNotValid = True})
         notValid _ = Nothing
         detail = TE.decodeUtf8 (unsafeSliceSource ctx actionSpan)

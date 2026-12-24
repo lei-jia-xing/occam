@@ -34,6 +34,7 @@ module Occam.Core.Schema (
     PgSequenceReference (..),
     TableDef (..),
     StorageReadOrigin (..),
+    CheckAlterPolicy (..),
     sqliteStorageReader,
     sqliteLiveDatabasePragma,
     sqliteLiveDatabaseSource,
@@ -248,7 +249,7 @@ data Constraint
     = PrimaryKeyConstraint !(Maybe Ident) ![Ident]
     | UniqueConstraint !(Maybe Ident) ![Ident]
     | ForeignKeyConstraint !ForeignKey
-    | CheckConstraint !(Maybe Ident) ![Ident] !ConstraintValidity
+    | CheckConstraint !(Maybe Ident) ![Ident] !ConstraintValidity !(Set ColumnReadInput)
     | IndexConstraint !(Maybe Ident) ![Ident] !InlineIndexKind
     | UsingIndexConstraint !(Maybe Ident) !Ident !IndexRole !IndexSchemaPlacement
     | -- | An independent non-error effect of a SQLite column constraint.
@@ -413,6 +414,7 @@ data TableDef = TableDef
     , tableSqliteStorage :: !(Maybe SqliteTableStorage)
     , tableSqliteVirtualModule :: !(Maybe SqliteVirtualModule)
     , tableStorageReadOrigin :: !(Maybe StorageReadOrigin)
+    , tableCheckAlterPolicy :: !(Maybe CheckAlterPolicy)
     }
     deriving (Eq, Show)
 
@@ -420,6 +422,10 @@ data TableDef = TableDef
 inherited engine only proven isolated storage can exclude live catalog reads.
 -}
 data StorageReadOrigin = LocalStoredRows | CatalogStoredRows | InheritedStorage !NameRef
+    deriving (Eq, Show)
+
+-- | Engine support for changing CHECK definitions, when proven by the written engine.
+data CheckAlterPolicy = CheckAlterAllowed | CheckAlterForbidden | CheckAlterUnknown
     deriving (Eq, Show)
 
 -- | An eponymous SQLite module whose rows are backed by the live database.
@@ -463,7 +469,7 @@ data TableLike = TableLike
 
 data TableLikePolicy
     = LikeDependencyOnly
-    | LikeDefaultReadSnapshot
+    | LikeStoredReadSnapshot
     | LikeColumnSnapshot
     | LikeKeySnapshot !LikeSourceCheck
     | LikeOpaqueSnapshot

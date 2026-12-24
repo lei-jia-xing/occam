@@ -38,6 +38,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Occam.Core.Schema (
+    CheckAlterPolicy (..),
     ColumnDef (..),
     ColumnDefault (..),
     ColumnStorageFeature (..),
@@ -501,6 +502,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relPossibleTypes = inheritedTypes
         , relOpaqueLike = opaqueLike
         , relProvenLocalStorage = localStorage
+        , relCheckAlterPolicy = checkAlterPolicy
         , relDeferredReadEffects = if observesCatalog then Set.singleton ObserveLiveCatalog else Set.empty
         , relSqliteStorage = tableSqliteStorage definition
         , relSqliteVirtualModule = tableSqliteVirtualModule definition
@@ -535,7 +537,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
             Map.unionsWith
                 Set.union
                 [ relColumnReadEffects source
-                | TableLike ref LikeDefaultReadSnapshot <- tableLike definition
+                | TableLike ref LikeStoredReadSnapshot <- tableLike definition
                 , key <- resolveRelationKeys session catalog ref
                 , Just source <- [lookupRelation catalog key]
                 ]
@@ -552,6 +554,14 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
                     (True, False)
                 | otherwise -> (False, True)
             Nothing -> (False, False)
+        -- The storage-origin clause also identifies an inherited engine.
+        -- Explicit engine overrides do not inherit the source's alter policy.
+        checkAlterPolicy = case (tableCheckAlterPolicy definition, tableStorageReadOrigin definition) of
+            (Just CheckAlterUnknown, Just (InheritedStorage ref))
+                | [owner] <- resolveRelationKeys session catalog ref
+                , Just source <- lookupRelation catalog owner ->
+                    Just (fromMaybe CheckAlterUnknown (relCheckAlterPolicy source))
+            (policy, _) -> policy
         inheritedTypes
             | sessDefaultRelationSchema session == Just PostgreSQLPublic =
                 foldMap
@@ -617,8 +627,22 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
                 | not opaqueLike ->
                     mysqlLikeSnapshot sid key catalog source initial
             _ -> (initial, [], Map.empty)
+        copiedChecks =
+            [ value
+            | TableLike ref LikeStoredReadSnapshot <- tableLike definition
+            , sourceKey <- resolveRelationKeys session catalog ref
+            , Just source <- [lookupRelation catalog sourceKey]
+            , constraintKey <- Set.toList (relConstraints source)
+            , Just state <- [Map.lookup constraintKey (catalogConstraints catalog)]
+            , value@CheckConstraint {} <- [constraintValue state]
+            ]
         (catalog2, constraintKeys) =
-            installConstraints session sid key (tableConstraintValues definition ++ extraConstraints) catalog1
+            installConstraints
+                session
+                sid
+                key
+                (tableConstraintValues definition ++ extraConstraints ++ copiedChecks)
+                catalog1
         relation = base {relConstraints = constraintKeys, relIndexes = Map.keysSet indexes}
         installed =
             let withIndexes = catalog2 {catalogIndexes = Map.union indexes (catalogIndexes catalog2)}
@@ -883,7 +907,7 @@ processDefineTable scan sid definition =
             snapshots =
                 [ (likePolicy clause, knownSnapshot clause)
                 | clause <- tableLike definition
-                , likePolicy clause `notElem` [LikeDependencyOnly, LikeDefaultReadSnapshot]
+                , likePolicy clause `notElem` [LikeDependencyOnly, LikeStoredReadSnapshot]
                 ]
             copies = concatMap snd snapshots
             opaqueLike = any incompleteLikeSnapshot snapshots

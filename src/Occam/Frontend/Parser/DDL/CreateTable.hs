@@ -17,6 +17,7 @@ module Occam.Frontend.Parser.DDL.CreateTable (
     parseColumnDef,
     parseColumnDefWith,
     parseTableConstraint,
+    parseAlterTableConstraint,
     parseTableOption,
     parseTableOptionList,
     parseOptionalWithData,
@@ -25,7 +26,7 @@ module Occam.Frontend.Parser.DDL.CreateTable (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (join, unless, void, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Control.Monad.Trans.State.Strict (StateT, execStateT, gets, modify')
@@ -43,6 +44,7 @@ import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query
 import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanIsEmpty, spanStart)
 import Occam.Parser.Grammar (
+    AlterGrammar (..),
     DefaultExprPolicy (..),
     EngineClauseMode (..),
     GrammarProfile (..),
@@ -433,14 +435,44 @@ startsTableConstraint =
 
 -- | Parse PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK, KEY/INDEX, FULLTEXT, or LIKE.
 parseTableConstraint :: P (Located TableConstraint)
-parseTableConstraint = withLocated do
-    mConstraint <- whenWord "CONSTRAINT" $ do
-        mw <- currentWord
-        if maybe False (isTableConstraintKeyword . snd) mw
-            then pure Nothing
-            else Just <$> parseNamePart
-    let cName = join mConstraint
-        parseIndexName = do
+parseTableConstraint = snd <$> parseTableConstraintWith False
+
+-- | The ALTER-only guard is part of the located declaration, not CREATE syntax.
+parseAlterTableConstraint :: P (Bool, Located TableConstraint)
+parseAlterTableConstraint = parseTableConstraintWith True
+
+parseTableConstraintWith :: Bool -> P (Bool, Located TableConstraint)
+parseTableConstraintWith alter = do
+    L sp (conditional, constraint) <- withLocated do
+        introduced <- whenWord "CONSTRAINT" $ do
+            conditional <-
+                if alter
+                    then and <$> sequence [wordIsCurrent "IF", wordIsAt 1 "NOT", wordIsAt 2 "EXISTS"]
+                    else pure False
+            when conditional $ do
+                tok <- expectWordCI "IF"
+                _ <-
+                    requireSupport (alterTableCheckIfNotExists . gramAlter) (locSpan tok) "ADD CONSTRAINT IF NOT EXISTS"
+                _ <- expectWordsCI ["NOT", "EXISTS"]
+                pure ()
+            mw <- currentWord
+            name <-
+                if maybe False (isTableConstraintKeyword . snd) mw
+                    then pure Nothing
+                    else Just <$> parseNamePart
+            when (conditional && isNothing name) (unexpectedHere "expected constraint name after IF NOT EXISTS")
+            pure (conditional, name)
+        let (conditional, cName) = fromMaybe (False, Nothing) introduced
+        constraint <- parseTableConstraintBody cName
+        when conditional $ case constraint of
+            TableConstraintCheck {} -> pure ()
+            _ -> unexpectedHere "IF NOT EXISTS is modeled only for ADD CHECK"
+        pure (conditional, constraint)
+    pure (conditional, L sp constraint)
+
+parseTableConstraintBody :: Maybe (Located NamePart) -> P TableConstraint
+parseTableConstraintBody cName = do
+    let parseIndexName = do
             using <- wordIsCurrent "USING"
             if using then pure Nothing else parseOptionalConstraintName
         parseMethod = whenWordTok "USING" \tok -> do
@@ -482,7 +514,9 @@ parseTableConstraint = withLocated do
             cols <- parseParenNamePartList
             TableConstraintForeignKey (ConstraintIndexOptions cName indexName Nothing) cols
                 <$> parseForeignKeyRef
-        onWord "CHECK" (TableConstraintCheck cName <$> inParens parseExpr)
+        onWord "CHECK" do
+            requiresParens <- asksGrammar (tblTableCheckRequiresParens . gramTable)
+            TableConstraintCheck cName <$> if requiresParens then inParens parseExpr else parseExpr
         onWords ["KEY", "INDEX"] \_ _ -> parseKey TableConstraintIndex
         onWordTok "FULLTEXT" \tok -> do
             _ <- requireSupport (tblInlineFulltextIndex . gramTable) (locSpan tok) "FULLTEXT index"

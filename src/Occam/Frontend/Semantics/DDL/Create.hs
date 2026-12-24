@@ -249,12 +249,13 @@ constraintFromTable ctx = \case
         fk <- foreignKey ctx fkRef childCols
         let fk' = fk {Core.foreignKeyName = optName opts}
         Just (Core.ForeignKeyConstraint fk')
-    AST.TableConstraintCheck mName (L _ expr) ->
+    AST.TableConstraintCheck mName locatedExpr@(L _ expr) ->
         Just $
             Core.CheckConstraint
                 (fmap (canonicalIdent ctx IdentOther . locValue) mName)
                 (exprColumns ctx expr)
                 Core.ConstraintValid
+                (clickHouseColumnReads ctx locatedExpr)
     AST.TableConstraintIndex opts keys ->
         Just (nonUniqueIndexConstraint ctx (AST.constraintName opts <|> AST.constraintIndexName opts) keys)
     AST.TableConstraintUsingIndex mName isPrimary (L _ idxPart) ->
@@ -388,12 +389,17 @@ columnDefinition ctx col =
                     acc
                     (\fk -> (nn, hd, gen, fk {Core.foreignKeyName = mConstraintName} : refs, cons))
                     (foreignKey ctx fkRef [colName])
-            AST.ColumnConstraintCheck (L _ expr) ->
+            AST.ColumnConstraintCheck locatedExpr@(L _ expr) ->
                 ( nn
                 , hd
                 , gen
                 , refs
-                , Core.CheckConstraint mConstraintName (exprColumns ctx expr) Core.ConstraintValid : cons
+                , Core.CheckConstraint
+                    mConstraintName
+                    (exprColumns ctx expr)
+                    Core.ConstraintValid
+                    (clickHouseColumnReads ctx locatedExpr)
+                    : cons
                 )
             _ -> acc
 
@@ -460,6 +466,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableOrReplace = AST.createOrReplace createStmt
             , Core.tableSqliteStorage = if ctxDialect ctx == SQLite then Just sqliteStorage else Nothing
             , Core.tableStorageReadOrigin = tableStorageReadOrigin ctx ct
+            , Core.tableCheckAlterPolicy = tableCheckAlterPolicy ctx ct
             , Core.tableSqliteVirtualModule = Nothing
             }
     where
@@ -638,7 +645,7 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             ]
                 ++ [ Core.TableLike
                         ref
-                        (if ctxDialect ctx == ClickHouse then Core.LikeDefaultReadSnapshot else Core.LikeDependencyOnly)
+                        (if ctxDialect ctx == ClickHouse then Core.LikeStoredReadSnapshot else Core.LikeDependencyOnly)
                    | Just source <- [AST.createTableStructureSource ct]
                    , Just ref <- [relationRef ctx (locValue source)]
                    ]
@@ -729,6 +736,17 @@ tableStorageReadOrigin ctx ct
     | Just (L _ source) <- AST.createTableStructureSource ct =
         Core.InheritedStorage <$> relationRef ctx source
     | otherwise = Nothing
+
+-- Only the tested engine families establish ALTER CHECK support. An
+-- unproven engine cannot prove that dropping a check removed it.
+tableCheckAlterPolicy :: AnalysisContext -> AST.CreateTable -> Maybe Core.CheckAlterPolicy
+tableCheckAlterPolicy ctx ct
+    | ctxDialect ctx /= ClickHouse = Nothing
+    | otherwise =
+        Just $ case AST.namePartRaw . locValue . AST.tableEngineName <$> AST.createTableEngine ct of
+            Just "Memory" -> Core.CheckAlterForbidden
+            Just "MergeTree" -> Core.CheckAlterAllowed
+            _ -> Core.CheckAlterUnknown
 
 tableCatalogEffects ::
     AnalysisContext ->
@@ -1543,6 +1561,7 @@ virtualTableDefinition ctx cvt name temporary =
                 | ctxDialect ctx == SQLite && Core.sqliteStorageReader (canonicalIdent ctx IdentOther part) ->
                     Just Core.CatalogStoredRows
             _ -> Nothing
+        , Core.tableCheckAlterPolicy = Nothing
         , Core.tableSqliteVirtualModule = sqliteVirtualModule ctx cvt name temporary
         , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt
         , Core.tableOrReplace = False

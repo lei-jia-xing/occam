@@ -18,6 +18,7 @@ clickhouseGrammar =
         { gramTable =
             (gramTable defaultBaseGrammar)
                 { tblTempKeywordAllowed = Unsupported
+                , tblTableCheckRequiresParens = False
                 , tblColumnConstraintNamed = Unsupported
                 , tblColumnEphemeral = Native
                 , tblColumnSettings = Native
@@ -59,6 +60,7 @@ clickhouseGrammar =
                 , alterTableModifyColumn = Native
                 , alterTableColumnSyntaxCH = True
                 , alterTableMaterializeTtl = Native
+                , alterTableCheckIfNotExists = Native
                 , alterTableUpdateDelete = Native
                 }
         , gramDrop =
