@@ -304,6 +304,9 @@ data CatalogOp
       CursorHistoryOp
     | ReadPossibleCursorSequenceEffectsOp
     | ReadCatalogOp
+    | -- SQLite pager maintenance can modify physical database state without
+      -- a relation write. Preserve its history even after barrier relaxation.
+      RecordSqliteStorageMutationOp
     | -- An opaque routine CREATE/DROP is a catalog mutation even when its
       -- global effect barrier is relaxed. No routine body is executed here.
       RecordRoutineDDLOp

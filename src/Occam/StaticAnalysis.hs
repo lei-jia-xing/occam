@@ -562,6 +562,7 @@ opTargetNames = \case
     CursorHistoryOp -> []
     ReadPossibleCursorSequenceEffectsOp -> []
     ReadCatalogOp -> []
+    RecordSqliteStorageMutationOp -> []
     RecordRoutineDDLOp -> []
     ReadPgRoutineBindingOp -> []
     ReadRoutineNamesOp -> []
