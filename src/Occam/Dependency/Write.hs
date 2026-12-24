@@ -138,6 +138,7 @@ import Occam.Dependency.Resolve (
     resolveRelationKeys,
     resolveSequenceKeys,
     resolveViewSourceKeys,
+    sequenceFallbackKey,
     tableSequenceOwner,
     viewScope,
  )
@@ -148,6 +149,7 @@ import Occam.Dependency.State (
     ConstraintState (..),
     DefaultSequenceBinding (..),
     Eval (..),
+    OwnedKey (OwnedSequence),
     RelationKey (..),
     RelationState (..),
     RuleEffect (..),
@@ -255,9 +257,16 @@ replayStoredReadEffect :: ReadMode -> Eval -> ViewReadEffect -> Eval
 replayStoredReadEffect = replayReadEffect Set.empty
 
 replayReadEffect :: Set ReadFact -> ReadMode -> Eval -> ViewReadEffect -> Eval
-replayReadEffect seen mode current = \case
+replayReadEffect seen mode current effect = replayViewReadEffect seen mode current (Nothing, effect)
+
+replayViewReadEffect ::
+    Set ReadFact -> ReadMode -> Eval -> (Maybe RelationKey, ViewReadEffect) -> Eval
+replayViewReadEffect seen mode current (scope, effect) = case effect of
     ReadDuckVariable name -> addBarrier (userVariableReadBarrier name) current
     ExpandDuckMacro call -> processMacroCall mode call current
+    ReadDuckSequence ref -> replayViewSequence scope mode ref Nothing current
+    WriteStoredSequence write ->
+        replayViewSequence scope mode (sequenceWriteTarget write) (Just write) current
     ObserveStoredRelation fact
         | Set.member fact seen -> current
         | otherwise -> processReadFrom (Set.insert fact seen) Nothing resolveRelationKeys current fact
@@ -267,6 +276,67 @@ replayReadEffect seen mode current = \case
     SamplePhysicalOrder
         | mode == ReadSchema -> current
         | otherwise -> addBarrier (ScopedBarrier GlobalScope DuckDBSampleOrderBarrier Nothing) current
+
+-- A permanent DuckDB view first tries its own schema (and main) before
+-- the reader's search path; temporary views inherit their enclosing view.
+-- Keep all known candidates rather than assert an exact binding through
+-- possible catalog or session failures. Sequence lookup is separate from
+-- relation lookup: a view and a sequence can share a name.
+replayViewSequence ::
+    Maybe RelationKey -> ReadMode -> NameRef -> Maybe SequenceWrite -> Eval -> Eval
+replayViewSequence scope mode ref write current =
+    case bindings of
+        [] ->
+            addBarrier
+                (ScopedBarrier GlobalScope UnsupportedExpressionBarrier (Just "unresolved stored DuckDB sequence"))
+                withReleases
+        _ -> Foldable.foldl' apply withReleases bindings
+    where
+        session = evalSession current
+        catalog = evalCatalog current
+        -- Use the stored owner's canonical schema/catalog key directly;
+        -- passing a local-schema spelling back through the reader's binder
+        -- can reinterpret it in the wrong attached catalog.
+        scopedNames =
+            case (nameParts . relationKeyName <$> scope, ref) of
+                (Just [schema, _], NameRef (Name [part]) False) ->
+                    [Name [schema, part], Name [Ident "main", part]]
+                (Just [_, _], NameRef (Name [schema, part]) False) ->
+                    [Name [schema, part]]
+                (Just [db, schema, _], NameRef (Name [part]) False) ->
+                    [Name [db, schema, part], Name [db, Ident "main", part]]
+                (Just [db, _, _], NameRef (Name [schema, part]) False) ->
+                    [Name [db, schema, part]]
+                _ -> []
+        scopedCandidates =
+            [(NameRef name False, SequenceKey False name) | name <- scopedNames]
+        candidates = scopedCandidates ++ [(ref, key) | key <- resolveSequenceKeys session catalog ref]
+        bindings =
+            [ (candidate, key)
+            | (candidate, key) <- candidates
+            , isJust (Map.lookup key (catalogSequences catalog) >>= sequenceDefinition)
+            ]
+        releaseKeys =
+            map snd candidates
+                ++ [sequenceFallbackKey session ref {nameRefTemp = temporary} | temporary <- [nameRefTemp ref, True]]
+        withReleases =
+            addDeps
+                ( Set.fromList
+                    [ sid
+                    | key <- releaseKeys
+                    , Just sid <- [Map.lookup (OwnedSequence key) (catalogOwnedReleases catalog)]
+                    ]
+                )
+                current
+        apply eval (candidate, key)
+            | mode /= ReadSchema
+            , Just effect <- write =
+                execState
+                    (writeResolvedSequence (evalCurrentStatement eval) effect {sequenceWriteTarget = candidate} key)
+                    eval
+            | otherwise =
+                let fact = ReadFact candidate (if mode == ReadSchema then ReadSchema else ReadData) [] False
+                 in applySequenceReads catalog fact [key] eval
 
 {- | Pruning changes history, not the live row frontier. Its target touch
 lets later temporal scans retain it. No ordinary DELETE event is emitted.
@@ -343,7 +413,12 @@ sqliteLiveSource session ref =
 -- Ordinary views sample physical order or observe the live catalog at the
 -- point of use. Materialized views are snapshots; do not follow them.
 liveRelationReadEffects ::
-    Maybe RelationKey -> SessionState -> Catalog -> ReadFact -> [RelationKey] -> Set ViewReadEffect
+    Maybe RelationKey ->
+    SessionState ->
+    Catalog ->
+    ReadFact ->
+    [RelationKey] ->
+    Set (Maybe RelationKey, ViewReadEffect)
 liveRelationReadEffects _ session _ ReadFact {readMode = ReadSchema} _ | sessDefaultRelationSchema session /= Just DuckDBMain = Set.empty
 liveRelationReadEffects parent session catalog fact keys = go Set.empty [(parent, key, requested) | key <- keys]
     where
@@ -374,7 +449,11 @@ liveRelationReadEffects parent session catalog fact keys = go Set.empty [(parent
                             , any mayObserveDatabase (relSourceReads rel) =
                                 Set.insert ObserveLiveCatalog (relDeferredReadEffects rel)
                             | otherwise = relDeferredReadEffects rel
-                     in Set.union effects (go (Set.insert entry seen) (next ++ rest))
+                        scopeEffect effect = case effect of
+                            ReadDuckSequence {} -> (viewScope enclosing key, effect)
+                            WriteStoredSequence {} -> (viewScope enclosing key, effect)
+                            _ -> (Nothing, effect)
+                     in Set.union (Set.map scopeEffect effects) (go (Set.insert entry seen) (next ++ rest))
                 TableRelation ->
                     let effects
                             | relProvenLocalStorage rel && not (storageProofCurrent catalog rel) =
@@ -384,7 +463,7 @@ liveRelationReadEffects parent session catalog fact keys = go Set.empty [(parent
                         virtual
                             | Map.null (relColumnReadEffects rel) = Set.empty
                             | otherwise = columnEffects rel OnRead selected
-                     in Set.unions [effects, virtual, go seen rest]
+                     in Set.union (Set.map (Nothing,) (Set.union effects virtual)) (go seen rest)
                 _ -> go seen rest
             | otherwise = go seen rest
 
@@ -685,7 +764,7 @@ processReadFrom seen enclosing resolveRelKeys eval readFact =
                 || sqliteLiveSource session ref =
                 eval {evalNeedsReplayPrefix = True}
             | otherwise = eval
-     in Foldable.foldl' (replayReadEffect seen (readMode readFact)) observed viewEffects
+     in Foldable.foldl' (replayViewReadEffect seen (readMode readFact)) observed viewEffects
             & applyRelationReads enclosing (resolveRelKeys session) session catalog readFact relationKeys
             & applySequenceReads catalog readFact sequenceKeys
             & addReadBarriers (historySensitiveInputBarriers enclosing session catalog readFact relationKeys)
@@ -707,7 +786,7 @@ processBoundRead key readFact eval =
         catalog = evalCatalog eval
         keys = [key | Map.member key (catalogRelations catalog)]
         viewEffects = liveRelationReadEffects Nothing session catalog readFact keys
-     in Foldable.foldl' (replayStoredReadEffect (readMode readFact)) eval viewEffects
+     in Foldable.foldl' (replayViewReadEffect Set.empty (readMode readFact)) eval viewEffects
             & applyRelationReads Nothing (\_ _ -> keys) session catalog readFact keys
             & addReadBarriers (historySensitiveInputBarriers Nothing session catalog readFact keys)
             & addReadBarriers (unresolvedReadBarriers session catalog readFact keys)
@@ -1712,7 +1791,7 @@ writeResolvedSequence sid write key = modify' $ \current ->
                 | Just barrier <- duckDBReadOnlyCatalogBarrier current (sequenceKeyTemp key) ->
                     addBarrier barrier (addDeps deps current)
             _ ->
-                current
+                current {evalWroteSequence = True}
                     & addTouches (sequenceTouchKeys key)
                     & addDeps deps
                     & rememberAllocation

@@ -79,6 +79,20 @@ duckdbSliceTests replay =
                 [seqStmt, tick, nested, "CREATE TABLE observed AS SELECT nested() AS i;", obs]
                 [1 .. 5]
                 [[Number 41]]
+        , testCase "live catalogs retain deferred sequence writes but not pure or schema-only reads" do
+            let seqStmt = "CREATE SEQUENCE s START 17;"
+                tick = "CREATE MACRO tick() AS nextval('s');"
+                pureFn = "CREATE MACRO pure_fn() AS 1;"
+                obs = "SELECT coalesce(last_value, -1) FROM duckdb_sequences() WHERE sequence_name='s';"
+                viewDef = "CREATE VIEW v AS SELECT nextval('s') AS x;"
+            checkSlice
+                [seqStmt, tick, pureFn, "SELECT tick();", "SELECT pure_fn();", obs]
+                [1, 2, 3, 4, 6]
+                [[Number 17]]
+            checkSlice [seqStmt, tick, "SELECT tick();", "SELECT tick();", obs] [1 .. 5] [[Number 18]]
+            checkSlice [seqStmt, viewDef, "DESCRIBE v;", obs] [1, 2, 4] [[Number (-1)]]
+            checkSlice [seqStmt, viewDef, "SELECT x FROM v;", obs] [1 .. 4] [[Number 17]]
+            checkSlice [seqStmt, viewDef, "SELECT x FROM v;", "SELECT currval('s');"] [1 .. 4] [[Number 17]]
         , testCase "a macro in a column DEFAULT writes only when the insert requests it" do
             let seqStmt = "CREATE SEQUENCE s START 41;"
                 tick = "CREATE MACRO tick() AS nextval('s');"

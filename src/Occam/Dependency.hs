@@ -485,6 +485,7 @@ scanStatement capture priorState details (sid, facts) =
         -- changes, but do not chain ordinary reads to one another.
         changes
             | hasBarrier
+                || evalWroteSequence eval3
                 || any mutates (factOps facts)
                 || not (null (factPreTx facts) && null (factPostTx facts) && null (factSession facts)) =
                 Set.insert sid (scanCatalogChanges priorState)

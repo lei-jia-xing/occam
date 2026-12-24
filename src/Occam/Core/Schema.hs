@@ -523,6 +523,8 @@ data ViewReadEffect
     | ObserveStoredRelation !ReadFact
     | ExpandDuckMacro !DuckMacroCall
     | ReadDuckVariable !(Maybe Ident)
+    | ReadDuckSequence !NameRef
+    | WriteStoredSequence !SequenceWrite
     deriving (Eq, Ord, Show)
 
 {- | A direct PostgreSQL projection. Expand a star against the bound
@@ -855,7 +857,7 @@ data SequenceWrite = SequenceWrite
     { sequenceWriteTarget :: !NameRef
     , sequenceWriteTransactional :: !Bool
     }
-    deriving (Eq, Show)
+    deriving (Eq, Ord, Show)
 
 -- | Whether this path already models replacement of default lineage.
 data ColumnDefaultTracking

@@ -943,7 +943,20 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                         , Core.viewOutputTypeReferences = case AST.createViewBody cv of
                             AST.ViewBodyQuery (L _ query) -> queryOutputTypeBindings ctx cols query
                             AST.ViewBodyOpaque _ -> []
-                        , Core.viewReadEffects = visitorViewReadEffects visitor sources
+                        , Core.viewReadEffects =
+                            visitorViewReadEffects visitor sources
+                                <> Set.fromList
+                                    [ effect
+                                    | ctxDialect ctx == DuckDB
+                                    , not (AST.createViewMaterialized cv)
+                                    , state <- maybeToList (vsSequences visitor)
+                                    , effect <-
+                                        map Core.ReadDuckSequence (seqReads state)
+                                            ++ [ Core.WriteStoredSequence
+                                                    (Core.SequenceWrite ref (semSequenceTransactional (dialectSemantics (ctxProfile ctx))))
+                                               | ref <- seqWrites state
+                                               ]
+                                    ]
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewFieldCandidates = visitorFieldCandidates visitor excluded
