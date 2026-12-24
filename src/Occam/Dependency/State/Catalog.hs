@@ -463,8 +463,10 @@ data RelationState = RelationState
     , relViewCountsRows :: !Bool
     , relViewHasConstantRowProjection :: !Bool
     , relColumnLineage :: ![ViewColumnLineage]
-    , relInsertProjection :: ![(Ident, Ident)]
-    -- ^ Ordered (view output, bound source) pairs for a direct PostgreSQL projection.
+    , relInsertProjection :: !(Maybe [(Ident, Ident)])
+    {- ^ Ordered (view output, bound source) pairs. An empty direct
+    projection still reaches its source but proves no supplied columns.
+    -}
     , relConditionColumns :: ![SourceColumn]
     , relFieldCandidates :: ![SourceColumn]
     }
@@ -733,7 +735,7 @@ newRelation kind =
         , relViewCountsRows = False
         , relViewHasConstantRowProjection = False
         , relColumnLineage = []
-        , relInsertProjection = []
+        , relInsertProjection = Nothing
         , relConditionColumns = []
         , relFieldCandidates = []
         }

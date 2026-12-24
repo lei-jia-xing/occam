@@ -819,7 +819,11 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   through the stored projection. Omitted columns and explicit `DEFAULT`
   can advance a base-table sequence. The projection binds at CREATE VIEW
   and the current column default is consulted at INSERT. This covers
-  nested direct projections and excludes materialized and aggregate views.
+  nested direct projections and partial column alias lists. When the
+  source order is incomplete, as with inherited columns, a positional
+  input cannot rule out a sequence default. Column defaults declared on
+  a `PARTITION OF` child apply to direct inserts into that child.
+  Materialized and aggregate views are excluded.
 - **PostgreSQL owned defaults**: For explicitly declared `serial` variants and identity columns, possible allocations depend on the preceding allocation for the same owner, even after renames, row deletion, truncation or rollback. Insertions and assignments targeting those columns may allocate; reassignments and INSERT … SELECT also retain target or source heap history because scan order can determine which row receives each value. Unresolved accesses that may reference an implicit owner fence instead of guessing a sequence name.
 - **DuckDB TRUNCATE**: checks existing incoming foreign-key rows, not
   just the child declaration. Keep row presence, the referenced child

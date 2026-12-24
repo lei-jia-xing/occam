@@ -481,7 +481,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
             creationFallbacks session catalog (NameRef (tableName definition) (tableTemporary definition))
         , relColumnShape =
             let names = map columnName (tableColumns definition)
-             in if null (tableLike definition) && not (tableFromQuery definition) && null copies
+             in if completeOrder
                     then declaredShape names
                     else UnorderedColumns (Set.fromList names `Set.union` foldMap relColumns copies)
         , relColumnTypes = Map.unionsWith Set.union (map relColumnTypes copies)
@@ -505,6 +505,14 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relRollbackPolicy = tableRollbackPolicy definition
         }
     where
+        -- Parent columns are stored separately. A local column's ordinal
+        -- remains unknown even if the child is subsequently detached.
+        completeOrder =
+            null (tableLike definition)
+                && not (tableFromQuery definition)
+                && null copies
+                && null (tableInheritParents definition)
+                && isNothing (tablePartitionParent definition)
         -- Resolve against the pre-creation catalog. A renamed storage
         -- moves with its relation state; a replacement gets fresh evidence.
         (localStorage, observesCatalog) = case tableStorageReadOrigin definition of
@@ -1102,16 +1110,17 @@ postgresOnCommitProblem session key definition
 
 -- PostgreSQL fixes the projection at definition time. A later ADD COLUMN
 -- on the source cannot make an INSERT through a star supply that column.
-bindInsertProjection :: Catalog -> Set RelationKey -> ViewDef -> [(Ident, Ident)]
-bindInsertProjection catalog sources definition = fromMaybe [] do
+bindInsertProjection :: Catalog -> Set RelationKey -> ViewDef -> Maybe [(Ident, Ident)]
+bindInsertProjection catalog sources definition = do
     projection <- viewInsertProjection definition
     [key] <- pure (Set.toList sources)
     source <- lookupRelation catalog key
-    columns <- case projection of
-        ProjectStar -> declaredColumnOrder source
-        ProjectColumns names -> Just names
     let aliases = viewColumns definition
-    pure (zip (aliases ++ drop (length aliases) columns) columns)
+    pure $ case projection of
+        ProjectColumns names -> zip aliases names
+        ProjectStar ->
+            let columns = fromMaybe [] (declaredColumnOrder source)
+             in zip (aliases ++ drop (length aliases) columns) columns
 
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()
@@ -1223,10 +1232,9 @@ processDefineView sid definition =
                     , relPossibleTypes = typeCandidates <> Foldable.fold outputTypesMap <> Foldable.fold outputDomainsMap
                     , relViewBindDeps = bindings
                     , relDeferredReadEffects = viewReadEffects definition
-                    , relColumnShape =
-                        if null projection
-                            then UnorderedColumns (Set.fromList (viewColumns definition))
-                            else declaredShape (map fst projection)
+                    , relColumnShape = case projection of
+                        Just pairs@(_ : _) -> declaredShape (map fst pairs)
+                        _ -> UnorderedColumns (Set.fromList (viewColumns definition))
                     , relSources = sources
                     , relInsertProjection = projection
                     , relUnresolvedSources = unresolved

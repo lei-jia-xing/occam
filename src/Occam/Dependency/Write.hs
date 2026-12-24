@@ -1546,7 +1546,7 @@ defaultInputs catalog = go Set.empty
                                 columns = fromMaybe [] (declaredColumnOrder relation)
                              in Set.fromList [col | (i, col) <- zip [0 ..] columns, Set.member i positions]
                     sources = case (relInsertProjection relation, Set.toList (relSources relation)) of
-                        (projection@(_ : _), [source]) ->
+                        (Just projection, [source]) ->
                             let names = [col | (out, col) <- projection, Set.member out provided]
                              in go (Set.insert key seen) (SuppliedNames names) source
                         _ -> []

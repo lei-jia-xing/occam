@@ -733,7 +733,11 @@ selectOutputColumns ctx sc = do
     where
         items = AST.selectItems sc
         hasPrefix = maybe False (isJust . AST.aliasPrefixColon . locValue) . AST.selectItemAlias . locValue
-        itemIdent (L _ si) = case AST.selectItemAlias si of
+        itemIdent (L sp si) = case AST.selectItemAlias si of
+            Nothing
+                | ctxDialect ctx == PostgreSQL
+                , AST.ExprParen inner <- locValue (AST.selectItemExpr si) ->
+                    itemIdent (L sp si {AST.selectItemExpr = inner})
             Just (L _ al)
                 | ctxDialect ctx `elem` [DuckDB, ClickHouse]
                 , isExpandingProjection (ctxDialect ctx) (locValue (AST.selectItemExpr si)) ->
