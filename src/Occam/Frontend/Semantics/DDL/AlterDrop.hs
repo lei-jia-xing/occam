@@ -302,6 +302,22 @@ alterRelationFacts ctx visitor stmt baseFacts = case relationRef ctx (locValue (
             let (chs, ops, bs) = alterChange ctx visitor table sp stmt action
              in (chAcc ++ chs, opAcc ++ ops, bAcc ++ bs)
 
+-- A stored expression still needs its named input schemas while ADD COLUMN
+-- binds the definition. Do not consume the rows until it is evaluated.
+addedColumnBindingOps :: Core.AlterChange -> [Core.CatalogOp]
+addedColumnBindingOps (Core.AddColumn addition) =
+    case Core.columnDefault (Core.columnAdditionDefinition addition) of
+        Core.StoredReadDefault _ inputs ->
+            [ op
+            | Core.StoredObservation effect <- Set.toList inputs
+            , op <- case effect of
+                Core.ObserveStoredRelation fact -> [Core.ReadOp fact {Core.readMode = Core.ReadSchema}]
+                Core.ObserveLiveCatalog -> [Core.ReadCatalogOp]
+                _ -> []
+            ]
+        _ -> []
+addedColumnBindingOps _ = []
+
 -- DuckDB rejects these ALTER declarations even if ALTER TABLE IF EXISTS
 -- would otherwise skip a missing table. Do not install catalog effects.
 unsupportedDuckAlterDeclaration :: Core.AlterChange -> Bool
@@ -485,7 +501,9 @@ alterChange ctx visitor table actionSpan stmt action =
                                 }
                     | L _ cdef <- cols
                     ]
-                ops = concatMap (columnDefinitionTypeRefs ctx table . locValue) cols
+                ops =
+                    concatMap (columnDefinitionTypeRefs ctx table . locValue) cols
+                        ++ [op | ctxDialect ctx == ClickHouse, op <- concatMap addedColumnBindingOps chs]
              in (chs, ops, [])
         AST.AlterDropColumn ifExists (L _ part) mBehavior ->
             (

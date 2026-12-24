@@ -100,13 +100,14 @@ import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
     classifyQueryReadMode,
-    clickHouseColumnReads,
     defaultMacroCalls,
     extractViewLineage,
     provesConstantRowProjection,
     queryOutputColumns,
     queryOutputTypeBindings,
     runAnalysisVisitor,
+    storedColumnReads,
+    visitorDuckSequenceReadEffects,
     visitorFieldCandidates,
     visitorReads,
     visitorTypeNames,
@@ -256,7 +257,7 @@ constraintFromTable ctx = \case
                 (fmap (canonicalIdent ctx IdentOther . locValue) mName)
                 (exprColumns ctx expr)
                 Core.ConstraintValid
-                (clickHouseColumnReads ctx locatedExpr)
+                (storedColumnReads ctx locatedExpr)
     AST.TableConstraintIndex opts keys ->
         Just (nonUniqueIndexConstraint ctx (AST.constraintName opts <|> AST.constraintIndexName opts) keys)
     AST.TableConstraintUsingIndex mName isPrimary (L _ idxPart) ->
@@ -332,7 +333,7 @@ columnDefinition ctx col =
             AST.ColumnConstraintDefault (L _ expr)
                 | ctxDialect ctx `elem` [MySQL, MariaDB] -> exprColumns ctx expr
             _ -> []
-        stored timing expr = case clickHouseColumnReads ctx expr of
+        stored timing expr = case storedColumnReads ctx expr of
             effects | not (Set.null effects) -> Core.StoredReadDefault timing effects
             _ -> Core.ValueDefault
         step colName mConstraintName acc@(nn, hd, gen, refs, cons) (L _ cc) = case cc of
@@ -363,12 +364,15 @@ columnDefinition ctx col =
                 | Just (timing, ref) <- pgDefaultSequence ctx expr ->
                     (nn, Core.PgSequenceDefault timing ref, gen, refs, cons)
                 | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, refs, cons)
-                | let effects = clickHouseColumnReads ctx arg
+                | ctxDialect ctx == ClickHouse
+                , let effects = storedColumnReads ctx arg
                 , not (Set.null effects) ->
                     (nn, Core.StoredReadDefault Core.OnInsert effects, gen, refs, cons)
                 | hd == Core.AutoIncrementDefault -> acc
                 | otherwise -> (nn, Core.ValueDefault, gen, refs, cons)
-            AST.ColumnConstraintGenerated _ _ -> (nn, Core.ValueDefault, True, refs, cons)
+            AST.ColumnConstraintGenerated _ expr
+                | ctxDialect ctx == DuckDB -> (nn, stored Core.OnRead expr, True, refs, cons)
+                | otherwise -> (nn, Core.ValueDefault, True, refs, cons)
             AST.ColumnConstraintGeneratedRow _ -> (nn, Core.ValueDefault, True, refs, cons)
             AST.ColumnConstraintIdentity _ _ -> (nn, identityDefault, True, refs, cons)
             AST.ColumnConstraintEphemeral mDef -> (nn, if isJust mDef then Core.ValueDefault else hd, gen, refs, cons)
@@ -399,7 +403,7 @@ columnDefinition ctx col =
                     mConstraintName
                     (exprColumns ctx expr)
                     Core.ConstraintValid
-                    (clickHouseColumnReads ctx locatedExpr)
+                    (storedColumnReads ctx locatedExpr)
                     : cons
                 )
             _ -> acc
@@ -755,8 +759,12 @@ tableStorageReadOrigin ctx ct
     | Just engine <- AST.createTableEngine ct =
         let part = AST.tableEngineName engine
             spelling = AST.namePartRaw (locValue part)
-         in if spelling `elem` ["Memory", "Null"]
-                && locSpan part == AST.opaqueBodySpan (AST.tableEngineExpression engine)
+         in -- MergeTree table layout clauses share the opaque engine span;
+            -- the exact parsed engine name still establishes local storage.
+            if spelling == "MergeTree"
+                || ( spelling `elem` ["Memory", "Null"]
+                        && locSpan part == AST.opaqueBodySpan (AST.tableEngineExpression engine)
+                   )
                 then Just Core.LocalStoredRows
                 else if spelling == "Merge" then Just Core.CatalogStoredRows else Nothing
     | Just (L _ source) <- AST.createTableStructureSource ct =
@@ -989,18 +997,7 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                             AST.ViewBodyOpaque _ -> []
                         , Core.viewReadEffects =
                             visitorViewReadEffects visitor sources
-                                <> Set.fromList
-                                    [ effect
-                                    | ctxDialect ctx == DuckDB
-                                    , not (AST.createViewMaterialized cv)
-                                    , state <- maybeToList (vsSequences visitor)
-                                    , effect <-
-                                        map Core.ReadDuckSequence (seqReads state)
-                                            ++ [ Core.WriteStoredSequence
-                                                    (Core.SequenceWrite ref (semSequenceTransactional (dialectSemantics (ctxProfile ctx))))
-                                               | ref <- seqWrites state
-                                               ]
-                                    ]
+                                <> if AST.createViewMaterialized cv then Set.empty else visitorDuckSequenceReadEffects visitor
                         , Core.viewColumns = cols
                         , Core.viewSources = sources
                         , Core.viewFieldCandidates = visitorFieldCandidates visitor excluded
