@@ -98,6 +98,7 @@ import Occam.Frontend.Semantics.Query (
     VisitorState (..),
     addUnmodeledBarriers,
     classifyQueryReadMode,
+    clickHouseDefaultReads,
     defaultMacroCalls,
     extractViewLineage,
     provesConstantRowProjection,
@@ -356,6 +357,9 @@ columnDefinition ctx col =
                 | Just (timing, ref) <- pgDefaultSequence ctx expr ->
                     (nn, Core.PgSequenceDefault timing ref, gen, refs, cons)
                 | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, refs, cons)
+                | let effects = clickHouseDefaultReads ctx arg
+                , not (Set.null effects) ->
+                    (nn, Core.StoredReadDefault effects, gen, refs, cons)
                 | hd == Core.AutoIncrementDefault -> acc
                 | otherwise -> (nn, Core.ValueDefault, gen, refs, cons)
             AST.ColumnConstraintGenerated _ _ -> (nn, Core.ValueDefault, True, refs, cons)
@@ -623,7 +627,9 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             [ Core.TableLike ref (tableLikePolicy ctx options)
             | (Just ref, options) <- likeClauses
             ]
-                ++ [ Core.TableLike ref Core.LikeDependencyOnly
+                ++ [ Core.TableLike
+                        ref
+                        (if ctxDialect ctx == ClickHouse then Core.LikeDefaultReadSnapshot else Core.LikeDependencyOnly)
                    | Just source <- [AST.createTableStructureSource ct]
                    , Just ref <- [relationRef ctx (locValue source)]
                    ]
@@ -970,7 +976,7 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                 ]
             )
 
--- Only a synchronous direct star projection installs this route. Unknown
+-- Only a synchronous direct column projection installs this route. Unknown
 -- sources, filters, POPULATE and refreshable forms keep their existing fence.
 immediateInsertRoute :: AnalysisContext -> AST.CreateView -> Maybe (Core.NameRef, Core.NameRef)
 immediateInsertRoute ctx cv
@@ -985,14 +991,18 @@ immediateInsertRoute ctx cv
     , bareResultQueryTail query
     , AST.QueryBodySelect sc <- locValue (AST.queryBody query)
     , isBasePlainSelect sc
-    , [L _ item] <- AST.selectItems sc
-    , AST.ExprStar <- locValue (AST.selectItemExpr item)
-    , isNothing (AST.selectItemAlias item)
+    , all (directProjection . locValue) (AST.selectItems sc)
     , Just (AST.FromClause [L _ tr]) <- AST.selectFrom sc
     , isPlainTableRef tr && null (AST.tableRefJoins tr)
     , AST.TableSourceName (L _ source) <- locValue (AST.tableRefSource tr) =
         (,) <$> relationRef ctx source <*> relationRef ctx target
     | otherwise = Nothing
+    where
+        directProjection item =
+            case locValue (AST.selectItemExpr item) of
+                AST.ExprStar -> isNothing (AST.selectItemAlias item)
+                AST.ExprColumn {} -> True
+                _ -> False
 
 viewColumnEffects ::
     AnalysisContext ->

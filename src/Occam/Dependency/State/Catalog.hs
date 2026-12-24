@@ -403,6 +403,7 @@ data RelationState = RelationState
     -- ^ LIKE copied metadata not represented by the catalog model.
     , relGeneratedInputs :: !(Map Ident (Set Ident))
     , relDefaultInputs :: !(Map Ident (Set Ident))
+    , relDefaultReadEffects :: !(Map Ident (Set ViewReadEffect))
     , relBoundDefaultSequences :: !(Map Ident (Set DefaultSequenceBinding))
     , relPossibleDefaultSequences :: !(Map Ident (Set DefaultSequenceBinding))
     -- ^ Candidate macro effects at INSERT; not proof for DROP CASCADE.
@@ -695,6 +696,7 @@ newRelation kind =
         , relGeneratedInputs = Map.empty
         , relDefaultInputs = Map.empty
         , relPossibleDefaultSequences = Map.empty
+        , relDefaultReadEffects = Map.empty
         , relBoundDefaultSequences = Map.empty
         , relOwnedSequenceColumns = Set.empty
         , relSequenceDefaults = Map.empty

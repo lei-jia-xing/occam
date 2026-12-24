@@ -356,6 +356,10 @@ installColumnInputs session catalog sid relation column =
                 case columnDefault column of
                     OwnedSequenceDefault -> Set.insert (columnName column) (relOwnedSequenceColumns relation)
                     _ -> relOwnedSequenceColumns relation
+            , relDefaultReadEffects = case columnDefault column of
+                StoredReadDefault effects -> Map.insertWith Set.union (columnName column) effects (relDefaultReadEffects relation)
+                -- A MODIFY can fail or retain the old default; these are possible reads.
+                _ -> relDefaultReadEffects relation
             , relBoundDefaultSequences = case columnDefault column of
                 BoundSequenceDefault ref -> bindDefaultSequence session catalog (columnName column) ref relation
                 LateMariaSequenceDefault ref -> bindLateMariaDefault session catalog (columnName column) ref relation
@@ -473,7 +477,7 @@ definedTableRelation ::
 definedTableRelation sid frameId session catalog definition unresolved copies opaqueLike =
     ( foldl'
         (installColumnInputs session catalog sid)
-        (newRelation TableRelation)
+        (newRelation TableRelation) {relDefaultReadEffects = copiedDefaultReads}
         (tableColumns definition)
     )
         { relDefinition = Just sid
@@ -513,6 +517,14 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
                 && null copies
                 && null (tableInheritParents definition)
                 && isNothing (tablePartitionParent definition)
+        copiedDefaultReads =
+            Map.unionsWith
+                Set.union
+                [ relDefaultReadEffects source
+                | TableLike ref LikeDefaultReadSnapshot <- tableLike definition
+                , key <- resolveRelationKeys session catalog ref
+                , Just source <- [lookupRelation catalog key]
+                ]
         -- Resolve against the pre-creation catalog. A renamed storage
         -- moves with its relation state; a replacement gets fresh evidence.
         (localStorage, observesCatalog) = case tableStorageReadOrigin definition of
@@ -855,7 +867,7 @@ processDefineTable scan sid definition =
             snapshots =
                 [ (likePolicy clause, knownSnapshot clause)
                 | clause <- tableLike definition
-                , likePolicy clause /= LikeDependencyOnly
+                , likePolicy clause `notElem` [LikeDependencyOnly, LikeDefaultReadSnapshot]
                 ]
             copies = concatMap snd snapshots
             opaqueLike = any incompleteLikeSnapshot snapshots

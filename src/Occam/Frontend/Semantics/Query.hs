@@ -11,6 +11,7 @@ module Occam.Frontend.Semantics.Query (
     visitorViewReadEffects,
     visitorReadsCatalog,
     defaultMacroCalls,
+    clickHouseDefaultReads,
     visitorRelations,
     visitorFieldCandidates,
     visitorReads,
@@ -169,6 +170,16 @@ defaultMacroCalls ctx expr
     | ctxDialect ctx == DuckDB && not (Set.null (ctxDuckMacroNames ctx)) =
         vsDuckMacroCalls (execState (visitLocatedExpr expr) (initialVisitorState ctx False [] [] Nothing))
     | otherwise = []
+
+-- ClickHouse expands a SQL lambda when binding the column, but its
+-- storage inputs are observed each time an INSERT evaluates the default.
+clickHouseDefaultReads :: AnalysisContext -> Located AST.Expr -> Set.Set Core.ViewReadEffect
+clickHouseDefaultReads ctx expr
+    | ctxDialect ctx == ClickHouse =
+        let visitor = execState (visitLocatedExpr expr) (initialVisitorState ctx False [] [] Nothing)
+         in visitorViewReadEffects visitor []
+                `Set.union` Set.fromList (map Core.ObserveStoredRelation (vsImplicitRelationReads visitor))
+    | otherwise = Set.empty
 
 -- | Run the scoped AST visitor over a top-level statement.
 runAnalysisVisitor ::

@@ -43,7 +43,12 @@ import Occam.Frontend.Semantics.Expr (
  )
 import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
-import Occam.Frontend.Semantics.Pure (dedupPreserve, hasPostgreSQLPartialConflict, isValuesMarker)
+import Occam.Frontend.Semantics.Pure (
+    dedupPreserve,
+    hasPostgreSQLPartialConflict,
+    isNonNullScalarLiteral,
+    isValuesMarker,
+ )
 import Occam.Frontend.Semantics.Query (
     RelationUse (..),
     TableSource (..),
@@ -67,7 +72,7 @@ import Occam.Parser.Grammar (
     GrammarProfile (gramDml),
     isSupported,
  )
-import Occam.Parser.Types (SQLDialect (DuckDB, MariaDB, MySQL, PostgreSQL, SQLite))
+import Occam.Parser.Types (SQLDialect (ClickHouse, DuckDB, MariaDB, MySQL, PostgreSQL, SQLite))
 
 -- | Collect spans of MySQL @VALUES(col)@ proposed-row markers in @ON DUPLICATE KEY UPDATE@ assignments.
 valuesMarkerSpans :: [Located AST.Assignment] -> [ByteSpan]
@@ -275,10 +280,10 @@ mergeNestedWithWrites hasWith nested writes facts
 -- Values supplied by every row cannot evaluate their column defaults.
 -- PostgreSQL allows trailing columns to be omitted even without a
 -- target list. Resolve those positions against the table or view later.
-sequenceInsertDefaults ::
+insertDefaultEffects ::
     AnalysisContext -> Core.NameRef -> AST.InsertStmt -> [Core.Ident] -> [Core.CatalogOp]
-sequenceInsertDefaults ctx target ins named
-    | ctxDialect ctx `notElem` [DuckDB, MariaDB, PostgreSQL] = []
+insertDefaultEffects ctx target ins named
+    | ctxDialect ctx `notElem` [DuckDB, MariaDB, PostgreSQL, ClickHouse] = []
     | otherwise = case AST.insertSource ins of
         AST.InsertDefaultValues -> use []
         AST.InsertValues _ rows -> case named of
@@ -287,10 +292,13 @@ sequenceInsertDefaults ctx target ins named
                     positions [i | (i, values) <- zip [0 ..] (transpose rows), allSupplied rows values]
             [] ->
                 [ Core.EvaluateDefaultsExcept target (Core.SuppliedNames [])
-                | any (\row -> null row || any isDefault row) rows
+                | any (\row -> null row || any mayUseDefault row) rows
                 ]
             _ ->
                 use [col | (col, values) <- zip named (transpose rows), allSupplied rows values]
+        -- A ClickHouse query or opaque format may supply NULL or omit a column.
+        AST.InsertQuery _ | ctxDialect ctx == ClickHouse -> use []
+        AST.InsertFormat {} | ctxDialect ctx == ClickHouse -> use []
         AST.InsertQuery _ | not (null named) || isByName -> use named
         AST.InsertQuery (L _ query)
             | ctxDialect ctx == PostgreSQL ->
@@ -305,8 +313,10 @@ sequenceInsertDefaults ctx target ins named
         expands = isExpandingProjection PostgreSQL . locValue . AST.selectItemExpr . locValue
         use cols = [Core.EvaluateDefaultsExcept target (Core.SuppliedNames cols)]
         positions indices = [Core.EvaluateDefaultsExcept target (Core.SuppliedPositions indices)]
-        allSupplied rows values = length rows == length values && not (any isDefault values)
-        isDefault = (== AST.ExprDefault) . locValue
+        allSupplied rows values = length rows == length values && not (any mayUseDefault values)
+        mayUseDefault value
+            | ctxDialect ctx == ClickHouse = not (isNonNullScalarLiteral (locValue value))
+            | otherwise = locValue value == AST.ExprDefault
         isByName = (locValue <$> AST.insertColumnOrder ins) == Just AST.InsertByName
 
 -- | Extract INSERT write/read facts, conservative barriers, and nested DML facts.
@@ -429,7 +439,7 @@ insertFacts analyzeStmt ctx visitor stmtSpan ins baseFacts =
                         ]
                     facts1 =
                         appendFactOps
-                            (insertEffects ++ sequenceInsertDefaults ctx target ins insertedColumns ++ updates)
+                            (insertEffects ++ insertDefaultEffects ctx target ins insertedColumns ++ updates)
                             (appendFactBarriers partitionBarriers (appendUnmodeledBarriers visitor excluded baseFacts))
                  in mergeNested facts1 nested
 

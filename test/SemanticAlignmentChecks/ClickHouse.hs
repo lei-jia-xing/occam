@@ -399,6 +399,46 @@ clickhouseMergeModelTests =
                     (BSC.unpack sql)
                     (IntSet.fromList expected)
                     (fst (relaxedBackwardSlice sql parsed graph root))
+        , testCase "omitted ClickHouse columns replay stored reads at INSERT, not just CREATE" $ do
+            let statements insert =
+                    [ "CREATE TABLE default.j(k UInt64,v UInt64) ENGINE=Join(ANY,LEFT,k);"
+                    , "CREATE FUNCTION myVal AS x -> joinGet('default.j','v',toUInt64(x));"
+                    , "CREATE TABLE default.dst(x UInt8,v UInt64 DEFAULT myVal(1)) ENGINE=Memory;"
+                    , "INSERT INTO default.j VALUES(1,9);"
+                    , insert
+                    , "SELECT v FROM default.dst;"
+                    ]
+                cases =
+                    [ ("INSERT INTO default.dst(x) VALUES(1);", True)
+                    , ("INSERT INTO default.dst(v,x) VALUES(DEFAULT,1);", True)
+                    , ("INSERT INTO default.dst VALUES(1,NULL);", True)
+                    , ("INSERT INTO default.dst(x,v) VALUES(1,42);", False)
+                    ]
+            forM_ cases \(insert, needed) -> do
+                let sql = BSC.unlines (statements insert)
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 6
+                assertBool (BSC.unpack sql) (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertEqual
+                    (BSC.unpack insert)
+                    needed
+                    (IntSet.member 4 (fst (relaxedBackwardSlice sql parsed graph 6)))
+        , testCase "a materialized-view insert can evaluate its destination column default" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE default.j(k UInt64,v UInt64) ENGINE=Join(ANY,LEFT,k);"
+                        , "CREATE FUNCTION myVal AS x -> joinGet('default.j','v',toUInt64(x));"
+                        , "CREATE TABLE default.dst(x UInt8,v UInt64 DEFAULT myVal(1)) ENGINE=Memory;"
+                        , "CREATE TABLE default.src(x UInt8) ENGINE=Memory;"
+                        , "CREATE MATERIALIZED VIEW default.mv TO default.dst AS SELECT x FROM default.src;"
+                        , "INSERT INTO default.j VALUES(1,9);"
+                        , "INSERT INTO default.src VALUES(1);"
+                        , "SELECT v FROM default.dst;"
+                        ]
+            (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 8
+            assertEqual
+                "route plus late input"
+                (IntSet.fromList [1 .. 8])
+                (fst (relaxedBackwardSlice sql parsed graph 8))
         , testCase "relation-valued function arguments retain the definitions and rows" $
             forM_ functionReadCases \(label, stmts, _) -> do
                 let sql = BSC.unlines stmts

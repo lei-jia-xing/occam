@@ -1207,6 +1207,7 @@ applyDropColumn session key (catalog, relation) column cascade =
                 , relColumnWrites = Map.delete column (relColumnWrites relation)
                 , relGeneratedInputs = Map.delete column (relGeneratedInputs relation)
                 , relDefaultInputs = Map.delete column (relDefaultInputs relation)
+                , relDefaultReadEffects = Map.delete column (relDefaultReadEffects relation)
                 , relOwnedSequenceColumns = Set.delete column (relOwnedSequenceColumns relation)
                 , relPossibleDefaultSequences = Map.delete column (relPossibleDefaultSequences relation)
                 , relBoundDefaultSequences = Map.delete column (relBoundDefaultSequences relation)
