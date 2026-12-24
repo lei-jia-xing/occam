@@ -478,6 +478,7 @@ renameRelationColumns from to sid relation =
         , relColumnWrites = renameColMap Set.union (relColumnWrites relation)
         , relOwnedSequenceColumns = Set.map renameIdent (relOwnedSequenceColumns relation)
         , relPossibleDefaultSequences = renameColMap Set.union (relPossibleDefaultSequences relation)
+        , relDefaultReadEffects = renameColMap Set.union (relDefaultReadEffects relation)
         , relBoundDefaultSequences = renameColMap Set.union (relBoundDefaultSequences relation)
         , relSequenceDefaults = renameColMap const (relSequenceDefaults relation)
         , relGeneratedInputs =

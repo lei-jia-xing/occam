@@ -21,7 +21,7 @@ module Occam.Dependency.Write (
     processSequenceWrite,
     processMariaSequenceUse,
     processPossiblePgAdvance,
-    processDefaultSequenceWrites,
+    processColumnDefaults,
     applyForeignKeys,
     applyChildChecks,
     applyParentActions,
@@ -253,6 +253,7 @@ replayStoredReadEffect :: ReadMode -> Eval -> ViewReadEffect -> Eval
 replayStoredReadEffect mode current = \case
     ReadDuckVariable name -> addBarrier (userVariableReadBarrier name) current
     ExpandDuckMacro call -> processMacroCall mode call current
+    ObserveStoredRelation fact -> processRead current fact
     ObserveLiveCatalog
         | mode == ReadSchema -> current
         | otherwise -> addDeps (evalPriorCatalogChanges current) current
@@ -781,7 +782,7 @@ processDataWrite scan sid write
                     write {dataWriteKind = MergeWrite bound, dataWriteColumns = mergeArmColumns bound}
             defaults bound =
                 forM_ (zip arms bound) \case
-                    (MergeAddsFrom {}, MergeAdds names) -> processDefaultSequenceWrites scan sid target (SuppliedNames names)
+                    (MergeAddsFrom {}, MergeAdds names) -> processColumnDefaults scan sid target (SuppliedNames names)
                     _ -> pure ()
         case resolved of
             Just bound -> process bound >> defaults bound
@@ -1066,7 +1067,7 @@ writeRelationWithOutput output sid key kind columns only = do
                         -- Firing evaluates the destination's defaults, which
                         -- can advance a sequence even if the row write is a
                         -- revisit of the same destination.
-                        forM_ (ruleDefaults route) (writeDefaultSequences unboundMariaDefault sid [target])
+                        forM_ (ruleDefaults route) (evaluateColumnDefaults unboundMariaDefault sid [target])
                         unless (Set.member (target, writeSignature action []) (evalVisitedWrites current)) $
                             writeRelation sid target action [] False
         _ -> pure ()
@@ -1254,7 +1255,10 @@ recordPossibleRoutedInsert sid source eval
                         { relDataWrites = Set.insert sid (relDataWrites rel)
                         , relCardinalityWrites = Set.insert sid (relCardinalityWrites rel)
                         }
-             in modifyCatalog (#catalogRelations %~ Map.adjust stamp target) anchored
+                -- The route carries no projection or non-null proof.
+                observed =
+                    maybe anchored (\rel -> readColumnDefaults rel Set.empty anchored) (lookupRelation initial target)
+             in modifyCatalog (#catalogRelations %~ Map.adjust stamp target) observed
         -- One anchor spans all routes. Each new anchor needs only its
         -- predecessor plus the interval since that predecessor, not a
         -- quadratic collection of edges to the whole mutation history.
@@ -1461,15 +1465,20 @@ processDmlEvent sid event = do
 -- Sequences
 -- ----------------------------------------------------------------------------
 
+readColumnDefaults :: RelationState -> Set Ident -> Eval -> Eval
+readColumnDefaults relation supplied ev =
+    Foldable.foldl' (replayStoredReadEffect ReadData) ev $
+        Set.unions (Map.elems (Map.withoutKeys (relDefaultReadEffects relation) supplied))
+
 -- Resolve the table at execution; the default binding describes how its
 -- dialect finds the sequence. For MariaDB this is a may-write dependency:
 -- a previous default may survive a failed ALTER; the graph does not assert
 -- that the INSERT actually advanced it.
-processDefaultSequenceWrites ::
+processColumnDefaults ::
     ScanState -> StatementId -> NameRef -> SuppliedColumns -> State Eval ()
-processDefaultSequenceWrites scan sid target supplied = do
+processColumnDefaults scan sid target supplied = do
     eval <- get
-    writeDefaultSequences
+    evaluateColumnDefaults
         (processMariaSequenceUse scan sid True)
         sid
         (resolveRelationKeys (evalSession eval) (evalCatalog eval) target)
@@ -1478,9 +1487,9 @@ processDefaultSequenceWrites scan sid target supplied = do
 {- | Evaluate the defaults of already resolved relations, except the
 supplied columns. The callback handles a late-bound MariaDB sequence.
 -}
-writeDefaultSequences ::
+evaluateColumnDefaults ::
     (NameRef -> State Eval ()) -> StatementId -> [RelationKey] -> SuppliedColumns -> State Eval ()
-writeDefaultSequences lateMaria sid targets supplied = do
+evaluateColumnDefaults lateMaria sid targets supplied = do
     eval <- get
     let catalog = evalCatalog eval
         inputs = concatMap (defaultInputs catalog supplied) targets
@@ -1492,6 +1501,7 @@ writeDefaultSequences lateMaria sid targets supplied = do
             , Set.notMember column provided
             , binding <- Set.toList bindings
             ]
+    forM_ inputs $ \(_, relation, provided) -> modify' (readColumnDefaults relation provided)
     -- The view binds the source, but its current default may have been
     -- installed or renamed after CREATE VIEW.
     unless (null keys) $

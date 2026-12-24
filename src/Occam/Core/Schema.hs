@@ -306,6 +306,7 @@ data ColumnDefault
     | BoundSequenceDefault !NameRef
     | PgSequenceDefault !PgSequenceReference !NameRef
     | DuckMacroDefault ![DuckMacroCall]
+    | StoredReadDefault !(Set ViewReadEffect)
     | LateMariaSequenceDefault !NameRef
     | OwnedSequenceDefault
     | AutoIncrementDefault
@@ -431,6 +432,7 @@ data TableLike = TableLike
 
 data TableLikePolicy
     = LikeDependencyOnly
+    | LikeDefaultReadSnapshot
     | LikeColumnSnapshot
     | LikeKeySnapshot !LikeSourceCheck
     | LikeOpaqueSnapshot
@@ -488,6 +490,7 @@ data DuckMacroCall = DuckMacroCall !DuckMacroRef !(Maybe [NameRef])
 data ViewReadEffect
     = SamplePhysicalOrder
     | ObserveLiveCatalog
+    | ObserveStoredRelation !ReadFact
     | ExpandDuckMacro !DuckMacroCall
     | ReadDuckVariable !(Maybe Ident)
     deriving (Eq, Ord, Show)

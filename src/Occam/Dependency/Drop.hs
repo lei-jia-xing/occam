@@ -1360,6 +1360,7 @@ removeDroppedColsStats mSid droppedCols hadTableRef relKey rel catalog =
             rel
                 { relColumnShape = removeShapeColumns droppedCols (relColumnShape rel)
                 , relColumnStorageFeatures = Map.withoutKeys (relColumnStorageFeatures rel) droppedCols
+                , relDefaultReadEffects = Map.withoutKeys (relDefaultReadEffects rel) droppedCols
                 , relColumnWrites = Map.withoutKeys (relColumnWrites rel) droppedCols
                 , relColumnTypes = Map.withoutKeys (relColumnTypes rel) droppedCols
                 , relColumnDomains = Map.withoutKeys (relColumnDomains rel) droppedCols
