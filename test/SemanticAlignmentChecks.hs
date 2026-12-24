@@ -4466,6 +4466,19 @@ sqliteSemanticTests =
                 readView = "SELECT n FROM v;"
             check [view, create, readView] [1 .. 3]
             check [view, "CREATE TEMP TABLE dbstat(name);", create, readView] [1, 2, 4]
+            let fk = "CREATE TABLE c(pid REFERENCES t(x));"
+                orphan = "INSERT INTO c VALUES(7);"
+                source = "pragma_foreign_key_check"
+                checkFk = "SELECT count(*) FROM " <> source <> ";"
+                fkSetup = ["CREATE TABLE t(x PRIMARY KEY);", fk, orphan]
+            forM_ [checkFk, "PRAGMA foreign_key_check(c);"] \root ->
+                check (fkSetup ++ ["SELECT 42;", root]) [1, 2, 3, 5]
+            check (fkSetup ++ ["CREATE TEMP TABLE " <> source <> "(x);", checkFk]) [4, 5]
+            check
+                (fkSetup ++ ["CREATE TEMP VIEW v AS " <> checkFk, "INSERT INTO t VALUES(7);", "SELECT * FROM v;"])
+                [1 .. 6]
+            forM_ ["pragma_quick_check", "pragma_integrity_check"] \observer ->
+                check [create, write, "SELECT * FROM " <> observer <> ";"] [1 .. 3]
         , testCase "SQLite invoked FTS5 tables retain their own rows, including builtin-name collisions" $ do
             forM_ [("docs", "docs"), ("docs", "main.docs"), ("json_each", "json_each")] \(name, source) -> do
                 let sql =

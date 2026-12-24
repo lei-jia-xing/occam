@@ -33,6 +33,8 @@ module Occam.Core.Schema (
     TableDef (..),
     StorageReadOrigin (..),
     sqliteStorageReader,
+    sqliteCheckPragma,
+    sqliteLiveDatabaseSource,
     SqliteRowLayout (..),
     SqliteTableStorage (..),
     SqliteVirtualModule (..),
@@ -404,6 +406,15 @@ data StorageReadOrigin = LocalStoredRows | CatalogStoredRows | InheritedStorage 
 -- | An eponymous SQLite module whose rows are backed by the live database.
 sqliteStorageReader :: Ident -> Bool
 sqliteStorageReader (Ident name) = name == "dbstat"
+
+-- The table-valued diagnostic pragmas are eponymous-only, unlike dbstat:
+-- they cannot be used in CREATE VIRTUAL TABLE ... USING.
+sqliteCheckPragma :: Text -> Bool
+sqliteCheckPragma name = name `elem` ["foreign_key_check", "integrity_check", "quick_check"]
+
+sqliteLiveDatabaseSource :: Ident -> Bool
+sqliteLiveDatabaseSource ident@(Ident name) =
+    sqliteStorageReader ident || maybe False sqliteCheckPragma (T.stripPrefix "pragma_" name)
 
 -- | Storage type inputs we can identify without inferring expression types.
 data QueryOutputTypeRef
