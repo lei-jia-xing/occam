@@ -17,7 +17,48 @@ duckdbSliceTests :: Maybe (ByteString -> IO [[Value]]) -> TestTree
 duckdbSliceTests replay =
     testGroup
         "DuckDB static slice replay"
-        [ testCase "stored generated expressions and checks observe live execution" do
+        [ testCase "DuckDB composed defaults bind sequences and read live variables when used" do
+            checkSlice
+                [ "CREATE SEQUENCE s START 17;"
+                , "CREATE TABLE seed AS SELECT nextval('s') AS v;"
+                , "CREATE TABLE z(i INT DEFAULT nextval('s')+1);"
+                , "INSERT INTO z DEFAULT VALUES;"
+                , "SELECT currval('s');"
+                ]
+                [1 .. 5]
+                [[Number 18]]
+            checkSlice
+                [ "SET VARIABLE hi=3;"
+                , "CREATE TABLE z(i INT DEFAULT getvariable('hi')::INT);"
+                , "SET VARIABLE hi=71;"
+                , "INSERT INTO z DEFAULT VALUES;"
+                , "SELECT i FROM z;"
+                ]
+                [1 .. 5]
+                [[Number 71]]
+        , testCase "DuckDB added defaults backfill eagerly and do not observe later reads" do
+            checkSlice
+                [ "SET VARIABLE hi=3;"
+                , "CREATE TABLE z(i INT);"
+                , "INSERT INTO z VALUES(1);"
+                , "ALTER TABLE z ADD COLUMN v INT DEFAULT getvariable('hi')::INT;"
+                , "SET VARIABLE hi=71;"
+                , "SELECT v FROM z;"
+                ]
+                [1, 2, 3, 4, 6]
+                [[Number 3]]
+            checkSlice
+                [ "CREATE SEQUENCE s START 17;"
+                , "CREATE TABLE seed AS SELECT nextval('s') AS v;"
+                , "CREATE TABLE z(i INT);"
+                , "INSERT INTO z VALUES(1);"
+                , "ALTER TABLE z ADD COLUMN v INT DEFAULT nextval('s')+1;"
+                , "CREATE TABLE snap AS SELECT v FROM z;"
+                , "SELECT currval('s');"
+                ]
+                [1, 2, 3, 4, 5, 7]
+                [[Number 18]]
+        , testCase "stored generated expressions and checks observe live execution" do
             let prefix = ["CREATE SEQUENCE s START 17;", "CREATE TABLE seed AS SELECT nextval('s') AS v;"]
                 generated = "CREATE TABLE z(i INTEGER, x BIGINT GENERATED ALWAYS AS (nextval('s')));"
                 checked = "CREATE TABLE z(i INTEGER CHECK(nextval('s') > 0));"

@@ -1041,17 +1041,20 @@ writeRelationWithOutput output sid key kind columns only = do
                         -- Firing evaluates the destination's defaults, which
                         -- can advance a sequence even if the row write is a
                         -- revisit of the same destination.
-                        forM_ (ruleDefaults route) (evaluateColumnDefaults unboundMariaDefault sid [target])
+                        forM_
+                            (ruleDefaults route)
+                            (evaluateColumnDefaults (unboundMariaDefault "MariaDB default in a rewrite rule") sid [target])
                         unless (Set.member (target, writeSignature action []) (evalVisitedWrites current)) $
                             writeRelation sid target action [] False
         _ -> pure ()
-    where
-        -- Rules exist only in PostgreSQL; a MariaDB default cannot reach here.
-        unboundMariaDefault _ =
-            modify'
-                ( addBarrier
-                    (ScopedBarrier GlobalScope UnsupportedExpressionBarrier (Just "MariaDB default in a rewrite rule"))
-                )
+
+-- Indirect writes here lack the scan context used for MariaDB sequence
+-- evaluation. Valid rewrite rules and SET DEFAULT referential actions do
+-- not use MariaDB defaults.
+unboundMariaDefault :: Text -> NameRef -> State Eval ()
+unboundMariaDefault reason _ =
+    modify'
+        (addBarrier (ScopedBarrier GlobalScope UnsupportedExpressionBarrier (Just reason)))
 
 -- | Referential actions write rows transitively, but need not fire SQL triggers.
 data WriteOrigin = SqlWrite !DmlOutput | ForeignKeyAction deriving (Eq)
@@ -1971,8 +1974,16 @@ applyParentActions sid key kind columns = do
                     writeChild childKey (UpdateWrite UpdateFilteredRows) (foreignKeyChildColumns foreignKey)
                 (SetNull, _) ->
                     writeChild childKey (UpdateWrite UpdateFilteredRows) (foreignKeyChildColumns foreignKey)
-                (SetDefault, _) ->
-                    writeChild childKey (UpdateWrite UpdateFilteredRows) (foreignKeyChildColumns foreignKey)
+                (SetDefault, _) -> do
+                    let childColumns = foreignKeyChildColumns foreignKey
+                    -- A referential action can assign a sequence-backed
+                    -- default on the child, including a revisited target.
+                    evaluateColumnDefaults
+                        (unboundMariaDefault "MariaDB default in a referential action")
+                        sid
+                        [childKey]
+                        (DefaultsAssigned childColumns)
+                    writeChild childKey (UpdateWrite UpdateFilteredRows) childColumns
                 (Restrict, _) -> recordRowDependentCheck childKey
                 (NoAction, _) -> modify' (deferCheck foreignKey) >> recordRowDependentCheck childKey
                 _ -> pure ()

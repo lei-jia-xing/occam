@@ -279,10 +279,9 @@ assignmentDefaultEffects ::
     AnalysisContext -> Core.NameRef -> [Located AST.Assignment] -> [Core.CatalogOp]
 assignmentDefaultEffects ctx target assignments
     | ctxDialect ctx == PostgreSQL =
-        [ Core.EvaluateColumnDefaults target (Core.DefaultsAssigned columns)
-        | let columns = dedupPreserve (assignmentNames ctx (concatMap (writtenDefaults . locValue) assignments))
-        , not (null columns)
-        ]
+        assignedDefaultEffects
+            target
+            (assignmentNames ctx (concatMap (writtenDefaults . locValue) assignments))
     | otherwise = []
     where
         writtenDefaults asgn = case (locValue (AST.assignTarget asgn), locValue (AST.assignValue asgn)) of
@@ -302,6 +301,13 @@ assignmentDefaultEffects ctx target assignments
         rowValues _ = Nothing
         rowArgument (L _ (AST.FunctionArgExpr value)) = Just value
         rowArgument _ = Nothing
+
+assignedDefaultEffects :: Core.NameRef -> [Core.Ident] -> [Core.CatalogOp]
+assignedDefaultEffects target names =
+    [ Core.EvaluateColumnDefaults target (Core.DefaultsAssigned columns)
+    | let columns = dedupPreserve names
+    , not (null columns)
+    ]
 
 -- | Merge nested facts and outer writes in their CTE-sensitive execution order.
 mergeNestedWithWrites ::
@@ -597,7 +603,9 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                                     , Core.dataWriteOutput = returningOutput (AST.updateReturning upd)
                                     }
                                 )
-                                ++ assignmentDefaultEffects ctx ref (AST.updateAssignments upd)
+                                ++ if ctxDialect ctx == MariaDB
+                                    then assignedDefaultEffects ref (writtenDefaults ++ unqualifiedDefaults)
+                                    else assignmentDefaultEffects ctx ref (AST.updateAssignments upd)
                             | (src, _, cols, unqualCols, explicitColumns) <- attributed
                             , let onlyFlag = tsOnly src
                                   (writtenDefaults, unqualifiedDefaults) = splitCols src defaults

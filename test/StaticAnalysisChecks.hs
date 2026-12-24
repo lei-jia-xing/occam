@@ -408,6 +408,15 @@ tests =
             check [def, unrelated, advance, "SELECT SETVAL(s,99);", lastValue] [1, 3, 5]
             check [def, unrelated, table, insertDefault, lastValue] [1, 3, 4, 5]
             check [def, unrelated, table, "INSERT INTO t VALUES (17);", lastValue] [1, 5]
+            let copy = "CREATE TABLE u LIKE t;"
+                copiedInsert = "INSERT INTO u VALUES ();"
+            check [def, unrelated, table, copy, copiedInsert, lastValue] [1, 3, 4, 5, 6]
+            check [def, table, copy, "INSERT INTO u VALUES (17);", lastValue] [1, 5]
+            check [def, table, copy, "CREATE TABLE v LIKE u;", "INSERT INTO v VALUES ();", lastValue] [1 .. 6]
+            check [def, table, "INSERT INTO t VALUES (17);", "UPDATE t SET i=DEFAULT;", lastValue] [1 .. 5]
+            check
+                [def, table, copy, "INSERT INTO u VALUES (17);", "UPDATE u SET i=DEFAULT;", lastValue]
+                [1 .. 6]
             check [def, "CREATE VIEW v AS SELECT NEXT VALUE FOR s AS i;", lastValue] [1, 3]
             let failedAlter = "ALTER TABLE t ALTER i SET DEFAULT NEXT VALUE FOR missing;"
             stillUsesOld <- slice [def, table, failedAlter, insertDefault, lastValue]

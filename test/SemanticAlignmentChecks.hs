@@ -6954,6 +6954,33 @@ postgresSemanticTests =
                 (ruleSetup ++ ["CREATE RULE rr AS ON INSERT TO src DO ALSO INSERT INTO dst DEFAULT VALUES;"])
                 fire
                 allRows
+        , testCase "PostgreSQL referential SET DEFAULT evaluates child column defaults" $ do
+            let setup =
+                    [ "CREATE SEQUENCE s START 20;"
+                    , "CREATE TABLE p(id bigint PRIMARY KEY);"
+                    , "INSERT INTO p VALUES(1),(20);"
+                    ]
+                check event action mutate alters evaluates = do
+                    let script =
+                            setup
+                                ++ [ "CREATE TABLE c(ref bigint DEFAULT pg_catalog.nextval('s') REFERENCES p(id) ON "
+                                        <> event
+                                        <> " "
+                                        <> action
+                                        <> ");"
+                                   ]
+                                ++ alters
+                                ++ ["INSERT INTO c VALUES(1);", mutate, "SELECT is_called FROM s;"]
+                        sql = BSC.unlines script
+                        root = length script
+                    (parsed, graph, _, _) <- parseAndSlice PostgreSQL sql root
+                    assertEqual (BSC.unpack sql) (replicate root Nothing) (map unitParseError (parsedUnits parsed))
+                    let (kept, _) = relaxedBackwardSlice sql parsed graph root
+                    assertEqual (BSC.unpack sql) (if evaluates then [1 .. root] else [1, root]) (IntSet.toList kept)
+            forM_ [("DELETE", "DELETE FROM p WHERE id=1;"), ("UPDATE", "UPDATE p SET id=2 WHERE id=1;")] $ \(event, mutate) -> do
+                forM_ ["SET DEFAULT", "SET NULL", "CASCADE"] $ \action ->
+                    check event action mutate [] (action == "SET DEFAULT")
+                check event "SET DEFAULT" mutate ["ALTER TABLE c ALTER ref DROP DEFAULT;"] False
         , testCase "PostgreSQL public owns bare sequence, enum and domain definitions" $ do
             forM_ ["q", "public.q"] $ \created ->
                 forM_ ["q", "public.q"] $ \modified ->
