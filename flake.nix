@@ -3,11 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
-    # Newer Cabal tool closure only; keep the project/compiler/release pin.
-    nixpkgs-tools.url = "github:NixOS/nixpkgs/23bf3288d87fd6d46b0f2ef6e7050b770839f5d6";
   };
 
-  outputs = { self, nixpkgs, nixpkgs-tools }:
+  outputs = { self, nixpkgs }:
     let
       supportedSystems = [
         "x86_64-linux"
@@ -68,10 +66,11 @@
           # Haskell per-module workflow has not been validated.
           buildTools =
             if pkgs.stdenv.hostPlatform.isLinux
-            then pkgs.callPackage ./nix/buck2-tools.nix { toolPkgs = nixpkgs-tools.legacyPackages.${system}; }
-            else [ pkgs.cabal-install ];
+            then [ (pkgs.callPackage ./nix/buck2.nix { }) (pkgs.callPackage ./nix/cabal-buck2.nix { }) ]
+            else [ ];
           baseInputs = with pkgs; [
             ghc
+            cabal-install
             haskell-language-server
             fourmolu
             hlint
@@ -108,7 +107,7 @@
                 pkgs.mysql84
                 pkgs.mariadb
               ]
-              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.clickhouse ];
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.clickhouse-lts ];
             shellHook = ''
               ${baseHook}
               export OCCAM_MYSQLD_BIN="${pkgs.mysql84}/bin/mysqld"
@@ -117,9 +116,9 @@
               export OCCAM_MARIADB_CLIENT_BIN="${pkgs.mariadb}/bin/mariadb"
               export OCCAM_MARIADB_INSTALL_DB_BIN="${pkgs.mariadb}/bin/mariadb-install-db"
               ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-                export OCCAM_CLICKHOUSE_BIN="${pkgs.clickhouse}/bin/clickhouse"
+                export OCCAM_CLICKHOUSE_BIN="${pkgs.clickhouse-lts}/bin/clickhouse"
               ''}
-              echo "Syntax conformance tools ready (MySQL ${pkgs.mysql84.version}, MariaDB ${pkgs.mariadb.version}${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ", ClickHouse ${pkgs.clickhouse.version}"})"
+              echo "Syntax conformance tools ready (MySQL ${pkgs.mysql84.version}, MariaDB ${pkgs.mariadb.version}${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ", ClickHouse ${pkgs.clickhouse-lts.version}"})"
             '';
           };
         }
