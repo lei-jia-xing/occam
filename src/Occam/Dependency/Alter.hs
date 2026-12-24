@@ -3,6 +3,8 @@ module Occam.Dependency.Alter (
     constraintColumnsOf,
     introducedForeignKeysOf,
     dropColumnDependentViews,
+    DropConstraintEffects (dceDependentConstraints),
+    dropConstraintEffects,
     viewDependsOnColumn,
     processAlterTable,
     processAttachPartition,

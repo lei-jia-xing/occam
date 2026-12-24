@@ -345,6 +345,39 @@ tests =
                     [ordinary, "CREATE TABLE m(x INT) ENGINE=InnoDB;", "CREATE TABLE m(x INT) ENGINE=MyISAM UNION=(a);"]
                     \table ->
                         check d [a, table, insertM, countA] 4 [1, 4]
+                let unknown = "CREATE TABLE m(x INT) ENGINE=nosuchengine UNION=(a) INSERT_METHOD=LAST;"
+                check
+                    d
+                    [ a
+                    , "SET SESSION default_storage_engine=MERGE;"
+                    , "SET SESSION sql_mode='';"
+                    , unknown
+                    , insertM
+                    , countA
+                    ]
+                    6
+                    [1 .. 6]
+        , testCase "MySQL-family ON UPDATE columns retain possible implicit writes" $ do
+            let table = "CREATE TABLE t(x INT, c TIMESTAMP DEFAULT '2000-01-01' ON UPDATE CURRENT_TIMESTAMP);"
+                ordinary = "CREATE TABLE t(x INT, c TIMESTAMP DEFAULT '2000-01-01');"
+                insertT = "INSERT INTO t(x) VALUES(1);"
+                updateT = "UPDATE t SET x=2;"
+                readC = "SELECT c FROM t;"
+                check dialect rows want = do
+                    let sql = BSC.unlines rows
+                    parsed <- parseOrFail dialect sql
+                    let units = parsedUnits parsed
+                        statements = map unitStatement units
+                        session = parsedInitialSession parsed
+                        (graph, _, _, _) = analyzeStatementsForLint session units
+                        relaxed = buildRelaxedGraph session statements graph
+                        (kept, _) = staticSliceSQL sql statements relaxed SliceBackward (IntSet.singleton (length rows))
+                    assertBool "all statements modeled by the parser" (not (any (isJust . unitParseError) units))
+                    assertEqual (show rows) want (map (unStatementId . stmtId) kept)
+            forM_ [MySQL, MariaDB] \d -> do
+                check d [table, insertT, updateT, readC] [1 .. 4]
+                check d [table, insertT, updateT, updateT, readC] [1 .. 5]
+                check d [ordinary, insertT, updateT, readC] [1, 2, 4]
         , testCase "MariaDB previous sequence value follows NEXT and executed defaults only" $ do
             let def = "CREATE SEQUENCE s START WITH 70 CACHE 1;"
                 unrelated = "CREATE TABLE noise(i INT);"
@@ -1109,6 +1142,50 @@ tests =
                 "one finding preserves source order without the harmless default change"
                 ["Potentially breaking ALTER TABLE on t (actions: DROP COLUMN b; ALTER COLUMN c SET NOT NULL)"]
                 (map findingMessage (lintFindings report))
+        , testCase "PostgreSQL lint identifies FKs affected by dropping their parent key" $ do
+            let parent = "CREATE TABLE p(id int, code int, CONSTRAINT pk PRIMARY KEY(id), CONSTRAINT uq UNIQUE(code));"
+                child = "CREATE TABLE c(x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES p(id));"
+                implicit = "CREATE TABLE c(x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES p);"
+            forM_
+                [ (parent <> child, "p", "pk", ["public.c.fk"])
+                , (parent <> implicit, "p", "pk CASCADE", ["public.c.fk"])
+                , (parent <> child, "p", "uq", [])
+                ,
+                    ( parent <> "CREATE TABLE c(x int, CONSTRAINT fk FOREIGN KEY(x) REFERENCES p(code));"
+                    , "p"
+                    , "uq"
+                    , ["public.c.fk"]
+                    )
+                , (parent <> child <> "ALTER TABLE c DROP CONSTRAINT fk;", "p", "pk", [])
+                ,
+                    ( "CREATE SCHEMA a; CREATE SCHEMA b; SET search_path=a,public;"
+                        <> parent
+                        <> child
+                        <> "SET search_path=b,public;"
+                        <> parent
+                    , "a.p"
+                    , "pk"
+                    , ["a.c.fk"]
+                    )
+                ]
+                $ \(setup, target, key, expected) -> do
+                    let sql = setup <> "ALTER TABLE " <> target <> " DROP CONSTRAINT " <> key <> ";"
+                    parsed <- parseOrFail PostgreSQL sql
+                    let units = parsedUnits parsed
+                        initSess = parsedInitialSession parsed
+                        (graph, _, commits, deps) = analyzeStatementsForLint initSess units
+                        report = analyzeStaticRisks PostgreSQL initSess sql units graph commits deps
+                    case reverse (lintFindings report) of
+                        finding : _ -> do
+                            assertEqual
+                                "only affected FK dependents"
+                                (map (DependentObject DepForeignKey) expected)
+                                (findingDependents finding)
+                            assertEqual
+                                "warning only with affected objects"
+                                (if null expected then SeverityInfo else SeverityWarning)
+                                (findingSeverity finding)
+                        [] -> assertFailure "missing DROP CONSTRAINT finding"
         , testCase "lint attributes an FK to its bound parent, not the current namesake" $ do
             let pg =
                     "CREATE SCHEMA a; CREATE SCHEMA b; CREATE TABLE a.p(id int PRIMARY KEY); CREATE TABLE b.p(id int PRIMARY KEY); "

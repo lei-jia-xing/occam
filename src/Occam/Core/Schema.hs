@@ -329,6 +329,7 @@ for an unbound, derived, or otherwise unknown type.
 -}
 data ColumnStorageFeature
     = ReinsertOnColumnUpdate
+    | AutoUpdateOnRowChange
     | SortPeersCanDifferInResult
     | SortPeersCanDifferInSqliteStrictTable
     deriving (Eq, Ord, Show)

@@ -7342,6 +7342,21 @@ postgresSemanticTests =
             assertBool "source schemas are kept" (all (`IntSet.member` deps) [1, 3])
             assertBool "earlier rows are unused" (not (IntSet.member 2 deps))
             assertEqual "schema binding does not fence" 0 (graphBarrierStatements graph)
+        , testCase "PostgreSQL ALTER TYPE USING evaluates sequence calls for existing rows" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE SEQUENCE s;"
+                        , "CREATE TABLE unrelated(i int);"
+                        , "CREATE TABLE t(i int);"
+                        , "INSERT INTO t VALUES (1),(2);"
+                        , "ALTER TABLE t ALTER i TYPE bigint USING pg_catalog.nextval('s');"
+                        , "SELECT last_value FROM s;"
+                        , "SELECT i FROM t;"
+                        ]
+            forM_ [6, 7] $ \root -> do
+                (parsed, graph, _, _) <- parseAndSlice PostgreSQL sql root
+                let (deps, _) = relaxedBackwardSlice sql parsed graph root
+                assertEqual "keep the evaluated rewrite and its inputs" [1, 3, 4, 5, root] (IntSet.toList deps)
         , testCase "PostgreSQL WITH NO DATA keeps the bound sequence, not its last value" $ do
             let sql =
                     BSC.unlines
