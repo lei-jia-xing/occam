@@ -60,6 +60,7 @@ clickhouseGrammar =
                 , alterTableModifyColumn = Native
                 , alterTableColumnSyntaxCH = True
                 , alterTableMaterializeTtl = Native
+                , alterTableStoragePartition = Native
                 , alterTableCheckIfNotExists = Native
                 , alterTableUpdateDelete = Native
                 }

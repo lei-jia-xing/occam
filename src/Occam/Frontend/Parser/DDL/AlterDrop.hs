@@ -35,6 +35,7 @@ import Occam.Frontend.Parser.DDL.CreateTable (
     parseColumnDefWith,
     parseIfNotExists,
     parseOptionalOnCluster,
+    parseOptionalOnClusterName,
     parsePartitionBoundSpec,
     parseTableOption,
     parseTableOptionList,
@@ -359,7 +360,7 @@ parseOtherAlter = do
             parseRelationExprIfSupported (alterTableOnly . gramAlter) (alterTableStar . gramAlter)
         _ -> (,False) <$> parseName
     validatePgRelationName table
-    parseOptionalOnCluster
+    cluster <- parseOptionalOnClusterName
     actions <- case objectKind of
         AlterObjectTable -> concat <$> parseCommaSeparated parseAlterGroup
         AlterObjectView -> (: []) <$> parseAlterViewAction
@@ -379,6 +380,8 @@ parseOtherAlter = do
                     requireSupport (tblOptSettings . tblOptions . gramTable) (locSpan tok) "ALTER TABLE ... SETTINGS"
                 parseCommaSeparated parseSettingItem
         _ -> pure []
+    when (isJust cluster && any storagePartitionAction actions) $
+        unexpectedHere "distributed partition maintenance is not modeled"
     forbidMultiRename <- asksGrammar (alterForbidMultiWithRename . gramAlter)
     case actions of
         firstAct : _ : _
@@ -390,6 +393,8 @@ parseOtherAlter = do
         _ -> pure ()
     pure (AlterStmt objectKind ifExists only table actions settings)
     where
+        storagePartitionAction (L _ AlterStoragePartition {}) = True
+        storagePartitionAction _ = False
         -- MySQL-family table options form one ALTER action group, even
         -- without commas. ALGORITHM and LOCK are separate ALTER actions.
         parseAlterGroup = do
@@ -641,30 +646,21 @@ parseAlterAction = withLocated $ evalContT do
                 "ALTER TABLE ... MATERIALIZE TTL"
         expectWordCI "TTL" $> AlterMaterializeTtl
     onWordTok "ATTACH" \tok -> do
-        _ <-
-            requireSupport
-                (alterTablePartitionInherit . gramAlter)
-                (locSpan tok)
-                "ALTER TABLE ... ATTACH PARTITION"
-        _ <- expectWordCI "PARTITION"
-        part <- parseName
-        bound <- evalContT do
-            onWord "DEFAULT" (pure PartitionBoundDefault)
-            lift do
-                _ <- expectWordsCI ["FOR", "VALUES"]
-                parsePartitionBoundSpec
-        pure (AlterAttachPartition part bound)
+        localStorage <- allowSupport (alterTableStoragePartition . gramAlter)
+        if localStorage
+            then
+                parseStoragePartition
+                    (fromMaybe StoragePartitionAttach <$> whenWord "FROM" (StoragePartitionAttachFrom <$> parseName))
+            else parsePgAttach tok
+    onWordTok "REPLACE" \tok -> do
+        _ <- requireSupport (alterTableStoragePartition . gramAlter) (locSpan tok) "REPLACE PARTITION"
+        parseStoragePartition (expectWordCI "FROM" *> (StoragePartitionReplaceFrom <$> parseName))
+    onWordTok "MOVE" \tok -> do
+        _ <- requireSupport (alterTableStoragePartition . gramAlter) (locSpan tok) "MOVE PARTITION"
+        parseStoragePartition (expectWordsCI ["TO", "TABLE"] *> (StoragePartitionMoveTo <$> parseName))
     onWordTok "DETACH" \tok -> do
-        _ <-
-            requireSupport
-                (alterTablePartitionInherit . gramAlter)
-                (locSpan tok)
-                "ALTER TABLE ... DETACH PARTITION"
-        _ <- expectWordCI "PARTITION"
-        part <- parseName
-        concurrently <- isJust <$> matchWordCI "CONCURRENTLY"
-        finalize <- isJust <$> matchWordCI "FINALIZE"
-        pure (AlterDetachPartition part concurrently finalize)
+        localStorage <- allowSupport (alterTableStoragePartition . gramAlter)
+        if localStorage then parseStoragePartition (pure StoragePartitionDetach) else parsePgDetach tok
     onWordTok "INHERIT" \tok -> do
         _ <- requireSupport (alterTablePartitionInherit . gramAlter) (locSpan tok) "ALTER TABLE ... INHERIT"
         parent <- parseName
@@ -777,8 +773,44 @@ parseAlterAddIndexBody = do
     keys <- parseIndexKeyList
     pure (name, keys)
 
+parseStoragePartition :: P StoragePartitionAction -> P AlterAction
+parseStoragePartition action = expectWordCI "PARTITION" *> (AlterStoragePartition <$> parseExpr <*> action)
+
+parsePgAttach :: Located Token -> P AlterAction
+parsePgAttach tok = do
+    _ <-
+        requireSupport
+            (alterTablePartitionInherit . gramAlter)
+            (locSpan tok)
+            "ALTER TABLE ... ATTACH PARTITION"
+    _ <- expectWordCI "PARTITION"
+    part <- parseName
+    bound <- evalContT do
+        onWord "DEFAULT" (pure PartitionBoundDefault)
+        lift do
+            _ <- expectWordsCI ["FOR", "VALUES"]
+            parsePartitionBoundSpec
+    pure (AlterAttachPartition part bound)
+
+parsePgDetach :: Located Token -> P AlterAction
+parsePgDetach tok = do
+    _ <-
+        requireSupport
+            (alterTablePartitionInherit . gramAlter)
+            (locSpan tok)
+            "ALTER TABLE ... DETACH PARTITION"
+    _ <- expectWordCI "PARTITION"
+    part <- parseName
+    concurrently <- isJust <$> matchWordCI "CONCURRENTLY"
+    finalize <- isJust <$> matchWordCI "FINALIZE"
+    pure (AlterDetachPartition part concurrently finalize)
+
 parseAlterDrop :: P AlterAction
 parseAlterDrop = evalContT do
+    storage <- lift (allowSupport (alterTableStoragePartition . gramAlter))
+    when
+        storage
+        (onWord "PARTITION" (AlterStoragePartition <$> parseExpr <*> pure StoragePartitionDrop))
     onWord "COLUMN" (AlterDropColumn <$> parseIfExists <*> parseNamePart <*> parseDropBehavior)
     onWord "CONSTRAINT" $
         AlterDropConstraint <$> parseIfExists <*> parseNamePart <*> parseDropBehavior

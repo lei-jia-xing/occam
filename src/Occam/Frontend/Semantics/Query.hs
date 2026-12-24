@@ -728,6 +728,7 @@ visitAlter alt = case AST.alterObject alt of
                 traverse_ visitAssignment assigns
                 traverse_ visitLocatedExpr parts
                 visitLocatedExpr whereExpr
+            AST.AlterStoragePartition expr _ -> visitLocatedExpr expr
             AST.AlterDelete parts whereExpr -> do
                 traverse_ visitLocatedExpr parts
                 visitLocatedExpr whereExpr

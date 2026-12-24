@@ -236,6 +236,7 @@ deriving instance Data DropBehavior
 deriving instance Data AlterStmt
 deriving instance Data AlterObject
 deriving instance Data AlterAction
+deriving instance Data StoragePartitionAction
 deriving instance Data ColumnPosition
 deriving instance Data RlsAction
 deriving instance Data AlterColumnAction

@@ -297,6 +297,7 @@ alterRelationFacts ctx visitor stmt baseFacts = case relationRef ctx (locValue (
         isMutation = \case
             AST.AlterUpdate {} -> True
             AST.AlterDelete {} -> True
+            AST.AlterStoragePartition {} -> True
             _ -> False
         stepAction table (chAcc, opAcc, bAcc) (L sp action) =
             let (chs, ops, bs) = alterChange ctx visitor table sp stmt action
@@ -618,6 +619,41 @@ alterChange ctx visitor table actionSpan stmt action =
                      in resolvedRelationOp
                             (Core.RenameOp (renameSourceRequirement stmt) (Core.RenameRelation table target placement))
                 Nothing -> unknownAlter
+        AST.AlterStoragePartition _ partitionAction ->
+            let transfer source moving = do
+                    peer <- relationRef ctx (locValue source)
+                    pure ([table, peer], if moving then [table, peer] else [table])
+                footprint = case partitionAction of
+                    AST.StoragePartitionAttachFrom source -> transfer source False
+                    AST.StoragePartitionReplaceFrom source -> transfer source False
+                    AST.StoragePartitionMoveTo target -> transfer target True
+                    AST.StoragePartitionDrop -> Just ([table], [table])
+                    AST.StoragePartitionDetach -> Just ([table], [table])
+                    AST.StoragePartitionAttach -> Just ([table], [table])
+             in case footprint of
+                    Nothing -> unknownAlter
+                    Just (inputs, targets) ->
+                        let inputReads =
+                                [Core.ReadFact ref Core.ReadData [] False | ref <- inputs] ++ visitorReads visitor [] Core.ReadData
+                            -- Like OPTIMIZE, storage maintenance rewrites row/cardinality
+                            -- history without executing a SQL INSERT or its MV route.
+                            rewrite target =
+                                Core.WriteDataOp
+                                    Core.DataWrite
+                                        { Core.dataWriteTarget = target
+                                        , Core.dataWriteKind = Core.DeleteWrite Core.DeleteFilteredRows
+                                        , Core.dataWriteColumns = []
+                                        , Core.dataWriteUnqualifiedColumns = []
+                                        , Core.dataWriteExplicitTargetGroups = []
+                                        , Core.dataWriteReads = inputReads
+                                        , Core.dataWriteOnly = False
+                                        , Core.dataWriteOutput = Core.NoDmlOutput
+                                        }
+                            barriers =
+                                [ Core.ScopedBarrier (Core.RelationScope target) Core.StorageMaintenanceBarrier (Just detail)
+                                | target <- targets
+                                ]
+                         in ([], map rewrite targets, barriers)
         AST.AlterAttachPartition (L _ partName) bound ->
             case relationRef ctx partName of
                 Just child ->
