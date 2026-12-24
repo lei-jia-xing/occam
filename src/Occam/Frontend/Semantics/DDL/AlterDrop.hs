@@ -38,6 +38,7 @@ import Occam.Frontend.Semantics.DDL.Create (
     constraintFromTable,
     indexRef,
     indexSchemaPlacement,
+    mysqlEngineOption,
     nonUniqueIndexConstraint,
     qualifyRename,
     triggerRef,
@@ -602,6 +603,9 @@ alterChange ctx visitor table actionSpan stmt action =
                 Just parent -> resolvedRelationOp (Core.DetachInheritOp (Core.PartitionLink parent table))
                 Nothing -> unknownAlter
         AST.AlterTableOption (L _ opt)
+            | ctxDialect ctx `elem` [MySQL, MariaDB]
+            , mysqlEngineOption opt ->
+                ([Core.AlterStorageEngine], [], [])
             -- The option observes and changes this table's allocator,
             -- but its numeric outcome is left to the engine.
             | ctxDialect ctx `elem` [MySQL, MariaDB]

@@ -1039,7 +1039,7 @@ selectIntoDefinition ctx query sc
             Core.TableDef
                 { Core.tableName = name
                 , Core.tableTemporary = temporary
-                , Core.tableRollbackPolicy = Core.tableRollbackFromTransactional transactional
+                , Core.tableRollbackPolicy = Just (Core.tableRollbackFromTransactional transactional)
                 , Core.tableColumns = colDefs
                 , Core.tableConstraints = []
                 , Core.tableSources = []

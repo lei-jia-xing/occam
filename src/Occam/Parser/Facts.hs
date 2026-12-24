@@ -277,6 +277,7 @@ alterChangeName (RenameConstraint _ _) = "rename-constraint"
 alterChangeName (ValidateConstraint _) = "validate-constraint"
 alterChangeName (DropIndexChange _) = "drop-index"
 alterChangeName (AlterColumn {}) = "alter-column"
+alterChangeName AlterStorageEngine = "storage-engine"
 alterChangeName (OtherChange detail) = "other:" <> detail
 
 dropObjectJson :: DropMode -> Bool -> DropObject -> Value

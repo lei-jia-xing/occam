@@ -56,6 +56,7 @@ import Occam.Core.Schema (
     ReadMode (..),
     RelationKind (..),
     lowerIdent,
+    uncertainRowRollback,
  )
 import Occam.Core.Semantics (
     BarrierReason (UnknownAlterBarrier),
@@ -1067,6 +1068,9 @@ applyAlterChange session sid key current change =
             applyDropIndexChange current name
         AlterColumn column _ refs _ effect ->
             applyAlterColumn session key sid current column refs effect
+        AlterStorageEngine ->
+            let (catalog, relation) = current
+             in (catalog, relation {relRollbackPolicy = uncertainRowRollback (relationKeyTemp key)})
         OtherChange _ -> current
 
 applyAddColumn ::

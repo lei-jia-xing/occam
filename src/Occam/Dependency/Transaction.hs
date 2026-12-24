@@ -685,6 +685,11 @@ restoreRelationMap ::
 restoreRelationMap sid = Map.mergeWithKey restoreBoth restoreDropped restoreCreated
     where
         restoreBoth _ old new
+            | relRollbackPolicy new `elem` [RollbackDefinitionMaybeRows, KeepDefinitionMaybeRows] =
+                Just $
+                    if relDefinition old == relDefinition new
+                        then possibleRows old new
+                        else possibleNewRows new
             | relRollbackPolicy new == KeepDefinitionRollbackRows =
                 Just $
                     if relDefinition old == relDefinition new
@@ -701,7 +706,27 @@ restoreRelationMap sid = Map.mergeWithKey restoreBoth restoreDropped restoreCrea
         restoreCreated =
             Map.map restoreNew . Map.filter (not . relationDefinitionTransactional)
         restoreNew new
+            | relRollbackPolicy new == KeepDefinitionMaybeRows = possibleNewRows new
             | relRollbackPolicy new == KeepDefinitionRollbackRows = emptyNewTable new
+            | otherwise = new
+        rowsChanged old new =
+            relDataWrites old /= relDataWrites new
+                || relCardinalityWrites old /= relCardinalityWrites new
+                || relScanOrderWrites old /= relScanOrderWrites new
+                || relColumnWrites old /= relColumnWrites new
+        possibleNewRows new =
+            new {relCreationRowsRestoredBy = relCreationRowsRestoredBy new <|> Just sid}
+        -- A rejected engine change can leave either row history observable.
+        -- Keep the undo point on this table, not on unrelated transactions.
+        possibleRows old new
+            | rowsChanged old new =
+                new
+                    { relDataWrites = Set.union (relDataWrites old) (relDataWrites new)
+                    , relCardinalityWrites = Set.union (relCardinalityWrites old) (relCardinalityWrites new)
+                    , relScanOrderWrites = Set.union (relScanOrderWrites old) (relScanOrderWrites new)
+                    , relColumnWrites = Map.unionWith Set.union (relColumnWrites old) (relColumnWrites new)
+                    , relSchemaWrites = Set.insert sid (relSchemaWrites old `Set.union` relSchemaWrites new)
+                    }
             | otherwise = new
         emptyNewTable new =
             -- CREATE TEMPORARY TABLE ... SELECT can write rows inside the
@@ -714,10 +739,7 @@ restoreRelationMap sid = Map.mergeWithKey restoreBoth restoreDropped restoreCrea
                 , relCreationRowsRestoredBy = relCreationRowsRestoredBy new <|> Just sid
                 }
         restoreRows old new
-            | relDataWrites old /= relDataWrites new
-                || relCardinalityWrites old /= relCardinalityWrites new
-                || relScanOrderWrites old /= relScanOrderWrites new
-                || relColumnWrites old /= relColumnWrites new =
+            | rowsChanged old new =
                 markRestored
                     new
                         { relDataWrites = relDataWrites old
@@ -745,6 +767,8 @@ relationDefinitionTransactional relation = case relRollbackPolicy relation of
     RollbackDefinitionKeepRows -> True
     KeepDefinitionRollbackRows -> False
     KeepDefinitionAndRows -> False
+    RollbackDefinitionMaybeRows -> True
+    KeepDefinitionMaybeRows -> False
 
 -- | True when either version's definition survives rollback.
 nonTransactionalRelation :: RelationState -> RelationState -> Bool

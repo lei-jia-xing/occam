@@ -5012,7 +5012,7 @@ checks =
                 TableDef
                     (objectName ["t"])
                     False
-                    RollbackDefinitionAndRows
+                    (Just RollbackDefinitionAndRows)
                     [ColumnDef (Ident "id") False NoColumnDefault False [] [] []]
                     []
                     []
