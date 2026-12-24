@@ -428,7 +428,7 @@ data Eval = Eval
     , evalCatalog :: !Catalog
     , evalSession :: !SessionState
     , evalSessionTouched :: !Bool
-    , evalVisitedDuckMacros :: !(Set (ReadMode, DuckMacroCall))
+    , evalVisitedDuckMacros :: !(Set (Maybe RelationKey, ReadMode, DuckMacroCall))
     , evalVisitedTriggers :: !(Set (TriggerKey, Maybe ConflictAction))
     , evalVisitedWrites :: !(Set (RelationKey, WriteSignature))
     , evalCapturedCascades :: !(Maybe [DataWrite])

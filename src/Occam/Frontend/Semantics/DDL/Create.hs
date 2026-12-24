@@ -1469,7 +1469,7 @@ createMacroFacts ctx visitor create cm baseFacts =
         barriers' = addUnmodeledBarriers visitor excluded (Core.factBarriers baseFacts)
         kind = if AST.createMacroTable cm then Core.TableMacro else Core.ScalarMacro
         sequenceReads =
-            [ Core.ReadFact ref Core.ReadData [] False
+            [ Core.ReadDuckSequence ref
             | state <- maybeToList (vsSequences visitor)
             , ref <- seqReads state
             ]
@@ -1481,8 +1481,8 @@ createMacroFacts ctx visitor create cm baseFacts =
         definition =
             [ Core.DefineDuckMacroOp
                 (Core.DuckMacroRef kind (Core.NameRef name temporary))
-                (readFacts ++ sequenceReads)
-                (visitorViewReadEffects visitor readFacts)
+                readFacts
+                (visitorViewReadEffects visitor readFacts <> Set.fromList sequenceReads)
                 writes
             | ctxDialect ctx == DuckDB
             , Just (name, temporary) <-

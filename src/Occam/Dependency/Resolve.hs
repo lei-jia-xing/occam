@@ -27,6 +27,8 @@ module Occam.Dependency.Resolve (
     resolveViewSourceKeys,
     resolveViewSourceKeysIn,
     viewScope,
+    duckViewOwnerNames,
+    duckOwnerNamespaceNames,
     resolveSequenceKeys,
     boundDuckDBSequence,
     boundPgSequence,
@@ -665,6 +667,33 @@ viewScope :: Maybe RelationKey -> RelationKey -> Maybe RelationKey
 viewScope enclosing viewKey
     | relationKeyTemp viewKey = enclosing
     | otherwise = Just viewKey
+
+{- | Possible canonical owner-local names for objects used by a stored
+DuckDB view. Both macros and sequences live outside the relation map;
+use the same owner prefix without reinterpreting it in the reader's
+catalog. Callers also retain ordinary live lookup candidates.
+-}
+duckViewOwnerNames :: Maybe RelationKey -> NameRef -> [Name]
+duckViewOwnerNames scope ref =
+    case scope >>= unsnoc . nameParts . relationKeyName of
+        Just (namespace, _) -> duckOwnerNamespaceNames namespace ref
+        Nothing -> []
+
+{- | Canonical candidates from a known DuckDB namespace, independent of the
+reader's catalog. The caller still uses ordinary lookup for other candidates.
+-}
+duckOwnerNamespaceNames :: [Ident] -> NameRef -> [Name]
+duckOwnerNamespaceNames namespace ref =
+    case (namespace, ref) of
+        ([schema], NameRef (Name [part]) False) ->
+            [Name [schema, part], Name [Ident "main", part]]
+        ([_], NameRef (Name [schema, part]) False) ->
+            [Name [schema, part]]
+        ([db, schema], NameRef (Name [part]) False) ->
+            [Name [db, schema, part], Name [db, Ident "main", part]]
+        ([db, _], NameRef (Name [schema, part]) False) ->
+            [Name [db, schema, part]]
+        _ -> []
 
 -- A stored temporary view inherits a permanent caller's schema,
 -- not its catalog: memory.t still bypasses the temporary namespace.
