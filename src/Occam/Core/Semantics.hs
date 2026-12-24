@@ -167,18 +167,25 @@ data TriggerEffect
     = TriggerDml !DmlEvent
     | TriggerRead !ReadFact
     | TriggerWriteSequence !SequenceWrite
+    | TriggerMayAllocateMySQLLastInsertId !NameRef
     | TriggerSession !SessionEffect
     | TriggerBarrier !ScopedBarrier
     deriving (Eq, Show)
 
 -- | Use the same traversal for initial binding and subsequent renames.
-mapTriggerBody :: (ReadFact -> ReadFact) -> (DmlEvent -> DmlEvent) -> TriggerBody -> TriggerBody
-mapTriggerBody onRead onDml (TriggerInline effects) = TriggerInline (map rewrite effects)
+mapTriggerBody ::
+    (ReadFact -> ReadFact) ->
+    (DmlEvent -> DmlEvent) ->
+    (NameRef -> NameRef) ->
+    TriggerBody ->
+    TriggerBody
+mapTriggerBody onRead onDml onName (TriggerInline effects) = TriggerInline (map rewrite effects)
     where
         rewrite (TriggerRead fact) = TriggerRead (onRead fact)
         rewrite (TriggerDml event) = TriggerDml (onDml event)
+        rewrite (TriggerMayAllocateMySQLLastInsertId target) = TriggerMayAllocateMySQLLastInsertId (onName target)
         rewrite other = other
-mapTriggerBody _ _ body = body
+mapTriggerBody _ _ _ body = body
 
 -- | Return the target relation for any supported DML event.
 dmlEventTarget :: DmlEvent -> NameRef

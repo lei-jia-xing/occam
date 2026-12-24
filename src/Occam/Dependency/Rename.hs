@@ -860,12 +860,13 @@ renameSourceReadColumns session catalog group rename viewKey relation =
 renameTriggerReadsAndBody ::
     (ReadFact -> ReadFact) ->
     (DmlEvent -> DmlEvent) ->
+    (NameRef -> NameRef) ->
     TriggerState ->
     TriggerState
-renameTriggerReadsAndBody renameRead renameEvent state =
+renameTriggerReadsAndBody renameRead renameEvent renameName state =
     state
         { triggerStateWhenReads = map renameRead (triggerStateWhenReads state)
-        , triggerStateBody = mapTriggerBody renameRead renameEvent (triggerStateBody state)
+        , triggerStateBody = mapTriggerBody renameRead renameEvent renameName (triggerStateBody state)
         }
 
 renameTriggerColumns ::
@@ -876,7 +877,7 @@ renameTriggerColumns ::
     TriggerState ->
     TriggerState
 renameTriggerColumns session catalog group rename state =
-    renameTriggerReadsAndBody renameRead renameEvent stateWithEvents
+    renameTriggerReadsAndBody renameRead renameEvent id stateWithEvents
     where
         stateWithEvents
             | maybe False (`Set.member` group) (triggerStateTable state) =
@@ -916,7 +917,7 @@ renameTriggerRelations session resolutionCatalog oldKey newKey state
     , TriggerInline effects <- triggerStateBody state
     , any shadowedTarget effects =
         state {triggerStateBody = TriggerOpaque}
-    | otherwise = renameTriggerReadsAndBody renameRead (mapDmlTarget renameTarget) state
+    | otherwise = renameTriggerReadsAndBody renameRead (mapDmlTarget renameTarget) renameTarget state
     where
         sqlite = sessDefaultRelationSchema session == Just SQLiteMain
         resolvesToOld ref = resolveRelationKeys session resolutionCatalog ref == [oldKey]

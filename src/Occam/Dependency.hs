@@ -166,6 +166,7 @@ import Occam.Dependency.Transaction (
     settleAutocommit,
  )
 import Occam.Dependency.Write (
+    mayAllocateMySQLLastInsertId,
     processColumnDefaults,
     processDataWrite,
     processHistoryPurge,
@@ -680,15 +681,7 @@ processOp scan sid op =
         MaySetMySQLLastInsertIdOp ->
             modify' (addTouch LastInsertIdHistoryKey)
         MayAllocateMySQLLastInsertIdOp target -> modify' \eval ->
-            let catalog = evalCatalog eval
-                keys = resolveRelationKeys (evalSession eval) catalog target
-                mayAllocate key = case Map.lookup key (catalogRelations catalog) of
-                    Nothing -> True
-                    Just rel ->
-                        relKind rel /= TableRelation
-                            || relOpaqueLike rel
-                            || any isTableCounter (Map.elems (relSequenceDefaults rel))
-             in if null keys || any mayAllocate keys then addTouch LastInsertIdHistoryKey eval else eval
+            if mayAllocateMySQLLastInsertId eval target then addTouch LastInsertIdHistoryKey eval else eval
         ReadFieldOp field -> modify' \eval -> addDeps (fieldReadDeps (evalSession eval) (evalCatalog eval) field) eval
         ReadCatalogOp -> modify' (addDeps (scanCatalogChanges scan))
         RecordSqliteStorageMutationOp -> pure ()

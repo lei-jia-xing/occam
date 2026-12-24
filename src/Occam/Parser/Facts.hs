@@ -448,6 +448,7 @@ triggerEffectsJson ops =
             [T.pack (show b) | TriggerBarrier b <- effects]
                 ++ [sessionEffectName s | TriggerSession s <- effects]
                 ++ ["sequence-write" :: T.Text | TriggerWriteSequence _ <- effects]
+                ++ ["may-allocate-last-insert-id" | TriggerMayAllocateMySQLLastInsertId _ <- effects]
 
 triggerWhenOf :: CatalogOp -> [ReadFact]
 triggerWhenOf (DefineTriggerOp t) = triggerWhenReads t

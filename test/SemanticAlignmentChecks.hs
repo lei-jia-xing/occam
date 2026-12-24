@@ -5225,8 +5225,10 @@ sqliteSemanticTests =
             (_, graph, deps, sliceSql) <- parseAndSlice SQLite attachedSQL 7
             assertBool "no GlobalScope fence on attached PRAGMA table_xinfo" (not (graphHasGlobalBarrier graph))
             assertEqual
-                "slice keeps ATTACH b, b.orders, ALTER b.orders, and PRAGMA"
-                (IntSet.fromList [3, 5, 6, 7])
+                -- Both attachments consume slots in the same connection quota;
+                -- neither main.noise nor the unrelated a.orders supplies metadata.
+                "slice keeps both attachment events but only b.orders metadata"
+                (IntSet.fromList [2, 3, 5, 6, 7])
                 deps
             assertEqual "slice reproduces live attached metadata rows" rows =<< execSqliteOrFail sliceSql
 
@@ -8625,7 +8627,30 @@ mysqlFamilyTriggerHeaderTests :: TestTree
 mysqlFamilyTriggerHeaderTests =
     testGroup
         "MySQL-family trigger header dependencies"
-        [ testCase "ordered CREATE keeps its prerequisite and retains the firing-time fence" $
+        [ testCase "trigger-local LAST_INSERT_ID allocation only fences possible allocators" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_
+                    [ ("CREATE TABLE log(v INT);", "INSERT INTO log VALUES(10);", False)
+                    , ("CREATE TABLE log(v INT AUTO_INCREMENT PRIMARY KEY);", "INSERT INTO log VALUES(10);", True)
+                    , ("CREATE TABLE log(v INT);", "INSERT INTO log VALUES(LAST_INSERT_ID());", True)
+                    , ("CREATE TABLE log(v INT);", "INSERT INTO log VALUES(LAST_INSERT_ID(99));", True)
+                    ]
+                    $ \(targetDDL, body, fenced) -> do
+                        let sql =
+                                BSC.unlines
+                                    [ "CREATE TABLE t(v INT);"
+                                    , targetDDL
+                                    , "CREATE TABLE noise(v INT);"
+                                    , "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW " <> body
+                                    , "INSERT INTO t VALUES(1);"
+                                    , "SELECT v FROM log;"
+                                    ]
+                        (parsed, graph, deps, _) <- parseAndSlice dialect sql 6
+                        assertBool "all statements parse" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                        assertEqual (show (dialect, body)) fenced (graphHasGlobalBarrier graph)
+                        assertBool "trigger activation retained" (all (`IntSet.member` deps) [4, 5])
+                        assertEqual "only a fence retains unrelated noise" fenced (IntSet.member 3 deps)
+        , testCase "ordered CREATE keeps its prerequisite and retains the firing-time fence" $
             forM_ [MySQL, MariaDB] \dialect -> do
                 let script =
                         "CREATE TABLE t(v INT);\nCREATE TABLE log(v INT);\nCREATE TABLE noise(v INT);\n"

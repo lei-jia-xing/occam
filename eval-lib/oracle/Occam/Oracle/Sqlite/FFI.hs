@@ -15,7 +15,7 @@ module Occam.Oracle.Sqlite.FFI (
     createSqliteConn,
     destroySqliteConn,
     dirtyConnCounter,
-    dirtyDeferWrite,
+    dirtyNeedsFresh,
     dirtyDml,
     dirtyNondet,
     dirtyPragma,
@@ -80,13 +80,13 @@ data SqliteConn = SqliteConn
     , scDmlTainted :: !(IORef Bool)
     }
 
-dirtyPragma, dirtyTemp, dirtyDml, dirtyConnCounter, dirtyNondet, dirtyDeferWrite :: CInt
+dirtyPragma, dirtyTemp, dirtyDml, dirtyConnCounter, dirtyNondet, dirtyNeedsFresh :: CInt
 dirtyPragma = 2
 dirtyTemp = 4
 dirtyDml = 8
 dirtyConnCounter = 16
 dirtyNondet = 32
-dirtyDeferWrite = 64
+dirtyNeedsFresh = 64
 
 maxPooledConns :: Int
 maxPooledConns = 16

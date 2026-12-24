@@ -49,8 +49,8 @@ import Occam.Oracle.Sqlite.FFI (
     createSqliteConn,
     destroySqliteConn,
     dirtyConnCounter,
-    dirtyDeferWrite,
     dirtyDml,
+    dirtyNeedsFresh,
     dirtyNondet,
     dirtyPragma,
     dirtyTemp,
@@ -170,7 +170,7 @@ matchCandidateOnConn remaining expectedBytes sql allowCkpt needTrace onFailingPr
         Right call ->
             let needsFresh =
                     ((tainted || smcUsedCkptDml call) && (dirty .&. dirtyConnCounter) /= 0)
-                        || (allowCkpt && (dirty .&. dirtyDeferWrite) /= 0)
+                        || (allowCkpt && (dirty .&. dirtyNeedsFresh) /= 0)
              in handleSqliteMatchCall
                     remaining
                     expectedBytes

@@ -305,7 +305,11 @@ checks =
         check "k AS x FROM t" "k AS x FROM u" [] "ALTER COLUMN k TYPE BIGINT" True
         check "k AS x FROM t" "j AS x FROM t" ["ALTER TABLE t RENAME COLUMN k TO z;"] "DROP COLUMN z" True
         check "j AS x FROM t" "k AS x FROM u" [] "ALTER COLUMN k TYPE BIGINT" False
-        check "k AS x FROM t" "j AS x FROM t" [] "DROP COLUMN k CASCADE" False
+        -- CASCADE releases a non-updatable view without needing its replacement.
+        check "min(k) AS x FROM t" "min(j) AS x FROM t" [] "DROP COLUMN k CASCADE" False
+        -- Replacing an automatically updatable view retains a possible prior
+        -- INSERT route; dropping k can remove the old view but not the new one.
+        check "k AS x FROM t" "j AS x FROM t" [] "DROP COLUMN k CASCADE" True
     , testCase "relation name reuse keeps the drop after replacing a copied definition" $ do
         let check dialect kind snapshot expected = do
                 let sql =

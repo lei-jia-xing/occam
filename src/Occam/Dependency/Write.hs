@@ -17,6 +17,7 @@ module Occam.Dependency.Write (
     transitiveSources,
     expandTrigger,
     processTriggerEffect,
+    mayAllocateMySQLLastInsertId,
     processDmlEvent,
     processSequenceWrite,
     processMariaSequenceUse,
@@ -1418,12 +1419,41 @@ applyTriggerBody sid policy = \case
     TriggerOpaque ->
         modify' (addBarrier (ScopedBarrier GlobalScope OpaqueTriggerBodyBarrier Nothing))
 
+-- | An unknown target cannot prove that its INSERT allocates no counter.
+mayAllocateMySQLLastInsertId :: Eval -> NameRef -> Bool
+mayAllocateMySQLLastInsertId eval target =
+    null keys || any mayAllocate keys
+    where
+        catalog = evalCatalog eval
+        keys = resolveRelationKeys (evalSession eval) catalog target
+        mayAllocate key = case Map.lookup key (catalogRelations catalog) of
+            Nothing -> True
+            Just rel ->
+                isNothing (relDefinition rel)
+                    || relKind rel /= TableRelation
+                    || relOpaqueLike rel
+                    || any isTableCounter (Map.elems (relSequenceDefaults rel))
+
 processTriggerEffect :: StatementId -> TriggerEffect -> State Eval ()
 processTriggerEffect sid effect =
     case effect of
         TriggerDml event -> processDmlEvent sid event
         TriggerRead readFact -> modify' (`processRead` readFact)
         TriggerWriteSequence write -> processSequenceWrite sid write
+        TriggerMayAllocateMySQLLastInsertId target ->
+            -- The connection restores LAST_INSERT_ID on leaving a trigger.
+            -- A possible allocation can affect other statements in its body.
+            modify' $ \eval ->
+                if mayAllocateMySQLLastInsertId eval target
+                    then
+                        addBarrier
+                            ( ScopedBarrier
+                                GlobalScope
+                                UnsupportedTriggerBodyBarrier
+                                (Just "trigger-local LAST_INSERT_ID allocation")
+                            )
+                            eval
+                    else eval
         TriggerSession sessionEffect ->
             modify' $ \eval ->
                 let (eval', _) = applySessionEffects sid [sessionEffect] eval
