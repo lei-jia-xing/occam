@@ -44,6 +44,8 @@ module Occam.Core.Schema (
     QueryOutputTypeBinding (..),
     TableRollbackPolicy (..),
     tableRollbackFromTransactional,
+    uncertainRowRollback,
+    mysqlDefaultEngineSetting,
     TableLike (..),
     TableLikePolicy (..),
     LikeSourceCheck (..),
@@ -352,11 +354,20 @@ data TableRollbackPolicy
     | RollbackDefinitionKeepRows
     | KeepDefinitionRollbackRows
     | KeepDefinitionAndRows
+    | RollbackDefinitionMaybeRows
+    | KeepDefinitionMaybeRows
     deriving (Eq, Show)
 
 tableRollbackFromTransactional :: Bool -> TableRollbackPolicy
 tableRollbackFromTransactional True = RollbackDefinitionAndRows
 tableRollbackFromTransactional False = KeepDefinitionAndRows
+
+-- A rejected conversion leaves the original engine in place.
+uncertainRowRollback :: Bool -> TableRollbackPolicy
+uncertainRowRollback temporary = if temporary then KeepDefinitionMaybeRows else RollbackDefinitionMaybeRows
+
+mysqlDefaultEngineSetting :: Bool -> Text
+mysqlDefaultEngineSetting temporary = if temporary then "default_tmp_storage_engine" else "default_storage_engine"
 
 {- | A SQLite ordinary table's storage key. The alias or WITHOUT ROWID
 key names come from the existing primary-key constraints.
@@ -382,7 +393,8 @@ data SqliteVirtualModule = SqliteVirtualModule | SqliteVirtualBacking !NameRef
 data TableDef = TableDef
     { tableName :: !Name
     , tableTemporary :: !Bool
-    , tableRollbackPolicy :: !TableRollbackPolicy
+    , tableRollbackPolicy :: !(Maybe TableRollbackPolicy)
+    -- ^ Nothing binds the MySQL-family session engine at CREATE time.
     , tableColumns :: ![ColumnDef]
     , tableConstraints :: ![Constraint]
     , tableSources :: ![ReadFact]
@@ -910,6 +922,7 @@ data AlterChange
     | DropIndexChange !Ident
     | -- | Column name, action detail, referenced columns, repositions column order, catalog effect.
       AlterColumn !Ident !Text ![Ident] !Bool !ColumnAlteration
+    | AlterStorageEngine
     | OtherChange !Text
     deriving (Eq, Show)
 

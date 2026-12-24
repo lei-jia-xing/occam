@@ -7684,20 +7684,35 @@ mysqlFamilyEngineRollbackTests =
                     [(GlobalScope, UnmodeledStorageEngineRollbackBarrier)]
                     [(barrierScope b, barrierReason b) | b <- factBarriers unknown]
                 assertBool "do not prune either the write or rollback" (all (`IntSet.member` deps) [4, 5])
-            , testCase "unmodeled ALTER ENGINE preserves later transaction effects" $ do
+            , testCase "converted or session-selected engines keep their writes and rollback together" $ do
+                let cases =
+                        [ ["CREATE TABLE t(a int) ENGINE=MyISAM;", "ALTER TABLE t ENGINE=InnoDB;"]
+                        , ["CREATE TABLE t(a int) ENGINE=InnoDB;", "ALTER TABLE t ENGINE=MEMORY;"]
+                        , ["SET SESSION default_storage_engine=MEMORY;", "CREATE TABLE t(a int);"]
+                        ]
+                forM_ cases \setup -> do
+                    let sql =
+                            BSC.unlines
+                                (setup ++ ["START TRANSACTION;", "INSERT INTO t VALUES(7);", "ROLLBACK;", "SELECT count(*) FROM t;"])
+                    (parsed, graph, _, _) <- parseAndSlice dialect sql 6
+                    assertEqual
+                        "actual relaxed graph retains both possible row histories"
+                        (IntSet.fromList [1 .. 6])
+                        (fst (relaxedBackwardSlice sql parsed graph 6))
+            , testCase "a change of engine does not pin unrelated row history" $ do
                 let sql =
                         BSC.unlines
-                            [ "CREATE TABLE t(a int) ENGINE=MyISAM;"
+                            [ "CREATE TABLE u(a int) ENGINE=InnoDB;"
+                            , "INSERT INTO u VALUES(99);"
+                            , "CREATE TABLE t(a int) ENGINE=MEMORY;"
                             , "ALTER TABLE t ENGINE=InnoDB;"
                             , "START TRANSACTION;"
-                            , "INSERT INTO t VALUES (7);"
+                            , "INSERT INTO t VALUES(7);"
                             , "ROLLBACK;"
                             , "SELECT count(*) FROM t;"
                             ]
-                (_, graph, deps, _) <- parseAndSlice dialect sql 6
-                assertBool
-                    "keep conversion and later transaction intact"
-                    (graphHasGlobalBarrier graph && all (`IntSet.member` deps) [2 .. 5])
+                (parsed, graph, _, _) <- parseAndSlice dialect sql 8
+                assertBool "u is not needed" (not (IntSet.member 2 (fst (relaxedBackwardSlice sql parsed graph 8))))
             ]
         | dialect <- [MySQL, MariaDB]
         ]

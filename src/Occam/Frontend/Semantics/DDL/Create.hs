@@ -12,6 +12,7 @@ module Occam.Frontend.Semantics.DDL.Create (
     columnDefinition,
     columnDefinitionTypeRefs,
     tableDefinition,
+    mysqlEngineOption,
     createTableFacts,
     createViewFacts,
     createIndexFacts,
@@ -434,11 +435,12 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
                 else cols0
         rollbackPolicy = case mysqlEngineRollback ctx ct of
             Just NonTransactionalEngine
-                | temporary -> Core.KeepDefinitionAndRows
-                | otherwise -> Core.RollbackDefinitionKeepRows
+                | temporary -> Just Core.KeepDefinitionAndRows
+                | otherwise -> Just Core.RollbackDefinitionKeepRows
             Just TransactionalEngine
-                | temporary -> Core.KeepDefinitionRollbackRows
-            _ -> tableRollbackPolicyFor ctx temporary
+                | temporary -> Just Core.KeepDefinitionRollbackRows
+            Nothing | ctxDialect ctx `elem` [MySQL, MariaDB] -> Nothing
+            _ -> Just (tableRollbackPolicyFor ctx temporary)
     pure
         Core.TableDef
             { Core.tableName = name
@@ -526,26 +528,30 @@ tableRollbackPolicyFor ctx temporary =
 
 data MySqlEngineRollback = TransactionalEngine | NonTransactionalEngine | UnknownEngine
 
-{- | Only classify explicit, known storage engine names. Omission leaves
-the dialect's existing default policy unchanged.
--}
+-- Omission is distinct from an explicit but unmodeled engine.
 mysqlEngineRollback :: AnalysisContext -> AST.CreateTable -> Maybe MySqlEngineRollback
 mysqlEngineRollback ctx ct
     | ctxDialect ctx `notElem` [MySQL, MariaDB] = Nothing
     | otherwise = case engineOptions of
         [] -> Nothing
-        [Just (L _ expr)] -> Just $ case T.toCaseFold <$> engineName expr of
-            Just "innodb" -> TransactionalEngine
-            Just "myisam" -> NonTransactionalEngine
-            Just "memory" -> NonTransactionalEngine
-            _ -> UnknownEngine
+        [opt] -> Just (engineRollback opt)
         _ -> Just UnknownEngine
     where
-        engineOptions =
-            [ AST.tableOptionValue opt
-            | L _ opt <- AST.createTableOptions ct
-            , tableOptionWords opt == ["ENGINE"]
-            ]
+        engineOptions = [opt | L _ opt <- AST.createTableOptions ct, tableOptionWords opt == ["ENGINE"]]
+
+mysqlEngineOption :: AST.TableOption -> Bool
+mysqlEngineOption opt =
+    tableOptionWords opt == ["ENGINE"] && case engineRollback opt of
+        UnknownEngine -> False
+        _ -> True
+
+engineRollback :: AST.TableOption -> MySqlEngineRollback
+engineRollback opt = case T.toCaseFold <$> (AST.tableOptionValue opt >>= engineName . locValue) of
+    Just "innodb" -> TransactionalEngine
+    Just "myisam" -> NonTransactionalEngine
+    Just "memory" -> NonTransactionalEngine
+    _ -> UnknownEngine
+    where
         engineName (AST.ExprColumn (L _ (AST.Name [L _ part]))) = Just (unquoteNamePart part)
         engineName (AST.ExprLiteral literal) = decodeStringLiteral literal
         engineName _ = Nothing
@@ -1508,7 +1514,7 @@ virtualTableDefinition ctx cvt name temporary =
     Core.TableDef
         { Core.tableName = name
         , Core.tableTemporary = temporary
-        , Core.tableRollbackPolicy = tableRollbackPolicyFor ctx temporary
+        , Core.tableRollbackPolicy = Just (tableRollbackPolicyFor ctx temporary)
         , Core.tableColumns = []
         , Core.tableConstraints = []
         , Core.tableSources = []

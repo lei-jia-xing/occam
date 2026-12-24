@@ -816,6 +816,16 @@ setNamedVariableEffects ctx setScope values name =
                     name
                     "foreign_keys"
                     Core.SetForeignKeyChecks
+        key
+            | ctxDialect ctx `elem` [MySQL, MariaDB]
+            , key `elem` map Core.mysqlDefaultEngineSetting [False, True]
+            , Just scope <- systemVarScope name setScope ->
+                sessionEffects
+                    [ Core.SetVariable
+                        scope
+                        (Core.Name [Core.Ident key])
+                        (maybe Core.SessionDefault (exprValue ctx) (listToMaybe values))
+                    ]
         "autocommit" ->
             setBooleanVariableEffects
                 setScope

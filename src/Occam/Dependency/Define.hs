@@ -81,9 +81,11 @@ import Occam.Core.Schema (
     ViewDef (..),
     ViewInsertProjection (..),
     ViewReadEffect (ObserveLiveCatalog),
+    mysqlDefaultEngineSetting,
     nameText,
     scanOrderReadCandidate,
     tableLikeReads,
+    uncertainRowRollback,
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
@@ -208,7 +210,7 @@ import Occam.Dependency.State (
     ScanState,
     SequenceKey (..),
     SequenceState (..),
-    SessionState (sessDefaultRelationSchema, sessSequenceTables),
+    SessionState (sessDefaultRelationSchema, sessSequenceTables, sessVariables),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
@@ -511,9 +513,15 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relOnCommitFrameId = case tableOnCommit definition >>= onCommitAction of
             Just OnCommitDrop -> frameId
             _ -> Nothing
-        , relRollbackPolicy = tableRollbackPolicy definition
+        , relRollbackPolicy = fromMaybe sessionEnginePolicy (tableRollbackPolicy definition)
         }
     where
+        declaredTemporary = tableTemporary definition
+        sessionEnginePolicy
+            | Map.member (mysqlDefaultEngineSetting declaredTemporary) (sessVariables session) =
+                uncertainRowRollback declaredTemporary
+            | declaredTemporary = KeepDefinitionMaybeRows
+            | otherwise = RollbackDefinitionAndRows
         -- Parent columns are stored separately. A local column's ordinal
         -- remains unknown even if the child is subsequently detached.
         completeOrder =
@@ -659,6 +667,8 @@ mysqlLikeSnapshot sid target catalog source initial =
         -- The destination selects the lifetime of the definition, while
         -- the storage engine of the source determines row rollback.
         policy
+            | relRollbackPolicy source `elem` [RollbackDefinitionMaybeRows, KeepDefinitionMaybeRows] =
+                uncertainRowRollback (relationKeyTemp target)
             | relRollbackPolicy source == RollbackDefinitionKeepRows =
                 if relationKeyTemp target then KeepDefinitionAndRows else RollbackDefinitionKeepRows
             | relationKeyTemp target = KeepDefinitionRollbackRows

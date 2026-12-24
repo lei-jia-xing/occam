@@ -1062,6 +1062,7 @@ breakingAlterChange = \case
     AddConstraint {} -> Nothing
     RenameConstraint {} -> Nothing
     ValidateConstraint {} -> Nothing
+    AlterStorageEngine -> Nothing
     OtherChange _ -> Nothing
 
 breakingAlterColumn :: BreakingAlter -> Maybe Ident

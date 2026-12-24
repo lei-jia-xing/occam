@@ -66,7 +66,7 @@ factOp fact =
                 TableDef
                     { tableName = Name [Ident name]
                     , tableTemporary = False
-                    , tableRollbackPolicy = RollbackDefinitionAndRows
+                    , tableRollbackPolicy = Just RollbackDefinitionAndRows
                     , tableColumns =
                         [ColumnDef (Ident "id") False NoColumnDefault False [] [] []]
                     , tableConstraints = []
