@@ -133,6 +133,7 @@ import Occam.Dependency.Query (
     viewSourcesBound,
  )
 import Occam.Dependency.Resolve (
+    duckViewOwnerNames,
     possibleDuckRelationOwner,
     relationFallbackKey,
     resolveRelationKeys,
@@ -248,9 +249,30 @@ processRead = processReadWith Nothing resolveRelationKeys
 -- A macro expansion mutates sequence provenance at the invoking statement,
 -- never at CREATE. Stored views and direct calls share this execution path.
 processMacroCall :: ReadMode -> DuckMacroCall -> Eval -> Eval
-processMacroCall = callMacro processRead write replayStoredReadEffect
+processMacroCall = processMacroCallIn Nothing
+
+processMacroCallIn :: Maybe RelationKey -> ReadMode -> DuckMacroCall -> Eval -> Eval
+processMacroCallIn scope = callMacro readInput write replay scope
     where
-        write current effect = execState (processSequenceWrite (evalCurrentStatement current) effect) current
+        readInput = case scope of
+            Nothing -> processRead
+            Just owner -> processReadWith (Just owner) (scopedInputs owner)
+        -- Use the established relation resolver, plus known owner candidates
+        -- for attached catalogs. Scope never changes the live session.
+        scopedInputs owner session catalog ref =
+            Set.toList $
+                Set.fromList
+                    ( resolveViewSourceKeys owner session catalog ref
+                        ++ [ key
+                           | name <- duckViewOwnerNames (Just owner) ref
+                           , let key = RelationKey False name
+                           , Map.member key (catalogRelations catalog)
+                           ]
+                    )
+        write current effect = case scope of
+            Nothing -> execState (processSequenceWrite (evalCurrentStatement current) effect) current
+            Just _ -> replayViewSequence scope ReadData (sequenceWriteTarget effect) (Just effect) current
+        replay mode current effect = replayViewReadEffect Set.empty mode current (scope, effect)
 
 -- Binding a DuckDB view can re-infer its output type from a live variable.
 -- Do not execute a deferred sequence write merely to describe that type.
@@ -264,7 +286,7 @@ replayViewReadEffect ::
     Set ReadFact -> ReadMode -> Eval -> (Maybe RelationKey, ViewReadEffect) -> Eval
 replayViewReadEffect seen mode current (scope, effect) = case effect of
     ReadDuckVariable name -> addBarrier (userVariableReadBarrier name) current
-    ExpandDuckMacro call -> processMacroCall mode call current
+    ExpandDuckMacro call -> processMacroCallIn scope mode call current
     ReadDuckSequence ref -> replayViewSequence scope mode ref Nothing current
     WriteStoredSequence write ->
         replayViewSequence scope mode (sequenceWriteTarget write) (Just write) current
@@ -298,19 +320,8 @@ replayViewSequence scope mode ref write current =
         -- Use the stored owner's canonical schema/catalog key directly;
         -- passing a local-schema spelling back through the reader's binder
         -- can reinterpret it in the wrong attached catalog.
-        scopedNames =
-            case (nameParts . relationKeyName <$> scope, ref) of
-                (Just [schema, _], NameRef (Name [part]) False) ->
-                    [Name [schema, part], Name [Ident "main", part]]
-                (Just [_, _], NameRef (Name [schema, part]) False) ->
-                    [Name [schema, part]]
-                (Just [db, schema, _], NameRef (Name [part]) False) ->
-                    [Name [db, schema, part], Name [db, Ident "main", part]]
-                (Just [db, _, _], NameRef (Name [schema, part]) False) ->
-                    [Name [db, schema, part]]
-                _ -> []
         scopedCandidates =
-            [(NameRef name False, SequenceKey False name) | name <- scopedNames]
+            [(NameRef name False, SequenceKey False name) | name <- duckViewOwnerNames scope ref]
         candidates = scopedCandidates ++ [(ref, key) | key <- resolveSequenceKeys session catalog ref]
         bindings =
             [ (candidate, key)
@@ -451,6 +462,7 @@ liveRelationReadEffects parent session catalog fact keys = go Set.empty [(parent
                                 Set.insert ObserveLiveCatalog (relDeferredReadEffects rel)
                             | otherwise = relDeferredReadEffects rel
                         scopeEffect effect = case effect of
+                            ExpandDuckMacro {} -> (viewScope enclosing key, effect)
                             ReadDuckSequence {} -> (viewScope enclosing key, effect)
                             WriteStoredSequence {} -> (viewScope enclosing key, effect)
                             _ -> (Nothing, effect)

@@ -63,6 +63,27 @@ duckdbSliceTests replay =
             (parsed, graph, _, _) <- parseAndSlice DuckDB sql 5
             let (kept, _) = relaxedBackwardSlice sql parsed graph 5
             assertEqual "an attempted replacement may fail at bind time" [1 .. 5] (IntSet.toList kept)
+        , testCase "a rejected view definition keeps possible live bodies" do
+            let table = "CREATE TABLE src(i INT);"
+                view = "CREATE VIEW v AS SELECT i FROM src;"
+                bad = "CREATE OR REPLACE VIEW v AS SELECT badcol;"
+                write = "INSERT INTO src VALUES(41);"
+                readView = "SELECT * FROM v;"
+                check statements = do
+                    let sql = BSC.unlines statements
+                        root = length statements
+                    (parsed, graph, _, _) <- parseAndSlice DuckDB sql root
+                    assertEqual "keep the surviving body and its execution" [1 .. root] $
+                        IntSet.toList (fst (relaxedBackwardSlice sql parsed graph root))
+            check [table, view, bad, write, readView]
+            check [table, "CREATE VIEW v AS SELECT badcol;", view, write, readView]
+            check
+                [ "CREATE SEQUENCE s START 17;"
+                , "CREATE VIEW v AS SELECT nextval('s') AS i;"
+                , bad
+                , readView
+                , "SELECT coalesce(last_value,-1) FROM duckdb_sequences() WHERE sequence_name='s';"
+                ]
         , testCase "a failed first CREATE does not occupy the macro slot" do
             let sql = BSC.unlines ["CREATE MACRO f() AS missing_column;", "CREATE MACRO f() AS 41;", "SELECT f();"]
             (parsed, graph, _, _) <- parseAndSlice DuckDB sql 3
@@ -93,6 +114,26 @@ duckdbSliceTests replay =
             checkSlice [seqStmt, viewDef, "DESCRIBE v;", obs] [1, 2, 4] [[Number (-1)]]
             checkSlice [seqStmt, viewDef, "SELECT x FROM v;", obs] [1 .. 4] [[Number 17]]
             checkSlice [seqStmt, viewDef, "SELECT x FROM v;", "SELECT currval('s');"] [1 .. 4] [[Number 17]]
+        , testCase "stored views expand macros in the owner scope, not the definition or reader session" do
+            let prefix =
+                    [ "CREATE SCHEMA a;"
+                    , "CREATE SCHEMA b;"
+                    , "CREATE SEQUENCE a.s START 17;"
+                    , "CREATE SEQUENCE b.s START 91;"
+                    , "SET schema='a';"
+                    , "CREATE MACRO tick() AS nextval('s');"
+                    , "CREATE VIEW a.v AS SELECT tick() AS x;"
+                    , "SET schema='b';"
+                    , "CREATE MACRO tick() AS nextval('s');"
+                    ]
+                statements = prefix ++ ["SELECT * FROM a.v;", "SELECT currval('a.s');"]
+                sql = BSC.unlines statements
+                root = length statements
+            (parsed, graph, _, _) <- parseAndSlice DuckDB sql root
+            let (kept, sliced) = relaxedBackwardSlice sql parsed graph root
+            assertBool "the read of a.v can advance a.s" (IntSet.member 10 kept)
+            forM_ replay $ \execute -> forM_ [sql, sliced] $ \source ->
+                assertEqual (BSC.unpack source) [[Number 17]] =<< execute source
         , testCase "a macro in a column DEFAULT writes only when the insert requests it" do
             let seqStmt = "CREATE SEQUENCE s START 41;"
                 tick = "CREATE MACRO tick() AS nextval('s');"

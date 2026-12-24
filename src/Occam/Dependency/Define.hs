@@ -1154,6 +1154,37 @@ bindInsertProjection catalog sources definition = do
                 pairs = [(out, col) | (Just out, Just col) <- zip outputs (map snd slots)]
              in (sequence outputs, pairs)
 
+-- Binding a DuckDB view can fail without replacing the old body. Reads
+-- must then observe either body's live inputs, not their values at CREATE.
+possibleDuckView :: RelationState -> RelationState -> RelationState
+possibleDuckView old new =
+    new
+        { relCreationFallbacks = relCreationFallbacks old <> relCreationFallbacks new
+        , relSources = relSources old <> relSources new
+        , relUnresolvedSources = relUnresolvedSources old <> relUnresolvedSources new
+        , relSourceReads = both relSourceReads
+        , relFieldCandidates = both relFieldCandidates
+        , relViewTypeNames = both relViewTypeNames
+        , relViewBindDeps = relViewBindDeps old <> relViewBindDeps new
+        , relDeferredReadEffects = relDeferredReadEffects old <> relDeferredReadEffects new
+        , relDeferredSequenceEffects = relDeferredSequenceEffects old || relDeferredSequenceEffects new
+        , relColumnShape = agreed relColumnShape (UnorderedColumns Set.empty)
+        , relInsertProjection = agreed relInsertProjection Nothing
+        , relViewCountsRows = relViewCountsRows old && relViewCountsRows new
+        , relViewHasConstantRowProjection =
+            relViewHasConstantRowProjection old && relViewHasConstantRowProjection new
+        , relColumnLineage = agreed relColumnLineage []
+        , relConditionColumns = both relConditionColumns
+        }
+    where
+        both :: (Ord a) => (RelationState -> [a]) -> [a]
+        both field = Set.toList (Set.fromList (field old ++ field new))
+
+        agreed :: (Eq a) => (RelationState -> a) -> a -> a
+        agreed field unknown
+            | field old == field new = field new
+            | otherwise = unknown
+
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()
 processDefineView sid definition =
@@ -1288,7 +1319,15 @@ processDefineView sid definition =
                     kind
                     existing
                     (insertRelation key rel (clearRelationObjects key catalog))
+            possibleView
+                | Just DuckDBMain <- sessDefaultRelationSchema session
+                , Just old <- existing
+                , kind == ViewRelation
+                , relKind old == ViewRelation =
+                    Just (install (possibleDuckView old relation))
+                | otherwise = Nothing
             afterReplacement
+                | Just possible <- possibleView = possible
                 | viewOrReplace definition
                 , bindSources
                 , Just old <- existing
@@ -1324,9 +1363,9 @@ processDefineView sid definition =
                 Just barrier -> addBarrier barrier eval2
                 Nothing
                     | viewIfNotExists definition && (isJust existing || not (Set.null occupant)) ->
-                        addDeps occupant eval2
+                        addDeps occupant (eval2 {evalCatalog = fromMaybe catalog possibleView})
                     | Just barrier <- duckDBRelationCreationConflict session kind (viewOrReplace definition) existing ->
-                        addBarrier barrier eval2
+                        addBarrier barrier (eval2 {evalCatalog = fromMaybe catalog possibleView})
                     | otherwise ->
                         installInFreeSqliteSlot key eval $
                             protectSequenceSlot
