@@ -22,7 +22,7 @@ import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -192,7 +192,14 @@ import Occam.Dependency.State (
     removeShapeColumns,
     ruleBindings,
  )
-import Occam.Dependency.State.Catalog (recordDetachedColumnDeps)
+import Occam.Dependency.State.Catalog (
+    definitionOrigins,
+    definitionStateDeps,
+    indexOrigins,
+    recordDetachedColumnDeps,
+    sequenceOrigins,
+    triggerOrigins,
+ )
 import Occam.Dependency.Write (applyParentActions)
 import Optics.Core ((%~), (&))
 
@@ -349,15 +356,6 @@ alreadyReleasedOwnedObject scan sid session catalog object = case object of
     _ -> False
     where
         vacant = exactReleasedObjectStillVacant scan sid session catalog
-
--- | Statement dependencies recorded by a definition and its last rollback.
-definitionDeps :: Maybe StatementId -> Maybe StatementId -> Set StatementId
-definitionDeps definition restoredBy =
-    Set.fromList (catMaybes [definition, restoredBy])
-
-definitionStateDeps :: DefinitionState -> Set StatementId
-definitionStateDeps state =
-    definitionDeps (definitionStatement state) (definitionRestoredBy state)
 
 -- | Delete named type or schema definitions from a catalog map.
 deleteDefinitions :: [Name] -> Map.Map Name a -> Map.Map Name a
@@ -883,7 +881,7 @@ dropKnownIndex sid reference eval = do
             , ownedDelete = \key -> releaseNamedObject (evalSession eval) sid (OwnedIndex key) . deleteIndex key
             , ownedTouches = indexTouchKeys
             , ownedTable = indexStateTable
-            , ownedDeps = \state -> definitionDeps (indexDefinition state) (indexRestoredBy state)
+            , ownedDeps = indexOrigins
             , ownedDetach = \key state rel ->
                 rememberReleasedIndexColumns (evalSession eval) sid state $
                     rememberIndexDrop
@@ -901,7 +899,7 @@ dropTrigger sid reference =
             , ownedDelete = \key -> recordOwnedRelease sid (OwnedTrigger key) . deleteTrigger key
             , ownedTouches = triggerTouchKeys
             , ownedTable = triggerStateTable
-            , ownedDeps = \state -> definitionDeps (triggerDefinition state) (triggerRestoredBy state)
+            , ownedDeps = triggerOrigins
             , ownedDetach = \key _ rel ->
                 rel
                     { relTriggers = Set.delete key (relTriggers rel)
@@ -1429,7 +1427,7 @@ removeDroppedColsStats mSid droppedCols hadTableRef relKey rel catalog =
                 ++ concatMap (\sName -> statsTouchKeys sName (Just relKey)) dropStats
                 ++ concatMap (\idxKey -> indexTouchKeys idxKey (Just relKey)) dropIndexes
         relDeps =
-            definitionDeps (relDefinition rel) (relRestoredBy rel)
+            definitionOrigins (relDefinition rel) (relRestoredBy rel)
                 `Set.union` (if hadTableRef then relationConstraintDeps catalog rel else Set.empty)
                 `Set.union` Set.unions
                     [ Map.findWithDefault Set.empty col (relColumnWrites rel)
@@ -1441,7 +1439,7 @@ removeDroppedColsStats mSid droppedCols hadTableRef relKey rel catalog =
                     , Just st <- [Map.lookup sName (catalogStatistics catalog)]
                     ]
                 `Set.union` Set.unions
-                    [ definitionDeps (indexDefinition st) (indexRestoredBy st)
+                    [ indexOrigins st
                     | idxKey <- dropIndexes
                     , Just st <- [Map.lookup idxKey (catalogIndexes catalog)]
                     ]
@@ -1712,18 +1710,18 @@ schemaContentsDeps session catalog contents =
         , Just relation <- [lookupRelation catalog relationKey]
         ]
         `Set.union` Set.unions
-            [ definitionDeps (Just (macroDefinition state)) (macroRestoredBy state)
+            [ definitionOrigins (Just (macroDefinition state)) (macroRestoredBy state)
             | (kind, key) <- contentsMacros contents
             , Just state <- [Map.lookup kind (catalogDuckMacros catalog) >>= Map.lookup key]
             ]
         `Set.union` Set.unions
-            [ definitionDeps (sequenceDefinition state) (sequenceRestoredBy state)
+            [ sequenceOrigins state
                 `Set.union` sequenceWrites state
             | sequenceKey <- contentsSequences contents
             , Just state <- [Map.lookup sequenceKey (catalogSequences catalog)]
             ]
         `Set.union` Set.unions
-            [ definitionDeps (indexDefinition state) (indexRestoredBy state)
+            [ indexOrigins state
                 `Set.union` maybe
                     Set.empty
                     (relationAllDeps session catalog)
@@ -1732,7 +1730,7 @@ schemaContentsDeps session catalog contents =
             , Just state <- [Map.lookup indexKey (catalogIndexes catalog)]
             ]
         `Set.union` Set.unions
-            [ definitionDeps (triggerDefinition state) (triggerRestoredBy state)
+            [ triggerOrigins state
                 `Set.union` maybe
                     Set.empty
                     (relationAllDeps session catalog)

@@ -193,7 +193,7 @@ import Occam.Dependency.State (
     viewInsertRoutes,
     writeSignature,
  )
-import Occam.Dependency.State.Catalog (storageProofCurrent)
+import Occam.Dependency.State.Catalog (storageProofCurrent, triggerOrigins)
 import Optics.Core ((%~), (&))
 
 -- Write-state application.
@@ -1360,7 +1360,7 @@ expandTrigger sid policy triggerKey = do
                                 }
                      in addTouches
                             (triggerTouchKeys triggerKey tableKey)
-                            (addDeps (Set.fromList (catMaybes [triggerDefinition trigger, triggerRestoredBy trigger])) eval1)
+                            (addDeps (triggerOrigins trigger) eval1)
                 modify' $ \current -> Foldable.foldl' processRead current (triggerStateWhenReads trigger)
                 applyTriggerBody sid policy (triggerStateBody trigger)
         _ -> pure ()
