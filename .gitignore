@@ -4,6 +4,17 @@ dist-*
 cabal.project.local
 .ghc.environment.*
 
+# Generated local Buck2 graph and machine-specific output
+/.buckconfig
+/.buckconfig.local
+/PACKAGE
+/BUCK
+/BUCK.cabal.bzl
+/buck2/
+/cabal-buck2/
+/third-party/haskell/
+/buck-out/
+
 # GHC outputs
 *.o
 *.hi

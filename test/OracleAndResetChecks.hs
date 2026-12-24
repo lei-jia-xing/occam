@@ -1,7 +1,6 @@
 module OracleAndResetChecks (tests) where
 
-import Control.Exception (bracket, try)
-import Control.Exception.Safe (SomeException)
+import Control.Exception (bracket)
 import Control.Monad (forM_, when)
 import Data.Aeson (Object, Value (..), eitherDecodeStrict')
 import Data.Aeson.KeyMap qualified as KM
@@ -13,26 +12,24 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Occam.Harness.DbmsExec (decodeExitCode)
+import Occam.Harness.DbmsExec (decodeExitCode, resolveRepoBinary)
 import System.Directory (
     createDirectoryIfMissing,
     doesDirectoryExist,
     doesFileExist,
-    findExecutable,
     getCurrentDirectory,
     getTemporaryDirectory,
     removeDirectoryRecursive,
  )
-import System.Environment (getEnvironment, getExecutablePath, lookupEnv)
+import System.Environment (getEnvironment, getExecutablePath)
 import System.Exit (ExitCode (ExitSuccess))
-import System.FilePath (joinPath, splitDirectories, takeDirectory, (</>))
+import System.FilePath (isAbsolute, (</>))
 import System.Posix.Temp (mkdtemp)
 import System.Process (
     CreateProcess (..),
     env,
     proc,
     readCreateProcessWithExitCode,
-    readProcess,
  )
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
@@ -41,7 +38,14 @@ tests :: TestTree
 tests =
     testGroup
         "Harness Reset & Crash Oracle"
-        [ testCase "reset postgres uses PGHOST, sets PGPASSWORD, and avoids SQL interpolation" do
+        [ testCase "resolve the harness executable rather than the running test binary" do
+            harnessBin <- findOccamHarnessBin
+            assertBool "resolved executable is absolute" (isAbsolute harnessBin)
+            own <- getExecutablePath
+            assertBool "resolved the harness, not occam-test" (harnessBin /= own)
+            resolved <- resolveRepoBinary (Just harnessBin) "OCCAM_HARNESS_BIN" "occam-harness"
+            assertEqual "explicit override resolves the same executable" (Right harnessBin) resolved
+        , testCase "reset postgres uses PGHOST, sets PGPASSWORD, and avoids SQL interpolation" do
             harnessBin <- findOccamHarnessBin
             withTempDir "occam-reset-pg" \td -> do
                 let argsFile = td </> "args.txt"
@@ -618,41 +622,8 @@ tests =
 
 findOccamHarnessBin :: IO FilePath
 findOccamHarnessBin = do
-    mEnv <- lookupEnv "OCCAM_HARNESS_BIN"
-    case mEnv of
-        Just p | not (null p) -> doesFileExist p >>= \ok -> if ok then pure p else searchSibling
-        _ -> searchSibling
-    where
-        searchSibling = do
-            exe <- getExecutablePath
-            let dirs = splitDirectories exe
-                mNix = takeDirectory (takeDirectory (takeDirectory exe)) </> "occam-harness" </> "occam-harness"
-                cabalCandidate = joinPath (replaceSubDirs dirs)
-            nixOk <- doesFileExist mNix
-            if nixOk
-                then pure mNix
-                else do
-                    cabalOk <- doesFileExist cabalCandidate
-                    if cabalOk
-                        then pure cabalCandidate
-                        else do
-                            mPath <- findExecutable "occam-harness"
-                            case mPath of
-                                Just found -> pure found
-                                Nothing -> do
-                                    res <-
-                                        try (readProcess "cabal" ["list-bin", "exe:occam-harness"] "") :: IO (Either SomeException String)
-                                    case res of
-                                        Right out -> do
-                                            let p = trimStr out
-                                            ok <- doesFileExist p
-                                            if ok then pure p else assertFailure "occam-harness binary not found"
-                                        Left _ -> assertFailure "occam-harness binary not found"
-
-        replaceSubDirs [] = []
-        replaceSubDirs ("t" : "occam-test" : rest) = "x" : "occam-harness" : replaceSubDirs rest
-        replaceSubDirs ["occam-test", "occam-test"] = ["occam-harness", "occam-harness"]
-        replaceSubDirs (x : xs) = x : replaceSubDirs xs
+    result <- resolveRepoBinary Nothing "OCCAM_HARNESS_BIN" "occam-harness"
+    either assertFailure pure result
 
 cleanEnv :: FilePath -> [(String, String)] -> IO [(String, String)]
 cleanEnv mockDir extras = do

@@ -1,9 +1,17 @@
-.PHONY: all build build-check cabal-check test parser-check syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check harness-check census-check proof-check check hooks dev example clean completions install-completions
+.PHONY: all build buck2-gen buck2-test build-check cabal-check test parser-check syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check harness-check census-check proof-check check hooks dev example clean completions install-completions
 
 all: build
 
 build:
 	cabal build
+
+# Generate the local graph from the canonical Cabal manifest. Re-run after
+# changing package dependencies or components.
+buck2-gen:
+	cabal buck2 --enable-tests --enable-benchmarks --with-gcc="$$(command -v gcc)"
+
+buck2-test:
+	buck2 test //:occam-test -- --env "PATH=$$PATH" --env "OCCAM_DUCKDB_LIB=$$OCCAM_DUCKDB_LIB" --env "OCCAM_PG_QUERY_LIB=$$OCCAM_PG_QUERY_LIB"
 
 build-check:
 	cabal build all --enable-tests --enable-benchmarks

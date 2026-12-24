@@ -61,9 +61,15 @@
             echo "Occam dev environment ready (GHC $(ghc --numeric-version), Cabal $(cabal --numeric-version))"
           '';
           dhallInputs = with pkgs; [ dhall dhall-json ];
+          # The Buck2 generator still uses Cabal to solve dependencies.
+          # Keep the Cabal fallback on Darwin, where the experimental
+          # Haskell per-module workflow has not been validated.
+          buildTools =
+            if pkgs.stdenv.hostPlatform.isLinux
+            then pkgs.callPackage ./nix/buck2-tools.nix { }
+            else [ pkgs.cabal-install ];
           baseInputs = with pkgs; [
             ghc
-            cabal-install
             haskell-language-server
             fourmolu
             hlint
@@ -73,8 +79,10 @@
             elan
             dhall-yaml
             libpg_query
+            sqlite
+            pkg-config
             bashInteractive
-          ] ++ [ duckdb ] ++ dhallInputs;
+          ] ++ [ duckdb ] ++ dhallInputs ++ buildTools;
         in
         {
           dhall = pkgs.mkShell {
