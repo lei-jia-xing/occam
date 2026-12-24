@@ -91,11 +91,11 @@ import Occam.Core.Semantics (
     TriggerEvent (..),
     TriggerTiming (..),
     ViewSourceBinding (BindViewRelations),
-    postgresHistoryColumns,
     userVariableReadBarrier,
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
+    historySensitiveInputBarriers,
     relationSchemaBarrierKeys,
     relationTouchKeys,
     sequenceTouchKeys,
@@ -178,7 +178,6 @@ import Occam.Dependency.State (
     duckDBReadOnlyRelationBarrier,
     duckDBWritableOrder,
     effectiveNamespacePrefix,
-    hasDeclaredColumn,
     insertRelation,
     isTableCounter,
     lookupRelation,
@@ -487,155 +486,6 @@ liveRelationReadEffects parent session catalog fact keys = go Set.empty [(parent
                      in Set.unions [Set.map (Nothing,) effects, Set.map scoped virtual, go seen rest]
                 _ -> go seen rest
             | otherwise = go seen rest
-
-{- | Observations requiring statement history rather than only the latest
-value/cardinality frontier.
--}
-data HistoryDependency
-    = PositionalHistory
-    | PhysicalRowHistory
-    | MySQLAccessHistory
-    | MariaDBSystemTimeHistory
-    deriving (Eq, Ord)
-
-{- | Some table inputs observe history beyond the latest row/value frontier.
-Positional pairing observes physical order; MySQL partition and index names observe
-catalog history and may narrow the physical input. MariaDB system-time
-scans observe older versions. Reuse relation touchers, including reads
-deferred inside an ordinary view.
--}
-historySensitiveInputBarriers ::
-    Maybe RelationKey -> SessionState -> Catalog -> ReadFact -> [RelationKey] -> [ScopedBarrier]
-historySensitiveInputBarriers parent session catalog fact keys
-    | readMode fact == ReadSchema = []
-    | null keys = maybeToList (unknownIdentity <$> startMode)
-    | otherwise = go Set.empty [(parent, False, startMode, key, inputColumns fact) | key <- keys]
-    where
-        startMode = historyReason (readMode fact)
-        inputColumns source
-            | readMode source `elem` [ReadRowCount, ReadRowExistence] = Just Set.empty
-            | null (readColumns source) = Nothing
-            | otherwise = Just (Set.fromList (readColumns source))
-        -- A heap update can move a PostgreSQL tuple. DuckDB may also
-        -- delete and reinsert rows on indexed or nested assignments.
-        -- Neither row location is determined by the last value written.
-        locator = case sessDefaultRelationSchema session of
-            Just PostgreSQLPublic -> Just (Ident "ctid")
-            Just DuckDBMain -> Just (Ident "rowid")
-            _ -> Nothing
-        physical rel columns
-            | relKind rel /= ViewRelation
-            , Just col <- locator
-            , maybe False (Set.member col) columns
-            , not (hasDeclaredColumn rel col) =
-                Just PhysicalRowHistory
-            | otherwise = Nothing
-
-        -- A plain star does not include hidden attributes. Follow actual
-        -- projection requirements through views, including predicates.
-        systemHistory rel columns =
-            [ ScopedBarrier GlobalScope PostgreSQLSystemColumnBarrier Nothing
-            | sessDefaultRelationSchema session == Just PostgreSQLPublic
-            , relKind rel /= ViewRelation
-            , requested <- maybeToList columns
-            , any
-                (\column -> Set.member column requested && not (hasDeclaredColumn rel column))
-                postgresHistoryColumns
-            ]
-
-        go _ [] = []
-        go seen (entry@(enclosing, uncertain, reason, key, columns) : rest)
-            | Set.member entry seen = go seen rest
-            | otherwise =
-                let seen' = Set.insert entry seen
-                 in case lookupRelation catalog key of
-                        Nothing -> maybeToList (unknownIdentity <$> reason) ++ go seen' rest
-                        Just rel ->
-                            let own =
-                                    [ if uncertain then unknownIdentity why else barrier why key rel
-                                    | why <- maybeToList (reason <|> physical rel columns)
-                                    ]
-                                -- A locator projected by a view need not be
-                                -- observed by a caller reading another output.
-                                scope = viewScope enclosing key
-                                required = viewSourceRequirementsIn enclosing session catalog key rel columns
-                                requested source k
-                                    | isNothing locator = Nothing
-                                    | Just (Just cs) <- Map.lookup k required = Just cs
-                                    | otherwise = inputColumns source
-                                sources =
-                                    [ (historyReason (readMode source), sourceKey, requested source sourceKey)
-                                    | relKind rel == ViewRelation
-                                    , source <- relSourceReads rel
-                                    , sourceKey <- storedViewSourceKeysIn enclosing session catalog key rel (readSource source)
-                                    ]
-                                -- An unqualified stored source whose binding
-                                -- changed cannot prove a physical identity.
-                                changedBinding =
-                                    any ((== 1) . length . nameParts . nameRefName . readSource) (relSourceReads rel)
-                                        && Set.fromList [k | (_, k, _) <- sources] /= relSources rel
-                                present =
-                                    [(scope, uncertain || changedBinding, reason <|> marked, k, cols) | (marked, k, cols) <- sources]
-                                priorReason =
-                                    reason <|> listToMaybe (mapMaybe (historyReason . readMode) (relSourceReads rel))
-                                prior =
-                                    [ (scope, True, priorReason, k, Nothing)
-                                    | changedBinding
-                                    , relKind rel == ViewRelation
-                                    , k <- Set.toList (relSources rel)
-                                    ]
-                             in systemHistory rel columns ++ own ++ go seen' (present ++ prior ++ rest)
-
-        historyReason = \case
-            ReadPositionalInput -> Just PositionalHistory
-            ReadMySQLTableAccess -> Just MySQLAccessHistory
-            ReadMariaDBSystemTime -> Just MariaDBSystemTimeHistory
-            _ -> Nothing
-
-        -- A rename can retain catalog state but change the keys of scan
-        -- touchers. A modifier applied to a view is not a known base-table
-        -- access. Neither case is proof of one relation's full history.
-        barrier reason key rel
-            | reason == PhysicalRowHistory
-            , not (null (childrenOf session catalog key))
-                || resolveRelationKeys session catalog (NameRef (relationKeyName key) (relationKeyTemp key)) /= [key] =
-                unknownIdentity reason
-            | reason == MySQLAccessHistory && relKind rel /= TableRelation =
-                unknownIdentity reason
-            | not (Set.null (relSchemaWrites rel)) =
-                let (barrierKind, schemaDetail, _) = historyDescription reason
-                 in ScopedBarrier GlobalScope barrierKind (Just schemaDetail)
-            | otherwise =
-                let (barrierKind, _, _) = historyDescription reason
-                 in ScopedBarrier
-                        (RelationScope (NameRef (relationKeyName key) (relationKeyTemp key)))
-                        barrierKind
-                        Nothing
-        unknownIdentity reason =
-            let (barrierKind, _, unknownDetail) = historyDescription reason
-             in ScopedBarrier GlobalScope barrierKind (Just unknownDetail)
-
-        historyDescription = \case
-            PhysicalRowHistory ->
-                ( PhysicalRowLocatorBarrier
-                , "schema changes can obscure physical row history"
-                , "ambiguous physical row history"
-                )
-            PositionalHistory ->
-                ( PositionalInputOrderBarrier
-                , "schema changes can obscure positional input history"
-                , "unresolved physical input to a positional join"
-                )
-            MySQLAccessHistory ->
-                ( MySQLTableAccessBarrier
-                , "schema changes can obscure modified table access history"
-                , "unresolved physical input to MySQL table modifiers"
-                )
-            MariaDBSystemTimeHistory ->
-                ( MariaDBSystemTimeHistoryBarrier
-                , "schema changes can obscure system-versioned input history"
-                , "unresolved system-versioned input"
-                )
 
 -- | Apply sequence read dependencies after relation reads.
 applySequenceReads :: Catalog -> ReadFact -> [SequenceKey] -> Eval -> Eval
