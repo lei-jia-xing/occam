@@ -16,6 +16,7 @@ module Occam.Dependency.Barrier (
     lastBarrierDeps,
     touchersForBarrier,
     historySensitiveInputBarriers,
+    addDeclaredBarrier,
 ) where
 
 import Control.Applicative ((<|>))
@@ -34,6 +35,7 @@ import Occam.Core.Schema (
  )
 import Occam.Core.Semantics (
     BarrierReason (
+        MariaDBRowsExaminedBarrier,
         MariaDBSystemTimeHistoryBarrier,
         MySQLTableAccessBarrier,
         PhysicalRowLocatorBarrier,
@@ -245,6 +247,7 @@ data HistoryDependency
     | PhysicalRowHistory
     | MySQLAccessHistory
     | MariaDBSystemTimeHistory
+    | MariaDBExaminationHistory
     deriving (Eq, Ord)
 
 {- | Some table inputs observe history beyond the latest row/value frontier.
@@ -255,12 +258,41 @@ deferred inside an ordinary view.
 -}
 historySensitiveInputBarriers ::
     Maybe RelationKey -> SessionState -> Catalog -> ReadFact -> [RelationKey] -> [ScopedBarrier]
-historySensitiveInputBarriers parent session catalog fact keys
+historySensitiveInputBarriers = historySensitiveInputBarriersWith Nothing
+
+-- The execution budget also observes physical inputs hidden behind views.
+addDeclaredBarrier :: ScopedBarrier -> Eval -> Eval
+addDeclaredBarrier scoped eval
+    | barrierReason scoped == MariaDBRowsExaminedBarrier
+    , RelationScope ref <- barrierScope scoped =
+        let session = evalSession eval
+            catalog = evalCatalog eval
+            fact = ReadFact ref ReadData [] False
+            barriers =
+                historySensitiveInputBarriersWith
+                    (Just MariaDBExaminationHistory)
+                    Nothing
+                    session
+                    catalog
+                    fact
+                    (resolveRelationKeys session catalog ref)
+         in foldr addBarrier eval barriers
+    | otherwise = addBarrier scoped eval
+
+historySensitiveInputBarriersWith ::
+    Maybe HistoryDependency ->
+    Maybe RelationKey ->
+    SessionState ->
+    Catalog ->
+    ReadFact ->
+    [RelationKey] ->
+    [ScopedBarrier]
+historySensitiveInputBarriersWith requestedHistory parent session catalog fact keys
     | readMode fact == ReadSchema = []
     | null keys = maybeToList (unknownIdentity <$> startMode)
     | otherwise = go Set.empty [(parent, False, startMode, key, inputColumns fact) | key <- keys]
     where
-        startMode = historyReason (readMode fact)
+        startMode = requestedHistory <|> historyReason (readMode fact)
         inputColumns source
             | readMode source `elem` [ReadRowCount, ReadRowExistence] = Just Set.empty
             | null (readColumns source) = Nothing
@@ -384,4 +416,9 @@ historySensitiveInputBarriers parent session catalog fact keys
                 ( MariaDBSystemTimeHistoryBarrier
                 , "schema changes can obscure system-versioned input history"
                 , "unresolved system-versioned input"
+                )
+            MariaDBExaminationHistory ->
+                ( MariaDBRowsExaminedBarrier
+                , "schema changes can obscure input history under an examination budget"
+                , "unresolved input under an examination budget"
                 )
