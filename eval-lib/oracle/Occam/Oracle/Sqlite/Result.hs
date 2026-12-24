@@ -87,6 +87,7 @@ import Occam.Oracle.Sqlite.FFI (
     createSqliteConn,
     destroySqliteConn,
     dirtyConnCounter,
+    dirtyDeferWrite,
     dirtyDml,
     dirtyNondet,
     dirtyTemp,
@@ -206,17 +207,17 @@ runCandidateOnConn collectFootprints micros sql conn = do
     when ((dirty .&. dirtyDml) /= 0) $
         writeIORef (scDmlTainted conn) True
     let poolable = (dirty .&. dirtyTemp) == 0
-        counterPolluted = tainted && (dirty .&. dirtyConnCounter) /= 0
+        needsFresh = (tainted && (dirty .&. dirtyConnCounter) /= 0) || (dirty .&. dirtyDeferWrite) /= 0
         authorizerDet = (dirty .&. dirtyNondet) == 0
     pure $ case res of
         Left err -> case classifySqliteException err of
-            e@(SqliteExecutionError _) -> (poolable, counterPolluted, Left e)
+            e@(SqliteExecutionError _) -> (poolable, needsFresh, Left e)
             e -> (False, False, Left e)
         Right Nothing -> (False, False, Left SqliteTimeout)
-        Right (Just ((_, [], _), _)) -> (poolable, counterPolluted, Right Nothing)
+        Right (Just ((_, [], _), _)) -> (poolable, needsFresh, Right Nothing)
         Right (Just ((totalStmts, revResults@((lastIdx, lastRs) : _), offsets), footprints)) ->
             ( poolable
-            , counterPolluted
+            , needsFresh
             , Right . Just $
                 SqliteRun
                     { srLastResult = lastRs
@@ -260,8 +261,8 @@ executeSqliteRunConfigured collectFootprints fresh remaining sql = do
         _ -> do
             (retryFresh, outcome) <- withPooledSqliteConn $ \conn -> do
                 micros <- remaining
-                (poolable, counterPolluted, outcome) <- runCandidateOnConn collectFootprints micros sql conn
-                pure (poolable, (counterPolluted, outcome))
+                (poolable, needsFresh, outcome) <- runCandidateOnConn collectFootprints micros sql conn
+                pure (poolable, (needsFresh, outcome))
             if retryFresh
                 then runFresh
                 else pure outcome

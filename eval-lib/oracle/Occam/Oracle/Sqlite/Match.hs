@@ -49,6 +49,7 @@ import Occam.Oracle.Sqlite.FFI (
     createSqliteConn,
     destroySqliteConn,
     dirtyConnCounter,
+    dirtyDeferWrite,
     dirtyDml,
     dirtyNondet,
     dirtyPragma,
@@ -135,9 +136,9 @@ prepareSqliteResultObserver fresh needTrace micros expected onFailingPrefix
                 _ | fresh -> runFresh
                 _ -> do
                     (retryFresh, outcome) <- withPooledSqliteConn $ \conn -> do
-                        (keepConn, counterPolluted, res) <-
+                        (keepConn, needsFresh, res) <-
                             matchCandidateOnConn remaining expectedBytes candidate True needTrace onFailingPrefix conn
-                        pure (keepConn, (counterPolluted, res))
+                        pure (keepConn, (needsFresh, res))
                     if retryFresh then runFresh else pure outcome
     | otherwise = \candidate ->
         withSqliteDeadline micros (OracleTimedOut, Nothing) $ \remaining ->
@@ -167,7 +168,9 @@ matchCandidateOnConn remaining expectedBytes sql allowCkpt needTrace onFailingPr
         Left (err :: SomeException) ->
             pure (False, False, (OracleIOFailed (T.pack (displayException err)), Nothing))
         Right call ->
-            let counterPolluted = (tainted || smcUsedCkptDml call) && (dirty .&. dirtyConnCounter) /= 0
+            let needsFresh =
+                    ((tainted || smcUsedCkptDml call) && (dirty .&. dirtyConnCounter) /= 0)
+                        || (allowCkpt && (dirty .&. dirtyDeferWrite) /= 0)
              in handleSqliteMatchCall
                     remaining
                     expectedBytes
@@ -179,7 +182,7 @@ matchCandidateOnConn remaining expectedBytes sql allowCkpt needTrace onFailingPr
                     dirty
                     poolable
                     authorizerDet
-                    counterPolluted
+                    needsFresh
                     call
 
 invokeSqliteRunAndMatch ::
@@ -255,7 +258,7 @@ handleSqliteMatchCall ::
     Bool ->
     SqliteMatchCall ->
     IO (Bool, Bool, (OracleObservation, Maybe ResultTrace))
-handleSqliteMatchCall remaining expectedBytes sql allowCkpt needTrace onFailingPrefix conn dirty poolable authorizerDet counterPolluted call =
+handleSqliteMatchCall remaining expectedBytes sql allowCkpt needTrace onFailingPrefix conn dirty poolable authorizerDet needsFresh call =
     case smcStatus call of
         0 -> do
             deterministic <-
@@ -266,7 +269,7 @@ handleSqliteMatchCall remaining expectedBytes sql allowCkpt needTrace onFailingP
             let trace = if needTrace then Just (buildSqliteMatchTrace call deterministic) else Nothing
                 canCheckpoint =
                     allowCkpt
-                        && not counterPolluted
+                        && not needsFresh
                         && poolable
                         && deterministic
                         && smcStmtCount call >= 8
@@ -275,11 +278,11 @@ handleSqliteMatchCall remaining expectedBytes sql allowCkpt needTrace onFailingP
                 if canCheckpoint
                     then rebuildSqliteCheckpoints remaining expectedBytes sql (smcStmtCount call) conn
                     else pure poolable
-            pure (keepConn, counterPolluted, (OracleFinished ExitSuccess, trace))
-        1 -> pure (poolable, counterPolluted, (OracleFinished (ExitFailure 1), Nothing))
+            pure (keepConn, needsFresh, (OracleFinished ExitSuccess, trace))
+        1 -> pure (poolable, needsFresh, (OracleFinished (ExitFailure 1), Nothing))
         2 -> do
-            recordSqliteFailingPrefix sql dirty counterPolluted call onFailingPrefix
-            pure (poolable, counterPolluted, (OracleFinished (ExitFailure 1), Nothing))
+            recordSqliteFailingPrefix sql dirty needsFresh call onFailingPrefix
+            pure (poolable, needsFresh, (OracleFinished (ExitFailure 1), Nothing))
         3 -> pure (False, False, (OracleTimedOut, Nothing))
         _ -> pure (False, False, (OracleIOFailed "SQLite execution infrastructure error", Nothing))
 
@@ -292,9 +295,9 @@ rebuildSqliteCheckpoints remaining expectedBytes sql stmtCount conn = do
 
 recordSqliteFailingPrefix ::
     ByteString -> CInt -> Bool -> SqliteMatchCall -> (ByteString -> NativeFailure -> IO ()) -> IO ()
-recordSqliteFailingPrefix sql dirty counterPolluted call onFailingPrefix =
+recordSqliteFailingPrefix sql dirty needsFresh call onFailingPrefix =
     when
-        ( not counterPolluted
+        ( not needsFresh
             && failEnd > 0
             && failEnd <= BS.length sql
             && (dirty .&. (dirtyTemp .|. dirtyNondet)) == 0
