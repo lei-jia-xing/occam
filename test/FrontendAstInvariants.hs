@@ -206,6 +206,7 @@ deriving instance Data ForeignKeyAction
 deriving instance Data ForeignKeyActionKind
 deriving instance Data CreateIndex
 deriving instance Data CreateView
+deriving instance Data ViewCheckOption
 deriving instance Data ViewBody
 deriving instance Data OpaqueBody
 deriving instance Data OpaqueKind

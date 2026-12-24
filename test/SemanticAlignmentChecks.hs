@@ -6534,6 +6534,22 @@ postgresSemanticTests =
                 check [table, definition] "INSERT INTO v DEFAULT VALUES;" True
                 check [table, definition] "INSERT INTO v VALUES(DEFAULT);" True
                 check [table, definition] "INSERT INTO v VALUES(17);" False
+            forM_
+                [ "CREATE VIEW v AS SELECT i FROM t WHERE i>0;"
+                , "CREATE VIEW v AS SELECT i FROM t ORDER BY i;"
+                , "CREATE VIEW v AS SELECT ALL i FROM t;"
+                , "CREATE VIEW v AS SELECT i,i+1 AS j FROM t;"
+                , "CREATE VIEW v AS SELECT t.*,42 AS j FROM t;"
+                ]
+                \definition -> do
+                    check [table, definition] "INSERT INTO v DEFAULT VALUES;" True
+                    check [table, definition] "INSERT INTO v(i) VALUES(17);" False
+                    check [table, definition] "INSERT INTO v VALUES(17);" False
+            forM_ ["CHECK", "LOCAL CHECK", "CASCADED CHECK"] \qualifier ->
+                check
+                    [table, "CREATE VIEW v AS SELECT i FROM t WHERE i < 0 WITH " <> qualifier <> " OPTION;"]
+                    "INSERT INTO v DEFAULT VALUES;"
+                    True
             check [table, "CREATE VIEW v(j) AS SELECT i FROM t;"] "INSERT INTO v(j) VALUES(17);" False
             check [table, view] "INSERT INTO v SELECT 17;" False
             check [table, view, "CREATE VIEW w AS SELECT i FROM v;"] "INSERT INTO w DEFAULT VALUES;" True
@@ -6599,6 +6615,74 @@ postgresSemanticTests =
                         (BSC.unpack definition)
                         [Nothing]
                         [viewInsertProjection v | DefineViewOp v <- factOps facts]
+        , testCase "PostgreSQL failed view replacement preserves possible INSERT routes" $ do
+            let setup =
+                    [ "CREATE SEQUENCE s;"
+                    , "CREATE TABLE t(i bigint DEFAULT pg_catalog.nextval('s'));"
+                    , "CREATE TABLE u(i integer);"
+                    , "CREATE VIEW v AS SELECT i FROM t;"
+                    , "CREATE OR REPLACE VIEW v AS SELECT i FROM u;"
+                    ]
+                check extra insert retained = do
+                    let units = setup ++ extra ++ [insert, "SELECT is_called FROM s;"]
+                        root = length units
+                        sql = BSC.unlines units
+                    (parsed, graph, _, _) <- parseAndSlice PostgreSQL sql root
+                    let (kept, _) = relaxedBackwardSlice sql parsed graph root
+                    assertEqual (BSC.unpack sql) (retained root) (IntSet.toList kept)
+            forM_ [[], ["DROP TABLE t RESTRICT;"], ["DROP TABLE t CASCADE;"]] $ \ops ->
+                check ops "INSERT INTO v DEFAULT VALUES;" (\root -> [1 .. root])
+            check
+                ["CREATE TABLE spare(i integer);", "DROP TABLE spare;"]
+                "INSERT INTO v DEFAULT VALUES;"
+                (\root -> [1 .. 5] ++ [root - 1, root])
+            check [] "INSERT INTO v(i) VALUES(7);" (\root -> [1, root])
+        , testCase "PostgreSQL view-owned defaults are deferred until INSERT" $ do
+            let def = "ALTER VIEW v ALTER i SET DEFAULT pg_catalog.nextval('s');"
+                setup = ["CREATE SEQUENCE s;", "CREATE TABLE t(i bigint);", "CREATE VIEW v AS SELECT i FROM t;", def]
+                observe = "SELECT is_called FROM s;"
+                check stmts expected = do
+                    let sql = BSC.unlines (stmts ++ [observe])
+                        root = length stmts + 1
+                    (parsed, graph, _, _) <- parseAndSlice PostgreSQL sql root
+                    assertEqual (BSC.unpack sql) (replicate root Nothing) (map unitParseError (parsedUnits parsed))
+                    let (kept, _) = relaxedBackwardSlice sql parsed graph root
+                    assertEqual (BSC.unpack sql) (expected root) (IntSet.toList kept)
+            check setup (\root -> [1, root])
+            check (setup ++ ["INSERT INTO v DEFAULT VALUES;"]) (\root -> [1 .. root])
+            check (setup ++ ["INSERT INTO v(i) VALUES(17);"]) (\root -> [1, root])
+            check
+                (setup ++ ["ALTER VIEW v ALTER i DROP DEFAULT;", "INSERT INTO v DEFAULT VALUES;"])
+                (\root -> [1, root])
+            check
+                (setup ++ ["CREATE OR REPLACE VIEW v AS SELECT i FROM t;", "INSERT INTO v DEFAULT VALUES;"])
+                (\root -> [1 .. root])
+            check
+                (setup ++ ["CREATE VIEW w AS SELECT i FROM v;", "INSERT INTO w DEFAULT VALUES;"])
+                (\root -> [1 .. root])
+            check
+                [ "CREATE SEQUENCE s;"
+                , "CREATE TABLE t(i bigint DEFAULT pg_catalog.nextval('s'));"
+                , "ALTER VIEW t ALTER i DROP DEFAULT;"
+                , "INSERT INTO t DEFAULT VALUES;"
+                ]
+                (\root -> [1, 2, 4, root])
+            let tableSyntax = "ALTER TABLE v ALTER i SET DEFAULT pg_catalog.nextval('s');"
+                tableSetup = take 3 setup ++ [tableSyntax]
+            check (tableSetup ++ ["INSERT INTO v DEFAULT VALUES;"]) (\root -> [1 .. root])
+            check
+                (tableSetup ++ ["ALTER TABLE v ALTER i DROP DEFAULT;", "INSERT INTO v DEFAULT VALUES;"])
+                (\root -> [1, root])
+        , testCase "PostgreSQL wrong-kind ALTER VIEW keeps its rejected table binding" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE spare(i integer);"
+                        , "CREATE TABLE t(i integer);"
+                        , "ALTER VIEW t ALTER i DROP DEFAULT;"
+                        ]
+            (parsed, graph, _, _) <- parseAndSlice PostgreSQL sql 3
+            let (kept, _) = relaxedBackwardSlice sql parsed graph 3
+            assertEqual "wrong kind remains observable" [2, 3] (IntSet.toList kept)
         , testCase "PostgreSQL public owns bare sequence, enum and domain definitions" $ do
             forM_ ["q", "public.q"] $ \created ->
                 forM_ ["q", "public.q"] $ \modified ->

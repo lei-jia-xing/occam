@@ -37,6 +37,7 @@ module Occam.Dependency.State.Catalog (
     duckDBWritableOrder,
     duckDBOutputOrder,
     RelationState (..),
+    viewInsertRoutes,
     RuleRoute (..),
     RuleRead (..),
     ruleSources,
@@ -467,13 +468,20 @@ data RelationState = RelationState
     , relViewHasConstantRowProjection :: !Bool
     , relColumnLineage :: ![ViewColumnLineage]
     , relInsertProjection :: !(Maybe [(Ident, Ident)])
-    {- ^ Ordered (view output, bound source) pairs. An empty direct
-    projection still reaches its source but proves no supplied columns.
-    -}
+    , relPriorInsertRoutes :: !(Map RelationKey (Set (Ident, Ident)))
+    -- ^ Earlier INSERT bindings only: a failed replacement can leave them live.
     , relConditionColumns :: ![SourceColumn]
     , relFieldCandidates :: ![SourceColumn]
     }
     deriving (Eq, Show)
+
+-- Keep only assignments guaranteed across all projections of the same source.
+viewInsertRoutes :: RelationState -> Map RelationKey (Set (Ident, Ident))
+viewInsertRoutes relation = case (relInsertProjection relation, Set.toList (relSources relation)) of
+    (Just mapping, [source]) -> Map.insertWith Set.intersection source (Set.fromList mapping) prior
+    _ -> prior
+    where
+        prior = relPriorInsertRoutes relation
 
 data IndexState = IndexState
     { indexDefinition :: !(Maybe StatementId)
@@ -740,6 +748,7 @@ newRelation kind =
         , relViewHasConstantRowProjection = False
         , relColumnLineage = []
         , relInsertProjection = Nothing
+        , relPriorInsertRoutes = Map.empty
         , relConditionColumns = []
         , relFieldCandidates = []
         }

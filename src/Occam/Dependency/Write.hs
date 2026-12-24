@@ -183,6 +183,7 @@ import Occam.Dependency.State (
     newRelation,
     relColumns,
     sqliteDeclaredColumns,
+    viewInsertRoutes,
     writeSignature,
  )
 import Occam.Dependency.State.Catalog (storageProofCurrent)
@@ -1622,7 +1623,7 @@ evaluateColumnDefaults ::
 evaluateColumnDefaults lateMaria sid targets supplied = do
     eval <- get
     let catalog = evalCatalog eval
-        inputs = concatMap (defaultInputs catalog supplied) targets
+        inputs = defaultInputs catalog supplied targets
         keys =
             [ binding
             | (_, relation, provided) <- inputs
@@ -1670,32 +1671,44 @@ evaluateColumnDefaults lateMaria sid targets supplied = do
             | otherwise ->
                 lateMaria name
 
--- Follow only the single bound relation of a direct projection. Names
--- exposed by the view can differ from source names at every level.
+-- A rejected view replacement can leave several possible routes to the same
+-- source. Intersect supplied names at a join; a default is excluded only
+-- when every incoming route supplies that column.
 defaultInputs ::
-    Catalog -> SuppliedColumns -> RelationKey -> [(RelationKey, RelationState, Set Ident)]
-defaultInputs catalog = go Set.empty
+    Catalog -> SuppliedColumns -> [RelationKey] -> [(RelationKey, RelationState, Set Ident)]
+defaultInputs catalog inputs roots =
+    [ (key, relation, provided)
+    | (key, provided) <- Map.toList reached
+    , Just relation <- [lookupRelation catalog key]
+    ]
     where
-        go seen inputs key
-            | Set.member key seen = []
+        reached =
+            visit
+                Map.empty
+                [(key, supplied relation) | key <- roots, Just relation <- [lookupRelation catalog key]]
+        supplied relation = case inputs of
+            AllOrdinaryColumns
+                | Just _ <- declaredColumnOrder relation ->
+                    Map.keysSet (Map.difference (relColumnReadEffects relation) (relGeneratedInputs relation))
+                | otherwise -> Set.empty
+            SuppliedNames names -> Set.fromList names
+            SuppliedPositions indices ->
+                let positions = Set.fromList indices
+                 in Set.fromList
+                        [col | (i, col) <- zip [0 ..] (fromMaybe [] (declaredColumnOrder relation)), Set.member i positions]
+        visit seen [] = seen
+        visit seen ((key, suppliedHere) : more)
+            | Just known <- prior, known `Set.isSubsetOf` suppliedHere = visit seen more
             | Just relation <- lookupRelation catalog key =
-                let provided = case inputs of
-                        AllOrdinaryColumns
-                            | Just _ <- declaredColumnOrder relation ->
-                                Map.keysSet (Map.difference (relColumnReadEffects relation) (relGeneratedInputs relation))
-                            | otherwise -> Set.empty
-                        SuppliedNames names -> Set.fromList names
-                        SuppliedPositions indices ->
-                            let positions = Set.fromList indices
-                                columns = fromMaybe [] (declaredColumnOrder relation)
-                             in Set.fromList [col | (i, col) <- zip [0 ..] columns, Set.member i positions]
-                    sources = case (relInsertProjection relation, Set.toList (relSources relation)) of
-                        (Just projection, [source]) ->
-                            let names = [col | (out, col) <- projection, Set.member out provided]
-                             in go (Set.insert key seen) (SuppliedNames names) source
-                        _ -> []
-                 in (key, relation, provided) : sources
-            | otherwise = []
+                let provided = maybe suppliedHere (Set.intersection suppliedHere) prior
+                    next =
+                        [ (source, Set.fromList [col | (out, col) <- Set.toList mapping, Set.member out provided])
+                        | (source, mapping) <- Map.toList (viewInsertRoutes relation)
+                        ]
+                 in visit (Map.insert key provided seen) (next ++ more)
+            | otherwise = visit seen more
+            where
+                prior = Map.lookup key seen
 
 -- | Record one sequence write and whether it survives transaction rollback.
 recordSequenceWrite :: StatementId -> Bool -> SequenceState -> SequenceState

@@ -417,6 +417,7 @@ parseCreateView materialized = do
                 when (spanIsEmpty (opaqueBodySpan opaque)) (unexpectedHere "expected a view query body")
                 pure (ViewBodyOpaque opaque)
     withData <- if materialized then parseOptionalWithData else pure Nothing
+    checkOption <- if materialized then pure Nothing else parseViewCheckOption
     pure
         CreateView
             { createViewName = name
@@ -429,6 +430,7 @@ parseCreateView materialized = do
             , createViewPopulate = populate
             , createViewBody = body
             , createViewWithData = withData
+            , createViewCheckOption = checkOption
             }
     where
         parseViewOptions :: StateT ViewOptAcc P ()
@@ -472,6 +474,16 @@ parseCreateView materialized = do
                         modify' (\s -> s {voPopulate = True})
                         parseViewOptions
                 _ -> pure ()
+
+-- CHECK OPTION constrains writes; it does not change the binding of a
+-- simple view's output columns.
+parseViewCheckOption :: P (Maybe ViewCheckOption)
+parseViewCheckOption = whenWordTok "WITH" \tok -> do
+    _ <- requireSupport (objViewCheckOption . gramObjects) (locSpan tok) "CREATE VIEW WITH CHECK OPTION"
+    local <- isJust <$> matchWordCI "LOCAL"
+    unless local (void (matchWordCI "CASCADED"))
+    expectWordsCI ["CHECK", "OPTION"]
+    pure (if local then LocalCheckOption else CascadedCheckOption)
 
 parseCreateSequence :: P CreateSequence
 parseCreateSequence = do

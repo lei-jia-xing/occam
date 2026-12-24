@@ -814,16 +814,20 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   can depend on existing names. Changing a serial default alone does not
   release the owned sequence. A later owner can also require an earlier table
   or view to occupy a name while PostgreSQL disambiguates its generated name.
-- **PostgreSQL inserts through views**. For a plain, single-source view
-  projecting direct columns or a star, the analyzer maps supplied values
-  through the stored projection. Omitted columns and explicit `DEFAULT`
-  can advance a base-table sequence. The projection binds at CREATE VIEW
-  and the current column default is consulted at INSERT. This covers
-  nested direct projections and partial column alias lists. When the
-  source order is incomplete, as with inherited columns, a positional
-  input cannot rule out a sequence default. Column defaults declared on
-  a `PARTITION OF` child apply to direct inserts into that child.
-  Materialized and aggregate views are excluded.
+- **PostgreSQL inserts through views**. A single-source projection can
+  map direct columns and stars, including aliases, nested views, filters,
+  ordering, explicit `ALL` and `WITH [LOCAL|CASCADED] CHECK OPTION`.
+  A rejected check can still have evaluated a default. Simple computed outputs are not writable
+  source columns. An unproven source order cannot rule out a positional
+  default. Materialized and aggregate views are outside this mapping.
+  An omitted column or explicit `DEFAULT` can run a sequence-backed
+  default at INSERT, not at CREATE VIEW or ALTER VIEW. Competing view
+  and base-table defaults may both be retained. Direct inserts into a
+  partition child use its own defaults.
+  A rejected `CREATE OR REPLACE VIEW` can leave an earlier INSERT route
+  active. Occam keeps the possible routes, separate from normal view reads;
+  it fences a table, schema or column drop when those bindings can change
+  what the drop removes.
 - **PostgreSQL owned defaults**: For explicitly declared `serial` variants and identity columns, possible allocations depend on the preceding allocation for the same owner, even after renames, row deletion, truncation or rollback. Insertions and assignments targeting those columns may allocate; reassignments and INSERT … SELECT also retain target or source heap history because scan order can determine which row receives each value. Unresolved accesses that may reference an implicit owner fence instead of guessing a sequence name.
 - **DuckDB TRUNCATE**: checks existing incoming foreign-key rows, not
   just the child declaration. Keep row presence, the referenced child

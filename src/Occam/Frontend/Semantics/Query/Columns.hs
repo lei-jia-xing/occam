@@ -815,18 +815,27 @@ queryOutputTypeBindings ctx cols query
 -- A one-column expression can have the same read lineage as a directly
 -- writable column. Require the direct reference itself, including its
 -- qualifier, before mapping INSERT inputs back to the source.
-queryInsertProjection :: AnalysisContext -> AST.Query -> Maybe Core.ViewInsertProjection
+queryInsertProjection :: AnalysisContext -> AST.Query -> Maybe [Core.ViewInsertProjection]
 queryInsertProjection ctx query = do
-    guard (ctxDialect ctx == PostgreSQL && isNothing (AST.queryWith query) && bareResultQueryTail query)
+    guard
+        (ctxDialect ctx == PostgreSQL && isNothing (AST.queryWith query) && unpagedResultQueryTail query)
     AST.QueryBodySelect sc <- pure (locValue (AST.queryBody query))
-    guard (isPlainSingleFrom sc && isBasePlainSelect sc)
-    case queryTypeProjection ctx query of
-        [(_, [Core.QueryWholeColumnTypes _])] -> Just Core.ProjectStar
-        outputs -> Core.ProjectColumns <$> traverse direct outputs
+    -- WHERE, ORDER BY and ALL do not prevent automatic updates.
+    guard (AST.selectQuantifier sc `elem` [AST.SelectDefault, AST.SelectAll])
+    guard (isPlainSingleFrom sc && isPlainSelectSkeleton sc)
+    traverse (itemProjection sc) (zip (AST.selectItems sc) (queryTypeProjection ctx query))
     where
-        direct (_, [Core.QueryColumnType column]) = Just (Core.sourceColumnName column)
-        direct (_, [Core.QueryRowOrColumnType column]) = Just (Core.sourceColumnName column)
-        direct _ = Nothing
+        itemProjection sc (item@(L _ si), (_, refs)) =
+            let outputName = case selectOutputColumns ctx sc {AST.selectItems = [item]} of
+                    Just [name] -> Just name
+                    _ -> Nothing
+                scalar source = Just (Core.ProjectColumn outputName source)
+             in case refs of
+                    [Core.QueryWholeColumnTypes _] -> Just Core.ProjectStar
+                    [Core.QueryColumnType column] -> scalar (Just (Core.sourceColumnName column))
+                    [Core.QueryRowOrColumnType column] -> scalar (Just (Core.sourceColumnName column))
+                    _ | AST.knownScalarOutput (locValue (AST.selectItemExpr si)) -> scalar Nothing
+                    _ -> Nothing
 
 queryTypeProjection :: AnalysisContext -> AST.Query -> [(Bool, [Core.QueryOutputTypeRef])]
 queryTypeProjection ctx
@@ -995,12 +1004,16 @@ isPlainSingleFrom sc = case AST.selectFrom sc of
 
 isBasePlainSelect :: AST.SelectCore -> Bool
 isBasePlainSelect sc =
-    isNothing (AST.selectInto sc)
+    isPlainSelectSkeleton sc
         && isNothing (AST.selectWhere sc)
+        && AST.selectQuantifier sc == AST.SelectDefault
+
+isPlainSelectSkeleton :: AST.SelectCore -> Bool
+isPlainSelectSkeleton sc =
+    isNothing (AST.selectInto sc)
         && isNothing (AST.selectHaving sc)
         && isNothing (AST.selectQualify sc)
         && isNothing (AST.selectSample sc)
-        && AST.selectQuantifier sc == AST.SelectDefault
         && isNothing (AST.selectPrewhere sc)
         && null (AST.selectWindows sc)
         && isNothing (AST.selectGrouping sc)

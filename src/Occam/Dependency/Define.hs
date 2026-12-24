@@ -240,6 +240,7 @@ import Occam.Dependency.State (
     recordExternalInputs,
     relColumns,
     setColumnStorageFeatures,
+    viewInsertRoutes,
  )
 import Occam.Dependency.State.Catalog (startTrackingStorage, storageProofCurrent)
 import Occam.Dependency.Write (processRead, processReadWith)
@@ -1137,17 +1138,21 @@ postgresOnCommitProblem session key definition
 
 -- PostgreSQL fixes the projection at definition time. A later ADD COLUMN
 -- on the source cannot make an INSERT through a star supply that column.
-bindInsertProjection :: Catalog -> Set RelationKey -> ViewDef -> Maybe [(Ident, Ident)]
+bindInsertProjection ::
+    Catalog -> Set RelationKey -> ViewDef -> Maybe (Maybe [Ident], [(Ident, Ident)])
 bindInsertProjection catalog sources definition = do
     projection <- viewInsertProjection definition
     [key] <- pure (Set.toList sources)
     source <- lookupRelation catalog key
     let aliases = viewColumns definition
-    pure $ case projection of
-        ProjectColumns names -> zip aliases names
-        ProjectStar ->
-            let columns = fromMaybe [] (declaredColumnOrder source)
-             in zip (aliases ++ drop (length aliases) columns) columns
+        expand ProjectStar = map (\col -> (Just col, Just col)) <$> declaredColumnOrder source
+        expand (ProjectColumn output column) = Just [(output, column)]
+    pure $ case concat <$> traverse expand projection of
+        Nothing -> (Nothing, [])
+        Just slots ->
+            let outputs = take (length slots) (map Just aliases ++ drop (length aliases) (map fst slots))
+                pairs = [(out, col) | (Just out, Just col) <- zip outputs (map snd slots)]
+             in (sequence outputs, pairs)
 
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()
@@ -1260,10 +1265,10 @@ processDefineView sid definition =
                     , relViewBindDeps = bindings
                     , relDeferredReadEffects = viewReadEffects definition
                     , relColumnShape = case projection of
-                        Just pairs@(_ : _) -> declaredShape (map fst pairs)
+                        Just (Just names@(_ : _), _) -> declaredShape names
                         _ -> UnorderedColumns (Set.fromList (viewColumns definition))
                     , relSources = sources
-                    , relInsertProjection = projection
+                    , relInsertProjection = snd <$> projection
                     , relUnresolvedSources = unresolved
                     , relSourceReads = sourceReads
                     , relFieldCandidates = viewFieldCandidates definition
@@ -1289,6 +1294,7 @@ processDefineView sid definition =
                 , Just old <- existing
                 , viewSourcesBound session (relKind old) =
                     let
+                        prior = viewInsertRoutes old
                         -- Replacement changes the definition, not the view's identity.
                         replacement =
                             relation
@@ -1296,6 +1302,14 @@ processDefineView sid definition =
                                 , relDetachedColumnDeps = relDetachedColumnDeps old
                                 , relColumnTypes = Map.union outputTypesMap (relColumnTypes old)
                                 , relColumnDomains = Map.union outputDomainsMap (relColumnDomains old)
+                                , relPriorInsertRoutes = prior
+                                , relColumnShape =
+                                    if Map.null prior || relColumnShape old == relColumnShape relation
+                                        then relColumnShape relation
+                                        else UnorderedColumns (relColumns old <> relColumns relation)
+                                , relDefaultInputs = relDefaultInputs old
+                                , relBoundDefaultSequences = relBoundDefaultSequences old
+                                , relPossibleDefaultSequences = relPossibleDefaultSequences old
                                 , relPossibleTypes = relPossibleTypes relation <> outputTypeBindings old
                                 }
                         replaced = install replacement

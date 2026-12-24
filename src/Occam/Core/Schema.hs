@@ -527,10 +527,11 @@ data ViewReadEffect
     | WriteStoredSequence !SequenceWrite
     deriving (Eq, Ord, Show)
 
-{- | A direct PostgreSQL projection. Expand a star against the bound
-source at CREATE VIEW, before subsequent schema changes.
+{- | An item of an automatically updatable PostgreSQL view.
+A scalar item has an optional output name and an optional writable source column.
+Expand stars at CREATE VIEW, before subsequent schema changes.
 -}
-data ViewInsertProjection = ProjectStar | ProjectColumns ![Ident]
+data ViewInsertProjection = ProjectStar | ProjectColumn !(Maybe Ident) !(Maybe Ident)
     deriving (Eq, Show)
 
 -- | Normalized view or materialized-view metadata including sources and output lineage.
@@ -557,7 +558,7 @@ data ViewDef = ViewDef
     , viewHasConstantRowProjection :: !Bool
     -- ^ An unconditional row count needs the relation, not every column.
     , viewColumnLineage :: ![ViewColumnLineage]
-    , viewInsertProjection :: !(Maybe ViewInsertProjection)
+    , viewInsertProjection :: !(Maybe [ViewInsertProjection])
     , viewConditionColumns :: ![SourceColumn]
     }
     deriving (Eq, Show)
@@ -931,6 +932,8 @@ data AlterChange
 -- | Parsed @ALTER TABLE@ action list targeting a single relation.
 data AlterTable = AlterTable
     { alterTableTarget :: !NameRef
+    , alterTableRequiredKind :: !(Maybe RelationKind)
+    -- ^ ALTER VIEW requires a view; ALTER TABLE may also alter a view.
     , alterTableOnly :: !Bool
     , alterTableIfExists :: !Bool
     , alterTableChanges :: ![AlterChange]

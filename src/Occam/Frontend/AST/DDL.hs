@@ -30,6 +30,7 @@ module Occam.Frontend.AST.DDL (
     ForeignKeyActionKind (..),
     CreateIndex (..),
     CreateView (..),
+    ViewCheckOption (..),
     ViewBody (..),
     OpaqueBody (..),
     OpaqueKind (..),
@@ -374,6 +375,9 @@ data CreateIndex = CreateIndex
     }
     deriving (Eq, Show)
 
+data ViewCheckOption = LocalCheckOption | CascadedCheckOption
+    deriving (Eq, Show)
+
 -- | CREATE [MATERIALIZED] VIEW definition.
 data CreateView = CreateView
     { createViewName :: !(Located Name)
@@ -386,6 +390,7 @@ data CreateView = CreateView
     , createViewPopulate :: !Bool
     , createViewBody :: !ViewBody
     , createViewWithData :: !(Maybe Bool)
+    , createViewCheckOption :: !(Maybe ViewCheckOption)
     }
     deriving (Eq, Show)
 

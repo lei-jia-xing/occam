@@ -76,7 +76,9 @@ import Occam.Dependency.Define (
     resolveTypeOrDomainDeps,
  )
 import Occam.Dependency.Drop (
+    InsertBindingDrop (SourceColumns),
     detachRelationBindings,
+    disputedViewInsertSource,
     recordDroppedForeignKeys,
     recordDroppedViewBindings,
     removeRelationCascade,
@@ -269,6 +271,28 @@ processAlterTable scan sid alter = do
         _ : _ : _ -> modify' ambiguousMutation
         [] -> pure ()
         [key]
+            | Just required <- alterTableRequiredKind alter
+            , Just actual <- definedRelationKind catalog key
+            , actual /= required ->
+                modify'
+                    ( addTouches (relationTouchKeys key)
+                        . addDeps
+                            ( relationDefinitionDeps catalog key
+                                <> relationTargetDeps session catalog key (alterTableTarget alter)
+                            )
+                    )
+            | Just PostgreSQLPublic <- sessDefaultRelationSchema session
+            , any dropsColumn changes
+            , let affected = Set.insert key (schemaChangeDescendants session catalog key (alterTableOnly alter) changes)
+            , disputedViewInsertSource catalog SourceColumns affected ->
+                modify'
+                    ( addBarrier
+                        ( ScopedBarrier
+                            GlobalScope
+                            UnknownAlterBarrier
+                            (Just "possible PostgreSQL view binding before DROP COLUMN")
+                        )
+                    )
             | Just DuckDBMain <- sessDefaultRelationSchema session
             , not (alterTableIfExists alter)
             , exactReleasedRelationStillVacant scan sid session catalog (alterTableTarget alter) ->
@@ -373,6 +397,8 @@ processAlterTable scan sid alter = do
                     modify' (recordDroppedForeignKeys sid catalog)
                     modify' (recordDroppedViewBindings sid catalog)
     where
+        dropsColumn DropColumn {} = True
+        dropsColumn _ = False
         changesColumnList AddColumn {} = True
         changesColumnList DropColumn {} = True
         changesColumnList _ = False
@@ -1460,7 +1486,7 @@ applyAlterColumn session key sid (catalog, relation) column refs effect =
                     }
             ReplaceColumnDefault PossiblePgDefaultChange -> preservePgDefault
             ReplaceColumnDefault DropPgDefault
-                | relKind relation == TableRelation
+                | relKind relation `elem` [TableRelation, ViewRelation]
                 , hasDeclaredColumn relation column
                 , Map.notMember column (relGeneratedInputs relation)
                 , Set.notMember column (relOwnedSequenceColumns relation) ->
