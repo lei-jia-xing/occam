@@ -432,7 +432,7 @@ visitAlterStmt visitStmt alter = do
             _ -> pure ()
     forM_ (AST.alterActions alter) \(L _ action) -> case action of
         AST.AlterAddColumn _ cols _ -> mapM_ (visitColumnExprs visitE . locValue) cols
-        AST.AlterAddConstraint (L _ tc) -> visitTableConstraintExprs visitE tc
+        AST.AlterAddConstraint _ (L _ tc) -> visitTableConstraintExprs visitE tc
         AST.AlterAddNotValid (L _ tc) -> visitTableConstraintExprs visitE tc
         AST.AlterAddIndex _ keys -> mapM_ (visitIndexKeyExprs visitE) keys
         AST.AlterModifyColumn cols _ -> mapM_ (visitColumnExprs visitE . locValue) cols

@@ -30,12 +30,12 @@ import Occam.Frontend.Lexer hiding (LiteralKind)
 import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.DDL.CreateTable (
     ColumnDefOpts (..),
+    parseAlterTableConstraint,
     parseColumnDef,
     parseColumnDefWith,
     parseIfNotExists,
     parseOptionalOnCluster,
     parsePartitionBoundSpec,
-    parseTableConstraint,
     parseTableOption,
     parseTableOptionList,
     validatePgRelationName,
@@ -707,7 +707,7 @@ parseAlterAdd = evalContT do
                 currentHeadWord >>= \case
                     Just w
                         | wordIn ["CONSTRAINT", "PRIMARY", "FOREIGN", "CHECK", "UNIQUE", "FULLTEXT", "LIKE"] w -> do
-                            constraint <- parseTableConstraint
+                            (conditional, constraint) <- parseAlterTableConstraint
                             deferred <- whenWordTok "NOT" \tok -> do
                                 _ <- requireSupport (alterTableConstraintValidation . gramAlter) (locSpan tok) "NOT VALID"
                                 _ <- expectWordCI "VALID"
@@ -715,7 +715,11 @@ parseAlterAdd = evalContT do
                                     TableConstraintCheck {} -> pure ()
                                     TableConstraintForeignKey {} -> pure ()
                                     _ -> unexpectedUnsupported tok "NOT VALID on this constraint"
-                            pure (if isJust deferred then AlterAddNotValid constraint else AlterAddConstraint constraint)
+                            when
+                                (conditional && isJust deferred)
+                                (unexpectedHere "IF NOT EXISTS cannot be combined with NOT VALID")
+                            pure
+                                (if isJust deferred then AlterAddNotValid constraint else AlterAddConstraint conditional constraint)
                         | wordIn ["INDEX", "KEY"] w -> do
                             sp <- currentSpan
                             _ <- requireSupport (alterTableAddIndex . gramAlter) sp "ALTER TABLE ... ADD INDEX"

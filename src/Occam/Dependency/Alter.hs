@@ -23,7 +23,7 @@ import Control.Monad (when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -36,6 +36,7 @@ import Occam.Core.Schema (
     AlterTable (..),
     AlterTypeAction (..),
     AlterTypeDef (..),
+    CheckAlterPolicy (..),
     ColumnAddition (..),
     ColumnAlteration (..),
     ColumnDef (..),
@@ -469,6 +470,10 @@ tableKeyConstraint PrimaryKeyConstraint {} = True
 tableKeyConstraint UniqueConstraint {} = True
 tableKeyConstraint _ = False
 
+isCheckConstraint :: Constraint -> Bool
+isCheckConstraint CheckConstraint {} = True
+isCheckConstraint _ = False
+
 -- Only use a complete column list. A generated constant has an empty
 -- input set, but is still not an ordinary stored column.
 lastOrdinaryColumn :: RelationState -> Set Ident -> Ident -> Bool
@@ -643,13 +648,13 @@ uncertainValidation :: Catalog -> RelationKey -> [AlterChange] -> Bool
 uncertainValidation catalog key [ValidateConstraint name] =
     case constraintValue
         <$> Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog) of
-        Just (CheckConstraint _ _ validity) -> validity == ConstraintNotValid
+        Just (CheckConstraint _ _ validity _) -> validity == ConstraintNotValid
         Just (ForeignKeyConstraint fk) -> foreignKeyNotValid fk
         _ -> True
 uncertainValidation _ _ changes = any pending changes
     where
         pending (ValidateConstraint _) = True
-        pending (AddConstraint (CheckConstraint _ _ ConstraintNotValid)) = True
+        pending (AddConstraint (CheckConstraint _ _ ConstraintNotValid _)) = True
         pending (AddConstraint (ForeignKeyConstraint fk)) = foreignKeyNotValid fk
         pending _ = False
 
@@ -1254,7 +1259,10 @@ applyDropColumn session key (catalog, relation) column cascade =
                 (any (Set.member column) . Map.delete column)
                 [relGeneratedInputs relation, relDefaultInputs relation]
                 || any (any ((== LocalColumn column) . snd)) (Map.delete column (relColumnReadEffects relation))
-     in if usedByExpression || (not cascade && dceHasExternalDependents effects)
+        usedByCheck =
+            isJust (relCheckAlterPolicy relation)
+                && tableOwnedConstraintUsesColumn isCheckConstraint catalog key relation column
+     in if usedByExpression || usedByCheck || (not cascade && dceHasExternalDependents effects)
             then (catalog, relation)
             else (catalog2, relation1)
 
@@ -1265,9 +1273,31 @@ applyAddConstraint ::
     (Catalog, RelationState) ->
     Constraint ->
     (Catalog, RelationState)
-applyAddConstraint session sid key (catalog, relation) constraint =
-    let (catalog1, keys) = installConstraints session sid key [constraint] catalog
-     in (catalog1, relation {relConstraints = Set.union keys (relConstraints relation)})
+applyAddConstraint session sid key (catalog, relation) constraint
+    | Just CheckAlterForbidden <- relCheckAlterPolicy relation
+    , isCheckConstraint constraint =
+        (catalog, relation)
+    | Just policy <- relCheckAlterPolicy relation
+    , CheckConstraint name@(Just ident) columns validity inputs <- constraint
+    , Just state <- Map.lookup (ConstraintKey key (NamedConstraint ident)) (catalogConstraints catalog)
+    , CheckConstraint _ oldColumns _ oldInputs <- constraintValue state =
+        -- A duplicate known CHECK is rejected. For an unproven engine the
+        -- old definition could survive a previous DROP, so keep both inputs.
+        if policy == CheckAlterAllowed
+            then (catalog, relation)
+            else
+                install
+                    ( CheckConstraint
+                        name
+                        (Set.toList (Set.fromList (columns ++ oldColumns)))
+                        validity
+                        (Set.union inputs oldInputs)
+                    )
+    | otherwise = install constraint
+    where
+        install value =
+            let (catalog1, keys) = installConstraints session sid key [value] catalog
+             in (catalog1, relation {relConstraints = Set.union keys (relConstraints relation)})
 
 -- | Constraints removed directly or by dependency when dropping a table constraint.
 data DropConstraintEffects = DropConstraintEffects
@@ -1357,7 +1387,12 @@ applyDropConstraint session key (catalog, relation) name cascade =
                 { relConstraints =
                     Set.difference (relConstraints relation) (Set.fromList removedKeys)
                 }
-     in if not cascade && not (null (dceDependentConstraints effects))
+        possibleOldCheck =
+            relCheckAlterPolicy relation `elem` [Just CheckAlterForbidden, Just CheckAlterUnknown]
+                && any
+                    (maybe False (isCheckConstraint . constraintValue) . (`Map.lookup` catalogConstraints catalog))
+                    (dceMatchingConstraints effects)
+     in if possibleOldCheck || (not cascade && not (null (dceDependentConstraints effects)))
             then (catalog, relation)
             else (catalog1, relation1)
 
@@ -1569,8 +1604,8 @@ renameConstraintName name constraint =
         UniqueConstraint _ columns -> UniqueConstraint (Just name) columns
         ForeignKeyConstraint foreignKey ->
             ForeignKeyConstraint foreignKey {foreignKeyName = Just name}
-        CheckConstraint _ columns notValid ->
-            CheckConstraint (Just name) columns notValid
+        CheckConstraint _ columns notValid inputs ->
+            CheckConstraint (Just name) columns notValid inputs
         IndexConstraint _ columns unique ->
             IndexConstraint (Just name) columns unique
         UsingIndexConstraint _ index primary placement ->
@@ -1584,8 +1619,8 @@ validateConstraintValue constraint =
     case constraint of
         ForeignKeyConstraint foreignKey ->
             ForeignKeyConstraint foreignKey {foreignKeyNotValid = False}
-        CheckConstraint name columns _ ->
-            CheckConstraint name columns ConstraintValid
+        CheckConstraint name columns _ inputs ->
+            CheckConstraint name columns ConstraintValid inputs
         other -> other
 
 -- | Return the explicit name carried by either index-key representation.

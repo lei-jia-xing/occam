@@ -708,7 +708,7 @@ visitAlter alt = case AST.alterObject alt of
             recordAliasOpt Nothing targetParts
         forM_ (AST.alterActions alt) \(L _ action) -> case action of
             AST.AlterAddColumn _ cols _ -> traverse_ (visitColumnDef . locValue) cols
-            AST.AlterAddConstraint (L _ tc) -> visitTableConstraint tc
+            AST.AlterAddConstraint _ (L _ tc) -> visitTableConstraint tc
             AST.AlterAddNotValid (L _ tc) -> visitTableConstraint tc
             AST.AlterAddIndex _ keys -> traverse_ visitIndexKey keys
             AST.AlterModifyColumn cols _ -> traverse_ (visitColumnDef . locValue) cols
@@ -1661,7 +1661,9 @@ visitorViewReadEffects visitor sources =
         ( [Core.SamplePhysicalOrder | vsDuckDBTableSample visitor]
             ++ [ Core.ObserveLiveCatalog
                | vsReadsLiveStorageCatalog visitor
-                    || (ctxDialect (vsContext visitor) == DuckDB && visitorReadsCatalog visitor sources)
+                    || ( ctxDialect (vsContext visitor) `elem` [DuckDB, ClickHouse, MySQL, MariaDB]
+                            && visitorReadsCatalog visitor sources
+                       )
                ]
             ++ map Core.ExpandDuckMacro (vsDuckMacroCalls visitor)
             ++ [ Core.ReadDuckVariable name

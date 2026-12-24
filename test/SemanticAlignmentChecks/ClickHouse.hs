@@ -54,7 +54,7 @@ import Occam.Frontend.Pipeline (parseFrontend)
 import Occam.Parser (
     ParseOptions (parseServerConfig),
     ParsedSQL (parsedUnits),
-    SQLDialect (ClickHouse),
+    SQLDialect (ClickHouse, PostgreSQL, SQLite),
     ServerConfig (serverTableNamesCaseSensitive),
     defaultParseOptions,
     defaultServerConfig,
@@ -149,6 +149,26 @@ functionReadCases =
         , "1\n2"
         )
     , ("computed Join name", joinSetup ++ ["SELECT joinGet(concat('j',''),'x',toUInt64(1));"], "one")
+    ,
+        ( "late catalog table through an ordinary view"
+        ,
+            [ "CREATE VIEW seen AS SELECT name FROM system.tables WHERE database='default';"
+            , "CREATE TABLE late_probe(k UInt64) ENGINE=Memory;"
+            , "SELECT count() FROM seen WHERE name='late_probe';"
+            ]
+        , "1"
+        )
+    ,
+        ( "late catalog row count through nested views"
+        ,
+            [ "CREATE TABLE late_probe(k UInt64) ENGINE=Memory;"
+            , "CREATE VIEW seen AS SELECT total_rows,name FROM system.tables WHERE database='default';"
+            , "CREATE VIEW nested_seen AS SELECT total_rows,name FROM seen;"
+            , "INSERT INTO late_probe VALUES(1),(2);"
+            , "SELECT total_rows FROM nested_seen WHERE name='late_probe';"
+            ]
+        , "2"
+        )
     ]
     where
         joinSetup =
@@ -486,6 +506,84 @@ clickhouseMergeModelTests =
                 (parsed, graph, _, _) <- parseAndSlice ClickHouse sql (length stmts)
                 let (deps, _) = relaxedBackwardSlice sql parsed graph (length stmts)
                 assertEqual label (IntSet.fromList [1 .. length stmts]) deps
+        , testCase "ClickHouse CHECK accepts bare and parenthesized table expressions" $
+            forM_ ["k=1", "(k=1)", "(k=1) AND k<2"] \predicate -> do
+                let sql =
+                        BSC.unlines
+                            [ "CREATE TABLE noise(i UInt64) ENGINE=Memory;"
+                            , "CREATE TABLE dst(k UInt64, CONSTRAINT valid CHECK "
+                                <> predicate
+                                <> ", z UInt64 DEFAULT 7) ENGINE=Memory;"
+                            , "INSERT INTO dst(k) VALUES(1);"
+                            , "SELECT z FROM dst;"
+                            ]
+                (parsed, graph, _, _) <- parseAndSlice ClickHouse sql 4
+                assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                assertEqual
+                    "keep constrained table only"
+                    (IntSet.fromList [2, 3, 4])
+                    (fst (relaxedBackwardSlice sql parsed graph 4))
+        , testCase "other table CHECK grammars still require parentheses" $
+            forM_ [PostgreSQL, SQLite] \dialect -> do
+                let parses predicate = case parseFrontend
+                        (defaultParseOptions dialect)
+                        ("CREATE TABLE dst(k INT, CONSTRAINT valid CHECK " <> predicate <> ");") of
+                        Left _ -> False
+                        Right parsed -> all ((== Nothing) . unitParseError) (parsedUnits parsed)
+                assertBool (show dialect <> " parenthesized") (parses "(k=1)")
+                assertBool (show dialect <> " bare rejected") (not (parses "k=1"))
+        , testCase "catalog-looking CTEs and aliases do not read the live catalog" $ do
+            let check stmts required = do
+                    let sql = BSC.unlines stmts
+                    (parsed, graph, _, _) <- parseAndSlice ClickHouse sql (length stmts)
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertEqual
+                        "unrelated history pruned"
+                        (IntSet.fromList required)
+                        (fst (relaxedBackwardSlice sql parsed graph (length stmts)))
+                noise =
+                    [ "CREATE TABLE noise(k UInt64) ENGINE=Memory;"
+                    , "INSERT INTO noise VALUES(9);"
+                    ]
+            check
+                ( ["CREATE VIEW seen AS WITH tables AS (SELECT toUInt64(7) AS k) SELECT k FROM tables;"]
+                    ++ noise
+                    ++ ["SELECT k FROM seen;"]
+                )
+                [1, 4]
+            check
+                ( [ "CREATE TABLE default.tables(k UInt64) ENGINE=Memory;"
+                  , "CREATE VIEW seen AS SELECT k FROM default.tables AS system;"
+                  , "INSERT INTO default.tables VALUES(7);"
+                  ]
+                    ++ noise
+                    ++ ["SELECT k FROM seen;"]
+                )
+                [1, 2, 3, 6]
+        , testCase "ClickHouse CHECK storage reads follow insert and constraint ownership" $ do
+            let joinTable = "CREATE TABLE j(k UInt64,v UInt64) ENGINE=Join(ANY,LEFT,k);"
+                checked engine =
+                    "CREATE TABLE dst(k UInt64, CONSTRAINT valid CHECK joinGet('default.j','v',k)=9) ENGINE="
+                        <> engine
+                        <> ";"
+                joinRows = "INSERT INTO j VALUES(1,9);"
+                insertRow = "INSERT INTO dst VALUES(1);"
+                root = "SELECT k FROM dst;"
+                removeCheck = "ALTER TABLE dst DROP CONSTRAINT valid;"
+                check stmts expected = do
+                    let sql = BSC.unlines stmts
+                    (parsed, graph, _, _) <- parseAndSlice ClickHouse sql (length stmts)
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    assertEqual
+                        "late input and constraint lifecycle"
+                        expected
+                        (IntSet.member (length stmts - 2) (fst (relaxedBackwardSlice sql parsed graph (length stmts))))
+            check [checked "Memory", joinTable, joinRows, insertRow, root] True
+            check [joinTable, checked "Memory", removeCheck, joinRows, insertRow, root] True
+            check
+                [joinTable, checked "MergeTree ORDER BY tuple()", removeCheck, joinRows, insertRow, root]
+                False
+            check [joinTable, checked "Log", removeCheck, joinRows, insertRow, root] True
         , testCase "literal column existence reads schema, not rows" $ do
             let sql =
                     BSC.unlines
@@ -1495,6 +1593,16 @@ clickhouseSemanticTests =
                 let (_, cut) = relaxedBackwardSlice sql parsed graph 5
                 assertEqual label expected =<< execClickHouseOrFail sql
                 assertEqual label expected =<< execClickHouseOrFail cut
+        , testCase "ClickHouse bare table CHECK preserves successful insert" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE dst(k UInt64, CONSTRAINT valid CHECK (k=1) AND k<2, z UInt64 DEFAULT 7) ENGINE=Memory;"
+                        , "INSERT INTO dst(k) VALUES(1);"
+                        , "SELECT z FROM dst;"
+                        ]
+            (_, _, _, cut) <- parseAndSlice ClickHouse sql 3
+            assertEqual "native original" "7" =<< execClickHouseOrFail sql
+            assertEqual "native slice" "7" =<< execClickHouseOrFail cut
         , testCase "ClickHouse relation-valued function arguments preserve native values" $
             forM_ functionReadCases \(label, stmts, expected) -> do
                 let sql = BSC.unlines stmts

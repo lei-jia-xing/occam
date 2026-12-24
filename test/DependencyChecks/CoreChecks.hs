@@ -4411,7 +4411,7 @@ checks =
                 "installation still checks key compatibility and expression types"
                 (graphHasGlobalBarrier graph)
             case changes 6 graph of
-                [AddConstraint (CheckConstraint _ _ ConstraintNotValid)] -> assertEqual "check" check declaration
+                [AddConstraint (CheckConstraint _ _ ConstraintNotValid _)] -> assertEqual "check" check declaration
                 [AddConstraint (ForeignKeyConstraint fk)] -> do
                     assertBool "pending foreign key" (foreignKeyNotValid fk)
                 bad -> assertFailure (show bad)
@@ -5010,23 +5010,25 @@ checks =
     , testCase "table writes retain related indexes, triggers, and column definitions" $ do
         let table =
                 TableDef
-                    (objectName ["t"])
-                    False
-                    (Just RollbackDefinitionAndRows)
-                    [ColumnDef (Ident "id") False NoColumnDefault False [] [] []]
-                    []
-                    []
-                    False
-                    []
-                    []
-                    Nothing
-                    []
-                    Nothing
-                    False
-                    False
-                    Nothing
-                    Nothing
-                    Nothing
+                    { tableName = objectName ["t"]
+                    , tableTemporary = False
+                    , tableRollbackPolicy = Just RollbackDefinitionAndRows
+                    , tableColumns = [ColumnDef (Ident "id") False NoColumnDefault False [] [] []]
+                    , tableConstraints = []
+                    , tableSources = []
+                    , tableFromQuery = False
+                    , tableQueryTypeReferences = []
+                    , tableLike = []
+                    , tablePartitionParent = Nothing
+                    , tableInheritParents = []
+                    , tableOnCommit = Nothing
+                    , tableIfNotExists = False
+                    , tableOrReplace = False
+                    , tableSqliteStorage = Nothing
+                    , tableSqliteVirtualModule = Nothing
+                    , tableStorageReadOrigin = Nothing
+                    , tableCheckAlterPolicy = Nothing
+                    }
             index =
                 IndexDef
                     { indexRef = NamedIndex (objectName ["ix_t_id"])

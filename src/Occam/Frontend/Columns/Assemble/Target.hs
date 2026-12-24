@@ -96,7 +96,7 @@ constraintTouches :: Core.Constraint -> Core.Ident -> Bool
 constraintTouches c col = case c of
     Core.PrimaryKeyConstraint _ cols -> col `elem` cols
     Core.UniqueConstraint _ cols -> col `elem` cols
-    Core.CheckConstraint _ cols _ -> col `elem` cols
+    Core.CheckConstraint _ cols _ _ -> col `elem` cols
     Core.IndexConstraint _ cols _ -> col `elem` cols
     Core.ForeignKeyConstraint fk -> col `elem` Core.foreignKeyChildColumns fk
     Core.UsingIndexConstraint {} -> False

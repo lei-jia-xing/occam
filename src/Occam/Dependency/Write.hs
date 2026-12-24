@@ -43,7 +43,7 @@ import Occam.Core.Schema (
     ColumnReadInput (..),
     ColumnReadTiming (..),
     ConflictAction (..),
-    Constraint (ColumnConflictConstraint),
+    Constraint (CheckConstraint, ColumnConflictConstraint),
     DataWrite (..),
     DeleteScope (..),
     DmlEvent (..),
@@ -1379,7 +1379,10 @@ recordPossibleRoutedInsert sid source eval
                         (lookupRelation initial key)
                 projected = Foldable.foldl' (replayStoredReadEffect ReadData) anchored sourceEffects
                 observed =
-                    maybe projected (\rel -> readColumnDefaults rel Set.empty projected) (lookupRelation initial target)
+                    maybe
+                        projected
+                        (\rel -> readInsertExpressions rel Set.empty projected)
+                        (lookupRelation initial target)
              in modifyCatalog (#catalogRelations %~ Map.adjust stamp target) observed
         -- One anchor spans all routes. Each new anchor needs only its
         -- predecessor plus the interval since that predecessor, not a
@@ -1605,13 +1608,27 @@ columnEffects relation phase selected = go Set.empty [(phase, col) | col <- Set.
                     external = Set.fromList [effect | StoredObservation effect <- inputs]
                  in external `Set.union` go (Set.insert key seen) (next ++ rest)
 
-readColumnDefaults :: RelationState -> Set Ident -> Eval -> Eval
-readColumnDefaults relation supplied ev =
-    Foldable.foldl' (replayStoredReadEffect ReadData) ev $
-        columnEffects
-            relation
-            OnInsert
-            (Map.keysSet (relColumnReadEffects relation) `Set.difference` supplied)
+readInsertExpressions :: RelationState -> Set Ident -> Eval -> Eval
+readInsertExpressions relation supplied ev =
+    Foldable.foldl' (replayStoredReadEffect ReadData) ev (defaults `Set.union` checks)
+    where
+        defaults =
+            columnEffects
+                relation
+                OnInsert
+                (Map.keysSet (relColumnReadEffects relation) `Set.difference` supplied)
+        -- CHECK reads are not defaults: even an explicitly supplied value
+        -- may cause the engine to evaluate a stored observation.
+        inputs =
+            Set.unions
+                [ effects
+                | key <- Set.toList (relConstraints relation)
+                , Just state <- [Map.lookup key (catalogConstraints (evalCatalog ev))]
+                , CheckConstraint _ _ _ effects <- [constraintValue state]
+                ]
+        checks =
+            Set.fromList [effect | StoredObservation effect <- Set.toList inputs]
+                `Set.union` columnEffects relation OnRead (Set.fromList [column | LocalColumn column <- Set.toList inputs])
 
 -- Resolve the table at execution; the default binding describes how its
 -- dialect finds the sequence. For MariaDB this is a may-write dependency:
@@ -1644,7 +1661,7 @@ evaluateColumnDefaults lateMaria sid targets supplied = do
             , Set.notMember column provided
             , binding <- Set.toList bindings
             ]
-    forM_ inputs $ \(_, relation, provided) -> modify' (readColumnDefaults relation provided)
+    forM_ inputs $ \(_, relation, provided) -> modify' (readInsertExpressions relation provided)
     -- The view binds the source, but its current default may have been
     -- installed or renamed after CREATE VIEW.
     unless (null keys) $

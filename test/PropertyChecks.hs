@@ -79,6 +79,7 @@ factOp fact =
                     , tableOnCommit = Nothing
                     , tableSqliteStorage = Nothing
                     , tableStorageReadOrigin = Nothing
+                    , tableCheckAlterPolicy = Nothing
                     , tableSqliteVirtualModule = Nothing
                     , tableIfNotExists = False
                     , tableOrReplace = False

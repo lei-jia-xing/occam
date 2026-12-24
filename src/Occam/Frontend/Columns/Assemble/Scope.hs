@@ -162,7 +162,7 @@ foldConstraint :: [Core.Name] -> Core.Constraint -> FenceSet -> FenceSet
 foldConstraint chain c gen = case c of
     Core.PrimaryKeyConstraint _ cols -> touch cols
     Core.UniqueConstraint _ cols -> touch cols
-    Core.CheckConstraint _ cols _ -> touch cols
+    Core.CheckConstraint _ cols _ _ -> touch cols
     Core.IndexConstraint _ _ (Core.IndexNonUnique Core.OpaqueIndex) -> gen {fsAll = True}
     Core.IndexConstraint _ cols _ -> touch cols
     Core.ForeignKeyConstraint fk ->

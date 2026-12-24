@@ -100,6 +100,7 @@ tests =
         [ duckdbSliceTests Nothing
         , catalogSourceTests
         , catalogHistoryTests
+        , mysqlFamilyCatalogViewTests
         , temporaryIndexTests
         , viewNameTests
         , viewOperandTests
@@ -2207,6 +2208,44 @@ catalogHistoryTests =
                 )
                 3
         assertBool "catalog row counts depend on writes" (IntSet.member 2 writes)
+
+mysqlFamilyCatalogViewTests :: TestTree
+mysqlFamilyCatalogViewTests =
+    testCase "MySQL-family catalog views observe current definitions, not creation-time history" $
+        forM_ [MySQL, MariaDB] \dialect -> do
+            let check rows required excluded = do
+                    let sql = BSC.unlines rows
+                        rootIdx = length rows
+                    (parsed, graph, _, _) <- parseAndSlice dialect sql rootIdx
+                    assertBool "fully parsed" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+                    -- Catalog definitions retain their existing binding-time fence;
+                    -- the CLI backward slice relaxes it while keeping deferred reads.
+                    let (kept, _) = relaxedBackwardSlice sql parsed graph rootIdx
+                    assertBool (show rows <> " required history") (all (`IntSet.member` kept) required)
+                    assertBool "unrelated or later history is prunable" (all (`IntSet.notMember` kept) excluded)
+                view =
+                    "CREATE VIEW v AS SELECT count(*) n FROM information_schema.columns WHERE table_schema='d' AND table_name='t';"
+                table = "CREATE TABLE t(x INT);"
+                alter = "ALTER TABLE t ADD y INT;"
+                root = "SELECT n FROM v;"
+            check [view, "SELECT 42;", table, alter, root] [1, 3, 4, 5] [2]
+            check [view, "CREATE VIEW w AS SELECT n FROM v;", table, alter, "SELECT n FROM w;"] [1 .. 5] []
+            check [table, view, "DROP TABLE t;", root] [1 .. 4] []
+            check [view, "CREATE TABLE u(x INT);", "RENAME TABLE u TO t;", root] [1 .. 4] []
+            check
+                [view, table, "CREATE TABLE snapshot AS SELECT n FROM v;", alter, "SELECT n FROM snapshot;"]
+                [1, 2, 3, 5]
+                [4]
+            check
+                [ "CREATE TABLE data_table(n INT);"
+                , "INSERT INTO data_table VALUES(7);"
+                , "CREATE VIEW v AS SELECT n FROM data_table;"
+                , table
+                , alter
+                , root
+                ]
+                [1, 2, 3, 6]
+                [4, 5]
 
 temporaryIndexTests :: TestTree
 temporaryIndexTests =

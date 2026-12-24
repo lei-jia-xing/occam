@@ -635,7 +635,7 @@ data AlterObject
 -- | One ALTER TABLE, VIEW, TYPE, DOMAIN, or STATISTICS action.
 data AlterAction
     = AlterAddColumn !Bool ![Located ColumnDef] !(Maybe (Located ColumnPosition))
-    | AlterAddConstraint !(Located TableConstraint)
+    | AlterAddConstraint !Bool !(Located TableConstraint)
     | AlterAddNotValid !(Located TableConstraint)
     | AlterValidateConstraint !(Located NamePart)
     | AlterAddIndex !(Maybe (Located NamePart)) ![Located IndexKeyPart]

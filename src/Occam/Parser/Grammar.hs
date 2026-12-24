@@ -237,6 +237,7 @@ data TableGrammar = TableGrammar
     , tblCtasColumnList :: !Support
     , tblCtasWithData :: !Support
     , tblMaxRelationParts :: !(Maybe Int)
+    , tblTableCheckRequiresParens :: !Bool
     , tblColumnConstraintNamed :: !Support
     , tblColumnDefaultPolicy :: !DefaultExprPolicy
     , tblColumnSortedPrimaryKey :: !Support
@@ -370,6 +371,7 @@ data AlterGrammar = AlterGrammar
     , alterTableMaterializeTtl :: !Support
     , alterTablePartitionInherit :: !Support
     , alterTableConstraintValidation :: !Support
+    , alterTableCheckIfNotExists :: !Support
     , alterTableOwnerTo :: !Support
     , alterTableSetLogged :: !Support
     , alterTableUpdateDelete :: !Support
@@ -1068,6 +1070,7 @@ defaultBaseGrammar =
                 , tblCtasColumnList = Native
                 , tblCtasWithData = Unsupported
                 , tblMaxRelationParts = Nothing
+                , tblTableCheckRequiresParens = True
                 , tblColumnConstraintNamed = Native
                 , tblColumnDefaultPolicy = DefaultExprAny
                 , tblColumnSortedPrimaryKey = Unsupported
@@ -1175,6 +1178,7 @@ defaultBaseGrammar =
                 , alterTableMaterializeTtl = Unsupported
                 , alterTablePartitionInherit = Unsupported
                 , alterTableConstraintValidation = Unsupported
+                , alterTableCheckIfNotExists = Unsupported
                 , alterTableOwnerTo = Unsupported
                 , alterTableSetLogged = Unsupported
                 , alterTableUpdateDelete = Unsupported

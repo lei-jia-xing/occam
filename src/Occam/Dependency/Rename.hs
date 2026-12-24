@@ -135,6 +135,10 @@ import Occam.Dependency.State (
  )
 import Optics.Core ((&))
 
+renameReadInput :: (Ident -> Ident) -> ColumnReadInput -> ColumnReadInput
+renameReadInput rename (LocalColumn name) = LocalColumn (rename name)
+renameReadInput _ observation = observation
+
 -- Constraint column renames
 
 -- | Rename child columns within a table's constraint definition.
@@ -150,8 +154,8 @@ renameConstraintChildColumns rename constraint =
                 foreignKey
                     { foreignKeyChildColumns = map rename (foreignKeyChildColumns foreignKey)
                     }
-        CheckConstraint name columns notValid ->
-            CheckConstraint name (map rename columns) notValid
+        CheckConstraint name columns notValid inputs ->
+            CheckConstraint name (map rename columns) notValid (Set.map (renameReadInput rename) inputs)
         IndexConstraint name columns unique ->
             IndexConstraint name (map rename columns) unique
         UsingIndexConstraint name index primary placement ->
@@ -480,7 +484,9 @@ renameRelationColumns from to sid relation =
         , relOwnedSequenceColumns = Set.map renameIdent (relOwnedSequenceColumns relation)
         , relPossibleDefaultSequences = renameColMap Set.union (relPossibleDefaultSequences relation)
         , relColumnReadEffects =
-            renameColMap Set.union (Map.map (Set.map (second renameInput)) (relColumnReadEffects relation))
+            renameColMap
+                Set.union
+                (Map.map (Set.map (second (renameReadInput renameIdent))) (relColumnReadEffects relation))
         , relBoundDefaultSequences = renameColMap Set.union (relBoundDefaultSequences relation)
         , relSequenceDefaults = renameColMap const (relSequenceDefaults relation)
         , relGeneratedInputs =
@@ -502,8 +508,6 @@ renameRelationColumns from to sid relation =
         renameIdent name
             | name == from = to
             | otherwise = name
-        renameInput (LocalColumn name) = LocalColumn (renameIdent name)
-        renameInput observation = observation
         renameColMap :: forall a. (a -> a -> a) -> Map.Map Ident a -> Map.Map Ident a
         renameColMap mergeFn m =
             maybe
