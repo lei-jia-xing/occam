@@ -47,7 +47,12 @@ import Occam.Core.Schema (
     nameText,
  )
 import Occam.Core.Semantics (
-    BarrierReason (MariaDBAnonymousBlockBarrier, MySQLMergeTableBarrier, SQLiteExecutionModeBarrier),
+    BarrierReason (
+        MariaDBAnonymousBlockBarrier,
+        MySQLMergeTableBarrier,
+        SQLiteExecutionModeBarrier,
+        SQLiteSequenceAccessBarrier
+    ),
     BarrierScope (GlobalScope),
     CatalogOp (..),
     ScopedBarrier (barrierReason, barrierScope),
@@ -114,7 +119,11 @@ relaxableGlobalBarrier :: ScopedBarrier -> Bool
 relaxableGlobalBarrier b =
     barrierScope b == GlobalScope
         && barrierReason b
-            `notElem` [MariaDBAnonymousBlockBarrier, MySQLMergeTableBarrier, SQLiteExecutionModeBarrier]
+            `notElem` [ MariaDBAnonymousBlockBarrier
+                      , MySQLMergeTableBarrier
+                      , SQLiteExecutionModeBarrier
+                      , SQLiteSequenceAccessBarrier
+                      ]
 
 -- | Relax global barriers for static slicing and oracle-gated proposals.
 buildRelaxedGraph :: SessionInit -> [Statement] -> DependencyGraph -> DependencyGraph

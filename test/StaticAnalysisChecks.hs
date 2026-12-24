@@ -79,6 +79,67 @@ tests =
             assertBool "preserves preamble comment" ("-- header comment" `BSC.isInfixOf` out)
             assertBool "excludes unrelated logs" (not ("logs" `BSC.isInfixOf` out))
             assertBool "excludes downstream view in backward mode" (not ("v_orders" `BSC.isInfixOf` out))
+        , testCase "SQLite explicit sqlite_sequence access retains the replay chain" $ do
+            let setup =
+                    [ "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);"
+                    , "INSERT INTO t DEFAULT VALUES;"
+                    , "DELETE FROM t;"
+                    ]
+                reseed = "UPDATE main.sqlite_sequence SET seq=70 WHERE name='t';"
+                queryRows = ["INSERT INTO t DEFAULT VALUES;", "SELECT id FROM t;"]
+                slices =
+                    [ setup ++ [reseed] ++ queryRows
+                    , setup ++ ["BEGIN;", reseed, "ROLLBACK;"] ++ queryRows
+                    , setup ++ ["SAVEPOINT s;", reseed, "ROLLBACK TO s;", "RELEASE s;"] ++ queryRows
+                    , setup
+                        ++ [ "INSERT INTO sqlite_sequence(name,seq) VALUES('future',70);"
+                           , "CREATE TABLE future(id INTEGER PRIMARY KEY AUTOINCREMENT);"
+                           , "INSERT INTO future DEFAULT VALUES;"
+                           , "SELECT id FROM future;"
+                           ]
+                    , setup ++ ["SELECT seq FROM sqlite_sequence;"]
+                    , setup
+                        ++ [ "CREATE TABLE src(i);"
+                           , "CREATE TRIGGER tr AFTER INSERT ON src BEGIN UPDATE sqlite_sequence SET seq=70 WHERE name='t'; END;"
+                           , "INSERT INTO src VALUES(1);"
+                           ]
+                        ++ queryRows
+                    ]
+                sliced rows root = do
+                    let sql = BSC.unlines rows
+                    parsed <- parseOrFail SQLite sql
+                    let units = parsedUnits parsed
+                        statements = map unitStatement units
+                        session = parsedInitialSession parsed
+                        (graph, _, _, _) = analyzeStatementsForLint session units
+                        (kept, _) =
+                            staticSliceSQL
+                                sql
+                                statements
+                                (buildRelaxedGraph session statements graph)
+                                SliceBackward
+                                (IntSet.singleton root)
+                    assertEqual "all statements parse" (replicate (length rows) Nothing) (map unitParseError units)
+                    pure (map (unStatementId . stmtId) kept)
+            forM_ slices $ \rows ->
+                assertEqual (BSC.unpack (BSC.unlines rows)) [1 .. length rows] =<< sliced rows (length rows)
+            let ordinary =
+                    [ "CREATE TABLE noise(i);"
+                    , "CREATE TABLE t(id INTEGER PRIMARY KEY);"
+                    , "INSERT INTO t DEFAULT VALUES;"
+                    , "SELECT id FROM t;"
+                    ]
+            assertEqual "ordinary rowid does not fence unrelated schema" [2, 3, 4] =<< sliced ordinary 4
+            let ordinaryAuto = ["CREATE TABLE noise(i);"] ++ setup ++ queryRows
+            assertBool "ordinary AUTOINCREMENT does not fence unrelated schema" . notElem 1
+                =<< sliced ordinaryAuto (length ordinaryAuto)
+            let cte =
+                    [ "CREATE TABLE noise(i);"
+                    , "WITH sqlite_sequence AS (SELECT 1 AS seq) SELECT seq FROM sqlite_sequence;"
+                    ]
+            assertEqual "a same-name CTE is not an internal table" [2] =<< sliced cte 2
+            let before = ["CREATE TABLE noise(i);", "SELECT 1;"] ++ setup ++ [reseed]
+            assertEqual "backward root precedes the explicit access" [2] =<< sliced before 2
         , testCase
             "SQLite explicit rollback uncertainty keeps an exact replay without assuming a transaction result"
             $ do
