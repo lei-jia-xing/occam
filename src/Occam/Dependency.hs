@@ -78,6 +78,7 @@ import Occam.Dependency.Alter (
     processDetachPartition,
  )
 import Occam.Dependency.Barrier (
+    addDeclaredBarrier,
     barrierKeysForScope,
     lastBarrierDeps,
     possibleCatalogQualifier,
@@ -386,7 +387,7 @@ scanStatement capture priorState details (sid, facts) =
                 (recordWriteInputs (execState (processOps state3 sid effectiveOps) eval0))
         eval1' =
             foldl'
-                (flip addBarrier)
+                (flip addDeclaredBarrier)
                 eval1
                 ( effectiveBarriers
                     ++ [possibleSqliteRollbackBarrier | uncertainNow, isNothing uncertainBefore]

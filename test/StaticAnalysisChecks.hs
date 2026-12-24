@@ -303,6 +303,30 @@ tests =
             assertBool
                 "definition chain still reaches first and latest events"
                 (all (\i -> StatementId i `elem` map stmtId kept) [1, 2 * n - 1, 2 * n])
+        , testCase "MariaDB examination budgets keep physical histories through views" $ do
+            let setup =
+                    [ "CREATE TABLE noise(i INT);"
+                    , "CREATE TABLE t(id INT PRIMARY KEY,i INT) ENGINE=InnoDB;"
+                    , "INSERT INTO t VALUES (1,11),(2,22),(3,33);"
+                    , "CREATE VIEW v AS SELECT i FROM t;"
+                    ]
+                update = "UPDATE t SET id=9 WHERE id=1;"
+                check rows want = do
+                    let sql = BSC.unlines rows
+                    parsed <- parseOrFail MariaDB sql
+                    let units = parsedUnits parsed
+                        statements = map unitStatement units
+                        session = parsedInitialSession parsed
+                        (graph, _, _, _) = analyzeStatementsForLint session units
+                        relaxed = buildRelaxedGraph session statements graph
+                        (kept, _) = staticSliceSQL sql statements relaxed SliceBackward (IntSet.singleton (length rows))
+                    assertEqual "all statements parsed" (replicate (length rows) Nothing) (map unitParseError units)
+                    assertEqual (show rows) want (map (unStatementId . stmtId) kept)
+            check (setup ++ [update, "SELECT i FROM v LIMIT ROWS EXAMINED 1;"]) [2 .. 6]
+            check
+                (setup ++ ["CREATE VIEW w AS SELECT i FROM v;", update, "SELECT i FROM w LIMIT ROWS EXAMINED 2;"])
+                [2 .. 7]
+            check (setup ++ [update, "SELECT i FROM v ORDER BY i;"]) [2, 3, 4, 6]
         , testCase "MariaDB sequence spellings do not acquire MariaDB effects in other dialects" $ do
             let mariaEffect = \case
                     AdvanceMariaSequenceOp {} -> True
