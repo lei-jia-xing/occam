@@ -351,6 +351,7 @@ data BarrierKey
     | AnyUserVariableBarrierKey
     | RoutineDDLKey
     | LastInsertIdHistoryKey
+    | SqliteFailedVacuumKey
     | MariaSequencePreviousKey !SequenceKey !StatementId
     deriving (Eq, Ord, Show)
 

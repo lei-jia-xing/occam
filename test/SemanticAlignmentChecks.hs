@@ -4693,6 +4693,32 @@ sqliteSemanticTests =
             check [create, "BEGIN;", grow, "ROLLBACK;", page] [1 .. 5]
             check [create, grow, "CREATE TEMP TABLE pragma_page_count(page_count);", page] [3, 4]
             check [create, grow, "WITH pragma_page_count(page_count) AS (VALUES(666)) " <> page] [3]
+        , testCase "SQLite in-place VACUUM retains implicit rowid maintenance" $ do
+            let check rows keepVacuum = do
+                    let sql = BSC.unlines rows
+                        root = length rows
+                    (parsed, graph, _, _) <- parseAndSlice SQLite sql root
+                    let (kept, _) = relaxedBackwardSlice sql parsed graph root
+                    assertEqual (show rows) keepVacuum (IntSet.member (root - 1) kept)
+                create = "CREATE TABLE t(x TEXT);"
+                insert = "INSERT INTO t(x) VALUES ('a'),('b'),('c');"
+                release = "DELETE FROM t WHERE x='b';"
+                rowid = "SELECT rowid,x FROM t ORDER BY rowid;"
+                setup = [create, insert, release]
+            forM_ ["VACUUM;", "VACUUM main;"] \vacuum ->
+                check (setup ++ [vacuum, rowid]) True
+            check (setup ++ ["VACUUM;", "SELECT count(*) FROM t;"]) False
+            check ["CREATE TABLE t(id INTEGER PRIMARY KEY,x TEXT);", insert, release, "VACUUM;", rowid] False
+            check (["ATTACH ':memory:' AS aux;"] ++ setup ++ ["VACUUM aux;", rowid]) False
+            check
+                [ "ATTACH ':memory:' AS aux;"
+                , "CREATE TABLE aux.t(x TEXT);"
+                , "INSERT INTO aux.t VALUES ('a'),('b'),('c');"
+                , "DELETE FROM aux.t WHERE x='b';"
+                , "VACUUM aux;"
+                , "SELECT rowid,x FROM aux.t ORDER BY rowid;"
+                ]
+                True
         , testCase "SQLite invoked FTS5 tables retain their own rows, including builtin-name collisions" $ do
             forM_ [("docs", "docs"), ("docs", "main.docs"), ("json_each", "json_each")] \(name, source) -> do
                 let sql =
