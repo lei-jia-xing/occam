@@ -41,6 +41,8 @@ import Occam.Core.Semantics (
         PhysicalRowLocatorBarrier,
         PositionalInputOrderBarrier,
         PostgreSQLSystemColumnBarrier,
+        StorageMaintenanceBarrier,
+        UnknownAlterBarrier,
         UnknownDDLBarrier
     ),
     BarrierScope (..),
@@ -83,6 +85,7 @@ import Occam.Dependency.State (
     nameLast,
     nameSuffix,
  )
+import Occam.Dependency.State.Catalog (storageProofCurrent)
 
 -- Key matching and touch-key expansion
 
@@ -277,6 +280,20 @@ addDeclaredBarrier scoped eval
                     fact
                     (resolveRelationKeys session catalog ref)
          in foldr addBarrier eval barriers
+    | barrierReason scoped == StorageMaintenanceBarrier
+    , RelationScope ref <- barrierScope scoped =
+        let session = evalSession eval
+            catalog = evalCatalog eval
+            proven key = case lookupRelation catalog key of
+                Just relation -> relKind relation == TableRelation && storageProofCurrent catalog relation
+                Nothing -> False
+            inputs = [key | RelationBarrierKey key <- Set.toList (evalTouches eval)]
+            local = case resolveRelationKeys session catalog ref of
+                [key] -> proven key && all proven inputs
+                _ -> False
+         in -- A physical row rewrite only preserves affirmative local-engine
+            -- evidence when all its touched relations have current proof.
+            addBarrier (if local then scoped else scoped {barrierReason = UnknownAlterBarrier}) eval
     | otherwise = addBarrier scoped eval
 
 historySensitiveInputBarriersWith ::

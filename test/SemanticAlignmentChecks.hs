@@ -2054,6 +2054,8 @@ tests =
         , ClickHouse.clickhouseJoinStrictnessModelTests
         , ClickHouse.clickhousePasteJoinModelTests
         , ClickHouse.clickhouseOptimizeDedupModelTests
+        , ClickHouse.clickhouseStoragePartitionTests
+        , ClickHouse.clickhouseStorageMaintenanceProofTests
         , ClickHouse.clickhouseOptimizeClusterModelTests
         , ClickHouse.clickhouseTypedParameterModelTests
         , ClickHouse.clickhouseOffsetFetchModelTests

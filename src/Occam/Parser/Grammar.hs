@@ -369,6 +369,7 @@ data AlterGrammar = AlterGrammar
     , alterTableColumnSyntaxCH :: !Bool
     , alterTableChangeColumn :: !Support
     , alterTableMaterializeTtl :: !Support
+    , alterTableStoragePartition :: !Support
     , alterTablePartitionInherit :: !Support
     , alterTableConstraintValidation :: !Support
     , alterTableCheckIfNotExists :: !Support
@@ -1176,6 +1177,7 @@ defaultBaseGrammar =
                 , alterTableColumnSyntaxCH = False
                 , alterTableChangeColumn = Unsupported
                 , alterTableMaterializeTtl = Unsupported
+                , alterTableStoragePartition = Unsupported
                 , alterTablePartitionInherit = Unsupported
                 , alterTableConstraintValidation = Unsupported
                 , alterTableCheckIfNotExists = Unsupported

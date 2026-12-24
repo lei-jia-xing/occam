@@ -60,6 +60,7 @@ module Occam.Frontend.AST.DDL (
     AlterStmt (..),
     AlterObject (..),
     AlterAction (..),
+    StoragePartitionAction (..),
     ColumnPosition (..),
     RlsAction (..),
     AlterColumnAction (..),
@@ -632,6 +633,15 @@ data AlterObject
     | AlterObjectStatistics
     deriving (Eq, Ord, Show)
 
+data StoragePartitionAction
+    = StoragePartitionDrop
+    | StoragePartitionDetach
+    | StoragePartitionAttach
+    | StoragePartitionAttachFrom !(Located Name)
+    | StoragePartitionReplaceFrom !(Located Name)
+    | StoragePartitionMoveTo !(Located Name)
+    deriving (Eq, Show)
+
 -- | One ALTER TABLE, VIEW, TYPE, DOMAIN, or STATISTICS action.
 data AlterAction
     = AlterAddColumn !Bool ![Located ColumnDef] !(Maybe (Located ColumnPosition))
@@ -653,6 +663,7 @@ data AlterAction
     | AlterModifySetting ![Located SettingItem]
     | AlterAttachPartition !(Located Name) !PartitionBound
     | AlterDetachPartition !(Located Name) !Bool !Bool
+    | AlterStoragePartition !(Located Expr) !StoragePartitionAction
     | AlterInherit !(Located Name)
     | AlterNoInherit !(Located Name)
     | AlterSetLogged !Bool

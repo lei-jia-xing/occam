@@ -11,6 +11,8 @@ module SemanticAlignmentChecks.ClickHouse (
     clickhouseJoinStrictnessModelTests,
     clickhousePasteJoinModelTests,
     clickhouseOptimizeDedupModelTests,
+    clickhouseStoragePartitionTests,
+    clickhouseStorageMaintenanceProofTests,
     clickhouseOptimizeClusterModelTests,
     clickhouseTypedParameterModelTests,
     clickhouseOffsetFetchModelTests,
@@ -1041,6 +1043,67 @@ clickhouseDedupOptimize tailSql =
     "OPTIMIZE TABLE t PARTITION tuple(1,(SELECT max(pick) FROM cfg)) FINAL DEDUPLICATE"
         <> tailSql
         <> ";"
+
+clickhouseStoragePartitionTests :: TestTree
+clickhouseStoragePartitionTests = testCase "ClickHouse partition transfers publish row changes only for affected relations"
+    $ forM_
+        [ ("ALTER TABLE dst REPLACE PARTITION 1 FROM src;", "dst", [1, 2, 3, 4, 7, 8])
+        , ("ALTER TABLE dst ATTACH PARTITION 1 FROM src;", "src", [1, 3, 8])
+        , ("ALTER TABLE src MOVE PARTITION 1 TO TABLE dst;", "src", [1, 2, 3, 4, 7, 8])
+        , ("ALTER TABLE dst DROP PARTITION 1;", "dst", [2, 4, 7, 8])
+        ]
+    $ \(op, target, kept) -> do
+        let stmts =
+                [ "CREATE TABLE src(k UInt8,x UInt16) ENGINE=MergeTree PARTITION BY k ORDER BY x;"
+                , "CREATE TABLE dst(k UInt8,x UInt16) ENGINE=MergeTree PARTITION BY k ORDER BY x;"
+                , "INSERT INTO src VALUES (1,17);"
+                , "INSERT INTO dst VALUES (1,91);"
+                , "CREATE TABLE noise(k UInt8) ENGINE=Memory;"
+                , "INSERT INTO noise VALUES(1);"
+                , op
+                , "SELECT k,x FROM " <> target <> " ORDER BY k,x;"
+                ]
+        (parsed, graph, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) (length stmts)
+        assertEqual
+            "all statements parse"
+            (replicate (length stmts) Nothing)
+            (map unitParseError (parsedUnits parsed))
+        assertBool "no global storage barrier" (not (graphHasGlobalBarrier graph))
+        assertEqual "partition provenance" (IntSet.fromList kept) deps
+
+clickhouseStorageMaintenanceProofTests :: TestTree
+clickhouseStorageMaintenanceProofTests = testCase "ClickHouse storage maintenance preserves local proof only for proven inputs"
+    $ forM_
+        [
+            ( "CREATE TABLE peer(id UInt8,p UInt8) ENGINE=MergeTree ORDER BY id;"
+            , "ALTER TABLE lt REPLACE PARTITION tuple() FROM peer;"
+            , False
+            )
+        ,
+            ( "CREATE TABLE peer(id UInt8,p UInt8) ENGINE=Distributed(cluster,default,lt);"
+            , "ALTER TABLE lt REPLACE PARTITION tuple() FROM peer;"
+            , True
+            )
+        ,
+            ( "CREATE TABLE peer(id UInt8,p UInt8) ENGINE=Distributed(cluster,default,lt);"
+            , "OPTIMIZE TABLE peer FINAL DEDUPLICATE;"
+            , True
+            )
+        ,
+            ( "CREATE TABLE peer(id UInt8,p UInt8) ENGINE=Memory;"
+            , "OPTIMIZE TABLE missing FINAL DEDUPLICATE;"
+            , True
+            )
+        ]
+    $ \(define, maintenance, expectOpaque) -> do
+        let stmts =
+                clickhousePasteDedupSetup ++ [define, maintenance, clickhousePasteNoise, clickhousePasteDedupQuery]
+        (parsed, _, deps, _) <- parseAndSlice ClickHouse (BSC.unlines stmts) (length stmts)
+        assertBool "maintenance fixture parses" (all ((== Nothing) . unitParseError) (parsedUnits parsed))
+        assertEqual
+            "unknown storage mutation expires local positional-input proof"
+            expectOpaque
+            (IntSet.member (length stmts - 1) deps)
 
 clickhouseOptimizeDedupModelTests :: TestTree
 clickhouseOptimizeDedupModelTests =
