@@ -282,6 +282,14 @@ pragmaFacts ctx stmt baseFacts =
             | name == "foreign_key_checks"
                 && semPragmaForeignKeyPolicy (dialectSemantics (ctxProfile ctx)) == PragmaForeignKeySqlite ->
                 pragmaInertResult baseFacts
+            -- Keep explicit schema-cookie assignments as possible mutations:
+            -- the engine may reject or ignore an assignment in defensive mode.
+            | ctxDialect ctx == SQLite
+            , name == "schema_version"
+            , isJust mValue ->
+                pragmaBarrierResult
+                    (Just (TE.decodeUtf8 (unitSource ctx)))
+                    (appendFactOps [Core.RecordSqliteStorageMutationOp] baseFacts)
             | ctxDialect ctx == SQLite
             , Core.sqliteLiveDatabasePragma name ->
                 (appendFactOps [Core.ReadCatalogOp] baseFacts, False)

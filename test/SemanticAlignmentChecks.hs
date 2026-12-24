@@ -4833,9 +4833,54 @@ sqliteSemanticTests =
                 (_, _, _, cut) <- parseAndSlice SQLite sql (length rows)
                 assertEqual "fresh attachment starts at zero" [[Number 0]] =<< execSqliteOrFail sql
                 assertEqual "slice retains fresh attachment" [[Number 0]] =<< execSqliteOrFail cut
-        , testCase "SQLite unsupported schema version pragma remains unmodeled" $ do
-            (_, graph, _, _) <- parseAndSlice SQLite "PRAGMA schema_version;" 1
-            assertBool "unsupported header keeps its fallback" (graphHasGlobalBarrier graph)
+        , testCase "SQLite schema version observations preserve schema mutations and source shadowing" $ do
+            let replay rows = do
+                    let sql = BSC.unlines rows
+                        root = length rows
+                    (parsed, graph, _, _) <- parseAndSlice SQLite sql root
+                    let (kept, cut) = relaxedBackwardSlice sql parsed graph root
+                    native <- execSqliteOrFail sql
+                    assertEqual "native schema version survives replay" native =<< execSqliteOrFail cut
+                    pure kept
+                create = "CREATE TABLE t(x);"
+                index = "CREATE INDEX i ON t(x);"
+                readVersion = "SELECT schema_version FROM pragma_schema_version;"
+                view = "CREATE TEMP VIEW v AS SELECT schema_version n FROM pragma_schema_version;"
+            forM_ [readVersion, "PRAGMA schema_version;", "SELECT * FROM pragma_schema_version();"] \root -> do
+                kept <- replay [create, index, "SELECT 42;", root]
+                assertEqual "only mutations and observer" (IntSet.fromList [1, 2, 4]) kept
+            forM_
+                [ [create, "DROP TABLE t;", readVersion]
+                , [create, "ALTER TABLE t RENAME TO u;", readVersion]
+                , [create, "VACUUM;", readVersion]
+                , [create, "BEGIN;", index, "ROLLBACK;", readVersion]
+                , [create, "BEGIN;", index, "COMMIT;", readVersion]
+                , [view, create, index, "SELECT n FROM v;"]
+                , [view, "CREATE TEMP VIEW w AS SELECT n FROM v;", create, "SELECT n FROM w;"]
+                ,
+                    [ "ATTACH ':memory:' AS aux;"
+                    , "CREATE TABLE aux.t(x);"
+                    , "PRAGMA aux.schema_version;"
+                    ]
+                , [create, "PRAGMA schema_version=17;", readVersion]
+                , [create, index, "INSERT INTO t VALUES(1);", "PRAGMA optimize=0x10002;", readVersion]
+                ]
+                \rows -> do
+                    kept <- replay rows
+                    assertEqual "possible schema mutations remain" (IntSet.fromList [1 .. length rows]) kept
+            keptShadow <-
+                replay
+                    [ create
+                    , "CREATE TEMP TABLE pragma_schema_version(schema_version);"
+                    , "INSERT INTO pragma_schema_version VALUES(81);"
+                    , readVersion
+                    ]
+            assertEqual "ordinary table shadow" (IntSet.fromList [2, 3, 4]) keptShadow
+            keptCte <-
+                replay [create, "WITH pragma_schema_version(schema_version) AS (VALUES(83)) " <> readVersion]
+            assertEqual "lexical CTE shadow" (IntSet.singleton 2) keptCte
+            (_, graph, _, _) <- parseAndSlice SQLite "PRAGMA schema_version=17;" 1
+            assertBool "explicit assignment retains its conservative fallback" (graphHasGlobalBarrier graph)
         , testCase "table metadata pragmas preserve SQLite schema and TEMP lookup in slices" $ do
             let tableSetup =
                     [ "CREATE TABLE Orders (id INT);"
