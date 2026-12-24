@@ -474,7 +474,7 @@ analyzeStatement ctx stmt
                             (vsRelations visitor)
                     ]
             sqliteSequenceBarriers =
-                [ Core.ScopedBarrier Core.GlobalScope Core.UnknownRelationBarrier (Just "sqlite_sequence")
+                [ Core.ScopedBarrier Core.GlobalScope Core.SQLiteSequenceAccessBarrier (Just "sqlite_sequence")
                 | ctxDialect ctx == SQLite
                 , any sqliteSequenceUse (vsRelations visitor) || any sqliteSequenceWrite dedupedOps
                 ]
@@ -519,7 +519,9 @@ statementResult dialect visitor stmt
             | dialect == MariaDB && vsHasQuery visitor = Core.DmlWithQuery
             | otherwise = Core.StatementStatus
 
--- SQLite maintains this relation implicitly for AUTOINCREMENT tables.
+-- SQLite maintains these rows implicitly for AUTOINCREMENT tables.
+-- Explicit access can affect future table names and transaction rollback;
+-- retain the replay chain instead of guessing a counter owner from predicates.
 -- https://www.sqlite.org/autoinc.html
 sqliteSequenceUse :: RelationUse -> Bool
 sqliteSequenceUse use = not (relIsCte use) && maybe False isSqliteSequence (relName use)

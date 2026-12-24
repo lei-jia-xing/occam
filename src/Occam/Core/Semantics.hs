@@ -446,6 +446,7 @@ data BarrierReason
     | MariaDBAnonymousBlockBarrier
     | MySQLMergeTableBarrier
     | SQLiteExecutionModeBarrier
+    | SQLiteSequenceAccessBarrier
     | UnmodeledRelationSourceBarrier
     | UnmodeledMergeEngineSourcesBarrier
     deriving (Eq, Ord, Show, Generic)
