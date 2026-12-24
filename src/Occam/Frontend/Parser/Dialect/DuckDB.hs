@@ -49,6 +49,7 @@ duckdbGrammar =
                 { alterView = Native
                 , alterViewRename = Native
                 , alterViewRenameLocalOnly = True
+                , alterColumnTypeUsing = Native
                 }
         , gramDrop =
             (gramDrop defaultBaseGrammar)
