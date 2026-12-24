@@ -29,6 +29,8 @@ module Options (
     parseSliceDirection,
     parseStatementOrder,
     parseStrategy,
+    parseScope,
+    scopeName,
     resolveColor,
     strategyName,
     validateCliOptions,
@@ -170,12 +172,17 @@ parseStatementOrder s = case map toLower s of
     _ ->
         Left (ConfigParseError "Expected ranked, byte-weighted, complement-first, subset-first, or bisect")
 
--- | Parse the JSON @column_mode@ string (@off@ or @atomic@).
-parseColumnMode :: String -> Either ConfigError ColumnMode
-parseColumnMode s = case map toLower s of
-    "off" -> Right ColumnOff
-    "atomic" -> Right ColumnAtomic
-    _ -> Left (ConfigParseError "Expected off or atomic")
+-- | One public cumulative scope, shared by the CLI and configuration.
+parseScope :: String -> Either ConfigError (Bool, ColumnMode)
+parseScope "statements" = Right (False, ColumnOff)
+parseScope "syntax" = Right (True, ColumnOff)
+parseScope "syntax+columns" = Right (True, ColumnAtomic)
+parseScope _ = Left (ConfigParseError "Expected statements, syntax, or syntax+columns")
+
+scopeName :: Bool -> ColumnMode -> Text
+scopeName False _ = "statements"
+scopeName True ColumnOff = "syntax"
+scopeName True ColumnAtomic = "syntax+columns"
 
 -- | Parse a CLI @--strategy@ string.
 parseStrategy :: String -> Either ConfigError ReductionStrategy
@@ -350,10 +357,9 @@ knownConfigKeys =
         , "strategy"
         , "slicing"
         , "closure"
-        , "intra_statement"
+        , "scope"
         , "statement_order"
         , "ast_batching"
-        , "column_mode"
         , "unrestricted"
         , "cache"
         , "timeout"
@@ -401,15 +407,16 @@ instance FromJSON ConfigPatch where
             let txt = AesonKey.toText k
              in when (Set.notMember txt knownConfigKeys) $
                     fail ("Unknown --config key: " ++ T.unpack txt)
+        scope <- optEnum parseScope "scope" obj "scope"
         ConfigPatch
             <$> optEnum parseSQLDialectConfig "dialect" obj "dialect"
             <*> optEnum parseStrategy "strategy" obj "strategy"
             <*> obj .:? "slicing"
             <*> obj .:? "closure"
-            <*> obj .:? "intra_statement"
+            <*> pure (fst <$> scope)
             <*> optEnum parseStatementOrder "statement_order" obj "statement_order"
             <*> obj .:? "ast_batching"
-            <*> optEnum parseColumnMode "column_mode" obj "column_mode"
+            <*> pure (snd <$> scope)
             <*> obj .:? "unrestricted"
             <*> obj .:? "cache"
             <*> obj .:? "timeout"
@@ -638,7 +645,7 @@ validateCliOptions opts@RawOptions {..} = do
             , valIntraStatement = effIntra
             , valStatementOrder = effStatementOrder
             , valAstBatching = effIntra && astBatches
-            , valColumnMode = colMode
+            , valColumnMode = if effIntra then colMode else ColumnOff
             , valUnrestricted = effUnrestricted
             , valCache = getSpecified rawCache
             , valDialect = dialect

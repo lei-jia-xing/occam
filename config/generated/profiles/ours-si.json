@@ -1,6 +1,5 @@
 {
-  "column_mode": "off",
-  "intra_statement": true,
+  "scope": "syntax",
   "statement_order": "bisect",
   "strategy": "full",
   "unrestricted": true

@@ -10,7 +10,7 @@ let Strategy = < full | ddmin-only | audit-only | exact >
 let StatementOrder =
       < ranked | byte-weighted | complement-first | subset-first | bisect >
 
-let ColumnMode = < off | atomic >
+let Scope = < statements | syntax | `syntax+columns` >
 
 let LogLevel = < debug | info | warn | error >
 
@@ -23,10 +23,9 @@ let OccamDefaults =
       , jobs : Natural
       , strategy : Strategy
       , statement_order : StatementOrder
-      , column_mode : ColumnMode
+      , scope : Scope
       , slicing : Bool
       , closure : Bool
-      , intra_statement : Bool
       , ast_batching : Bool
       , unrestricted : Bool
       , cache : Bool
@@ -41,10 +40,9 @@ let OccamConfig =
       , strategy : Optional Strategy
       , slicing : Optional Bool
       , closure : Optional Bool
-      , intra_statement : Optional Bool
+      , scope : Optional Scope
       , statement_order : Optional StatementOrder
       , ast_batching : Optional Bool
-      , column_mode : Optional ColumnMode
       , unrestricted : Optional Bool
       , cache : Optional Bool
       , timeout : Optional Double
@@ -133,7 +131,7 @@ in  { Dialect
     , DbmsId
     , Strategy
     , StatementOrder
-    , ColumnMode
+    , Scope
     , LogLevel
     , LogFormat
     , ColorMode

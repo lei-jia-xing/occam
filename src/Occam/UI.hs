@@ -384,7 +384,10 @@ printSummary useColor FinishSummary {..} = do
             | otherwise = ""
         stopped reason = do
             line Yellow "Stopped" (reason ++ " · " ++ validationLabel metrics)
-            line Yellow "Checkpoint" (resultSize stats ++ output ++ statsInfo)
+            line
+                Yellow
+                (maybe "Candidate" (const "Checkpoint") finishMinimalPath)
+                (resultSize stats ++ output ++ statsInfo)
         failed reason = line Red "Failed" (reason ++ output ++ statsInfo)
     case stats.status of
         EvaluationCompleted

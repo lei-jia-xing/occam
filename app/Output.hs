@@ -73,7 +73,6 @@ import Occam.Parser (
 import Occam.Proposals (buildRelaxedGraph, relaxableGlobalBarrier)
 import Occam.Reducer (
     ReductionConfig (..),
-    columnModeName,
     statementSearchPolicyName,
  )
 import Occam.Slicer (backwardSliceFast, reduceStatementDependencies)
@@ -93,6 +92,7 @@ import Options (
     ReductionStrategy,
     SliceRequest (..),
     ValidatedOptions (..),
+    scopeName,
     strategyName,
  )
 import System.Directory (canonicalizePath, doesFileExist)
@@ -226,6 +226,13 @@ writeReductionOutputs logger OutputPlan {planSQL, planStats} initialSQL reducedS
             writeAtomicBytes path reducedSQL
             writeStats
             pure (Just path)
+        (True, ReplaceInput _ _) | not evaluation.validationPassed -> do
+            reportCliError
+                logger
+                "cli"
+                "input and backup unchanged: final validation incomplete; use --out FILE on a new run to retain a checkpoint"
+            writeStats
+            pure Nothing
         (True, ReplaceInput input backup) -> do
             writeAtomicBytesWithPermissionsOf input backup initialSQL
             writeAtomicBytesWithPermissionsOf input input reducedSQL
@@ -318,9 +325,8 @@ reductionSettings cacheEnabled ReductionConfig {..} strategy =
         [ "slicing" .= reductionSlicing
         , "closure" .= reductionClosure
         , "statement_order" .= statementSearchPolicyName reductionStatementSearch
-        , "intra_statement" .= reductionIntraStatement
+        , "scope" .= scopeName reductionIntraStatement reductionColumnMode
         , "ast_batching" .= reductionAstBatching
-        , "column_mode" .= columnModeName reductionColumnMode
         , "unrestricted" .= reductionUnrestricted
         , "cache" .= cacheEnabled
         , "dialect" .= sqlDialectName reductionDialect

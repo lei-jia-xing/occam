@@ -78,12 +78,11 @@
     "cache": true,
     "closure": true,
     "color": "auto",
-    "column_mode": "off",
-    "intra_statement": false,
     "jobs": 1,
     "log_format": "text",
     "log_level": "warn",
     "log_level_json": "info",
+    "scope": "statements",
     "slicing": true,
     "statement_order": "bisect",
     "strategy": "full",
@@ -228,7 +227,7 @@
         "--unrestricted"
       ],
       "config": {
-        "intra_statement": false,
+        "scope": "statements",
         "statement_order": "bisect",
         "strategy": "full",
         "unrestricted": true
@@ -247,8 +246,7 @@
         "--unrestricted"
       ],
       "config": {
-        "column_mode": "off",
-        "intra_statement": true,
+        "scope": "syntax",
         "statement_order": "bisect",
         "strategy": "full",
         "unrestricted": true
@@ -267,8 +265,7 @@
         "--unrestricted"
       ],
       "config": {
-        "column_mode": "atomic",
-        "intra_statement": true,
+        "scope": "syntax+columns",
         "statement_order": "bisect",
         "strategy": "full",
         "unrestricted": true

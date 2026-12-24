@@ -36,20 +36,18 @@ let stableConfig
 
 let oursSConfig
     : T.OccamConfig
-    = fullConfig // { intra_statement = Some False }
+    = fullConfig // { scope = Some T.Scope.statements }
 
 let oursSIConfig
     : T.OccamConfig
     = fullConfig
-        // { intra_statement = Some True
-           , column_mode = Some T.ColumnMode.off
+        // { scope = Some T.Scope.syntax
            }
 
 let oursFullConfig
     : T.OccamConfig
     = fullConfig
-        // { intra_statement = Some True
-           , column_mode = Some T.ColumnMode.atomic
+        // { scope = Some T.Scope.`syntax+columns`
            }
 
 let oursNoDepConfig
