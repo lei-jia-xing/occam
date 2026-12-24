@@ -14,6 +14,7 @@ module Occam.Dependency.Rename (
     renameForeignKeyParentColumn,
 ) where
 
+import Data.Bifunctor (first, second)
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -491,6 +492,7 @@ renameRelationColumns from to sid relation =
         , relColumnDomains = renameColMap Set.union (relColumnDomains relation)
         , relSchemaWrites = Set.insert sid (relSchemaWrites relation)
         , relColumnLineage = map renameLineage (relColumnLineage relation)
+        , relInsertProjection = map (first renameIdent) <$> relInsertProjection relation
         }
     where
         renameIdent name
@@ -788,6 +790,10 @@ renameSourceReadColumns session catalog group rename viewKey relation =
     relation
         { relSourceReads = map renameRead (relSourceReads relation)
         , relColumnLineage = map renameLineage (relColumnLineage relation)
+        , relInsertProjection =
+            if Set.disjoint group (relSources relation)
+                then relInsertProjection relation
+                else map (second rename) <$> relInsertProjection relation
         , relConditionColumns = map renameSourceCol (relConditionColumns relation)
         , relFieldCandidates = map renameSourceCol (relFieldCandidates relation)
         }

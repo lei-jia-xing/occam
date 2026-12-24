@@ -115,6 +115,7 @@ import Occam.Frontend.Semantics.Query.Columns (
     isBasePlainSelect,
     isPlainTableRef,
     materializedOutputPeerFeatures,
+    queryInsertProjection,
  )
 import Occam.Frontend.Semantics.Sequence (
     SequenceEffect (SeqMariaNext, SeqWrite),
@@ -940,6 +941,9 @@ viewCatalogEffects ctx visitor excluded createStmt cv population deferredSequenc
                             AST.ViewBodyQuery (L _ q) -> ctxDialect ctx == SQLite && provesConstantRowProjection ctx q visitor excluded
                             AST.ViewBodyOpaque _ -> False
                         , Core.viewColumnLineage = lineage
+                        , Core.viewInsertProjection = case AST.createViewBody cv of
+                            AST.ViewBodyQuery (L _ q) | not (AST.createViewMaterialized cv) -> queryInsertProjection ctx q
+                            _ -> Nothing
                         , Core.viewConditionColumns = condCols
                         }
                 route = immediateInsertRoute ctx cv
@@ -999,7 +1003,11 @@ viewColumnEffects ::
     ([Core.Ident], [Core.ViewColumnLineage], [Core.SourceColumn], [Core.ScopedBarrier])
 viewColumnEffects ctx visitor excluded cv explicitCols = case AST.createViewBody cv of
     AST.ViewBodyQuery (L _ q) ->
-        let cols = catalogResultNames ctx <$> (explicitCols <|> queryOutputColumns ctx q)
+        let outputs = queryOutputColumns ctx q
+            -- A PostgreSQL view column list renames just the leading outputs.
+            cols = case (ctxDialect ctx, explicitCols, outputs) of
+                (PostgreSQL, Just aliases, Just names) -> Just (aliases ++ drop (length aliases) names)
+                _ -> catalogResultNames ctx <$> (explicitCols <|> outputs)
             (lineage, condCols) = extractViewLineage ctx q cols visitor excluded
          in (fromMaybe [] cols, lineage, condCols, [])
     AST.ViewBodyOpaque _ ->

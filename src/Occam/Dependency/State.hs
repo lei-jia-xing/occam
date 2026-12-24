@@ -23,6 +23,7 @@ module Occam.Dependency.State (
     hasDeclaredColumn,
     hasDeclaredColumns,
     declaredShape,
+    declaredColumnOrder,
     appendShapeColumn,
     forgetShapeOrder,
     removeShapeColumns,

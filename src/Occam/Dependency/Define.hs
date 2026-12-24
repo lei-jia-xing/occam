@@ -79,6 +79,7 @@ import Occam.Core.Schema (
     TypeRefOp (..),
     ViewColumnLineage (..),
     ViewDef (..),
+    ViewInsertProjection (..),
     ViewReadEffect (ObserveLiveCatalog),
     nameText,
     scanOrderReadCandidate,
@@ -219,6 +220,7 @@ import Occam.Dependency.State (
     ambiguousMutation,
     clearRelationObjects,
     configuredSearchPath,
+    declaredColumnOrder,
     declaredShape,
     definedRelationKind,
     duckDBReadOnlyCatalogBarrier,
@@ -479,7 +481,7 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
             creationFallbacks session catalog (NameRef (tableName definition) (tableTemporary definition))
         , relColumnShape =
             let names = map columnName (tableColumns definition)
-             in if null (tableLike definition) && not (tableFromQuery definition) && null copies
+             in if completeOrder
                     then declaredShape names
                     else UnorderedColumns (Set.fromList names `Set.union` foldMap relColumns copies)
         , relColumnTypes = Map.unionsWith Set.union (map relColumnTypes copies)
@@ -503,6 +505,14 @@ definedTableRelation sid frameId session catalog definition unresolved copies op
         , relRollbackPolicy = tableRollbackPolicy definition
         }
     where
+        -- Parent columns are stored separately. A local column's ordinal
+        -- remains unknown even if the child is subsequently detached.
+        completeOrder =
+            null (tableLike definition)
+                && not (tableFromQuery definition)
+                && null copies
+                && null (tableInheritParents definition)
+                && isNothing (tablePartitionParent definition)
         -- Resolve against the pre-creation catalog. A renamed storage
         -- moves with its relation state; a replacement gets fresh evidence.
         (localStorage, observesCatalog) = case tableStorageReadOrigin definition of
@@ -1098,6 +1108,20 @@ postgresOnCommitProblem session key definition
             _ -> Just OnCommitOwnerUnproven
     | otherwise = Nothing
 
+-- PostgreSQL fixes the projection at definition time. A later ADD COLUMN
+-- on the source cannot make an INSERT through a star supply that column.
+bindInsertProjection :: Catalog -> Set RelationKey -> ViewDef -> Maybe [(Ident, Ident)]
+bindInsertProjection catalog sources definition = do
+    projection <- viewInsertProjection definition
+    [key] <- pure (Set.toList sources)
+    source <- lookupRelation catalog key
+    let aliases = viewColumns definition
+    pure $ case projection of
+        ProjectColumns names -> zip aliases names
+        ProjectStar ->
+            let columns = fromMaybe [] (declaredColumnOrder source)
+             in zip (aliases ++ drop (length aliases) columns) columns
+
 -- | Install a view definition and its source/lineage metadata.
 processDefineView :: StatementId -> ViewDef -> State Eval ()
 processDefineView sid definition =
@@ -1194,6 +1218,8 @@ processDefineView sid definition =
             kind
                 | viewMaterialized definition = MaterializedViewRelation
                 | otherwise = ViewRelation
+            sources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
+            projection = bindInsertProjection catalog sources definition
             relation =
                 (newRelation kind)
                     { relDefinition = Just sid
@@ -1206,8 +1232,11 @@ processDefineView sid definition =
                     , relPossibleTypes = typeCandidates <> Foldable.fold outputTypesMap <> Foldable.fold outputDomainsMap
                     , relViewBindDeps = bindings
                     , relDeferredReadEffects = viewReadEffects definition
-                    , relColumnShape = UnorderedColumns (Set.fromList (viewColumns definition))
-                    , relSources = resolvedSourceKeysWith resolveSource session catalog (viewSources definition)
+                    , relColumnShape = case projection of
+                        Just pairs@(_ : _) -> declaredShape (map fst pairs)
+                        _ -> UnorderedColumns (Set.fromList (viewColumns definition))
+                    , relSources = sources
+                    , relInsertProjection = projection
                     , relUnresolvedSources = unresolved
                     , relSourceReads = sourceReads
                     , relFieldCandidates = viewFieldCandidates definition

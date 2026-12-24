@@ -17,6 +17,7 @@ module Occam.Frontend.Semantics.Query.Columns (
     queryOutputColumns,
     materializedOutputPeerFeatures,
     queryOutputTypeBindings,
+    queryInsertProjection,
     scalarValuesColumns,
     selectIntoDefinition,
     selectItemNonStarExpr,
@@ -732,7 +733,11 @@ selectOutputColumns ctx sc = do
     where
         items = AST.selectItems sc
         hasPrefix = maybe False (isJust . AST.aliasPrefixColon . locValue) . AST.selectItemAlias . locValue
-        itemIdent (L _ si) = case AST.selectItemAlias si of
+        itemIdent (L sp si) = case AST.selectItemAlias si of
+            Nothing
+                | ctxDialect ctx == PostgreSQL
+                , AST.ExprParen inner <- locValue (AST.selectItemExpr si) ->
+                    itemIdent (L sp si {AST.selectItemExpr = inner})
             Just (L _ al)
                 | ctxDialect ctx `elem` [DuckDB, ClickHouse]
                 , isExpandingProjection (ctxDialect ctx) (locValue (AST.selectItemExpr si)) ->
@@ -806,6 +811,22 @@ queryOutputTypeBindings ctx cols query
         [Core.UnnamedQueryOutputs refs | let refs = dedupPreserve (concatMap snd slots), not (null refs)]
     where
         slots = queryTypeProjection ctx query
+
+-- A one-column expression can have the same read lineage as a directly
+-- writable column. Require the direct reference itself, including its
+-- qualifier, before mapping INSERT inputs back to the source.
+queryInsertProjection :: AnalysisContext -> AST.Query -> Maybe Core.ViewInsertProjection
+queryInsertProjection ctx query = do
+    guard (ctxDialect ctx == PostgreSQL && isNothing (AST.queryWith query) && bareResultQueryTail query)
+    AST.QueryBodySelect sc <- pure (locValue (AST.queryBody query))
+    guard (isPlainSingleFrom sc && isBasePlainSelect sc)
+    case queryTypeProjection ctx query of
+        [(_, [Core.QueryWholeColumnTypes _])] -> Just Core.ProjectStar
+        outputs -> Core.ProjectColumns <$> traverse direct outputs
+    where
+        direct (_, [Core.QueryColumnType column]) = Just (Core.sourceColumnName column)
+        direct (_, [Core.QueryRowOrColumnType column]) = Just (Core.sourceColumnName column)
+        direct _ = Nothing
 
 queryTypeProjection :: AnalysisContext -> AST.Query -> [(Bool, [Core.QueryOutputTypeRef])]
 queryTypeProjection ctx

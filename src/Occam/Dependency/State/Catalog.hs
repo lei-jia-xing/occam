@@ -29,6 +29,7 @@ module Occam.Dependency.State.Catalog (
     hasDeclaredColumn,
     hasDeclaredColumns,
     declaredShape,
+    declaredColumnOrder,
     appendShapeColumn,
     forgetShapeOrder,
     removeShapeColumns,
@@ -115,6 +116,7 @@ import Occam.Core.Schema (
 import Occam.Core.Semantics (
     SqliteHeaderDatabase,
     SqliteHeaderField,
+    SuppliedColumns,
     TriggerBody,
     TriggerEvent,
     TriggerTiming,
@@ -256,6 +258,10 @@ duckDBWritableOrder relation =
 duckDBOutputOrder :: RelationState -> Maybe [Ident]
 duckDBOutputOrder relation = do
     _ <- duckDBDeclaredColumns relation
+    declaredColumnOrder relation
+
+declaredColumnOrder :: RelationState -> Maybe [Ident]
+declaredColumnOrder relation =
     case relColumnShape relation of
         OrderedColumns slots -> Just (map fst (sortOn snd (Map.toList slots)))
         UnorderedColumns _ -> Nothing
@@ -353,7 +359,7 @@ data RuleRoute = RuleRoute
     , ruleEffect :: !RuleEffect
     , ruleDestination :: !(RelationKey, StatementId)
     , ruleReads :: ![RuleRead]
-    , ruleDefaults :: ![[Ident]]
+    , ruleDefaults :: ![SuppliedColumns]
     -- ^ Supplied columns of each default evaluation on the destination.
     }
     deriving (Eq, Ord, Show)
@@ -457,6 +463,10 @@ data RelationState = RelationState
     , relViewCountsRows :: !Bool
     , relViewHasConstantRowProjection :: !Bool
     , relColumnLineage :: ![ViewColumnLineage]
+    , relInsertProjection :: !(Maybe [(Ident, Ident)])
+    {- ^ Ordered (view output, bound source) pairs. An empty direct
+    projection still reaches its source but proves no supplied columns.
+    -}
     , relConditionColumns :: ![SourceColumn]
     , relFieldCandidates :: ![SourceColumn]
     }
@@ -725,6 +735,7 @@ newRelation kind =
         , relViewCountsRows = False
         , relViewHasConstantRowProjection = False
         , relColumnLineage = []
+        , relInsertProjection = Nothing
         , relConditionColumns = []
         , relFieldCandidates = []
         }

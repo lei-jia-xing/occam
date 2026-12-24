@@ -81,6 +81,7 @@ import Occam.Core.Semantics (
     BarrierScope (..),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
+    SuppliedColumns (..),
     TriggerBody (..),
     TriggerEffect (..),
     TriggerEvent (..),
@@ -161,6 +162,7 @@ import Occam.Dependency.State (
     addDeps,
     addTouches,
     ambiguousMutation,
+    declaredColumnOrder,
     definedRelationKind,
     duckDBDeclaredColumns,
     duckDBOutputOrder,
@@ -779,7 +781,7 @@ processDataWrite scan sid write
                     write {dataWriteKind = MergeWrite bound, dataWriteColumns = mergeArmColumns bound}
             defaults bound =
                 forM_ (zip arms bound) \case
-                    (MergeAddsFrom {}, MergeAdds names) -> processDefaultSequenceWrites scan sid target names
+                    (MergeAddsFrom {}, MergeAdds names) -> processDefaultSequenceWrites scan sid target (SuppliedNames names)
                     _ -> pure ()
         case resolved of
             Just bound -> process bound >> defaults bound
@@ -1463,7 +1465,8 @@ processDmlEvent sid event = do
 -- dialect finds the sequence. For MariaDB this is a may-write dependency:
 -- a previous default may survive a failed ALTER; the graph does not assert
 -- that the INSERT actually advanced it.
-processDefaultSequenceWrites :: ScanState -> StatementId -> NameRef -> [Ident] -> State Eval ()
+processDefaultSequenceWrites ::
+    ScanState -> StatementId -> NameRef -> SuppliedColumns -> State Eval ()
 processDefaultSequenceWrites scan sid target supplied = do
     eval <- get
     writeDefaultSequences
@@ -1476,19 +1479,23 @@ processDefaultSequenceWrites scan sid target supplied = do
 supplied columns. The callback handles a late-bound MariaDB sequence.
 -}
 writeDefaultSequences ::
-    (NameRef -> State Eval ()) -> StatementId -> [RelationKey] -> [Ident] -> State Eval ()
+    (NameRef -> State Eval ()) -> StatementId -> [RelationKey] -> SuppliedColumns -> State Eval ()
 writeDefaultSequences lateMaria sid targets supplied = do
     eval <- get
     let catalog = evalCatalog eval
+        inputs = concatMap (defaultInputs catalog supplied) targets
         keys =
             [ binding
-            | key <- targets
-            , Just relation <- [lookupRelation catalog key]
+            | (_, relation, provided) <- inputs
             , defaults <- [relBoundDefaultSequences relation, relPossibleDefaultSequences relation]
             , (column, bindings) <- Map.toList defaults
-            , column `notElem` supplied
+            , Set.notMember column provided
             , binding <- Set.toList bindings
             ]
+    -- The view binds the source, but its current default may have been
+    -- installed or renamed after CREATE VIEW.
+    unless (null keys) $
+        modify' (addDeps (foldMap (\(key, _, _) -> relationDefinitionDeps catalog key) inputs))
     forM_ (Set.fromList keys) \case
         BoundSequenceSlot key generation ->
             when ((Map.lookup key (catalogSequences catalog) >>= sequenceDefinition) == Just generation) $
@@ -1522,6 +1529,29 @@ writeDefaultSequences lateMaria sid targets supplied = do
                     )
             | otherwise ->
                 lateMaria name
+
+-- Follow only the single bound relation of a direct projection. Names
+-- exposed by the view can differ from source names at every level.
+defaultInputs ::
+    Catalog -> SuppliedColumns -> RelationKey -> [(RelationKey, RelationState, Set Ident)]
+defaultInputs catalog = go Set.empty
+    where
+        go seen inputs key
+            | Set.member key seen = []
+            | Just relation <- lookupRelation catalog key =
+                let provided = case inputs of
+                        SuppliedNames names -> Set.fromList names
+                        SuppliedPositions indices ->
+                            let positions = Set.fromList indices
+                                columns = fromMaybe [] (declaredColumnOrder relation)
+                             in Set.fromList [col | (i, col) <- zip [0 ..] columns, Set.member i positions]
+                    sources = case (relInsertProjection relation, Set.toList (relSources relation)) of
+                        (Just projection, [source]) ->
+                            let names = [col | (out, col) <- projection, Set.member out provided]
+                             in go (Set.insert key seen) (SuppliedNames names) source
+                        _ -> []
+                 in (key, relation, provided) : sources
+            | otherwise = []
 
 -- | Record one sequence write and whether it survives transaction rollback.
 recordSequenceWrite :: StatementId -> Bool -> SequenceState -> SequenceState

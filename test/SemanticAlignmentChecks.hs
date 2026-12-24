@@ -52,7 +52,7 @@ import Occam.Core (
     TruncateBehavior (TruncateCascade),
     TruncateIdentity (RestartIdentity),
     UpdateScope (..),
-    ViewDef (viewColumnLineage, viewSources),
+    ViewDef (viewColumnLineage, viewInsertProjection, viewSources),
     WriteKind (..),
     dataWriteColumns,
     dataWriteKind,
@@ -6503,6 +6503,89 @@ postgresSemanticTests =
                         (_, graph, deps, _) <- parseAndSlice PostgreSQL sql 5
                         assertBool "no global fence" (not (graphHasGlobalBarrier graph))
                         assertEqual (show sql) [1, 2, 4, 5] (IntSet.toList deps)
+        , testCase "PostgreSQL view inserts evaluate only unsupplied sequence defaults" $ do
+            let table = "CREATE TABLE t(i bigint DEFAULT pg_catalog.nextval('s'));"
+                view = "CREATE VIEW v AS SELECT i FROM t;"
+                observe = "SELECT CASE WHEN is_called THEN 1 ELSE 0 END FROM s;"
+                check setup insert expected =
+                    checkSlice setup insert (\root -> if expected then [2 .. root] else [2, root])
+                checkSlice setup insert retained = do
+                    let rows = ["CREATE TABLE spare(i int);", "CREATE SEQUENCE s START WITH 41;"] ++ setup ++ [insert, observe]
+                        sql = BSC.unlines rows
+                        root = length rows
+                    (parsed, graph, _, _) <- parseAndSlice PostgreSQL sql root
+                    assertEqual (BSC.unpack sql) (replicate root Nothing) (map unitParseError (parsedUnits parsed))
+                    let (kept, _) = relaxedBackwardSlice sql parsed graph root
+                    assertEqual (BSC.unpack sql) (retained root) (IntSet.toList kept)
+            forM_ [view, "CREATE VIEW v AS SELECT * FROM t;", "CREATE VIEW v AS SELECT t.i AS j FROM t;"] \definition -> do
+                check [table, definition] "INSERT INTO v DEFAULT VALUES;" True
+                check [table, definition] "INSERT INTO v VALUES(DEFAULT);" True
+                check [table, definition] "INSERT INTO v VALUES(17);" False
+            check [table, "CREATE VIEW v(j) AS SELECT i FROM t;"] "INSERT INTO v(j) VALUES(17);" False
+            check [table, view] "INSERT INTO v SELECT 17;" False
+            check [table, view, "CREATE VIEW w AS SELECT i FROM v;"] "INSERT INTO w DEFAULT VALUES;" True
+            let pair = "CREATE TABLE t(i bigint DEFAULT pg_catalog.nextval('s'), x int);"
+                reordered = "CREATE VIEW v AS SELECT x, i AS j FROM t;"
+            check [pair, reordered] "INSERT INTO v(x) VALUES(17);" True
+            check [pair, reordered] "INSERT INTO v VALUES(17);" True
+            check [pair, reordered] "INSERT INTO v VALUES(DEFAULT,17);" False
+            check [pair, reordered] "INSERT INTO v(j) VALUES(17),(DEFAULT);" True
+            forM_
+                [ "CREATE VIEW v(i) AS SELECT x, i AS j FROM t;"
+                , "CREATE VIEW v(i) AS SELECT (x), (i) AS j FROM t;"
+                ]
+                \partial -> do
+                    check [pair, partial] "INSERT INTO v(i) VALUES(17);" True
+                    check [pair, partial] "INSERT INTO v(j) VALUES(17);" False
+                    check [pair, partial, "CREATE VIEW w AS SELECT * FROM v;"] "INSERT INTO w(i) VALUES(17);" True
+            let hierarchy =
+                    [ "CREATE TABLE parent(x int);"
+                    , "CREATE TABLE child(i bigint DEFAULT pg_catalog.nextval('s')) INHERITS(parent);"
+                    ]
+            check hierarchy "INSERT INTO child VALUES(17, DEFAULT);" True
+            check hierarchy "INSERT INTO child SELECT 17;" True
+            check hierarchy "INSERT INTO child(i) VALUES(17);" False
+            checkSlice
+                (hierarchy ++ ["ALTER TABLE child NO INHERIT parent;"])
+                "INSERT INTO child VALUES(17);"
+                (const [2, 3, 4, 6, 7])
+            check
+                [ "CREATE TABLE p(x int, i bigint) PARTITION BY LIST(x);"
+                , "CREATE TABLE child PARTITION OF p (i DEFAULT pg_catalog.nextval('s')) FOR VALUES IN (17);"
+                ]
+                "INSERT INTO child VALUES(17, DEFAULT);"
+                True
+            check
+                (hierarchy ++ ["CREATE VIEW v AS SELECT * FROM child;"])
+                "INSERT INTO v VALUES(17, DEFAULT);"
+                True
+            check [pair, "CREATE VIEW v AS SELECT x FROM t;"] "INSERT INTO v VALUES(17);" True
+            check [table, view, "ALTER TABLE t RENAME COLUMN i TO j;"] "INSERT INTO v(i) VALUES(17);" False
+            check [table, view, "ALTER TABLE t ALTER i DROP DEFAULT;"] "INSERT INTO v DEFAULT VALUES;" False
+            check [table, view, "ALTER TABLE t RENAME TO other;"] "INSERT INTO v DEFAULT VALUES;" True
+            check
+                [ "CREATE TABLE t(x int);"
+                , "CREATE VIEW v AS SELECT * FROM t;"
+                , "ALTER TABLE t ADD COLUMN i bigint DEFAULT pg_catalog.nextval('s');"
+                ]
+                "INSERT INTO v VALUES(17);"
+                True
+            check
+                ["CREATE TABLE t(i bigint);", view, "ALTER TABLE t ALTER i SET DEFAULT pg_catalog.nextval('s');"]
+                "INSERT INTO v DEFAULT VALUES;"
+                True
+            forM_
+                [ "CREATE MATERIALIZED VIEW v AS SELECT i FROM t;"
+                , "CREATE VIEW v AS SELECT max(i) AS i FROM t;"
+                , "CREATE VIEW v AS SELECT DISTINCT i FROM t;"
+                ]
+                \definition -> do
+                    (parsed, _, _, _) <- parseAndSlice PostgreSQL (BSC.unlines [table, definition]) 2
+                    facts <- singleUnitFacts parsed 2
+                    assertEqual
+                        (BSC.unpack definition)
+                        [Nothing]
+                        [viewInsertProjection v | DefineViewOp v <- factOps facts]
         , testCase "PostgreSQL public owns bare sequence, enum and domain definitions" $ do
             forM_ ["q", "public.q"] $ \created ->
                 forM_ ["q", "public.q"] $ \modified ->

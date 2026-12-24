@@ -505,6 +505,10 @@ dialectTests =
                 postgresqlProfile
                 "CREATE TEMP TABLE empty_t (); ALTER TABLE v0 NO FORCE ROW LEVEL SECURITY; CREATE TABLE p (a INT) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (1) TO (10); SELECT * FROM p TABLESAMPLE BERNOULLI (10) GROUP BY GROUPING SETS ((a), ROLLUP (a)); NOTIFY chan;"
             , acceptCase
+                "PostgreSQL partition column options and a table constraint"
+                postgresqlProfile
+                "CREATE TABLE c PARTITION OF p (x WITH OPTIONS DEFAULT 17, CHECK (x > 0)) FOR VALUES IN (17);"
+            , acceptCase
                 "ClickHouse GROUPING SETS, ROLLUP, and CUBE"
                 clickhouseProfile
                 "SELECT a FROM t GROUP BY GROUPING SETS ((a), ()), ROLLUP (a), CUBE (a);"
@@ -593,6 +597,12 @@ dialectTests =
                 "CREATE TEMP POLICY p ON t;"
                 ParseUnsupported
                 (Just (ByteSpan 7 11))
+            , rejectCase
+                "PostgreSQL partition overrides cannot redeclare the column type"
+                postgresqlProfile
+                "CREATE TABLE c PARTITION OF p (x int DEFAULT 17) FOR VALUES IN (17);"
+                ParseUnexpectedToken
+                Nothing
             , rejectCase
                 "PostgreSQL CREATE RULE allows only one action mode"
                 postgresqlProfile

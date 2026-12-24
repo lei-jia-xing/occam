@@ -36,7 +36,11 @@ import Occam.Frontend.Context (
     unquoteNamePart,
     unsafeSliceSource,
  )
-import Occam.Frontend.Semantics.Expr (conflictExprColumns, duplicateExprColumns)
+import Occam.Frontend.Semantics.Expr (
+    conflictExprColumns,
+    duplicateExprColumns,
+    isExpandingProjection,
+ )
 import Occam.Frontend.Semantics.Facts (appendFactBarriers, appendFactOps)
 import Occam.Frontend.Semantics.Nested (analyzeNested, mergeNested)
 import Occam.Frontend.Semantics.Pure (dedupPreserve, hasPostgreSQLPartialConflict, isValuesMarker)
@@ -269,8 +273,8 @@ mergeNestedWithWrites hasWith nested writes facts
     | otherwise = mergeNested (appendFactOps writes facts) nested
 
 -- Values supplied by every row cannot evaluate their column defaults.
--- For a positional DEFAULT the writable ordinal may be catalog-dependent;
--- retain potential consumers without pretending to know that ordinal.
+-- PostgreSQL allows trailing columns to be omitted even without a
+-- target list. Resolve those positions against the table or view later.
 sequenceInsertDefaults ::
     AnalysisContext -> Core.NameRef -> AST.InsertStmt -> [Core.Ident] -> [Core.CatalogOp]
 sequenceInsertDefaults ctx target ins named
@@ -278,13 +282,30 @@ sequenceInsertDefaults ctx target ins named
     | otherwise = case AST.insertSource ins of
         AST.InsertDefaultValues -> use []
         AST.InsertValues _ rows -> case named of
-            [] -> [Core.EvaluateDefaultsExcept target [] | any (\row -> null row || any isDefault row) rows]
+            []
+                | ctxDialect ctx == PostgreSQL ->
+                    positions [i | (i, values) <- zip [0 ..] (transpose rows), allSupplied rows values]
+            [] ->
+                [ Core.EvaluateDefaultsExcept target (Core.SuppliedNames [])
+                | any (\row -> null row || any isDefault row) rows
+                ]
             _ ->
-                use [col | (col, values) <- zip named (transpose rows), not (any isDefault values)]
+                use [col | (col, values) <- zip named (transpose rows), allSupplied rows values]
         AST.InsertQuery _ | not (null named) || isByName -> use named
+        AST.InsertQuery (L _ query)
+            | ctxDialect ctx == PostgreSQL ->
+                let width = case locValue (AST.queryBody query) of
+                        AST.QueryBodySelect sc
+                            | not (any expands (AST.selectItems sc)) ->
+                                length (AST.selectItems sc)
+                        _ -> maybe 0 length (queryOutputColumns ctx query)
+                 in positions [0 .. width - 1]
         _ -> []
     where
-        use cols = [Core.EvaluateDefaultsExcept target cols]
+        expands = isExpandingProjection PostgreSQL . locValue . AST.selectItemExpr . locValue
+        use cols = [Core.EvaluateDefaultsExcept target (Core.SuppliedNames cols)]
+        positions indices = [Core.EvaluateDefaultsExcept target (Core.SuppliedPositions indices)]
+        allSupplied rows values = length rows == length values && not (any isDefault values)
         isDefault = (== AST.ExprDefault) . locValue
         isByName = (locValue <$> AST.insertColumnOrder ins) == Just AST.InsertByName
 
@@ -712,7 +733,7 @@ mergeFacts analyzeStmt ctx visitor stmtSpan m baseFacts =
                             , Core.dataWriteOutput = returningOutput (AST.mergeReturning m)
                             }
                     defaultOps =
-                        [ Core.EvaluateDefaultsExcept target supplied
+                        [ Core.EvaluateDefaultsExcept target (Core.SuppliedNames supplied)
                         | ctxDialect ctx == DuckDB
                         , L _ clause <- AST.mergeClauses m
                         , supplied <- case AST.mergeClauseAction clause of

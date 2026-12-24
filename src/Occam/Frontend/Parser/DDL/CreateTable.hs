@@ -111,7 +111,7 @@ parseCreateTable = do
     when (hasParens && null elements) $
         void
             (requireSupport (tblEmptyColumnList . gramTable) (locSpan name) "empty column list in CREATE TABLE")
-    partOf <-
+    partition <-
         if hasParens || likeOnly
             then pure Nothing
             else whenWordTok "PARTITION" \tok -> do
@@ -142,18 +142,18 @@ parseCreateTable = do
                 || isJust (cttStructureSource tailInfo)
                 || isJust (cttAs tailInfo)
                 || isJust (cttEngine tailInfo)
-                || isJust partOf
+                || isJust partition
     unless hasBody $
         unexpectedHere "CREATE TABLE requires a column list, PARTITION OF, ENGINE, or AS clause"
     pure
         CreateTable
             { createTableName = name
             , createTableIfNotExists = ifNotExists
-            , createTableElements = elements
+            , createTableElements = maybe elements fst partition
             , createTableOptions = reverse (cttOptions tailInfo)
             , createTableEngine = cttEngine tailInfo
             , createTableSettings = reverse (cttSettings tailInfo)
-            , createTablePartitionOf = partOf
+            , createTablePartitionOf = snd <$> partition
             , createTablePartitionBy = cttPartitionBy tailInfo
             , createTablePartitionSpec = cttPartitionSpec tailInfo
             , createTableStructureSource = cttStructureSource tailInfo
@@ -169,17 +169,32 @@ parseCreateTable = do
                 then Just <$> parseCommaSeparated parseTableOption
                 else pure Nothing
 
-parsePartitionOf :: ByteSpan -> P (Located TablePartition)
+parsePartitionOf :: ByteSpan -> P ([Located TableElement], Located TablePartition)
 parsePartitionOf startSp = do
     _ <- expectWordCI "OF"
     parent <- parseName
     validatePgRelationName parent
+    overrides <- parseOptParenNonEmptyList partitionElement
     bound <- evalContT do
         onWord "DEFAULT" (pure PartitionBoundDefault)
         lift do
             _ <- expectWordsCI ["FOR", "VALUES"]
             parsePartitionBoundSpec
-    locatedSpanning startSp (TablePartition parent bound)
+    partition <- locatedSpanning startSp (TablePartition parent bound)
+    pure (overrides, partition)
+    where
+        -- Partition columns can override a default but inherit their type.
+        partitionElement =
+            currentHeadWord >>= \case
+                Just w
+                    | wordIn ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK"] w ->
+                        rewrap TableElementConstraint <$> parseTableConstraint
+                _ ->
+                    rewrap TableElementColumn <$> withLocated do
+                        name <- parseNamePart
+                        _ <- whenWord "WITH" (expectWordCI "OPTIONS")
+                        constraints <- parseColumnConstraints (ColumnDefOpts False True) []
+                        pure (ColumnDef name Nothing constraints [])
 
 -- | Parse PostgreSQL list, range, hash, or DEFAULT partition-bound syntax.
 parsePartitionBoundSpec :: P PartitionBound

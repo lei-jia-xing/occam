@@ -46,6 +46,7 @@ module Occam.Core.Schema (
     tableLikeReads,
     SourceColumn (..),
     ViewColumnLineage (..),
+    ViewInsertProjection (..),
     ViewDef (..),
     ViewReadEffect (..),
     DuckMacroKind (..),
@@ -491,6 +492,12 @@ data ViewReadEffect
     | ReadDuckVariable !(Maybe Ident)
     deriving (Eq, Ord, Show)
 
+{- | A direct PostgreSQL projection. Expand a star against the bound
+source at CREATE VIEW, before subsequent schema changes.
+-}
+data ViewInsertProjection = ProjectStar | ProjectColumns ![Ident]
+    deriving (Eq, Show)
+
 -- | Normalized view or materialized-view metadata including sources and output lineage.
 data ViewDef = ViewDef
     { viewName :: !Name
@@ -515,6 +522,7 @@ data ViewDef = ViewDef
     , viewHasConstantRowProjection :: !Bool
     -- ^ An unconditional row count needs the relation, not every column.
     , viewColumnLineage :: ![ViewColumnLineage]
+    , viewInsertProjection :: !(Maybe ViewInsertProjection)
     , viewConditionColumns :: ![SourceColumn]
     }
     deriving (Eq, Show)
