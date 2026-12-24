@@ -290,7 +290,7 @@ columnDefinition ctx col =
             , Core.columnGenerated = generated
             , Core.columnValueInputs = valueInputs
             , Core.columnReferences = reverse refs
-            , Core.columnStorageFeatures = storageFeatures
+            , Core.columnStorageFeatures = storageFeatures ++ automaticUpdate
             }
         , reverse cons
         )
@@ -301,6 +301,16 @@ columnDefinition ctx col =
             , [expr] <- mapMaybe (generatedExpression . locValue) (AST.columnConstraints col) =
                 explicitDuckPeerFeatures ctx expr
             | otherwise = declaredColumnStorageFeatures ctx (locValue <$> AST.columnType col)
+        automaticUpdate =
+            [ Core.AutoUpdateOnRowChange
+            | ctxDialect ctx `elem` [MySQL, MariaDB]
+            , any (hasOnUpdate . locValue) (AST.columnConstraints col)
+            ]
+        hasOnUpdate = \case
+            AST.ColumnConstraintNamed _ inner -> hasOnUpdate inner
+            AST.ColumnConstraintOnConflict inner _ -> hasOnUpdate inner
+            AST.ColumnConstraintOnUpdate _ -> True
+            _ -> False
         generatedExpression = \case
             AST.ColumnConstraintNamed _ inner -> generatedExpression inner
             AST.ColumnConstraintOnConflict inner _ -> generatedExpression inner
@@ -587,9 +597,17 @@ mysqlMergeTableBarrier ctx opts
     where
         -- MyISAM also accepts UNION and INSERT_METHOD, but ignores them.
         -- Without an explicit engine the active default or ALTER target may route.
+        memberOptions = any ((`elem` [["UNION"], ["INSERT_METHOD"]]) . tableOptionWords) opts
         mayRoute = case filter ((== ["ENGINE"]) . tableOptionWords) opts of
-            [] -> any ((`elem` [["UNION"], ["INSERT_METHOD"]]) . tableOptionWords) opts
-            engines -> any ((`elem` [Just "merge", Just "mrg_myisam"]) . tableEngineOptionName) engines
+            [] -> memberOptions
+            engines -> any mayMerge engines
+        mayMerge opt =
+            tableEngineOptionName opt `elem` [Just "merge", Just "mrg_myisam"]
+                -- An unavailable engine can substitute the session default.
+                || ( memberOptions && case engineRollback opt of
+                        UnknownEngine -> True
+                        _ -> False
+                   )
 
 tableOptionWords :: AST.TableOption -> [Text]
 tableOptionWords = map (T.toUpper . unquoteNamePart . locValue) . AST.tableOptionName

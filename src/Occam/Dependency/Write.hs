@@ -42,6 +42,7 @@ import Occam.Core.Schema (
     ColumnConflictEffect (..),
     ColumnReadInput (..),
     ColumnReadTiming (..),
+    ColumnStorageFeature (AutoUpdateOnRowChange),
     ConflictAction (..),
     Constraint (CheckConstraint, ColumnConflictConstraint),
     DataWrite (..),
@@ -168,6 +169,7 @@ import Occam.Dependency.State (
     addDeps,
     addTouches,
     ambiguousMutation,
+    columnsWithStorageFeature,
     declaredColumnOrder,
     definedRelationKind,
     duckDBDeclaredColumns,
@@ -227,7 +229,9 @@ applyWriteState sid (DeleteWrite _) _ relation =
 applyWriteState sid (UpdateWrite _) [] relation =
     relation {relDataWrites = Set.insert sid (relDataWrites relation)}
 applyWriteState sid (UpdateWrite _) columns relation =
-    relation {relColumnWrites = insertColumnWrites sid columns (relColumnWrites relation)}
+    relation {relColumnWrites = insertColumnWrites sid changed (relColumnWrites relation)}
+    where
+        changed = columns ++ Set.toList (columnsWithStorageFeature relation AutoUpdateOnRowChange)
 applyWriteState sid TruncateWrite {} _ relation =
     relation
         { relDataWrites = Set.singleton sid

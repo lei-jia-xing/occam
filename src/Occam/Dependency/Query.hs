@@ -757,8 +757,12 @@ values merely sharing a constraint. Keep the original SET list for
 syntactic tests such as SQLite UPDATE OF triggers.
 -}
 storedWriteColumns :: SessionState -> Catalog -> RelationState -> [Ident] -> Set Ident
-storedWriteColumns session catalog relation columns = expand (Set.fromList columns)
+storedWriteColumns session catalog relation columns = expand initial
     where
+        initial
+            | null columns = Set.empty
+            | otherwise =
+                Set.union (Set.fromList columns) (columnsWithStorageFeature relation AutoUpdateOnRowChange)
         aliases = possibleRowidAliases session catalog relation
         expand current
             | next == current = current
@@ -1903,13 +1907,23 @@ writeKindDataDeps session catalog key relation kind columns = case kind of
                 _ ->
                     relCardinalityWrites relation
                         `Set.union` relationColumnWriteDeps session catalog key relation columns
-         in previous `Set.union` updatedRowDeps
+         in Set.unions [previous, updatedRowDeps, automaticUpdateDeps]
     MergeWrite {} ->
         relDataWrites relation
             `Set.union` relationColumnWriteDeps session catalog key relation columns
             `Set.union` updatedRowDeps
     where
         updatedRowDeps = constraintInputWriteDeps session catalog key relation (CheckUpdatedRow columns)
+        -- A full UPDATE can still leave an automatic timestamp unchanged.
+        -- Preserve both the overwritten inputs and the previous timestamp.
+        automaticUpdateDeps
+            | Set.null automatic = Set.empty
+            | otherwise = relationColumnWriteDeps session catalog key relation inputs
+            where
+                inputs
+                    | null columns = []
+                    | otherwise = columns ++ Set.toList automatic
+                automatic = columnsWithStorageFeature relation AutoUpdateOnRowChange
 
 viewWriteSourceDeps :: SessionState -> Catalog -> RelationState -> Set StatementId
 viewWriteSourceDeps session catalog relation

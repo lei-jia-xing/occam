@@ -50,7 +50,7 @@ import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
     CatalogOp (..),
-    DefaultRelationSchema (SQLiteMain),
+    DefaultRelationSchema (PostgreSQLPublic, SQLiteMain),
     RuleAction (..),
     RuleMutation (..),
     ScopedBarrier (..),
@@ -66,6 +66,8 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (Statement (..), StatementId (..))
 import Occam.Dependency.Alter (
+    DropConstraintEffects (dceDependentConstraints),
+    dropConstraintEffects,
     processAlterDomain,
     processAlterStatistics,
     processAlterTable,
@@ -1096,15 +1098,27 @@ collectLiveDependents session catalog ops =
             RenameOp _ (RenameColumnOp src oldCol _ _) ->
                 depsForTarget src (Just (Set.singleton oldCol))
             AlterTableOp at ->
-                let affectedCols =
-                        Set.fromList (mapMaybe (breakingAlterChange >=> breakingAlterColumn) (alterTableChanges at))
-                 in if Set.null affectedCols
-                        then Set.empty
-                        else
-                            let targets = Set.fromList (resolveRelationKeys session catalog (alterTableTarget at))
-                                dropped = Set.fromList [columnDropName c | DropColumn c <- alterTableChanges at]
-                             in depsForTargetKeys targets (Just affectedCols)
-                                    `Set.union` sqliteDropColumnTriggerDeps targets dropped
+                let changes = alterTableChanges at
+                    targets = Set.fromList (resolveRelationKeys session catalog (alterTableTarget at))
+                    affectedCols = Set.fromList (mapMaybe (breakingAlterChange >=> breakingAlterColumn) changes)
+                    dropped = Set.fromList [columnDropName c | DropColumn c <- changes]
+                    columnDeps
+                        | Set.null affectedCols = Set.empty
+                        | otherwise =
+                            depsForTargetKeys targets (Just affectedCols)
+                                `Set.union` sqliteDropColumnTriggerDeps targets dropped
+                    constraintDeps
+                        | sessDefaultRelationSchema session == Just PostgreSQLPublic =
+                            Set.fromList
+                                [ LiveDependent DepForeignKey (fkDisplayName ck fk)
+                                | key <- Set.toList targets
+                                , Just relation <- [lookupRelation catalog key]
+                                , DropConstraint name _ _ <- changes
+                                , ck <- dceDependentConstraints (dropConstraintEffects session catalog key relation name)
+                                , Just (_, fk) <- [Map.lookup ck (catalogForeignKeys catalog)]
+                                ]
+                        | otherwise = Set.empty
+                 in columnDeps `Set.union` constraintDeps
             _ -> Set.empty
 
         depsForTarget :: NameRef -> Maybe (Set Ident) -> Set LiveDependent

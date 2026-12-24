@@ -667,6 +667,7 @@ mysqlLikeSnapshot sid target catalog source initial =
     ( initial
         { relGeneratedInputs = relGeneratedInputs source
         , relDefaultInputs = relDefaultInputs source
+        , relColumnStorageFeatures = relColumnStorageFeatures source
         , relSequenceDefaults = TableCounter sid <$ relSequenceDefaults source
         , relRollbackPolicy = policy
         }
