@@ -16,7 +16,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Occam.Core (
-    BarrierReason (OpaqueTriggerBodyBarrier),
+    BarrierReason (UnsupportedTriggerBodyBarrier),
     OracleOutcome (OracleAccepted, OracleRejected),
     ScopedBarrier (barrierReason),
     StatementId (..),
@@ -180,7 +180,7 @@ dependencyTriggerSQL =
         , "INSERT INTO t VALUES(1);"
         , "CREATE TABLE log(v INT);"
         , "CREATE TABLE noise(n INT);"
-        , "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(NEW.x); UPDATE OR FAIL log SET v=v; END;"
+        , "CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(NEW.x); UPDATE OR IGNORE log SET v=v; END;"
         , "UPDATE t SET x=2;"
         , "SELECT v FROM log;"
         ]
@@ -229,13 +229,13 @@ explainSliceTests =
                 detailed
             assertEqual
                 "the effective barrier belongs to the firing UPDATE, not CREATE TRIGGER"
-                (Map.singleton (StatementId 6) [OpaqueTriggerBodyBarrier])
+                (Map.singleton (StatementId 6) [UnsupportedTriggerBodyBarrier])
                 (Map.map (map barrierReason) barriers)
             out <- success ["-d", "sqlite", "--explain-slice", "7:4", "-"] (BSC.unpack sql)
-            assertContains "path must contain the firing statement" "-> #6 [206,222) UPDATE t SET x=2" out
+            assertContains "path must contain the firing statement" "-> #6 [208,224) UPDATE t SET x=2" out
             assertContains
                 "observation is separate from edge provenance"
-                "(not edge attributions):\n  #6: OpaqueTriggerBodyBarrier (global)"
+                "(not edge attributions):\n  #6: UnsupportedTriggerBodyBarrier (global)"
                 out
         , testCase "root identity and conservative parse barriers keep stable UTF-8 byte offsets" $ do
             root <- success ["-d", "sqlite", "--explain-slice", "1:1", "-"] "SELECT 1;"
@@ -359,7 +359,7 @@ dumpDependenciesTests =
             case filter ("Barrier:" `isInfixOf`) (lines dot) of
                 [node] -> do
                     assertBool "the real firing UPDATE carries the barrier" ("  s6 [label=" `isPrefixOf` node)
-                    assertContains "observed reason and scope" "Barrier: OpaqueTriggerBodyBarrier (global)" node
+                    assertContains "observed reason and scope" "Barrier: UnsupportedTriggerBodyBarrier (global)" node
                 other -> assertFailure (show other)
             assertContains "actual edge through the firing UPDATE" "s7 -> s6;" dot
         , testCase "reduced edges are the transitive reduction with wrapped previews" $ do
@@ -378,7 +378,7 @@ dumpDependenciesTests =
             assertContains "length-two witness s5 -> s2 is kept" "s5 -> s2;" reduced
             assertContains
                 "long previews wrap onto short lines"
-                "CREATE TRIGGER tr AFTER UPDATE ON t\\nBEGIN INSERT INTO log VALUES(NEW.x);\\nUPDATE OR FAIL log SET …"
+                "CREATE TRIGGER tr AFTER UPDATE ON t\\nBEGIN INSERT INTO log VALUES(NEW.x);\\nUPDATE OR IGNORE log SE…"
                 reduced
             full <-
                 success

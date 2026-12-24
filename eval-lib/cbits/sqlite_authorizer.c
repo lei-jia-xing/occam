@@ -108,7 +108,7 @@ int occam_sqlite_check_sql(const uint8_t *buf, size_t len) {
 #define OCCAM_DIRTY_DML 8
 #define OCCAM_DIRTY_CONN_COUNTER 16
 #define OCCAM_DIRTY_NONDET 32
-#define OCCAM_DIRTY_DEFER_WRITE 64
+#define OCCAM_DIRTY_NEEDS_FRESH 64
 
 static int ascii_eq_ci(const char *a, const char *b) {
     if (!a || !b) {
@@ -158,6 +158,12 @@ int occam_sqlite_authorizer(
     int *dirty = (int *)user_data;
     switch (op) {
         case 19: /* SQLITE_PRAGMA */
+            /* Restoring main from the clean backup advances the destination
+             * schema cookie. An actual read (also reported for pragma TVFs)
+             * must not observe previous candidates' reset history. */
+            if (arg2 == NULL && ascii_eq_ci(arg1, "schema_version")) {
+                *dirty |= OCCAM_DIRTY_NEEDS_FRESH;
+            }
             if (arg1 != NULL
                 && (ascii_eq_ci(arg1, "foreign_keys")
                     || ascii_eq_ci(arg1, "defer_foreign_keys")
@@ -172,7 +178,7 @@ int occam_sqlite_authorizer(
                      * read may not end the implicit transaction that resets
                      * defer_foreign_keys on a fresh connection. */
                     if (ascii_eq_ci(arg1, "defer_foreign_keys")) {
-                        *dirty |= OCCAM_DIRTY_DEFER_WRITE;
+                        *dirty |= OCCAM_DIRTY_NEEDS_FRESH;
                     }
                 }
             } else {

@@ -1421,6 +1421,7 @@ triggerEffectsFromFacts facts =
                        | Core.dataWriteKind w == Core.UpdateWrite Core.UpdateSqliteIgnoreRows
                        ]
             Core.WriteSequenceOp sw -> [Core.TriggerWriteSequence sw]
+            Core.MayAllocateMySQLLastInsertIdOp target -> [Core.TriggerMayAllocateMySQLLastInsertId target]
             Core.PurgeMariaDBHistoryOp _ _ ->
                 [ Core.TriggerBarrier
                     ( Core.ScopedBarrier

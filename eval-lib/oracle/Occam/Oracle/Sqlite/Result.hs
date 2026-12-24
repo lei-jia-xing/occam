@@ -87,8 +87,8 @@ import Occam.Oracle.Sqlite.FFI (
     createSqliteConn,
     destroySqliteConn,
     dirtyConnCounter,
-    dirtyDeferWrite,
     dirtyDml,
+    dirtyNeedsFresh,
     dirtyNondet,
     dirtyTemp,
     readSqliteFootprints,
@@ -207,7 +207,7 @@ runCandidateOnConn collectFootprints micros sql conn = do
     when ((dirty .&. dirtyDml) /= 0) $
         writeIORef (scDmlTainted conn) True
     let poolable = (dirty .&. dirtyTemp) == 0
-        needsFresh = (tainted && (dirty .&. dirtyConnCounter) /= 0) || (dirty .&. dirtyDeferWrite) /= 0
+        needsFresh = (tainted && (dirty .&. dirtyConnCounter) /= 0) || (dirty .&. dirtyNeedsFresh) /= 0
         authorizerDet = (dirty .&. dirtyNondet) == 0
     pure $ case res of
         Left err -> case classifySqliteException err of

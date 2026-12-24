@@ -1701,6 +1701,7 @@ triggerBodyDeps session catalog = \case
                     ]
             TriggerWriteSequence write ->
                 sequenceWriteDeps session catalog (sequenceWriteTarget write)
+            TriggerMayAllocateMySQLLastInsertId _ -> Set.empty
             TriggerSession _ -> Set.empty
             TriggerBarrier _ -> Set.empty
 
@@ -1741,7 +1742,8 @@ scopeTrigger session catalog def
             let onRead fact = fact {readSource = qualify schema (readSource fact)}
              in trigger
                     { triggerWhenReads = map onRead (triggerWhenReads trigger)
-                    , triggerBody = mapTriggerBody onRead (mapDmlTarget (qualify schema)) (triggerBody trigger)
+                    , triggerBody =
+                        mapTriggerBody onRead (mapDmlTarget (qualify schema)) (qualify schema) (triggerBody trigger)
                     }
 
 -- | Install a trigger and record dependencies from its target, conditions, and body.

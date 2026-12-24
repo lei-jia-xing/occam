@@ -88,6 +88,33 @@ tests =
                     assertEqual "mismatched query rejects" OracleRejected o3
                     o4 <- oracle ""
                     assertEqual "empty candidate rejects" OracleRejected o4
+        , testCase "SQLite schema cookie reads cannot observe a previous candidate's reset" $ do
+            forM_
+                [ ("PRAGMA main.schema_version;", 0)
+                , ("SELECT * FROM pragma_schema_version;", 0)
+                , ("CREATE TABLE t(x); CREATE INDEX i ON t(x); SELECT * FROM pragma_schema_version();", 2)
+                ,
+                    ( "WITH pragma_schema_version(schema_version) AS (VALUES(83)) SELECT * FROM pragma_schema_version;"
+                    , 83
+                    )
+                ,
+                    ( "CREATE TEMP TABLE pragma_schema_version(schema_version); INSERT INTO pragma_schema_version VALUES(81); SELECT * FROM pragma_schema_version;"
+                    , 81
+                    )
+                ]
+                \(sql, expected) -> do
+                    (fresh, _) <-
+                        generateSqliteContractWithFootprintTrace 1000000 sql >>= either (assertFailure . T.unpack) pure
+                    assertEqual "fresh schema cookie or shadow" [[Number expected]] (contractExpectedRows fresh)
+                    let warm = do
+                            assertEqual "warm main schema through real DDL" (Right [[Number 1]])
+                                =<< executeSqliteCandidateTimeout 1000000 "CREATE TABLE previous(x); SELECT 1;"
+                    warm
+                    assertEqual "pooled result after DDL reset" (Right [[Number expected]])
+                        =<< executeSqliteCandidateTimeout 1000000 sql
+                    warm
+                    assertEqual "pooled matcher after DDL reset" OracleAccepted
+                        =<< sqliteContractOracleTimeout 1000000 fresh sql
         , testCase "SQLite pooled defer_foreign_keys observations start with fresh schema state" $ do
             let cases =
                     [ ("PRAGMA defer_foreign_keys=ON; SELECT * FROM pragma_defer_foreign_keys;", 0)
