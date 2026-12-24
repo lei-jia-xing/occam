@@ -192,7 +192,8 @@ opDdl (AlterDomainOp a) = [ddlOpJson "alter-domain" (nameText (alterDomainTarget
 opDdl (AlterStatisticsOp a) = [ddlOpJson "alter-statistics" (nameText (alterStatsTarget a))]
 opDdl (AlterTableOp a) =
     [ object
-        [ "op" .= ("alter-table" :: T.Text)
+        [ "op"
+            .= (if alterTableRequiredKind a == Just ViewRelation then "alter-view" :: T.Text else "alter-table")
         , "target" .= nameText (nameRefName (alterTableTarget a))
         , "changes" .= map alterChangeName (alterTableChanges a)
         ]

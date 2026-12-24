@@ -47,7 +47,8 @@ postgresqlGrammar =
                 }
         , gramObjects =
             (gramObjects defaultBaseGrammar)
-                { objSpecs =
+                { objViewCheckOption = Native
+                , objSpecs =
                     Map.fromList
                         [ (ObjTable, CreateObjectSpec Native Unsupported Native Native)
                         , (ObjIndex, CreateObjectSpec Native Unsupported Unsupported Unsupported)

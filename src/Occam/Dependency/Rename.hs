@@ -496,6 +496,7 @@ renameRelationColumns from to sid relation =
         , relSchemaWrites = Set.insert sid (relSchemaWrites relation)
         , relColumnLineage = map renameLineage (relColumnLineage relation)
         , relInsertProjection = map (first renameIdent) <$> relInsertProjection relation
+        , relPriorInsertRoutes = Map.map (Set.map (first renameIdent)) (relPriorInsertRoutes relation)
         }
     where
         renameIdent name
@@ -700,6 +701,9 @@ updateViewSources sid session resolutionCatalog oldKey newKey catalog =
                 relation
                     { relRuleRoutes = fmap (Set.map moveRule) (relRuleRoutes relation)
                     , relSources = updateSources (relSources relation)
+                    , relPriorInsertRoutes = case Map.lookup oldKey (relPriorInsertRoutes relation) of
+                        Just pairs -> Map.insertWith Set.intersection newKey pairs (Map.delete oldKey (relPriorInsertRoutes relation))
+                        Nothing -> relPriorInsertRoutes relation
                     , relUnresolvedSources = Set.map updateUnresolved (relUnresolvedSources relation)
                     , relSourceReads = map updateRead (relSourceReads relation)
                     , relColumnLineage = map updateLineage (relColumnLineage relation)
@@ -799,10 +803,14 @@ renameSourceReadColumns session catalog group rename viewKey relation =
             if Set.disjoint group (relSources relation)
                 then relInsertProjection relation
                 else map (second rename) <$> relInsertProjection relation
+        , relPriorInsertRoutes = Map.mapWithKey renameRoute (relPriorInsertRoutes relation)
         , relConditionColumns = map renameSourceCol (relConditionColumns relation)
         , relFieldCandidates = map renameSourceCol (relFieldCandidates relation)
         }
     where
+        renameRoute key pairs
+            | Set.member key group = Set.map (second rename) pairs
+            | otherwise = pairs
         resolvesToKey = any (`Set.member` group) . renameSourceKeys session catalog viewKey relation
         renameSourceCol sc
             | resolvesToKey (sourceColumnRelation sc) =

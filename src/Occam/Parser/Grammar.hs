@@ -326,6 +326,7 @@ data ObjectDdlGrammar = ObjectDdlGrammar
     , objViewTo :: !Support
     , objViewEngine :: !Support
     , objViewSettings :: !Support
+    , objViewCheckOption :: !Support
     , objMatViewPopulate :: !Support
     , objTriggerInsteadOf :: !Support
     , objTriggerReferencing :: !Support
@@ -1135,6 +1136,7 @@ defaultBaseGrammar =
                 , objViewTo = Unsupported
                 , objViewEngine = Unsupported
                 , objViewSettings = Unsupported
+                , objViewCheckOption = Unsupported
                 , objMatViewPopulate = Unsupported
                 , objTriggerInsteadOf = Unsupported
                 , objTriggerReferencing = Unsupported

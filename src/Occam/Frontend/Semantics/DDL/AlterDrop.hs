@@ -243,40 +243,46 @@ alterFacts ctx visitor stmt baseFacts = case AST.alterObject stmt of
                     appendFactOps [Core.RenamePgSequenceOp source name] baseFacts
             _ -> appendFactBarriers [unknownAlterBarrier ctx] baseFacts
     AST.AlterObjectStatistics -> alterStatsFacts ctx stmt baseFacts
-    AST.AlterObjectTable -> case relationRef ctx (locValue (AST.alterTable stmt)) of
-        Nothing ->
-            appendFactBarriers
-                [ Core.ScopedBarrier
-                    Core.GlobalScope
-                    Core.UnknownAlterBarrier
-                    (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.alterTable stmt)))))
+    AST.AlterObjectTable -> alterRelationFacts ctx visitor stmt baseFacts
+
+alterRelationFacts ::
+    AnalysisContext -> VisitorState -> AST.AlterStmt -> Core.SemanticFacts -> Core.SemanticFacts
+alterRelationFacts ctx visitor stmt baseFacts = case relationRef ctx (locValue (AST.alterTable stmt)) of
+    Nothing ->
+        appendFactBarriers
+            [ Core.ScopedBarrier
+                Core.GlobalScope
+                Core.UnknownAlterBarrier
+                (Just (TE.decodeUtf8 (unsafeSliceSource ctx (locSpan (AST.alterTable stmt)))))
+            ]
+            baseFacts
+    Just table ->
+        let (changes, ops, barriers) = Foldable.foldl' (stepAction table) ([], [], []) (AST.alterActions stmt)
+            alterOp =
+                [ Core.AlterTableOp
+                    (Core.AlterTable table requiredKind (AST.alterOnly stmt) (AST.alterIfExists stmt) changes)
+                | not (null changes)
                 ]
-                baseFacts
-        Just table ->
-            let (changes, ops, barriers) = Foldable.foldl' (stepAction table) ([], [], []) (AST.alterActions stmt)
-                alterOp =
-                    [ Core.AlterTableOp (Core.AlterTable table (AST.alterOnly stmt) (AST.alterIfExists stmt) changes)
-                    | not (null changes)
-                    ]
-                hasMutation = any (isMutation . locValue) (AST.alterActions stmt)
-                finalFacts
-                    | hasMutation =
-                        baseFacts
-                            { Core.factBarriers =
-                                addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts ++ barriers)
-                            }
-                    | otherwise = appendFactBarriers barriers baseFacts
-             in if ctxDialect ctx == DuckDB && any unsupportedDuckAlterDeclaration changes
-                    then
-                        appendFactBarriers
-                            [ Core.ScopedBarrier
-                                Core.GlobalScope
-                                Core.UnknownAlterBarrier
-                                (Just "DuckDB rejects this ALTER TABLE declaration before relation lookup")
-                            ]
-                            finalFacts
-                    else appendFactOps (alterOp ++ map applyTableScope ops) finalFacts
+            hasMutation = any (isMutation . locValue) (AST.alterActions stmt)
+            finalFacts
+                | hasMutation =
+                    baseFacts
+                        { Core.factBarriers =
+                            addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts ++ barriers)
+                        }
+                | otherwise = appendFactBarriers barriers baseFacts
+         in if ctxDialect ctx == DuckDB && any unsupportedDuckAlterDeclaration changes
+                then
+                    appendFactBarriers
+                        [ Core.ScopedBarrier
+                            Core.GlobalScope
+                            Core.UnknownAlterBarrier
+                            (Just "DuckDB rejects this ALTER TABLE declaration before relation lookup")
+                        ]
+                        finalFacts
+                else appendFactOps (alterOp ++ map applyTableScope ops) finalFacts
     where
+        requiredKind = if AST.alterObject stmt == AST.AlterObjectView then Just Core.ViewRelation else Nothing
         applyTableScope (Core.ReadTypeOp ref)
             | ctxDialect ctx == PostgreSQL
             , not (AST.alterOnly stmt)
@@ -328,6 +334,10 @@ alterViewFacts ctx visitor stmt baseFacts = case map locValue (AST.alterActions 
         alterViewRenameFacts ctx stmt newName baseFacts
     [AST.AlterRenameColumn (L _ oldPart) (L _ newPart)] ->
         alterViewRenameColumnFacts ctx stmt oldPart newPart baseFacts
+    [AST.AlterAlterColumn _ action]
+        | ctxDialect ctx == PostgreSQL
+        , isColumnDefault action ->
+            alterRelationFacts ctx visitor stmt baseFacts
     [action]
         | isViewScopedAction action
         , Just target <- relationRef ctx (locValue (AST.alterTable stmt)) ->
@@ -341,6 +351,10 @@ alterViewFacts ctx visitor stmt baseFacts = case map locValue (AST.alterActions 
     _ ->
         appendFactBarriers [unknownViewBarrier ctx] baseFacts
     where
+        isColumnDefault = \case
+            AST.AlterSetDefault _ -> True
+            AST.AlterDropDefault -> True
+            _ -> False
         isViewScopedAction = \case
             AST.AlterViewSetOptions _ -> True
             AST.AlterViewResetOptions _ -> True

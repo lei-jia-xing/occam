@@ -3,6 +3,8 @@
 -- | DROP: objects, relation cascades, and schema contents.
 module Occam.Dependency.Drop (
     processDrop,
+    InsertBindingDrop (..),
+    disputedViewInsertSource,
     markResolutionChange,
     markViewSourceRelease,
     dropOne,
@@ -216,6 +218,14 @@ processDrop scan sid dropOp = do
                 modify'
                     (addBarrier (ScopedBarrier GlobalScope UnknownDropBarrier (Just "DROP relation target kind")))
             | sessDefaultRelationSchema session == Just PostgreSQLPublic
+            , not (null roots)
+            , let affected = relationDropGroup session (dropMode dropOp) catalog roots
+            , disputedViewInsertSource catalog (WholeRelations (Set.fromList roots)) affected ->
+                modify'
+                    ( addBarrier
+                        (ScopedBarrier GlobalScope UnknownDropBarrier (Just "possible PostgreSQL view binding before DROP"))
+                    )
+            | sessDefaultRelationSchema session == Just PostgreSQLPublic
             , dropMode dropOp == DropRestrict
             , let group = Set.fromList roots
             , any (uncertainRuleDependency group) (Map.toList (catalogRelations catalog)) ->
@@ -274,6 +284,21 @@ processDrop scan sid dropOp = do
         dropTarget (DropRelation reference TableRelation)
             | dropImplicitDelete dropOp = dropSqliteTable sid reference
         dropTarget object = dropOne sid (dropMode dropOp) object
+
+data InsertBindingDrop = WholeRelations (Set RelationKey) | SourceColumns
+
+-- A replacement can fail without releasing the old binding. Even on the
+-- same source a different WHERE may change whether DROP COLUMN succeeds.
+disputedViewInsertSource :: Catalog -> InsertBindingDrop -> Set RelationKey -> Bool
+disputedViewInsertSource catalog scope affected = any disputed (Map.toList (catalogRelations catalog))
+    where
+        disputed (owner, relation) =
+            let prior = Map.keysSet (relPriorInsertRoutes relation)
+                current = relSources relation
+                canDiffer = case scope of
+                    WholeRelations explicit -> Set.notMember owner explicit && prior /= current
+                    SourceColumns -> True
+             in not (Set.null prior) && canDiffer && not (Set.disjoint affected (prior <> current))
 
 -- A placeholder for an external relation is not proof of its kind.
 wrongRelationKind :: SessionState -> Catalog -> DropObject -> Bool
@@ -1472,7 +1497,13 @@ dropSchema sid mode name =
                     ++ contentsDomains contents
                     ++ mapMaybe (postgresRowTypeName session) (Set.toList dropping)
             uncertain
-                | mode == DropCascade, possibleTypeDrop session catalog dropping typeCandidates = True
+                | mode == DropCascade
+                , possibleTypeDrop session catalog dropping typeCandidates
+                    || disputedViewInsertSource
+                        catalog
+                        (WholeRelations (Set.fromList (contentsRelations contents)))
+                        dropping =
+                    True
                 | otherwise =
                     sessDefaultRelationSchema session == Just PostgreSQLPublic && provisionalSchema catalog key contents
          in case possibleDuckSchemaChange sid name eval of
