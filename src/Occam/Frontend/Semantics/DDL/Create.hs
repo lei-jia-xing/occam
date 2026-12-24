@@ -13,6 +13,7 @@ module Occam.Frontend.Semantics.DDL.Create (
     columnDefinitionTypeRefs,
     tableDefinition,
     mysqlEngineOption,
+    mysqlMergeTableBarrier,
     createTableFacts,
     createViewFacts,
     createIndexFacts,
@@ -553,15 +554,38 @@ mysqlEngineOption opt =
         _ -> True
 
 engineRollback :: AST.TableOption -> MySqlEngineRollback
-engineRollback opt = case T.toCaseFold <$> (AST.tableOptionValue opt >>= engineName . locValue) of
+engineRollback opt = case tableEngineOptionName opt of
     Just "innodb" -> TransactionalEngine
     Just "myisam" -> NonTransactionalEngine
     Just "memory" -> NonTransactionalEngine
     _ -> UnknownEngine
+
+tableEngineOptionName :: AST.TableOption -> Maybe Text
+tableEngineOptionName opt = T.toCaseFold <$> (AST.tableOptionValue opt >>= engineName . locValue)
     where
         engineName (AST.ExprColumn (L _ (AST.Name [L _ part]))) = Just (unquoteNamePart part)
         engineName (AST.ExprLiteral literal) = decodeStringLiteral literal
         engineName _ = Nothing
+
+-- MERGE routes both reads and writes through live MyISAM member names.
+-- Preserve the history rather than assume that a storage table owns its rows.
+mysqlMergeTableBarrier :: AnalysisContext -> [AST.TableOption] -> Maybe Core.ScopedBarrier
+mysqlMergeTableBarrier ctx opts
+    | ctxDialect ctx `elem` [MySQL, MariaDB]
+    , mayRoute =
+        Just
+            ( Core.ScopedBarrier
+                Core.GlobalScope
+                Core.MySQLMergeTableBarrier
+                (Just "unmodeled MERGE member routing")
+            )
+    | otherwise = Nothing
+    where
+        -- MyISAM also accepts UNION and INSERT_METHOD, but ignores them.
+        -- Without an explicit engine the active default or ALTER target may route.
+        mayRoute = case filter ((== ["ENGINE"]) . tableOptionWords) opts of
+            [] -> any ((`elem` [["UNION"], ["INSERT_METHOD"]]) . tableOptionWords) opts
+            engines -> any ((`elem` [Just "merge", Just "mrg_myisam"]) . tableEngineOptionName) engines
 
 tableOptionWords :: AST.TableOption -> [Text]
 tableOptionWords = map (T.toUpper . unquoteNamePart . locValue) . AST.tableOptionName
@@ -613,6 +637,7 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
             , Just engine <- [AST.createTableEngine ct]
             , unquoteNamePart (locValue (AST.tableEngineName engine)) == "Merge"
             ]
+        mysqlMergeBarriers = maybeToList (mysqlMergeTableBarrier ctx (map locValue (AST.createTableOptions ct)))
         unknownEngineBarriers =
             [ Core.ScopedBarrier
                 Core.GlobalScope
@@ -673,6 +698,7 @@ createTableFacts analyzeStmt ctx visitor createStmt ct baseFacts =
                     ++ parentBarriers
                     ++ likeBarriers
                     ++ mergeEngineBarriers
+                    ++ mysqlMergeBarriers
                     ++ unknownEngineBarriers
                     ++ ddlBarriers
                 )
@@ -1689,7 +1715,7 @@ ruleAction ctx rule predicateReads actionFacts
     , supported tag statement
     , Just facts <- actionFacts
     , [write] <- [w | Core.WriteDataOp w <- Core.factOps facts]
-    , defaults <- [(dst, supplied) | Core.EvaluateDefaultsExcept dst supplied <- Core.factOps facts]
+    , defaults <- [(dst, selection) | Core.EvaluateColumnDefaults dst selection <- Core.factOps facts]
     , all ((== Core.dataWriteTarget write) . fst) defaults =
         -- Keep each read's mode and columns: firing replays its history
         -- sensitivity, and the destination's defaults can advance sequences.

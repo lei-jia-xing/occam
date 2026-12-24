@@ -6752,6 +6752,68 @@ postgresSemanticTests =
             (parsed, graph, _, _) <- parseAndSlice PostgreSQL sql 3
             let (kept, _) = relaxedBackwardSlice sql parsed graph 3
             assertEqual "wrong kind remains observable" [2, 3] (IntSet.toList kept)
+        , testCase "PostgreSQL explicit DEFAULT assignments evaluate only target column defaults" $ do
+            let seqStmt = "CREATE SEQUENCE s;"
+                table = "CREATE TABLE t(i bigint DEFAULT pg_catalog.nextval('s'));"
+                insert = "INSERT INTO t VALUES(17);"
+                observe = "SELECT is_called FROM s;"
+                check setup statement expected = do
+                    let sql = BSC.unlines ([seqStmt] ++ setup ++ [statement, observe])
+                        root = length setup + 3
+                    (parsed, graph, _, _) <- parseAndSlice PostgreSQL sql root
+                    assertEqual (BSC.unpack sql) (replicate root Nothing) (map unitParseError (parsedUnits parsed))
+                    let (kept, _) = relaxedBackwardSlice sql parsed graph root
+                    assertEqual (BSC.unpack sql) (expected root) (IntSet.toList kept)
+                allRows root = [1 .. root]
+                noEvaluation root = [1, root]
+            check [table, insert] "UPDATE t SET i=DEFAULT;" allRows
+            check [table, insert] "UPDATE t SET i=19;" noEvaluation
+            check [table, "CREATE VIEW v AS SELECT i FROM t;", insert] "UPDATE v SET i=DEFAULT;" noEvaluation
+            check
+                [ "CREATE TABLE t(i bigint);"
+                , "CREATE VIEW v AS SELECT i FROM t;"
+                , "ALTER VIEW v ALTER i SET DEFAULT pg_catalog.nextval('s');"
+                , insert
+                ]
+                "UPDATE v SET i=DEFAULT;"
+                allRows
+            let keyed =
+                    [ "CREATE TABLE t(k int PRIMARY KEY,i bigint DEFAULT pg_catalog.nextval('s'));"
+                    , "INSERT INTO t VALUES(1,17);"
+                    ]
+            check keyed "INSERT INTO t VALUES(1,19) ON CONFLICT(k) DO UPDATE SET i=DEFAULT;" allRows
+            check
+                keyed
+                "MERGE INTO t USING (VALUES(1)) AS u(k) ON t.k=u.k WHEN MATCHED THEN UPDATE SET i=DEFAULT;"
+                allRows
+            let pair =
+                    [ "CREATE TABLE t(i bigint DEFAULT pg_catalog.nextval('s'),j bigint);"
+                    , "INSERT INTO t VALUES(17,19);"
+                    ]
+            check pair "UPDATE t SET (i,j)=(DEFAULT,17);" allRows
+            check pair "UPDATE t SET (i,j)=(17,DEFAULT);" noEvaluation
+            check pair "UPDATE t SET (i,j)=ROW(DEFAULT,17);" allRows
+            let ruleSetup =
+                    [ "CREATE TABLE src(k int);"
+                    , "CREATE TABLE dst(i bigint DEFAULT pg_catalog.nextval('s'));"
+                    , "INSERT INTO dst VALUES(17);"
+                    ]
+                rule = "CREATE RULE rr AS ON INSERT TO src DO ALSO UPDATE dst SET i=DEFAULT;"
+                fire = "INSERT INTO src VALUES(1);"
+            check ruleSetup rule noEvaluation
+            check (ruleSetup ++ [rule]) fire allRows
+            check
+                ( ruleSetup
+                    ++ [ "CREATE VIEW v AS SELECT i FROM dst;"
+                       , "CREATE RULE rr AS ON INSERT TO src DO ALSO UPDATE v SET i=DEFAULT;"
+                       ]
+                )
+                fire
+                noEvaluation
+            check
+                (ruleSetup ++ ["CREATE RULE rr AS ON INSERT TO src DO ALSO INSERT INTO dst DEFAULT VALUES;"])
+                fire
+                allRows
         , testCase "PostgreSQL public owns bare sequence, enum and domain definitions" $ do
             forM_ ["q", "public.q"] $ \created ->
                 forM_ ["q", "public.q"] $ \modified ->

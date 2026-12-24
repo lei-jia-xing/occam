@@ -828,6 +828,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   active. Occam keeps the possible routes, separate from normal view reads;
   it fences a table, schema or column drop when those bindings can change
   what the drop removes.
+- **PostgreSQL DEFAULT assignments**: explicitly defaulted columns in
+  UPDATE, ON CONFLICT DO UPDATE and MERGE UPDATE may evaluate stored
+  sequence defaults. UPDATE through a view evaluates the view's own
+  default rather than inheriting the base-table default used by INSERT.
+  Conditional writes and supported INSERT-triggered rewrite rules preserve
+  dependencies without assuming a row matched or the action fired.
 - **PostgreSQL owned defaults**: For explicitly declared `serial` variants and identity columns, possible allocations depend on the preceding allocation for the same owner, even after renames, row deletion, truncation or rollback. Insertions and assignments targeting those columns may allocate; reassignments and INSERT … SELECT also retain target or source heap history because scan order can determine which row receives each value. Unresolved accesses that may reference an implicit owner fence instead of guessing a sequence name.
 - **DuckDB TRUNCATE**: checks existing incoming foreign-key rows, not
   just the child declaration. Keep row presence, the referenced child
@@ -899,6 +905,13 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   removal does not rewrite partition or hint requirements.
 - **MySQL/MariaDB temporary InnoDB tables**: `CREATE TEMPORARY TABLE ... ENGINE=InnoDB` keeps the definition across rollback while transactional row changes are restored, including rollback to a savepoint. Drops are not undone; a replacement table does not inherit the old table's rows. Without an explicit engine the temporary definition survives and either row history may be needed.
 - **MySQL/MariaDB storage engines**: explicit `ENGINE=MyISAM` and `ENGINE=MEMORY` writes survive transaction and savepoint rollback, without changing permanent DDL's implicit-commit behavior. Explicit unmodeled engines get a global ordering barrier. An omitted permanent engine keeps the normal default path unless the session default was explicitly set before creation. A known `ALTER TABLE ... ENGINE` conversion may fail: on the affected table a later rollback retains both the potential surviving writes and the undo boundary. A table copied with LIKE carries that uncertainty; an explicit ENGINE on a new table does not inherit it.
+- **MySQL/MariaDB MERGE storage**: a MERGE table reads and writes its MyISAM
+  members. A backward slice keeps the full prefix through its root after a
+  `CREATE` or `ALTER TABLE` with `ENGINE=MERGE` or `ENGINE=MRG_MyISAM`.
+  The same applies to `UNION` or `INSERT_METHOD` table options without an
+  explicit engine: the default or existing engine could be MERGE. Explicit
+  MyISAM on the same statement does not route. The fence is conservative,
+  even after a later DROP; Occam does not bind per-member storage routes.
 - **MySQL/MariaDB foreign keys**: engine-driven referential actions retain child writes, including transitive cascades, without firing child SQL triggers. Direct SQL writes, including statements inside a trigger body, still use the normal trigger path.
 - **PostgreSQL column statistics**: `ALTER TABLE ... ALTER [COLUMN] ...
   SET STATISTICS` accepts `DEFAULT` or a signed decimal integer and

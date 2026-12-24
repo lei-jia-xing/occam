@@ -31,6 +31,7 @@ module Occam.Core.Semantics (
     dmlEventTarget,
     mapDmlTarget,
     SuppliedColumns (..),
+    DefaultSelection (..),
     CatalogOp (..),
     DuckAttachmentEvent (..),
     SqliteHeaderField (..),
@@ -222,11 +223,11 @@ data TriggerDef = TriggerDef
     deriving (Eq, Show)
 
 {- | A typed rule action, including the referenced OLD/NEW columns and the
-supplied columns of each default evaluation on the destination.
+column selection of each default evaluation on the destination.
 An unknown replacement cannot prove that a previous route disappeared.
 -}
 data RuleAction
-    = RuleWrite !TriggerEvent !DataWrite ![Ident] ![SuppliedColumns]
+    = RuleWrite !TriggerEvent !DataWrite ![Ident] ![DefaultSelection]
     | RuleNoAction
     | RuleUnmodeled
     deriving (Eq, Show)
@@ -257,6 +258,13 @@ data DuckAttachmentEvent = FreshMemoryMount | PossibleStoredMount | Unmount
 acquire their target names only once the target is resolved.
 -}
 data SuppliedColumns = SuppliedNames ![Ident] | SuppliedPositions ![Int] | AllOrdinaryColumns
+    deriving (Eq, Ord, Show)
+
+{- | INSERT evaluates omitted/defaulted columns, potentially through a
+view projection. UPDATE evaluates only explicitly defaulted assignments
+on the written relation.
+-}
+data DefaultSelection = DefaultsExcept !SuppliedColumns | DefaultsAssigned ![Ident]
     deriving (Eq, Ord, Show)
 
 -- | DDL or schema catalog operation emitted by a single SQL statement.
@@ -322,8 +330,7 @@ data CatalogOp
       -- metadata payload. Other facts still describe its reads and scope.
       CheckCatalogWriteOp !ObjectRef
     | WriteDataOp !DataWrite
-    | -- | Potential default evaluation on columns without a supplied value.
-      EvaluateDefaultsExcept !NameRef !SuppliedColumns
+    | EvaluateColumnDefaults !NameRef !DefaultSelection
     | PurgeMariaDBHistoryOp !NameRef ![ReadFact]
     | WriteSequenceOp !SequenceWrite
     | MayAdvancePgSequenceOp !NameRef
@@ -436,6 +443,7 @@ data BarrierReason
     | MariaDBRowCountBarrier
     | MariaDBRowsExaminedBarrier
     | MariaDBAnonymousBlockBarrier
+    | MySQLMergeTableBarrier
     | UnmodeledRelationSourceBarrier
     | UnmodeledMergeEngineSourcesBarrier
     deriving (Eq, Ord, Show, Generic)

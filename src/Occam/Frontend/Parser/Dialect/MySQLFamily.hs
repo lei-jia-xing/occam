@@ -225,6 +225,8 @@ mysqlFamilyAlterOptionWords =
     Set.fromList
         [ "ALGORITHM"
         , "LOCK"
+        , "UNION"
+        , "INSERT_METHOD"
         , "ENGINE"
         , "CHARSET"
         , "CHARACTER"

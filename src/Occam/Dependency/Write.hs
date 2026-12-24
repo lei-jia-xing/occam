@@ -82,6 +82,7 @@ import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
+    DefaultSelection (..),
     ScopedBarrier (..),
     SuppliedColumns (..),
     TriggerBody (..),
@@ -898,7 +899,7 @@ processDataWrite scan sid write
                     write {dataWriteKind = MergeWrite bound, dataWriteColumns = mergeArmColumns bound}
             defaults bound =
                 forM_ (zip arms bound) \case
-                    (MergeAddsFrom {}, MergeAdds names) -> processColumnDefaults scan sid target (SuppliedNames names)
+                    (MergeAddsFrom {}, MergeAdds names) -> processColumnDefaults scan sid target (DefaultsExcept (SuppliedNames names))
                     _ -> pure ()
         case resolved of
             Just bound -> process bound >> defaults bound
@@ -1635,24 +1636,34 @@ readInsertExpressions relation supplied ev =
 -- a previous default may survive a failed ALTER; the graph does not assert
 -- that the INSERT actually advanced it.
 processColumnDefaults ::
-    ScanState -> StatementId -> NameRef -> SuppliedColumns -> State Eval ()
-processColumnDefaults scan sid target supplied = do
+    ScanState -> StatementId -> NameRef -> DefaultSelection -> State Eval ()
+processColumnDefaults scan sid target selection = do
     eval <- get
     evaluateColumnDefaults
         (processMariaSequenceUse scan sid True)
         sid
         (resolveRelationKeys (evalSession eval) (evalCatalog eval) target)
-        supplied
+        selection
 
-{- | Evaluate the defaults of already resolved relations, except the
-supplied columns. The callback handles a late-bound MariaDB sequence.
+{- | Evaluate omitted/defaulted inserts or explicit DEFAULT assignments
+on already resolved relations. The callback handles a late-bound MariaDB sequence.
 -}
 evaluateColumnDefaults ::
-    (NameRef -> State Eval ()) -> StatementId -> [RelationKey] -> SuppliedColumns -> State Eval ()
-evaluateColumnDefaults lateMaria sid targets supplied = do
+    (NameRef -> State Eval ()) -> StatementId -> [RelationKey] -> DefaultSelection -> State Eval ()
+evaluateColumnDefaults lateMaria sid targets selection = do
     eval <- get
     let catalog = evalCatalog eval
-        inputs = defaultInputs catalog supplied targets
+        inputs = case selection of
+            DefaultsExcept supplied -> defaultInputs catalog supplied targets
+            DefaultsAssigned columns ->
+                [ (key, relation, defaultColumns relation `Set.difference` Set.fromList columns)
+                | key <- targets
+                , Just relation <- [lookupRelation catalog key]
+                ]
+        defaultColumns relation =
+            Map.keysSet (relBoundDefaultSequences relation)
+                <> Map.keysSet (relPossibleDefaultSequences relation)
+                <> Map.keysSet (relColumnReadEffects relation)
         keys =
             [ binding
             | (_, relation, provided) <- inputs

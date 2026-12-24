@@ -762,7 +762,7 @@ processOp scan sid op =
         CheckCatalogWriteOp target -> modify' (preserveCatalogWriteAccess scan sid target)
         WriteDataOp write -> processDataWrite scan sid write
         PurgeMariaDBHistoryOp target cutoffReads -> modify' (processHistoryPurge scan target cutoffReads)
-        EvaluateDefaultsExcept target supplied -> processColumnDefaults scan sid target supplied
+        EvaluateColumnDefaults target selection -> processColumnDefaults scan sid target selection
         WriteSequenceOp write -> processSequenceWrite sid write
         MayAdvancePgSequenceOp target -> processPossiblePgAdvance sid target
         AdvanceMariaSequenceOp target -> processMariaSequenceUse scan sid True target

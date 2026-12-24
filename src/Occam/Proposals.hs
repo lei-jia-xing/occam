@@ -47,7 +47,7 @@ import Occam.Core.Schema (
     nameText,
  )
 import Occam.Core.Semantics (
-    BarrierReason (MariaDBAnonymousBlockBarrier),
+    BarrierReason (MariaDBAnonymousBlockBarrier, MySQLMergeTableBarrier),
     BarrierScope (GlobalScope),
     CatalogOp (..),
     ScopedBarrier (barrierReason, barrierScope),
@@ -107,12 +107,13 @@ isNoncontiguousIn statements removed =
             , IntSet.member (unStatementId (stmtId stmt)) removed
             ]
 
-{- | Executing an opaque block can read and change arbitrary session and
-table state. Retain the global replay chain even for static CLI slices.
+{- | Opaque blocks and unmodeled MERGE storage routes can read and change
+other tables. Retain the global replay chain even for static CLI slices.
 -}
 relaxableGlobalBarrier :: ScopedBarrier -> Bool
 relaxableGlobalBarrier b =
-    barrierScope b == GlobalScope && barrierReason b /= MariaDBAnonymousBlockBarrier
+    barrierScope b == GlobalScope
+        && barrierReason b `notElem` [MariaDBAnonymousBlockBarrier, MySQLMergeTableBarrier]
 
 -- | Relax global barriers for static slicing and oracle-gated proposals.
 buildRelaxedGraph :: SessionInit -> [Statement] -> DependencyGraph -> DependencyGraph
