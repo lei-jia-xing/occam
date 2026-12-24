@@ -69,7 +69,14 @@ import Occam.Dependency (
  )
 import Occam.Facts (ParserEdit (..), StatementFacts (..), StatementUnit (..))
 import Occam.Frontend.Pipeline (parseFrontend)
+import Occam.Oracle.Result (ResultSet (resultRows))
 import Occam.Oracle.Sqlite (executeSqliteCandidate)
+import Occam.Oracle.Sqlite.FFI (withSqliteDeadline)
+import Occam.Oracle.Sqlite.Result (
+    SqliteError (SqliteTimeout),
+    SqliteRun (srLastResult),
+    executeSqliteRunWithin,
+ )
 import Occam.Parser (
     ParseOptions (..),
     ParsedSQL (..),
@@ -4469,6 +4476,94 @@ sqliteSemanticTests =
                 (_, graph, deps, _) <- parseAndSlice SQLite sql 2
                 assertBool "setting is scoped" (not (graphHasGlobalBarrier graph))
                 assertEqual "generated expression retains the setting" (IntSet.fromList [1, 2]) deps
+        , testCase
+            "SQLite execution mode setters keep the replay history while plain observations stay independent"
+            $ do
+                let runMode sql =
+                        withSqliteDeadline
+                            1000000
+                            (Left SqliteTimeout)
+                            (\remaining -> executeSqliteRunWithin True remaining sql)
+                            >>= \case
+                                Left err -> assertFailure ("SQLite execution failed: " <> show err <> "\nSQL:\n" <> BSC.unpack sql)
+                                Right rows -> pure (maybe [] (resultRows . srLastResult) rows)
+                    replay rows expected = do
+                        let sql = BSC.unlines rows
+                            root = length rows
+                        (parsed, graph, _, _) <- parseAndSlice SQLite sql root
+                        let (kept, cut) = relaxedBackwardSlice sql parsed graph root
+                        assertEqual "native" [[Number expected]] =<< runMode sql
+                        assertEqual "relaxed replay" [[Number expected]] =<< runMode cut
+                        pure kept
+                    defer = "PRAGMA defer_foreign_keys=ON;"
+                    deferRoot = "SELECT * FROM pragma_defer_foreign_keys;"
+                    queryOnly = "PRAGMA query_only=ON;"
+                    queryRoot = "SELECT * FROM pragma_query_only;"
+                forM_
+                    [
+                        (
+                            [ "PRAGMA main.foreign_keys=ON;"
+                            , "CREATE TABLE p(x PRIMARY KEY);"
+                            , "CREATE TABLE c(y REFERENCES p(x));"
+                            , "BEGIN;"
+                            , defer
+                            , "INSERT INTO c VALUES(1);"
+                            , "INSERT INTO p VALUES(1);"
+                            , "COMMIT;"
+                            , "SELECT count(*) FROM c;"
+                            ]
+                        , 1
+                        )
+                    , (["BEGIN;", defer, deferRoot], 1)
+                    , (["BEGIN;", defer, "COMMIT;", deferRoot], 0)
+                    , (["BEGIN;", defer, "ROLLBACK;", deferRoot], 0)
+                    , (["BEGIN;", "SAVEPOINT s;", defer, "ROLLBACK TO s;", deferRoot], 1)
+                    , ([defer, "PRAGMA defer_foreign_keys;"], 1)
+                    , (["BEGIN;", defer, "PRAGMA defer_foreign_keys=OFF;", deferRoot], 0)
+                    , (["BEGIN;", queryOnly, "ROLLBACK;", queryRoot], 1)
+                    , ([queryOnly, "PRAGMA query_only=OFF;", queryRoot], 0)
+                    , (["CREATE TEMP VIEW v AS SELECT * FROM pragma_query_only;", queryOnly, "SELECT * FROM v;"], 1)
+                    ]
+                    \(rows, n) -> do
+                        kept <- replay rows n
+                        assertEqual "execution mode retains coherent replay" (IntSet.fromList [1 .. length rows]) kept
+                -- Fresh connections are necessary here: a pooled connection
+                -- may already have loaded its database schema, changing
+                -- whether an eponymous read ends an implicit transaction.
+                let implicit = BSC.unlines [defer, deferRoot]
+                (implicitParsed, implicitGraph, _, _) <- parseAndSlice SQLite implicit 2
+                let (implicitKept, implicitCut) = relaxedBackwardSlice implicit implicitParsed implicitGraph 2
+                assertEqual "keeps mode before the table-valued observer" (IntSet.fromList [1, 2]) implicitKept
+                implicitNative <- runMode implicit
+                assertEqual "same connection-oracle semantics" implicitNative =<< runMode implicitCut
+                let before = BSC.unlines ["SELECT 42;", queryOnly, queryRoot]
+                (parsed, graph, _, _) <- parseAndSlice SQLite before 1
+                assertEqual
+                    "earlier root does not keep future setter"
+                    (IntSet.singleton 1)
+                    (fst (relaxedBackwardSlice before parsed graph 1))
+                forM_ ["PRAGMA query_only;", "PRAGMA defer_foreign_keys;", queryRoot, deferRoot] \root -> do
+                    kept <- replay ["CREATE TABLE irrelevant(x);", root] 0
+                    assertEqual "plain flag observation is not a global history read" (IntSet.singleton 2) kept
+        , testCase "SQLite read_uncommitted uses keyed connection provenance" $ do
+            let readFlag = "SELECT * FROM pragma_read_uncommitted;"
+            forM_
+                [ "PRAGMA main.read_uncommitted=ON;"
+                , "PRAGMA temp.read_uncommitted=ON;"
+                , "PRAGMA read_uncommitted=ON;"
+                ]
+                \setter -> do
+                    let sql = BSC.unlines ["CREATE TABLE irrelevant(x);", "BEGIN;", setter, "ROLLBACK;", readFlag]
+                    (parsed, graph, _, _) <- parseAndSlice SQLite sql 5
+                    let (kept, cut) = relaxedBackwardSlice sql parsed graph 5
+                    assertBool "no global fallback" (not (graphHasGlobalBarrier graph))
+                    assertBool "keeps flag but not unrelated schema" (IntSet.member 3 kept && IntSet.notMember 1 kept)
+                    assertEqual "connection setting survives rollback" [[Number 1]] =<< execSqliteOrFail cut
+            let qualified = BSC.unlines ["ATTACH ':memory:' AS aux;", "PRAGMA aux.read_uncommitted=ON;", readFlag]
+            (parsed, graph, _, _) <- parseAndSlice SQLite qualified 3
+            let (kept, cut) = relaxedBackwardSlice qualified parsed graph 3
+            assertEqual "qualified setting keeps attachment" (IntSet.fromList [1, 2, 3]) kept
+            assertEqual "qualified setting changes connection" [[Number 1]] =<< execSqliteOrFail cut
         , testCase "SQLite storage observers retain writes only when the source reads storage" $ do
             let check rows want = do
                     let sql = BSC.unlines rows

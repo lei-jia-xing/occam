@@ -655,10 +655,12 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
         , length (AST.nameParts table) `elem` [1, 2]
         , Just target <- relationRef ctx table ->
             let inputs = Core.ReadFact target Core.ReadData [] False : visitorReads visitor [] Core.ReadData
+                localDedup =
+                    style == OptimizeClickHouse
+                        && isNothing (AST.optimizeOnCluster opt)
+                        && AST.optimizeDeduplicate opt /= AST.OptimizeNoDeduplication
                 ops
-                    | style == OptimizeClickHouse
-                    , isNothing (AST.optimizeOnCluster opt)
-                    , AST.optimizeDeduplicate opt /= AST.OptimizeNoDeduplication =
+                    | localDedup =
                         -- Retain the entire input (including survivor payloads)
                         -- and publish row removal to later reads through views.
                         [ Core.WriteDataOp
@@ -674,8 +676,13 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
                                 }
                         ]
                     | otherwise = map Core.ReadOp inputs
+                -- Local deduplication changes stored rows and their history,
+                -- not the catalog binding or storage engine of any relation.
+                reason
+                    | localDedup = Core.StorageMaintenanceBarrier
+                    | otherwise = Core.UnknownAlterBarrier
                 barriers =
-                    Core.ScopedBarrier (Core.RelationScope target) Core.UnknownAlterBarrier (Just "OPTIMIZE TABLE")
+                    Core.ScopedBarrier (Core.RelationScope target) reason (Just "OPTIMIZE TABLE")
                         : addUnmodeledBarriers visitor [] (Core.factBarriers baseFacts)
              in (appendFactOps ops (replaceFactBarriers barriers baseFacts), False)
     AST.StatementAttach (L _ (AST.AttachDatabase (L _ source) alias _ _))

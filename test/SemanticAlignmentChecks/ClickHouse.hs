@@ -29,7 +29,7 @@ import Data.Text.Encoding (encodeUtf8)
 import ExtraEngineOracles (clickhouseLocalQuery)
 import JoinContractFixtures qualified as Join
 import Occam.Core (
-    BarrierReason (UnknownAlterBarrier, UnmodeledMergeEngineSourcesBarrier),
+    BarrierReason (StorageMaintenanceBarrier, UnknownAlterBarrier, UnmodeledMergeEngineSourcesBarrier),
     BarrierScope (GlobalScope, RelationScope),
     CatalogOp (DefineTableOp, DefineViewOp, ReadCatalogOp, ReadOp, WriteDataOp),
     DeleteScope (DeleteFilteredRows),
@@ -1078,7 +1078,7 @@ clickhouseOptimizeDedupModelTests =
                                 "existing relation-scoped storage fence"
                                 (RelationScope (dataWriteTarget write))
                                 (barrierScope barrier)
-                            assertEqual "existing storage barrier kind" UnknownAlterBarrier (barrierReason barrier)
+                            assertEqual "modeled local storage maintenance" StorageMaintenanceBarrier (barrierReason barrier)
                         other -> assertFailure (show other)
                 other -> assertFailure (show other)
 
@@ -1104,6 +1104,10 @@ clickhouseOptimizeClusterModelTests =
                         "legacy relation fence is retained"
                         [RelationScope (readSource rd)]
                         (map barrierScope (factBarriers facts))
+                    assertEqual
+                        "distributed maintenance remains opaque"
+                        [UnknownAlterBarrier]
+                        (map barrierReason (factBarriers facts))
                 other -> assertFailure ("expected legacy read, not a local deletion: " <> show other)
 
 clickhouseCollationScript :: Bool -> ByteString -> [ByteString]
