@@ -108,6 +108,7 @@ int occam_sqlite_check_sql(const uint8_t *buf, size_t len) {
 #define OCCAM_DIRTY_DML 8
 #define OCCAM_DIRTY_CONN_COUNTER 16
 #define OCCAM_DIRTY_NONDET 32
+#define OCCAM_DIRTY_DEFER_WRITE 64
 
 static int ascii_eq_ci(const char *a, const char *b) {
     if (!a || !b) {
@@ -167,6 +168,12 @@ int occam_sqlite_authorizer(
                 }
                 if (arg2 != NULL) {
                     *dirty |= OCCAM_DIRTY_PRAGMA;
+                    /* On an already initialized connection, a later schema
+                     * read may not end the implicit transaction that resets
+                     * defer_foreign_keys on a fresh connection. */
+                    if (ascii_eq_ci(arg1, "defer_foreign_keys")) {
+                        *dirty |= OCCAM_DIRTY_DEFER_WRITE;
+                    }
                 }
             } else {
                 *dirty |= (OCCAM_DIRTY_TEMP | OCCAM_DIRTY_NONDET);

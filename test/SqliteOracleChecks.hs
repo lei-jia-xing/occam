@@ -22,7 +22,9 @@ import Occam.Core (
  )
 import Occam.Oracle (OracleObservation (..))
 import Occam.Oracle.Sqlite (
+    SqliteContract (..),
     executeSqliteCandidate,
+    executeSqliteCandidateTimeout,
     generateSqliteContract,
     generateSqliteContractWithFootprintTrace,
     generateSqliteContractWithResultStatement,
@@ -32,6 +34,7 @@ import Occam.Oracle.Sqlite (
     sqliteContractObservation,
     sqliteContractObservationTimeout,
     sqliteContractOracle,
+    sqliteContractOracleTimeout,
  )
 import Occam.Parser (SQLDialect (..))
 import Occam.Pool (withPredicatePool)
@@ -85,6 +88,41 @@ tests =
                     assertEqual "mismatched query rejects" OracleRejected o3
                     o4 <- oracle ""
                     assertEqual "empty candidate rejects" OracleRejected o4
+        , testCase "SQLite pooled defer_foreign_keys observations start with fresh schema state" $ do
+            let cases =
+                    [ ("PRAGMA defer_foreign_keys=ON; SELECT * FROM pragma_defer_foreign_keys;", 0)
+                    , ("PRAGMA main.defer_foreign_keys(ON); SELECT * FROM pragma_defer_foreign_keys;", 0)
+                    ,
+                        ( "PRAGMA defer_foreign_keys=ON; PRAGMA defer_foreign_keys=OFF; SELECT * FROM pragma_defer_foreign_keys;"
+                        , 0
+                        )
+                    , ("PRAGMA defer_foreign_keys;", 0)
+                    , ("SELECT * FROM pragma_defer_foreign_keys;", 0)
+                    , ("PRAGMA defer_foreign_keys=ON; PRAGMA defer_foreign_keys;", 1)
+                    , ("BEGIN; PRAGMA defer_foreign_keys=ON; SELECT * FROM pragma_defer_foreign_keys; ROLLBACK;", 1)
+                    , ("CREATE TABLE t(x); PRAGMA defer_foreign_keys=ON; SELECT * FROM pragma_defer_foreign_keys;", 1)
+                    ]
+            forM_ cases $ \(sql, expected) -> do
+                (fresh, _) <-
+                    generateSqliteContractWithFootprintTrace 1000000 sql >>= either (assertFailure . T.unpack) pure
+                assertEqual "fresh row" [[Number expected]] (contractExpectedRows fresh)
+                forM_ [1 .. 3 :: Int] $ \_ -> do
+                    assertEqual "warm schema first" (Right [[Number 0]])
+                        =<< executeSqliteCandidateTimeout 1000000 "SELECT count(*) FROM sqlite_schema;"
+                    assertEqual "pooled row matches fresh" (Right [[Number expected]])
+                        =<< executeSqliteCandidateTimeout 1000000 sql
+                    assertEqual "pooled contract matcher accepts" OracleAccepted
+                        =<< sqliteContractOracleTimeout 1000000 fresh sql
+        , testCase "SQLite checkpointed prefixes cannot bypass defer_foreign_keys fresh retry" $ do
+            let prefix = BSC.concat (replicate 8 "SELECT 0 AS defer_foreign_keys;")
+                sql = prefix <> "PRAGMA defer_foreign_keys=ON; SELECT * FROM pragma_defer_foreign_keys;"
+            (fresh, _) <-
+                generateSqliteContractWithFootprintTrace 1000000 sql >>= either (assertFailure . T.unpack) pure
+            assertEqual "fresh prefix result" [[Number 0]] (contractExpectedRows fresh)
+            assertEqual "warm prefix checkpoints" OracleAccepted
+                =<< sqliteContractOracleTimeout 1000000 fresh prefix
+            assertEqual "candidate still matches the fresh contract" OracleAccepted
+                =<< sqliteContractOracleTimeout 1000000 fresh sql
         , testCase "SQLite checkpoints bind result evidence to the expected contract" $ do
             let prefix = "SELECT 1 AS n; CREATE TABLE a(i); CREATE TABLE b(i); CREATE TABLE c(i);"
                 baseline = prefix <> " CREATE TABLE d(i); CREATE TABLE e(i); CREATE TABLE f(i); CREATE TABLE g(i);"
