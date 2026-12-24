@@ -283,6 +283,9 @@ pragmaFacts ctx stmt baseFacts =
                 && semPragmaForeignKeyPolicy (dialectSemantics (ctxProfile ctx)) == PragmaForeignKeySqlite ->
                 pragmaInertResult baseFacts
             | ctxDialect ctx == SQLite
+            , Core.sqliteCheckPragma name ->
+                (appendFactOps [Core.ReadCatalogOp] baseFacts, False)
+            | ctxDialect ctx == SQLite
             , name `elem` ["table_info", "table_xinfo"]
             , Just (metaOp, knownScope) <- sqliteTablePragmaOp ctx stmt ->
                 if knownScope
