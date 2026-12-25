@@ -38,18 +38,24 @@ import Occam.StaticAnalysis (
     GlobalBarrierHit (..),
     LintReport (..),
     LintSummary (..),
+    MigrationFile (..),
+    MultiSliceResult (..),
     SliceDirection (..),
+    SliceLineRef (..),
     StallDiagnostics (..),
     StallDiagnosticsInput (..),
     StallStatus (..),
     StaticFinding (..),
     analyzeStaticRisks,
+    analyzeStaticRisksMulti,
     buildStallDiagnostics,
     collectGlobalBarriers,
     renderLintSarif,
     renderLintText,
     selectLineStatements,
+    selectLintTargets,
     selectObjectStatements,
+    staticSliceMultiSQL,
     staticSliceSQL,
  )
 import Occam.Version (version)
@@ -1631,4 +1637,163 @@ tests =
                     assertBool
                         "stdin artifact URI is \"stdin\""
                         (all (\(_, _, uri, _, _, _, _) -> uri == "stdin") results)
+        , testCase
+            "analyzeStaticRisksMulti replays ordered files, scopes via selectLintTargets, and emits per-file SARIF URIs"
+            $ do
+                let sql1 = "CREATE TABLE orders (id INT PRIMARY KEY, note TEXT);\nDROP TABLE legacy_tmp;\n"
+                    sql2 = "CREATE VIEW v_orders AS SELECT id, note FROM orders;\n"
+                    sql3 = "ALTER TABLE orders DROP COLUMN note;\nDO $$ BEGIN NULL; END $$;\n"
+                    sql4 = "SELECT * FROM orders;\nSELECT INTERVAL '1' DAY TO 7;\n"
+                p1 <- parseOrFail PostgreSQL sql1
+                p2 <- parseOrFail PostgreSQL sql2
+                p3 <- parseOrFail PostgreSQL sql3
+                p4 <- parseOrFail PostgreSQL sql4
+                let allFiles =
+                        [ MigrationFile "migrations/001_init.sql" sql1 (parsedUnits p1) True
+                        , MigrationFile "migrations/002_views.sql" sql2 (parsedUnits p2) True
+                        , MigrationFile "migrations/003_alter.sql" sql3 (parsedUnits p3) True
+                        , MigrationFile "migrations/004_query.sql" sql4 (parsedUnits p4) True
+                        ]
+                files <-
+                    either (assertFailure . T.unpack) pure $
+                        selectLintTargets ["003_alter.sql", "migrations/004_query.sql"] allFiles
+                let report = analyzeStaticRisksMulti PostgreSQL (parsedInitialSession p1) files
+                    textOut = renderLintText report
+                    sarifVal = renderLintSarif "migrations/003_alter.sql" report
+                assertEqual "target statement count excludes unselected files" 4 (lintStatements report)
+                assertEqual
+                    "summary counts 1 error and 1 warning (no legacy info)"
+                    (LintSummary 1 1 0)
+                    (lintSummary report)
+                assertEqual
+                    "unmodeled target location points to 003_alter.sql:#2"
+                    [(Just "migrations/003_alter.sql", 2, 2)]
+                    [(locFile l, locStatement l, locStartLine l) | l <- lintUnmodeledLocations report]
+                case lintFindings report of
+                    [alterFinding, parseFinding] -> do
+                        assertEqual
+                            "alter finding file"
+                            (Just "migrations/003_alter.sql")
+                            (locFile (findingLocation alterFinding))
+                        assertEqual "alter finding local stmt #1" 1 (locStatement (findingLocation alterFinding))
+                        assertEqual "alter finding elevated to warning" SeverityWarning (findingSeverity alterFinding)
+                        assertEqual
+                            "live view dependent carried across earlier migration"
+                            [DependentObject DepView "public.v_orders"]
+                            (findingDependents alterFinding)
+                        assertBool
+                            ("message attributes cross-file downstream dependent: " ++ T.unpack (findingMessage alterFinding))
+                            ("migrations/004_query.sql:#1" `T.isInfixOf` findingMessage alterFinding)
+                        assertEqual
+                            "parse error file"
+                            (Just "migrations/004_query.sql")
+                            (locFile (findingLocation parseFinding))
+                        assertEqual
+                            "parse error local line 2 col 28"
+                            (2, 28)
+                            (locStartLine (findingLocation parseFinding), locStartCol (findingLocation parseFinding))
+                    other -> assertFailure ("expected 2 target findings, got " ++ show other)
+                assertBool
+                    "text output qualifies findings and coverage with file paths"
+                    ( "migrations/003_alter.sql:1:1: warning [destructive-ddl]" `T.isInfixOf` textOut
+                        && "migrations/004_query.sql:2:28: error [parse-error]" `T.isInfixOf` textOut
+                        && "migrations/003_alter.sql:#2" `T.isInfixOf` textOut
+                    )
+                let extractUris = withObject "sarif" $ \top -> do
+                        runs <- top .: "runs"
+                        case runs of
+                            [r] -> flip (withObject "run") r $ \ro -> do
+                                res <- ro .: "results"
+                                mapM
+                                    ( withObject "res" $ \o -> do
+                                        locs <- o .: "locations"
+                                        case locs of
+                                            [loc] -> flip (withObject "loc") loc $ \l -> do
+                                                pl <- l .: "physicalLocation"
+                                                art <- withObject "pl" (.: "artifactLocation") pl
+                                                withObject "art" (.: "uri") art
+                                            _ -> fail "expected one location"
+                                    )
+                                    res
+                            _ -> fail "expected one run"
+                assertEqual
+                    "SARIF assigns each finding its own migration file URI"
+                    (Right ["migrations/003_alter.sql" :: T.Text, "migrations/004_query.sql"])
+                    (parseEither extractUris sarifVal)
+
+                -- Unknown --only file returns a clear error.
+                case selectLintTargets ["missing.sql"] allFiles of
+                    Left err -> assertBool ("unknown --only error: " ++ T.unpack err) ("not found" `T.isInfixOf` err)
+                    Right _ -> assertFailure "expected unknown --only file error"
+
+                -- Cross-file MySQL implicit DDL commit attributes opener file and local statement ID.
+                let txSQL = "BEGIN;\n"
+                    ddlSQL = "CREATE TABLE t (x INT);\n"
+                ptx <- parseOrFail MySQL txSQL
+                pddl <- parseOrFail MySQL ddlSQL
+                let txReport =
+                        analyzeStaticRisksMulti
+                            MySQL
+                            (parsedInitialSession ptx)
+                            [ MigrationFile "001_tx.sql" txSQL (parsedUnits ptx) False
+                            , MigrationFile "002_ddl.sql" ddlSQL (parsedUnits pddl) True
+                            ]
+                case lintFindings txReport of
+                    [f] -> do
+                        assertEqual "implicit-ddl-commit code" "implicit-ddl-commit" (findingCode f)
+                        assertBool
+                            "message cites cross-file opener"
+                            ("opened at 001_tx.sql:#1" `T.isInfixOf` findingMessage f)
+                    other -> assertFailure ("expected single cross-file implicit commit finding, got " ++ show other)
+        , testCase
+            "staticSliceMultiSQL slices across ordered files with exact bytes and file-qualified lines"
+            $ do
+                let sql1 = "CREATE TABLE orders (id INT PRIMARY KEY);\nCREATE TABLE audit (id INT);\n"
+                    sql2 = "CREATE VIEW v_orders AS SELECT id FROM orders;\n"
+                    sql3 = "DROP TABLE orders;\n"
+                p1 <- parseOrFail PostgreSQL sql1
+                p2 <- parseOrFail PostgreSQL sql2
+                p3 <- parseOrFail PostgreSQL sql3
+                let files =
+                        [ MigrationFile "migrations/001_init.sql" sql1 (parsedUnits p1) True
+                        , MigrationFile "migrations/002_views.sql" sql2 (parsedUnits p2) True
+                        , MigrationFile "migrations/003_drop.sql" sql3 (parsedUnits p3) True
+                        ]
+                    initSess = parsedInitialSession p1
+                case staticSliceMultiSQL PostgreSQL initSess files SliceBackward [] ["v_orders"] of
+                    Left err -> assertFailure ("object slice failed: " ++ T.unpack err)
+                    Right res -> do
+                        assertEqual
+                            "kept files exclude 003_drop.sql"
+                            ["migrations/001_init.sql", "migrations/002_views.sql"]
+                            [p | (p, _, _) <- msrKeptByFile res]
+                        let combined = msrCombinedSQL res
+                        assertBool "keeps orders definition" ("CREATE TABLE orders" `BSC.isInfixOf` combined)
+                        assertBool "drops unrelated audit table" (not ("CREATE TABLE audit" `BSC.isInfixOf` combined))
+                        assertBool "keeps v_orders view" ("CREATE VIEW v_orders" `BSC.isInfixOf` combined)
+                        assertBool "emits source headers" ("-- source: migrations/001_init.sql\n" `BSC.isInfixOf` combined)
+                        reparsed <- parseOrFail PostgreSQL combined
+                        assertEqual
+                            "combined multi-file slice reparses cleanly"
+                            [Nothing, Nothing]
+                            (map unitParseError (parsedUnits reparsed))
+                -- Bare line number fails cleanly when slicing multiple files; FILE:LINE resolves cleanly.
+                case staticSliceMultiSQL PostgreSQL initSess files SliceBackward [SliceLineOnly 1] [] of
+                    Left err -> assertBool ("bare line error: " ++ T.unpack err) ("FILE:LINE" `T.isInfixOf` err)
+                    Right _ -> assertFailure "expected bare --line rejection on multiple files"
+                case staticSliceMultiSQL PostgreSQL initSess files SliceBackward [SliceFileLine "002_views.sql" 1] [] of
+                    Left err -> assertFailure ("basename FILE:LINE slice failed: " ++ T.unpack err)
+                    Right res ->
+                        assertEqual
+                            "basename FILE:LINE slices 001 + 002 only"
+                            ["migrations/001_init.sql", "migrations/002_views.sql"]
+                            [p | (p, _, _) <- msrKeptByFile res]
+                -- Ambiguous basename returns clear error.
+                let dupFiles =
+                        [ MigrationFile "a/001.sql" sql1 (parsedUnits p1) True
+                        , MigrationFile "b/001.sql" sql2 (parsedUnits p2) True
+                        ]
+                case staticSliceMultiSQL PostgreSQL initSess dupFiles SliceBackward [SliceFileLine "001.sql" 1] [] of
+                    Left err -> assertBool ("ambiguous error: " ++ T.unpack err) ("ambiguous" `T.isInfixOf` err)
+                    Right _ -> assertFailure "expected ambiguous file error"
         ]

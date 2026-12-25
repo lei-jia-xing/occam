@@ -8,6 +8,7 @@ module Options (
     LintFormat (..),
     RawOptions (..),
     SliceDirection (..),
+    SliceLineRef (..),
     SliceRequest (..),
     ReductionStrategy (..),
     Specified (..),
@@ -66,7 +67,7 @@ import Occam.Reducer (
     configErrorMessage,
     statementRanked,
  )
-import Occam.StaticAnalysis (SliceDirection (..))
+import Occam.StaticAnalysis (SliceDirection (..), SliceLineRef (..))
 import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
 
@@ -196,6 +197,7 @@ parseStrategy s = case map toLower s of
 -- | Unvalidated CLI option record before applying JSON config defaults and conflict checks.
 data RawOptions = RawOptions
     { rawInputFile :: !FilePath
+    , rawExtraInputFiles :: ![FilePath]
     , rawOracleCmd :: !(Maybe String)
     , rawOut :: !(Maybe FilePath)
     , rawResultOracle :: !(Specified Bool)
@@ -231,6 +233,7 @@ data RawOptions = RawOptions
     , rawSliceLines :: ![String]
     , rawSliceObjects :: ![String]
     , rawLintFormat :: !(Maybe LintFormat)
+    , rawLintOnly :: ![FilePath]
     , rawGraphRoot :: !(Maybe String)
     }
     deriving (Eq, Show)
@@ -241,6 +244,7 @@ defaultRawOptions =
     RawOptions
         { rawConfigFile = Nothing
         , rawInputFile = "INPUT.sql"
+        , rawExtraInputFiles = []
         , rawOracleCmd = Nothing
         , rawResultOracle = Default False
         , rawOut = Nothing
@@ -275,6 +279,7 @@ defaultRawOptions =
         , rawSliceLines = []
         , rawSliceObjects = []
         , rawLintFormat = Nothing
+        , rawLintOnly = []
         , rawGraphRoot = Nothing
         }
 
@@ -315,8 +320,8 @@ parseSliceDirection _ = Left (ConfigOther "--slice expects backward or forward")
 data DependencyReport
     = ExplainSlice !SliceRequest
     | DumpDependencies !(Maybe Int) !DumpDepsMode
-    | StaticSlice !SliceDirection ![Int] ![Text]
-    | LintSQL !LintFormat
+    | StaticSlice !SliceDirection ![SliceLineRef] ![Text]
+    | LintSQL !LintFormat ![FilePath]
     deriving (Eq, Show)
 
 -- | Partial JSON configuration decoded from @--config@ (e.g. compiled from Dhall).
@@ -503,6 +508,7 @@ defaultLogLevelForFormat FormatText = getSpecified (rawLogLevel defaultRawOption
 -- | Validated, strategy-resolved CLI options.
 data ValidatedOptions = ValidatedOptions
     { valInputFile :: !FilePath
+    , valExtraInputFiles :: ![FilePath]
     , valOracleCmd :: !(Maybe String)
     , valResultOracle :: !Bool
     , valOut :: !(Maybe FilePath)
@@ -583,7 +589,7 @@ validateCliOptions opts@RawOptions {..} = do
             ExplainSlice _ -> forbidAll mode
             DumpDependencies _ _ -> forbidAll mode
             StaticSlice {} -> forbidNonStatic mode
-            LintSQL _ -> forbidNonStatic mode
+            LintSQL {} -> forbidNonStatic mode
     when (rawDumpFacts && isJust rawTraceFile) $
         Left (ConfigMutuallyExclusive "--trace-out requires a reduction run")
     when (verbose && quiet) $
@@ -592,6 +598,14 @@ validateCliOptions opts@RawOptions {..} = do
         Left (ConfigMutuallyExclusive "Cannot specify both --in-place and --out")
     when (inPlace && rawInputFile == "-") $
         Left (ConfigMutuallyExclusive "Cannot modify stdin in place (--in-place with '-' input)")
+    let supportsMultiFile = case report of
+            Just (StaticSlice {}) -> True
+            Just (LintSQL {}) -> True
+            _ -> False
+    when (not (null rawExtraInputFiles) && not supportsMultiFile) $
+        Left (ConfigMutuallyExclusive "Multiple input files are only supported with --lint or --slice")
+    when (length (filter (== "-") (rawInputFile : rawExtraInputFiles)) > 1) $
+        Left (ConfigOther "stdin ('-') can be specified at most once")
     when resultOracle $ do
         when (isJust rawOracleCmd || isJust rawResetCmd) $
             Left (ConfigMutuallyExclusive "--result-oracle cannot be combined with --oracle or --reset")
@@ -625,6 +639,7 @@ validateCliOptions opts@RawOptions {..} = do
     pure
         ValidatedOptions
             { valInputFile = rawInputFile
+            , valExtraInputFiles = rawExtraInputFiles
             , valOracleCmd = rawOracleCmd
             , valResultOracle = resultOracle
             , valOut = rawOut
@@ -661,7 +676,7 @@ reportFlag = \case
     ExplainSlice _ -> "--explain-slice"
     DumpDependencies _ _ -> "--dump-deps"
     StaticSlice {} -> "--slice"
-    LintSQL _ -> "--lint"
+    LintSQL {} -> "--lint"
 
 dependencyReport :: RawOptions -> Either ConfigError (Maybe DependencyReport)
 dependencyReport RawOptions {..} =
@@ -674,15 +689,21 @@ dependencyReport RawOptions {..} =
                     Left (ConfigMutuallyExclusive "--object requires --slice")
                 unless (null rawSliceLines) $
                     Left (ConfigMutuallyExclusive "--line requires --slice")
+                unless (null rawLintOnly) $
+                    Left (ConfigMutuallyExclusive "--only requires --lint")
                 (\root -> Just (DumpDependencies root mode)) <$> traverse parseRoot rawGraphRoot
             | Just direction <- rawSliceDirection -> do
                 when (isJust rawGraphRoot) $
                     Left (ConfigMutuallyExclusive "--root requires --dump-deps")
-                lineNums <- traverse parseLine rawSliceLines
+                unless (null rawLintOnly) $
+                    Left (ConfigMutuallyExclusive "--only requires --lint")
+                lineRefs <- traverse parseSliceLineRef rawSliceLines
                 let objects = map T.pack rawSliceObjects
-                when (null lineNums && null objects) $
+                when (null lineRefs && null objects) $
                     Left (ConfigMutuallyExclusive "--slice requires at least one --object or --line")
-                Right (Just (StaticSlice direction lineNums objects))
+                when (not (null rawExtraInputFiles) && any isBareLine lineRefs) $
+                    Left (ConfigOther "--line requires FILE:LINE when slicing multiple files")
+                Right (Just (StaticSlice direction lineRefs objects))
             | Just fmt <- rawLintFormat -> do
                 when (isJust rawGraphRoot) $
                     Left (ConfigMutuallyExclusive "--root requires --dump-deps")
@@ -690,13 +711,15 @@ dependencyReport RawOptions {..} =
                     Left (ConfigMutuallyExclusive "--object requires --slice")
                 unless (null rawSliceLines) $
                     Left (ConfigMutuallyExclusive "--line requires --slice")
-                Right (Just (LintSQL fmt))
+                Right (Just (LintSQL fmt rawLintOnly))
             | isJust rawGraphRoot ->
                 Left (ConfigMutuallyExclusive "--root requires --dump-deps")
             | not (null rawSliceObjects) ->
                 Left (ConfigMutuallyExclusive "--object requires --slice")
             | not (null rawSliceLines) ->
                 Left (ConfigMutuallyExclusive "--line requires --slice")
+            | not (null rawLintOnly) ->
+                Left (ConfigMutuallyExclusive "--only requires --lint")
             | otherwise ->
                 traverse (fmap ExplainSlice . parseSliceRequest) rawExplainSlice
     where
@@ -712,11 +735,25 @@ dependencyReport RawOptions {..} =
                 (Left (ConfigNumericBounds "--root expects a positive one-based statement ID"))
                 Right
                 (positiveStatementId raw)
-        parseLine raw =
-            maybe
-                (Left (ConfigNumericBounds "--line expects a positive one-based line number"))
-                Right
-                (positiveStatementId raw)
+        isBareLine = \case
+            SliceLineOnly _ -> True
+            SliceFileLine {} -> False
+
+parseSliceLineRef :: String -> Either ConfigError SliceLineRef
+parseSliceLineRef raw = case positiveStatementId raw of
+    Just lineNo -> Right (SliceLineOnly lineNo)
+    Nothing ->
+        let (prefixWithColon, suffix) = T.breakOnEnd ":" (T.pack raw)
+         in case T.stripSuffix ":" prefixWithColon of
+                Just pathPart
+                    | not (T.null pathPart)
+                    , Just lineNo <- positiveStatementId (T.unpack suffix) ->
+                        Right (SliceFileLine (T.unpack pathPart) lineNo)
+                _ ->
+                    Left
+                        ( ConfigNumericBounds
+                            "--line expects a positive one-based LINE or FILE:LINE"
+                        )
 
 parseSliceRequest :: String -> Either ConfigError SliceRequest
 parseSliceRequest input = case break (== ':') input of

@@ -109,8 +109,15 @@ baseOptionsParser =
     RawOptions
         <$> strArgument
             ( metavar "INPUT.sql"
-                <> help "Input SQL file or '-' for stdin"
+                <> help "Input SQL file, directory (with --lint/--slice), or '-' for stdin"
                 <> action "file"
+            )
+        <*> many
+            ( strArgument
+                ( metavar "INPUT.sql..."
+                    <> help "Additional ordered SQL files or directories (with --lint or --slice)"
+                    <> action "file"
+                )
             )
         <*> optional
             ( strOption
@@ -303,8 +310,8 @@ baseOptionsParser =
         <*> many
             ( strOption
                 ( long "line"
-                    <> metavar "LINE"
-                    <> help "With --slice, select the statement covering one-based LINE (repeatable)"
+                    <> metavar "LINE|FILE:LINE"
+                    <> help "With --slice, select the statement covering one-based LINE or FILE:LINE (repeatable)"
                 )
             )
         <*> many
@@ -316,6 +323,14 @@ baseOptionsParser =
                 )
             )
         <*> lintFormatParser
+        <*> many
+            ( strOption
+                ( long "only"
+                    <> metavar "FILE"
+                    <> help "With --lint, report findings only for FILE while replaying all inputs in order (repeatable)"
+                    <> action "file"
+                )
+            )
         <*> optional
             ( strOption
                 ( long "root"

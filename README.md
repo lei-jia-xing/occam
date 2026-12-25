@@ -86,7 +86,8 @@ path does not mean deletion will pass.
 occam migration.sql -d postgresql --lint text
 occam migration.sql -d mysql --lint json -o lint.json
 occam migration.sql -d postgresql --lint sarif -o lint.sarif
-occam migration.sql -d postgresql --slice backward --object public.orders
+occam migrations/ -d postgresql --lint sarif --only 003_drop.sql
+occam migrations/ -d postgresql --slice backward --object public.orders
 ```
 
 Lint reports parser errors, modeled implicit DDL commits in MySQL and

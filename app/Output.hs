@@ -20,13 +20,14 @@ module Output (
     writeReductionOutputs,
 ) where
 
-import Control.Monad (forM_, unless, when)
+import Control.Monad (filterM, forM_, unless, when)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
-import Data.Char (GeneralCategory (Format), generalCategory, isControl)
+import Data.Char (GeneralCategory (Format), generalCategory, isControl, toLower)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
+import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Sequence qualified as Seq
@@ -39,11 +40,11 @@ import Occam.Core (
     BarrierScope (..),
     NameRef (nameRefName),
     ScopedBarrier (..),
+    SessionInit,
     Span (..),
     Statement (..),
     StatementId (..),
     nameText,
-    possibleSqliteRollbackBarrier,
  )
 import Occam.Dependency (
     DependencyGraph (graphFastEdges),
@@ -70,7 +71,6 @@ import Occam.Parser (
     parseSQL,
     parserErrorMessage,
  )
-import Occam.Proposals (buildRelaxedGraph, relaxableGlobalBarrier)
 import Occam.Reducer (
     ReductionConfig (..),
     statementSearchPolicyName,
@@ -79,13 +79,16 @@ import Occam.Slicer (backwardSliceFast, reduceStatementDependencies)
 import Occam.StaticAnalysis (
     LintReport (..),
     LintSummary (..),
-    SliceDirection (SliceBackward),
+    MigrationFile (..),
+    MultiSliceResult (..),
+    SliceDirection,
+    SliceLineRef,
     analyzeStaticRisks,
+    analyzeStaticRisksMulti,
     renderLintSarif,
     renderLintText,
-    selectLineStatements,
-    selectObjectStatements,
-    staticSliceSQL,
+    selectLintTargets,
+    staticSliceMultiSQL,
  )
 import Occam.Trace (TraceSink (..), encodeTraceLine, nullTraceSink)
 import Options (
@@ -96,8 +99,9 @@ import Options (
     scopeName,
     strategyName,
  )
-import System.Directory (canonicalizePath, doesFileExist)
+import System.Directory (canonicalizePath, doesDirectoryExist, doesFileExist, listDirectory)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
+import System.FilePath (takeExtension, (</>))
 import System.IO (IOMode (AppendMode), hFlush, hPutStrLn, stderr, stdout, withBinaryFile)
 
 -- | Terminate immediately with exit status @2@ for CLI usage\/validation failures.
@@ -244,6 +248,13 @@ writeReductionOutputs logger OutputPlan {planSQL, planStats} initialSQL reducedS
 readInputBytes :: Logger -> FilePath -> IO BS.ByteString
 readInputBytes _ "-" = BS.getContents
 readInputBytes logger inputFile = do
+    isDir <- doesDirectoryExist inputFile
+    when isDir do
+        reportCliError
+            logger
+            "cli"
+            ("directory inputs are only supported with --lint or --slice: " <> T.pack inputFile)
+        exitCliError
     fileExists <- doesFileExist inputFile
     unless fileExists do
         reportCliError logger "cli" ("cannot open '" <> T.pack inputFile <> "': No such file or directory")
@@ -452,94 +463,124 @@ dumpDependencyGraph logger dialect inputFile root fullEdges = do
 
 {- | Emit an exact-byte backward or forward SQL slice derived from the static
 dependency graph with global barriers relaxed so dump boilerplate does not glue
-unrelated objects together. No SQL is executed.
+unrelated objects together. Supports an ordered sequence of SQL files and
+directories (expanded in lexicographical @*.sql@ order). No SQL is executed.
 -}
 sliceStaticSQL ::
     Logger ->
     SQLDialect ->
-    FilePath ->
+    [FilePath] ->
     SliceDirection ->
-    [Int] ->
+    [SliceLineRef] ->
     [T.Text] ->
     Maybe FilePath ->
     IO ()
-sliceStaticSQL logger dialect inputFile direction lineNums objects outPath = do
-    (sql, parsed) <- readParsedSnapshot logger dialect inputFile
-    let units = parsedUnits parsed
-        stmtList = map unitStatement units
-        initialSession = parsedInitialSession parsed
-        (graph, barriers) = analyzeStatementsWithBarriers initialSession units
-        relaxedGraph = buildRelaxedGraph initialSession stmtList graph
-        globalBarrierCount =
-            length
-                [ ()
-                | bs <- Map.elems barriers
-                , any relaxableGlobalBarrier bs
-                ]
-    lineRoots <- case lineNums of
-        [] -> pure IntSet.empty
-        _ -> case selectLineStatements sql lineNums stmtList of
-            Right found -> pure found
-            Left missing ->
-                failCliPath
-                    logger
-                    ("no statement covers line(s): " <> T.intercalate ", " (map (T.pack . show) missing))
-    objectRoots <- case objects of
-        [] -> pure IntSet.empty
-        _ -> case selectObjectStatements dialect objects relaxedGraph of
-            Right found -> pure found
-            Left missing ->
-                failCliPath
-                    logger
-                    ("no statement defines, alters, targets, or drops object(s): " <> T.intercalate ", " missing)
-    when (globalBarrierCount > 0) $
+sliceStaticSQL logger dialect rawInputs direction lineRefs objects outPath = do
+    inputFiles <- expandMigrationInputs logger rawInputs
+    (initialSession, files) <- readMigrationFiles logger dialect inputFiles
+    result <-
+        either (failCliPath logger) pure $
+            staticSliceMultiSQL dialect initialSession files direction lineRefs objects
+    when (msrRelaxedGlobalBarriers result > 0) $
         hPutStrLn
             stderr
             ( "note: relaxed "
-                ++ show globalBarrierCount
+                ++ show (msrRelaxedGlobalBarriers result)
                 ++ " statement(s) with global effects while slicing; review output if session settings or procedural bodies matter."
             )
-    let allRoots = IntSet.union lineRoots objectRoots
-        (_, slicedSQL) = staticSliceSQL sql stmtList relaxedGraph direction allRoots
-    when (direction == SliceBackward) $
-        forM_ (Map.toList barriers) \(sid, actions) ->
-            when
-                ( possibleSqliteRollbackBarrier `elem` actions
-                    && isJust (IntSet.lookupGE (unStatementId sid) allRoots)
-                )
-                $ forM_ (barrierDetail possibleSqliteRollbackBarrier)
-                $ hPutStrLn stderr . ("note: " ++) . T.unpack
-    writeBytesDestination logger inputFile outPath slicedSQL
+    forM_ (msrSqliteRollbackNotes result) $
+        hPutStrLn stderr . ("note: " ++) . T.unpack
+    writeBytesDestination logger inputFiles outPath (msrCombinedSQL result)
 
 {- | Run static migration and dependency risk checks without executing SQL.
-Writes the full report before exiting nonzero on parse errors.
+Replays ordered SQL files and directories so live catalog and transaction state
+carry across migrations. Optional @--only@ filters findings to specific file(s)
+while still replaying the full sequence. Writes the full report before exiting
+nonzero on parse errors.
 -}
 lintStaticSQL ::
     Logger ->
     SQLDialect ->
-    FilePath ->
+    [FilePath] ->
+    [FilePath] ->
     LintFormat ->
     Maybe FilePath ->
     IO ()
-lintStaticSQL logger dialect inputFile fmt outPath = do
-    (sql, parsed) <- readParsedSnapshot logger dialect inputFile
-    let units = parsedUnits parsed
-        initialSession = parsedInitialSession parsed
-        (graph, _, implicitCommits, liveDependents) = analyzeStatementsForLint initialSession units
-        report = analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDependents
-        rendered = case fmt of
+lintStaticSQL logger dialect rawInputs onlyFiles fmt outPath = do
+    inputFiles <- expandMigrationInputs logger rawInputs
+    (defaultArtifact, report) <- case (onlyFiles, inputFiles) of
+        ([], [inputFile]) -> do
+            (sql, parsed) <- readParsedSnapshot logger dialect inputFile
+            let units = parsedUnits parsed
+                initialSession = parsedInitialSession parsed
+                (graph, _, implicitCommits, liveDependents) = analyzeStatementsForLint initialSession units
+            pure
+                ( T.pack inputFile
+                , analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDependents
+                )
+        _ -> do
+            (initialSession, files) <- readMigrationFiles logger dialect inputFiles
+            scoped <-
+                either (failCliPath logger) pure $
+                    selectLintTargets (map T.pack onlyFiles) files
+            let fallbackUri = case inputFiles of
+                    f : _ -> T.pack f
+                    [] -> "-"
+            pure (fallbackUri, analyzeStaticRisksMulti dialect initialSession scoped)
+    let rendered = case fmt of
             LintText -> TE.encodeUtf8 (renderLintText report)
             LintJSON -> BSL.toStrict (encode report <> "\n")
-            LintSARIF -> BSL.toStrict (encode (renderLintSarif (T.pack inputFile) report) <> "\n")
-    writeBytesDestination logger inputFile outPath rendered
+            LintSARIF -> BSL.toStrict (encode (renderLintSarif defaultArtifact report) <> "\n")
+    writeBytesDestination logger inputFiles outPath rendered
     when (summaryErrors (lintSummary report) > 0) exitFailure
 
-writeBytesDestination :: Logger -> FilePath -> Maybe FilePath -> BS.ByteString -> IO ()
+expandMigrationInputs :: Logger -> [FilePath] -> IO [FilePath]
+expandMigrationInputs logger inputs = concat <$> traverse expandOne inputs
+    where
+        expandOne "-" = pure ["-"]
+        expandOne path = do
+            isDir <- doesDirectoryExist path
+            if not isDir
+                then pure [path]
+                else do
+                    names <- sort <$> listDirectory path
+                    let sqlPaths = [path </> name | name <- names, map toLower (takeExtension name) == ".sql"]
+                    files <- filterM doesFileExist sqlPaths
+                    when (null files) $
+                        failCliPath logger ("directory contains no .sql files: " <> T.pack path)
+                    pure files
+
+readMigrationFiles ::
+    Logger ->
+    SQLDialect ->
+    [FilePath] ->
+    IO (SessionInit, [MigrationFile])
+readMigrationFiles logger dialect inputFiles = do
+    entries <- traverse loadOne inputFiles
+    case entries of
+        (initSess, _) : _ -> pure (initSess, map snd entries)
+        [] -> failCliPath logger "no input SQL files provided"
+    where
+        loadOne path = do
+            (sql, parsed) <- readParsedSnapshot logger dialect path
+            pure
+                ( parsedInitialSession parsed
+                , MigrationFile
+                    { mfPath = T.pack path
+                    , mfBytes = sql
+                    , mfUnits = parsedUnits parsed
+                    , mfIsTarget = True
+                    }
+                )
+
+writeBytesDestination :: Logger -> [FilePath] -> Maybe FilePath -> BS.ByteString -> IO ()
 writeBytesDestination _ _ Nothing content = BS.putStr content
 writeBytesDestination _ _ (Just "-") content = BS.putStr content
-writeBytesDestination logger inputFile (Just path) content = do
-    input <- canonicalInputPath inputFile
-    _ <- resolveSeparateOutput logger input path
+writeBytesDestination logger inputFiles (Just path) content = do
+    forM_ inputFiles \inputFile -> do
+        input <- canonicalInputPath inputFile
+        _ <- resolveSeparateOutput logger input path
+        pure ()
     writeAtomicBytes path content
 
 readParsedSnapshot ::

@@ -1,6 +1,9 @@
 -- | Pure static SQL slicing and migration/DDL risk analysis over the dependency graph.
 module Occam.StaticAnalysis (
     SliceDirection (..),
+    SliceLineRef (..),
+    MigrationFile (..),
+    MultiSliceResult (..),
     FindingSeverity (..),
     DestructiveKind (..),
     FindingLocation (..),
@@ -14,8 +17,11 @@ module Occam.StaticAnalysis (
     StallDiagnostics (..),
     selectObjectStatements,
     selectLineStatements,
+    selectLintTargets,
     staticSliceSQL,
+    staticSliceMultiSQL,
     analyzeStaticRisks,
+    analyzeStaticRisksMulti,
     renderLintText,
     renderLintSarif,
     collectGlobalBarriers,
@@ -25,12 +31,13 @@ module Occam.StaticAnalysis (
 import Data.Aeson (ToJSON (..), Value, object, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.List (isSuffixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -79,10 +86,11 @@ import Occam.Core.Semantics (
     ),
     BarrierScope (GlobalScope),
     CatalogOp (..),
-    ScopedBarrier (barrierReason, barrierScope),
+    ScopedBarrier (barrierDetail, barrierReason, barrierScope),
     SemanticFacts (factBarriers, factOps),
     SessionInit,
     TriggerDef (triggerRef, triggerTable),
+    possibleSqliteRollbackBarrier,
  )
 import Occam.Core.Types (Span (..), Statement (..), StatementId (..))
 import Occam.Dependency (
@@ -90,6 +98,7 @@ import Occam.Dependency (
     DependencyGraph (..),
     DependentKind (..),
     LiveDependent (..),
+    analyzeStatementsForLint,
     analyzeStatementsWithBarriers,
     breakingAlterChange,
  )
@@ -104,15 +113,40 @@ import Occam.Frontend.Parser (parseQualifiedName)
 import Occam.Frontend.Span (ByteSpan (..), locValue, partitionPoint)
 import Occam.Parser.Dialect (dialectProfile)
 import Occam.Parser.Types (SQLDialect, defaultServerConfig, dialectName)
-import Occam.Proposals (buildRelaxedGraph)
+import Occam.Proposals (buildRelaxedGraph, relaxableGlobalBarrier)
 import Occam.Reducer.Statement (cutRemovedStatementInts)
 import Occam.Slicer (backwardSliceManyFast, forwardSliceMany)
 import Occam.Version (version)
+import System.FilePath (takeFileName)
 
 -- | Direction of traversal when slicing the static dependency graph.
 data SliceDirection
     = SliceBackward
     | SliceForward
+    deriving (Eq, Show)
+
+-- | Line selector for @--slice --line@: either a line number or @FILE:LINE@.
+data SliceLineRef
+    = SliceLineOnly !Int
+    | SliceFileLine !FilePath !Int
+    deriving (Eq, Show)
+
+-- | One parsed SQL file participating in an ordered multi-file migration replay.
+data MigrationFile = MigrationFile
+    { mfPath :: !Text
+    , mfBytes :: !ByteString
+    , mfUnits :: ![StatementUnit]
+    , mfIsTarget :: !Bool
+    }
+    deriving (Eq, Show)
+
+-- | Output of static slicing across one or more ordered SQL migration files.
+data MultiSliceResult = MultiSliceResult
+    { msrKeptByFile :: ![(Text, [Statement], ByteString)]
+    , msrCombinedSQL :: !ByteString
+    , msrRelaxedGlobalBarriers :: !Int
+    , msrSqliteRollbackNotes :: ![Text]
+    }
     deriving (Eq, Show)
 
 -- | Severity level emitted by static risk analysis.
@@ -145,7 +179,8 @@ instance ToJSON DestructiveKind where
 
 -- | Source location of a finding in 1-based line/column and UTF-8 byte offsets.
 data FindingLocation = FindingLocation
-    { locStatement :: !Int
+    { locFile :: !(Maybe Text)
+    , locStatement :: !Int
     , locStartByte :: !Int
     , locEndByte :: !Int
     , locStartLine :: !Int
@@ -156,12 +191,14 @@ data FindingLocation = FindingLocation
 instance ToJSON FindingLocation where
     toJSON FindingLocation {..} =
         object
-            [ "statement" .= locStatement
-            , "start_byte" .= locStartByte
-            , "end_byte" .= locEndByte
-            , "line" .= locStartLine
-            , "column" .= locStartCol
-            ]
+            ( ["file" .= path | Just path <- [locFile]]
+                ++ [ "statement" .= locStatement
+                   , "start_byte" .= locStartByte
+                   , "end_byte" .= locEndByte
+                   , "line" .= locStartLine
+                   , "column" .= locStartCol
+                   ]
+            )
 
 -- | Live catalog object referencing a target modified or removed by a DDL statement.
 data DependentObject = DependentObject
@@ -225,25 +262,28 @@ instance ToJSON LintSummary where
             , "info" .= summaryInfo
             ]
 
--- | Complete static risk report for one SQL script.
+-- | Complete static risk report for one or more SQL scripts.
 data LintReport = LintReport
     { lintDialect :: !SQLDialect
     , lintStatements :: !Int
     , lintSummary :: !LintSummary
     , lintFindings :: ![StaticFinding]
     , lintUnmodeledStatements :: ![Int]
+    , lintUnmodeledLocations :: ![FindingLocation]
     }
     deriving (Eq, Show)
 
 instance ToJSON LintReport where
     toJSON LintReport {..} =
         object
-            [ "dialect" .= dialectName lintDialect
-            , "statements" .= lintStatements
-            , "summary" .= lintSummary
-            , "findings" .= lintFindings
-            , "unmodeled_statements" .= lintUnmodeledStatements
-            ]
+            ( [ "dialect" .= dialectName lintDialect
+              , "statements" .= lintStatements
+              , "summary" .= lintSummary
+              , "findings" .= lintFindings
+              , "unmodeled_statements" .= lintUnmodeledStatements
+              ]
+                ++ ["unmodeled_locations" .= lintUnmodeledLocations | not (null lintUnmodeledLocations)]
+            )
 
 {- | Resolve user-supplied object names against statements that define, alter, target, or drop them.
 Accepts the dialect's SQL identifiers and returns all unresolved names on 'Left'.
@@ -326,9 +366,226 @@ staticSliceSQL sql statements graph direction roots =
         , cutRemovedStatementInts sql statements kept
         )
 
-{- | Compute actionable static migration and DDL risks: syntax errors, MySQL/MariaDB
-implicit DDL commits inside active transactions, and destructive DDL annotated with
-live catalog dependents (views, FKs, indexes, triggers) and downstream statements.
+data StatementOrigin = StatementOrigin
+    { soFileIndex :: !Int
+    , soFilePath :: !Text
+    , soLocalStatementId :: !Int
+    , soIsTarget :: !Bool
+    , soSourceIndex :: !SourceIndex
+    , soLocalUnit :: !StatementUnit
+    }
+
+data ReplayLayout = ReplayLayout
+    { rlGlobalUnits :: ![StatementUnit]
+    , rlOrigins :: !(IntMap.IntMap StatementOrigin)
+    , rlFileEntries :: ![(Int, MigrationFile, [(Int, Statement)])]
+    }
+
+buildReplayLayout :: [MigrationFile] -> ReplayLayout
+buildReplayLayout files =
+    let (_, revUnits, origins, revEntries) = foldl' addFile (1 :: Int, [], IntMap.empty, []) (zip [0 :: Int ..] files)
+     in ReplayLayout
+            { rlGlobalUnits = reverse revUnits
+            , rlOrigins = origins
+            , rlFileEntries = reverse revEntries
+            }
+    where
+        addFile (!nextGid, !unitsAcc, !originAcc, !entriesAcc) (fileIdx, mf) =
+            let srcIdx = indexSource (mfBytes mf)
+                (nextGid', unitsAcc', originAcc', revPairs) =
+                    foldl' (addUnit fileIdx mf srcIdx) (nextGid, unitsAcc, originAcc, []) (mfUnits mf)
+             in (nextGid', unitsAcc', originAcc', (fileIdx, mf, reverse revPairs) : entriesAcc)
+
+        addUnit fileIdx mf srcIdx (!gid, !unitsAcc, !originAcc, !pairsAcc) unit =
+            let localStmt = unitStatement unit
+                localSid = unStatementId (stmtId localStmt)
+                globalUnit = unit {unitStatement = localStmt {stmtId = StatementId gid}}
+                origin =
+                    StatementOrigin
+                        { soFileIndex = fileIdx
+                        , soFilePath = mfPath mf
+                        , soLocalStatementId = localSid
+                        , soIsTarget = mfIsTarget mf
+                        , soSourceIndex = srcIdx
+                        , soLocalUnit = unit
+                        }
+             in ( gid + 1
+                , globalUnit : unitsAcc
+                , IntMap.insert gid origin originAcc
+                , (gid, localStmt) : pairsAcc
+                )
+
+{- | Slice across an ordered sequence of SQL migration files while preserving
+each file's exact original bytes and emitting dialect-valid @-- source:@
+headers whenever multiple files participate.
+-}
+staticSliceMultiSQL ::
+    SQLDialect ->
+    SessionInit ->
+    [MigrationFile] ->
+    SliceDirection ->
+    [SliceLineRef] ->
+    [Text] ->
+    Either Text MultiSliceResult
+staticSliceMultiSQL dialect initialSession files direction lineRefs objects = do
+    lineRoots <- resolveLineRoots
+    objectRoots <- resolveObjectRoots
+    let allRoots = IntSet.union lineRoots objectRoots
+        (keptByFile, combinedSQL) = case fileEntries of
+            [(_, mf, pairs)] ->
+                let (keptStmts, sliced) =
+                        staticSliceSQL (mfBytes mf) (map snd pairs) relaxedGraph direction allRoots
+                    keptEntries = [(mfPath mf, keptStmts, sliced) | not (null keptStmts)]
+                 in (keptEntries, sliced)
+            _ ->
+                let keptGlobal = case direction of
+                        SliceBackward -> backwardSliceManyFast allRoots relaxedGraph
+                        SliceForward -> forwardSliceMany allRoots relaxedGraph
+                    entries = mapMaybe (sliceEntry keptGlobal) fileEntries
+                    combined =
+                        BS.intercalate
+                            "\n"
+                            [ "-- source: "
+                                <> TE.encodeUtf8 (displayFileLabel path)
+                                <> "\n"
+                                <> ensureTrailingNewline chunk
+                            | (path, _, chunk) <- entries
+                            , not (BS.null chunk)
+                            ]
+                 in (entries, combined)
+        globalBarrierCount =
+            length
+                [ ()
+                | bs <- Map.elems barriers
+                , any relaxableGlobalBarrier bs
+                ]
+        sqliteRollbackNotes =
+            if direction == SliceBackward
+                then
+                    [ detail
+                    | (sid, actions) <- Map.toList barriers
+                    , possibleSqliteRollbackBarrier `elem` actions
+                    , isJust (IntSet.lookupGE (unStatementId sid) allRoots)
+                    , Just detail <- [barrierDetail possibleSqliteRollbackBarrier]
+                    ]
+                else []
+    Right
+        MultiSliceResult
+            { msrKeptByFile = keptByFile
+            , msrCombinedSQL = combinedSQL
+            , msrRelaxedGlobalBarriers = globalBarrierCount
+            , msrSqliteRollbackNotes = sqliteRollbackNotes
+            }
+    where
+        ReplayLayout {rlGlobalUnits = globalUnits, rlFileEntries = fileEntries} = buildReplayLayout files
+        globalStmts = map unitStatement globalUnits
+        (graph, barriers) = analyzeStatementsWithBarriers initialSession globalUnits
+        relaxedGraph = buildRelaxedGraph initialSession globalStmts graph
+
+        resolveLineRoots = fmap IntSet.unions (traverse resolveOneLine lineRefs)
+
+        resolveOneLine (SliceLineOnly lineNo) = case fileEntries of
+            [(_, mf, pairs)] -> selectLinesInFile mf pairs lineNo
+            [] -> Left "no input SQL file supplied"
+            _ -> Left "--line requires FILE:LINE when slicing multiple files"
+        resolveOneLine (SliceFileLine query lineNo) = do
+            (_, mf, pairs) <- matchIndexedFile "--line" (T.pack query) fileEntries
+            selectLinesInFile mf pairs lineNo
+
+        selectLinesInFile mf pairs lineNo =
+            case selectLineStatements (mfBytes mf) [lineNo] (map snd pairs) of
+                Left missing ->
+                    let scopeLabel =
+                            case files of
+                                [_] -> ""
+                                _ -> " in " <> displayFileLabel (mfPath mf)
+                     in Left
+                            ( "no statement covers line(s)"
+                                <> scopeLabel
+                                <> ": "
+                                <> T.intercalate ", " (map (T.pack . show) missing)
+                            )
+                Right localMatched ->
+                    let localToGlobal =
+                            IntMap.fromList [(unStatementId (stmtId st), gid) | (gid, st) <- pairs]
+                     in Right
+                            ( IntSet.fromList
+                                [ gid
+                                | localSid <- IntSet.toList localMatched
+                                , Just gid <- [IntMap.lookup localSid localToGlobal]
+                                ]
+                            )
+
+        resolveObjectRoots
+            | null objects = Right IntSet.empty
+            | otherwise = case selectObjectStatements dialect objects relaxedGraph of
+                Right found -> Right found
+                Left missing ->
+                    Left
+                        ( "no statement defines, alters, targets, or drops object(s): "
+                            <> T.intercalate ", " missing
+                        )
+
+        sliceEntry keptGlobal (_, mf, pairs) =
+            let keptPairs = filter (\(gid, _) -> IntSet.member gid keptGlobal) pairs
+             in if null keptPairs
+                    then Nothing
+                    else
+                        let localStmts = map snd pairs
+                            keptLocalIds = IntSet.fromList [unStatementId (stmtId st) | (_, st) <- keptPairs]
+                            chunk = cutRemovedStatementInts (mfBytes mf) localStmts keptLocalIds
+                         in Just (mfPath mf, map snd keptPairs, chunk)
+
+        ensureTrailingNewline bs = case BS.unsnoc bs of
+            Nothing -> bs
+            Just (_, 0x0A) -> bs
+            Just _ -> BS.snoc bs 0x0A
+
+{- | Scope @--lint@ reporting to the matching subset of files while keeping all
+ordered migration files in the catalog replay. When @queries@ is empty, every
+file is reported.
+-}
+selectLintTargets :: [Text] -> [MigrationFile] -> Either Text [MigrationFile]
+selectLintTargets [] files = Right [mf {mfIsTarget = True} | mf <- files]
+selectLintTargets queries files = do
+    let indexed = [(idx, mf, ()) | (idx, mf) <- zip [0 :: Int ..] files]
+    matchedIndices <-
+        IntSet.fromList <$> traverse (fmap fst3 . flip (matchIndexedFile "--only") indexed) queries
+    Right [mf {mfIsTarget = IntSet.member idx matchedIndices} | (idx, mf) <- zip [0 :: Int ..] files]
+    where
+        fst3 (a, _, _) = a
+
+matchIndexedFile :: Text -> Text -> [(Int, MigrationFile, a)] -> Either Text (Int, MigrationFile, a)
+matchIndexedFile flagName query entries =
+    case exactMatches of
+        [hit] -> Right hit
+        _ : _ : _ -> Left (flagName <> " file is ambiguous across inputs: " <> query)
+        [] -> case basenameMatches of
+            [hit] -> Right hit
+            [] -> Left (flagName <> " file not found in inputs: " <> query)
+            _ : _ : _ ->
+                Left (flagName <> " file is ambiguous across inputs: " <> query <> " (use full path)")
+    where
+        normQuery = normalizeFileKey query
+        baseQuery = takeFileName (T.unpack normQuery)
+        exactMatches = filter (\(_, mf, _) -> normalizeFileKey (mfPath mf) == normQuery) entries
+        basenameMatches =
+            filter (\(_, mf, _) -> takeFileName (T.unpack (normalizeFileKey (mfPath mf))) == baseQuery) entries
+
+normalizeFileKey :: Text -> Text
+normalizeFileKey raw = stripDotSlash (T.replace "\\" "/" raw)
+    where
+        stripDotSlash t = maybe t stripDotSlash (T.stripPrefix "./" t)
+
+displayFileLabel :: Text -> Text
+displayFileLabel path
+    | path == "-" || T.null path = "stdin"
+    | otherwise = path
+
+{- | Compute actionable static migration and DDL risks for a single SQL script:
+syntax errors, MySQL/MariaDB implicit DDL commits inside active transactions,
+and destructive DDL annotated with live catalog dependents (views, FKs,
+indexes, triggers) and downstream statements.
 -}
 analyzeStaticRisks ::
     SQLDialect ->
@@ -343,161 +600,286 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
     LintReport
         { lintDialect = dialect
         , lintStatements = length units
-        , lintSummary = summarize findings
+        , lintSummary = summarizeFindings findings
         , lintFindings = findings
         , lintUnmodeledStatements =
             [ unStatementId sid
             | (sid, facts) <- Map.toAscList (graphFacts graph)
-            , any (isUnmodeled . barrierReason) (factBarriers facts)
+            , any (isUnmodeledBarrier . barrierReason) (factBarriers facts)
             ]
+        , lintUnmodeledLocations = []
         }
     where
-        isUnmodeled = \case
-            UnknownStatementBarrier -> True
-            UnknownDDLBarrier -> True
-            MariaDBAnonymousBlockBarrier -> True
-            MySQLMergeTableBarrier -> True
-            SQLiteExecutionModeBarrier -> True
-            SQLiteSequenceAccessBarrier -> True
-            _ -> False
-
         stmtList = map unitStatement units
         source = indexSource sql
         -- Use the barrier-free graph for downstream statement attribution so
         -- unrelated SET or procedural statements do not fabricate impact.
         relaxedGraph = buildRelaxedGraph initialSession stmtList graph
-        findings = concatMap unitFindings units
+        formatSingleRef sidInt = "#" <> T.pack (show sidInt)
+        formatSingleOpener openId = " opened at statement #" <> T.pack (show openId)
+        findings =
+            concatMap
+                ( \unit ->
+                    let sidInt = unStatementId (stmtId (unitStatement unit))
+                     in buildUnitFindings
+                            Nothing
+                            source
+                            sidInt
+                            sidInt
+                            formatSingleOpener
+                            formatSingleRef
+                            unit
+                            graph
+                            relaxedGraph
+                            implicitCommits
+                            liveDependents
+                )
+                units
 
-        unitFindings unit =
-            let stmt = unitStatement unit
-                sid = stmtId stmt
-                sidInt = unStatementId sid
-                stmtLoc = makeLocation source sidInt (stmtSpan stmt)
-                parseFindings = case unitParseError unit of
-                    Nothing -> []
-                    Just err ->
-                        let ByteSpan s e = parseErrorSpan err
-                         in [ StaticFinding
-                                { findingSeverity = SeverityError
-                                , findingCode = "parse-error"
-                                , findingMessage = parseErrorMessage err
-                                , findingLocation = makeLocation source sidInt (Span s e)
-                                , findingTargets = []
-                                , findingDependents = []
-                                , findingRelatedStatements = []
-                                }
-                            ]
-                implicitCommitFindings = case Map.lookup sid implicitCommits of
-                    Nothing -> []
-                    Just opener ->
-                        let related = maybe [] (pure . unStatementId) opener
-                            openerText = case opener of
-                                Just (StatementId openId) ->
-                                    " opened at statement #" <> T.pack (show openId)
-                                Nothing ->
-                                    " (active transaction or autocommit disabled)"
-                         in [ StaticFinding
-                                { findingSeverity = SeverityWarning
-                                , findingCode = "implicit-ddl-commit"
-                                , findingMessage =
-                                    "DDL statement forces an implicit commit inside an active transaction"
-                                        <> openerText
-                                , findingLocation = stmtLoc
-                                , findingTargets = []
-                                , findingDependents = []
-                                , findingRelatedStatements = related
-                                }
-                            ]
-                ops = maybe [] factOps (Map.lookup sid (graphFacts graph))
-                dependents =
-                    IntSet.toAscList $
-                        IntSet.delete sidInt (forwardSliceMany (IntSet.singleton sidInt) relaxedGraph)
-                liveObjs =
-                    [ DependentObject (depKind d) (nameText (depName d))
-                    | d <- Map.findWithDefault [] sid liveDependents
+{- | Replay an ordered list of historical prefix and target migration files,
+building live catalog and transaction state across the entire sequence while
+scoping reported findings and locations to target file(s).
+-}
+analyzeStaticRisksMulti ::
+    SQLDialect ->
+    SessionInit ->
+    [MigrationFile] ->
+    LintReport
+analyzeStaticRisksMulti dialect initialSession files =
+    LintReport
+        { lintDialect = dialect
+        , lintStatements = length targetOrigins
+        , lintSummary = summarizeFindings findings
+        , lintFindings = findings
+        , lintUnmodeledStatements = map locStatement unmodeledLocs
+        , lintUnmodeledLocations = unmodeledLocs
+        }
+    where
+        ReplayLayout {rlGlobalUnits = globalUnits, rlOrigins = origins} = buildReplayLayout files
+        globalStmts = map unitStatement globalUnits
+        (graph, _, implicitCommits, liveDependents) = analyzeStatementsForLint initialSession globalUnits
+        relaxedGraph = buildRelaxedGraph initialSession globalStmts graph
+        targetOrigins = [(gid, origin) | (gid, origin) <- IntMap.toAscList origins, soIsTarget origin]
+
+        formatRef origin otherGid = case IntMap.lookup otherGid origins of
+            Just other
+                | soFileIndex other == soFileIndex origin ->
+                    "#" <> T.pack (show (soLocalStatementId other))
+                | otherwise ->
+                    displayFileLabel (soFilePath other) <> ":#" <> T.pack (show (soLocalStatementId other))
+            Nothing -> "#" <> T.pack (show otherGid)
+
+        formatOpener origin openGid = case IntMap.lookup openGid origins of
+            Just other
+                | soFileIndex other == soFileIndex origin ->
+                    " opened at statement #" <> T.pack (show (soLocalStatementId other))
+                | otherwise ->
+                    " opened at "
+                        <> displayFileLabel (soFilePath other)
+                        <> ":#"
+                        <> T.pack (show (soLocalStatementId other))
+            Nothing -> " opened at statement #" <> T.pack (show openGid)
+
+        findings =
+            concatMap
+                ( \(gid, origin) ->
+                    buildUnitFindings
+                        (Just (soFilePath origin))
+                        (soSourceIndex origin)
+                        (soLocalStatementId origin)
+                        gid
+                        (formatOpener origin)
+                        (formatRef origin)
+                        (soLocalUnit origin)
+                        graph
+                        relaxedGraph
+                        implicitCommits
+                        liveDependents
+                )
+                targetOrigins
+
+        unmodeledLocs =
+            [ makeLocationWithFile
+                (Just (soFilePath origin))
+                (soSourceIndex origin)
+                (soLocalStatementId origin)
+                (stmtSpan (unitStatement (soLocalUnit origin)))
+            | (gid, origin) <- targetOrigins
+            , Just facts <- [Map.lookup (StatementId gid) (graphFacts graph)]
+            , any (isUnmodeledBarrier . barrierReason) (factBarriers facts)
+            ]
+
+isUnmodeledBarrier :: BarrierReason -> Bool
+isUnmodeledBarrier = \case
+    UnknownStatementBarrier -> True
+    UnknownDDLBarrier -> True
+    MariaDBAnonymousBlockBarrier -> True
+    MySQLMergeTableBarrier -> True
+    SQLiteExecutionModeBarrier -> True
+    SQLiteSequenceAccessBarrier -> True
+    _ -> False
+
+summarizeFindings :: [StaticFinding] -> LintSummary
+summarizeFindings = foldl' step (LintSummary 0 0 0)
+    where
+        step acc finding = case findingSeverity finding of
+            SeverityError -> acc {summaryErrors = summaryErrors acc + 1}
+            SeverityWarning -> acc {summaryWarnings = summaryWarnings acc + 1}
+            SeverityInfo -> acc {summaryInfo = summaryInfo acc + 1}
+
+buildUnitFindings ::
+    Maybe Text ->
+    SourceIndex ->
+    Int ->
+    Int ->
+    (Int -> Text) ->
+    (Int -> Text) ->
+    StatementUnit ->
+    DependencyGraph ->
+    DependencyGraph ->
+    Map StatementId (Maybe StatementId) ->
+    Map StatementId [LiveDependent] ->
+    [StaticFinding]
+buildUnitFindings mFile source localSid globalSid formatOpener formatRef unit graph relaxedGraph implicitCommits liveDependents =
+    parseFindings ++ implicitCommitFindings ++ destructiveFindings
+    where
+        stmt = unitStatement unit
+        globalStmtId = StatementId globalSid
+        stmtLoc = makeLocationWithFile mFile source localSid (stmtSpan stmt)
+        parseFindings = case unitParseError unit of
+            Nothing -> []
+            Just err ->
+                let ByteSpan s e = parseErrorSpan err
+                 in [ StaticFinding
+                        { findingSeverity = SeverityError
+                        , findingCode = "parse-error"
+                        , findingMessage = parseErrorMessage err
+                        , findingLocation = makeLocationWithFile mFile source localSid (Span s e)
+                        , findingTargets = []
+                        , findingDependents = []
+                        , findingRelatedStatements = []
+                        }
                     ]
-                destructiveFindings =
-                    [ mkDestructiveFinding stmtLoc kind targets actions liveObjs dependents
-                    | (kind, targets, actions) <- concatMap destructiveTargets ops
+        implicitCommitFindings = case Map.lookup globalStmtId implicitCommits of
+            Nothing -> []
+            Just opener ->
+                let related = maybe [] (pure . unStatementId) opener
+                    openerText = case opener of
+                        Just (StatementId openId) -> formatOpener openId
+                        Nothing -> " (active transaction or autocommit disabled)"
+                 in [ StaticFinding
+                        { findingSeverity = SeverityWarning
+                        , findingCode = "implicit-ddl-commit"
+                        , findingMessage =
+                            "DDL statement forces an implicit commit inside an active transaction"
+                                <> openerText
+                        , findingLocation = stmtLoc
+                        , findingTargets = []
+                        , findingDependents = []
+                        , findingRelatedStatements = related
+                        }
                     ]
-             in parseFindings ++ implicitCommitFindings ++ destructiveFindings
+        ops = maybe [] factOps (Map.lookup globalStmtId (graphFacts graph))
+        dependents =
+            IntSet.toAscList $
+                IntSet.delete globalSid (forwardSliceMany (IntSet.singleton globalSid) relaxedGraph)
+        liveObjs =
+            [ DependentObject (depKind d) (nameText (depName d))
+            | d <- Map.findWithDefault [] globalStmtId liveDependents
+            ]
+        destructiveFindings =
+            [ mkDestructiveFinding stmtLoc formatRef kind targets actions liveObjs dependents
+            | (kind, targets, actions) <- concatMap destructiveTargets ops
+            ]
 
-        mkDestructiveFinding loc kind targets actions liveObjs dependents =
-            let severity =
-                    if null liveObjs && null dependents
-                        then SeverityInfo
-                        else SeverityWarning
-                targetTexts = map nameText targets
-                targetList =
-                    if null targetTexts
-                        then ""
-                        else " on " <> T.intercalate ", " targetTexts
-                actionSuffix =
-                    case actions of
-                        [] -> ""
-                        _ -> " (actions: " <> T.intercalate "; " (map breakingActionText actions) <> ")"
-                objSuffix =
-                    if null liveObjs
-                        then ""
-                        else
-                            " (breaks/references: "
-                                <> T.intercalate
-                                    ", "
-                                    [dependentKindText (depObjKind o) <> " " <> depObjName o | o <- liveObjs]
-                                <> ")"
-                stmtSuffix =
-                    if null dependents
-                        then ""
-                        else
-                            " (later dependents: "
-                                <> T.intercalate ", " (map (\i -> "#" <> T.pack (show i)) dependents)
-                                <> ")"
-             in StaticFinding
-                    { findingSeverity = severity
-                    , findingCode = "destructive-ddl"
-                    , findingMessage =
-                        destructiveVerb kind <> targetList <> actionSuffix <> objSuffix <> stmtSuffix
-                    , findingLocation = loc
-                    , findingTargets = targetTexts
-                    , findingDependents = liveObjs
-                    , findingRelatedStatements = dependents
-                    }
-
+mkDestructiveFinding ::
+    FindingLocation ->
+    (Int -> Text) ->
+    DestructiveKind ->
+    [Name] ->
+    [BreakingAlter] ->
+    [DependentObject] ->
+    [Int] ->
+    StaticFinding
+mkDestructiveFinding loc formatRef kind targets actions liveObjs dependents =
+    StaticFinding
+        { findingSeverity = severity
+        , findingCode = "destructive-ddl"
+        , findingMessage =
+            destructiveVerb kind <> targetList <> actionSuffix <> objSuffix <> stmtSuffix
+        , findingLocation = loc
+        , findingTargets = targetTexts
+        , findingDependents = liveObjs
+        , findingRelatedStatements = dependents
+        }
+    where
+        severity =
+            if null liveObjs && null dependents
+                then SeverityInfo
+                else SeverityWarning
+        targetTexts = map nameText targets
+        targetList =
+            if null targetTexts
+                then ""
+                else " on " <> T.intercalate ", " targetTexts
+        actionSuffix = case actions of
+            [] -> ""
+            _ -> " (actions: " <> T.intercalate "; " (map breakingActionText actions) <> ")"
+        objSuffix =
+            if null liveObjs
+                then ""
+                else
+                    " (breaks/references: "
+                        <> T.intercalate
+                            ", "
+                            [dependentKindText (depObjKind o) <> " " <> depObjName o | o <- liveObjs]
+                        <> ")"
+        stmtSuffix =
+            if null dependents
+                then ""
+                else
+                    " (later dependents: "
+                        <> T.intercalate ", " (map formatRef dependents)
+                        <> ")"
         destructiveVerb = \case
             DestructiveDrop -> "DROP statement"
             DestructiveTruncate -> "TRUNCATE statement"
             DestructiveRename -> "RENAME statement"
             DestructiveAlter -> "Potentially breaking ALTER TABLE"
 
-        summarize = foldl' step (LintSummary 0 0 0)
-        step acc finding = case findingSeverity finding of
-            SeverityError -> acc {summaryErrors = summaryErrors acc + 1}
-            SeverityWarning -> acc {summaryWarnings = summaryWarnings acc + 1}
-            SeverityInfo -> acc {summaryInfo = summaryInfo acc + 1}
-
 -- | Render a 'LintReport' as concise single-line diagnostics.
 renderLintText :: LintReport -> Text
 renderLintText LintReport {..} =
     T.unlines (diagnostics ++ coverage)
     where
+        hasUnmodeled = not (null lintUnmodeledStatements) || not (null lintUnmodeledLocations)
         diagnostics
-            | null lintFindings && null lintUnmodeledStatements =
+            | null lintFindings && not hasUnmodeled =
                 ["No static risks found (" <> T.pack (show lintStatements) <> " statements)."]
             | otherwise = map formatFinding lintFindings ++ [summaryLine]
         coverage
+            | not (null lintUnmodeledLocations) =
+                [ "Static coverage is incomplete for unmodeled statements: "
+                    <> T.intercalate ", " (map formatUnmodeledLoc lintUnmodeledLocations)
+                    <> "."
+                ]
             | null lintUnmodeledStatements = []
             | otherwise =
                 [ "Static coverage is incomplete for unmodeled statements: "
                     <> T.intercalate ", " (map (("#" <>) . T.pack . show) lintUnmodeledStatements)
                     <> "."
                 ]
+        formatUnmodeledLoc FindingLocation {..} =
+            maybe "" ((<> ":") . displayFileLabel) locFile <> "#" <> T.pack (show locStatement)
         formatFinding StaticFinding {..} =
             let FindingLocation {..} = findingLocation
+                filePrefix = maybe "" ((<> ":") . displayFileLabel) locFile
                 singleLineMsg =
                     let collapsed = T.unwords (T.words findingMessage)
                         (prefix, rest) = T.splitAt 160 collapsed
                      in if T.null rest then prefix else prefix <> "…"
-             in T.pack (show locStartLine)
+             in filePrefix
+                    <> T.pack (show locStartLine)
                     <> ":"
                     <> T.pack (show locStartCol)
                     <> ": "
@@ -542,10 +924,12 @@ renderLintSarif rawArtifactUri LintReport {..} =
                     , "results" .= map findingToSarif lintFindings
                     , "properties"
                         .= object
-                            [ "dialect" .= dialectName lintDialect
-                            , "statements" .= lintStatements
-                            , "unmodeled_statements" .= lintUnmodeledStatements
-                            ]
+                            ( [ "dialect" .= dialectName lintDialect
+                              , "statements" .= lintStatements
+                              , "unmodeled_statements" .= lintUnmodeledStatements
+                              ]
+                                ++ ["unmodeled_locations" .= lintUnmodeledLocations | not (null lintUnmodeledLocations)]
+                            )
                     ]
                ]
         ]
@@ -571,6 +955,7 @@ renderLintSarif rawArtifactUri LintReport {..} =
         findingToSarif StaticFinding {..} =
             let FindingLocation {..} = findingLocation
                 byteLen = max 0 (locEndByte - locStartByte)
+                findingUri = maybe artifactUri normalizeSarifUri locFile
              in object
                     [ "ruleId" .= findingCode
                     , "level" .= sarifLevel findingSeverity
@@ -579,7 +964,7 @@ renderLintSarif rawArtifactUri LintReport {..} =
                         .= [ object
                                 [ "physicalLocation"
                                     .= object
-                                        [ "artifactLocation" .= object ["uri" .= artifactUri]
+                                        [ "artifactLocation" .= object ["uri" .= findingUri]
                                         , "region"
                                             .= object
                                                 [ "startLine" .= locStartLine
@@ -631,14 +1016,15 @@ lineNumber (SourceIndex sql newlines) offset =
 clampByteOffset :: ByteString -> Int -> Int
 clampByteOffset sql = max 0 . min (BS.length sql)
 
-makeLocation :: SourceIndex -> Int -> Span -> FindingLocation
-makeLocation source@(SourceIndex sql newlines) sid (Span start end) =
+makeLocationWithFile :: Maybe Text -> SourceIndex -> Int -> Span -> FindingLocation
+makeLocationWithFile mFile source@(SourceIndex sql newlines) sid (Span start end) =
     let line = lineNumber source start
         lineStart = if line == 1 then 0 else newlines V.! (line - 2) + 1
         prefix = BS.take (clampByteOffset sql start - lineStart) (BS.drop lineStart sql)
         col = T.length (TE.decodeUtf8With lenientDecode prefix) + 1
      in FindingLocation
-            { locStatement = sid
+            { locFile = mFile
+            , locStatement = sid
             , locStartByte = start
             , locEndByte = end
             , locStartLine = line

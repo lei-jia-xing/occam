@@ -39,9 +39,11 @@ import Occam.Slicer (backwardSlice)
 import Occam.Trace
 import OracleChecks qualified
 import System.Directory (
+    createDirectory,
     doesFileExist,
     findExecutable,
     getTemporaryDirectory,
+    removeDirectoryRecursive,
     removeFile,
  )
 import System.Environment (lookupEnv)
@@ -1083,6 +1085,90 @@ staticSliceAndLintTests =
             assertEqual "no stdout when action missing" "" mOut
             assertContains "missing action lists reduce flags" "no action specified" mErr
             assertContains "missing action hint mentions static flags" "--slice, --lint" mErr
+        , testCase "ordered migration directories and files work naturally with --lint, --only, and --slice" $ do
+            tempBase <- getTemporaryDirectory
+            (sentinel, h) <- openTempFile tempBase "occam-mig-"
+            hClose h
+            removeFile sentinel
+            let migDir = sentinel ++ "-dir"
+                emptyDir = sentinel ++ "-empty"
+                f1 = migDir </> "001_init.sql"
+                f2 = migDir </> "002_views.sql"
+                f3 = migDir </> "003_drop.sql"
+            createDirectory migDir
+            createDirectory emptyDir
+            flip finally (removeDirectoryRecursive migDir >> removeDirectoryRecursive emptyDir) $ do
+                BSC.writeFile
+                    f1
+                    "CREATE TABLE orders (id INT PRIMARY KEY);\nCREATE TABLE audit (id INT);\nDROP TABLE legacy_tmp;\n"
+                BSC.writeFile f2 "CREATE VIEW v_orders AS SELECT id FROM orders;\n"
+                BSC.writeFile f3 "DROP TABLE orders;\n"
+                BSC.writeFile (migDir </> "README.txt") "not sql"
+                -- 1. Directory input + --only replays all sorted *.sql files and scopes findings to 003_drop.sql.
+                (ltCode, ltOut, ltErr) <-
+                    runOccamCLI [migDir, "-d", "postgresql", "--lint", "text", "--only", "003_drop.sql"]
+                assertEqual ltErr ExitSuccess ltCode
+                assertContains "text lint qualifies target file" (f3 ++ ":1:1: warning [destructive-ddl]") ltOut
+                assertContains "detects live view from earlier file" "view public.v_orders" ltOut
+                assertBool "suppresses legacy finding outside --only" (not ("legacy_tmp" `isInfixOf` ltOut))
+                -- 2. Directory + stdin target in natural order works cleanly for SARIF CI checks.
+                (stCode, stOut, stErr) <-
+                    runOccamCLIWithStdin
+                        [f1, f2, "-", "-d", "postgresql", "--lint", "sarif", "--only", "-"]
+                        "DROP TABLE orders;\n"
+                assertEqual stErr ExitSuccess stCode
+                assertContains "stdin SARIF flags warning" "\"level\":\"warning\"" stOut
+                assertContains "stdin SARIF records live view" "public.v_orders" stOut
+                assertContains "stdin SARIF uses stdin URI" "\"uri\":\"stdin\"" stOut
+                assertBool "stdin SARIF excludes legacy_tmp" (not ("legacy_tmp" `isInfixOf` stOut))
+                -- 3. Directory input without --only lints all files with per-file SARIF URIs.
+                (posCode, posOut, posErr) <-
+                    runOccamCLI [migDir, "-d", "postgresql", "--lint", "sarif"]
+                assertEqual posErr ExitSuccess posCode
+                assertContains "directory SARIF includes 001_init.sql" "001_init.sql" posOut
+                assertContains "directory SARIF includes 003_drop.sql" "003_drop.sql" posOut
+                -- 4. Directory input with --slice backward and --line FILE:LINE drops unrelated tables.
+                (slCode, slOut, slErr) <-
+                    runOccamCLI [migDir, "-d", "postgresql", "--slice", "backward", "--line", "002_views.sql:1"]
+                assertEqual slErr ExitSuccess slCode
+                assertContains "slice keeps source header for f1" ("-- source: " ++ f1) slOut
+                assertContains "slice keeps orders definition" "CREATE TABLE orders" slOut
+                assertContains "slice keeps v_orders view" "CREATE VIEW v_orders" slOut
+                assertBool "slice drops unrelated audit table" (not ("CREATE TABLE audit" `isInfixOf` slOut))
+                assertBool "slice excludes later drop file" (not ("DROP TABLE orders" `isInfixOf` slOut))
+                -- 5. Output collision protection covers files expanded from a directory.
+                (colCode, _, colErr) <-
+                    runOccamCLI [migDir, "-d", "postgresql", "--lint", "json", "-o", f1]
+                assertEqual colErr (ExitFailure 2) colCode
+                assertContains
+                    "protects expanded directory file from -o clobber"
+                    "--out path must differ from the input path"
+                    colErr
+                -- 6. Clean validation errors for invalid directory / multi-file / --only / --line uses.
+                (badDir, _, errDir) <- runOccamCLI [migDir, "-d", "sqlite", "--result-oracle"]
+                assertEqual errDir (ExitFailure 2) badDir
+                assertContains "rejects directory outside lint/slice" "only supported with --lint or --slice" errDir
+                (badEmpty, _, errEmpty) <- runOccamCLI [emptyDir, "-d", "postgresql", "--lint", "text"]
+                assertEqual errEmpty (ExitFailure 2) badEmpty
+                assertContains "rejects empty directory" "contains no .sql files" errEmpty
+                (bad1, _, err1) <- runOccamCLI [f1, f2, "-d", "sqlite", "--result-oracle"]
+                assertEqual err1 (ExitFailure 2) bad1
+                assertContains "rejects multi-file outside lint/slice" "only supported with --lint or --slice" err1
+                (bad2, _, err2) <-
+                    runOccamCLI [f1, "-d", "postgresql", "--slice", "backward", "--object", "orders", "--only", f1]
+                assertEqual err2 (ExitFailure 2) bad2
+                assertContains "rejects --only outside --lint" "--only requires --lint" err2
+                (bad3, _, err3) <- runOccamCLI [migDir, "-d", "postgresql", "--slice", "backward", "--line", "1"]
+                assertEqual err3 (ExitFailure 2) bad3
+                assertContains "rejects bare --line when slicing directory" "requires FILE:LINE" err3
+                (bad4, _, err4) <-
+                    runOccamCLI [migDir, "-d", "postgresql", "--lint", "text", "--only", "missing.sql"]
+                assertEqual err4 (ExitFailure 2) bad4
+                assertContains "rejects unknown --only file" "not found in inputs" err4
+                (bad5, _, err5) <-
+                    runOccamCLIWithStdin ["-", "-", "-d", "postgresql", "--lint", "text"] "SELECT 1;"
+                assertEqual err5 (ExitFailure 2) bad5
+                assertContains "rejects duplicate stdin" "at most once" err5
         ]
 
 tests :: TestTree
