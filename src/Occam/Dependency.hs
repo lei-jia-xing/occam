@@ -103,8 +103,10 @@ import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.DuckMacro (defineMacro, dropMacro)
 import Occam.Dependency.Enforcement (foreignKeyParentKeys, referencedParentColumns)
 import Occam.Dependency.Query (
+    childrenOf,
     duckCatalogAliasDeps,
     fieldReadDeps,
+    partitionChildrenOf,
     relationIndexDeps,
     schemaAttachmentDeps,
     sqliteHeaderDeps,
@@ -249,6 +251,8 @@ data DependentKind
     | DepForeignKey
     | DepIndex
     | DepTrigger
+    | DepPartition
+    | DepInheritance
     deriving (Eq, Ord, Show)
 
 -- | Live catalog object that references a relation or column before a destructive DDL runs.
@@ -1122,13 +1126,13 @@ collectLiveDependents session catalog ops =
                             [ Set.fromList (resolveRelationKeys session catalog nr)
                             | DropRelation nr _ <- dropObjects dropOp
                             ]
-                 in depsForTargetKeys droppedKeys Nothing
+                 in depsForTargetKeys True droppedKeys Nothing
             RenameOp _ (RenameRelation src _ _) ->
-                depsForTarget src Nothing
+                depsForTarget True src Nothing
             RenameOp _ (RenamePermanentRelation src _ _) ->
-                depsForTarget src Nothing
+                depsForTarget True src Nothing
             RenameOp _ (RenameColumnOp src oldCol _ _) ->
-                depsForTarget src (Just (Set.singleton oldCol))
+                depsForTarget True src (Just (Set.singleton oldCol))
             AlterTableOp at ->
                 let changes = alterTableChanges at
                     targets = Set.fromList (resolveRelationKeys session catalog (alterTableTarget at))
@@ -1137,7 +1141,7 @@ collectLiveDependents session catalog ops =
                     columnDeps
                         | Set.null affectedCols = Set.empty
                         | otherwise =
-                            depsForTargetKeys targets (Just affectedCols)
+                            depsForTargetKeys (not (alterTableOnly at)) targets (Just affectedCols)
                                 `Set.union` sqliteDropColumnTriggerDeps targets dropped
                     constraintDeps
                         | sessDefaultRelationSchema session == Just PostgreSQLPublic =
@@ -1153,12 +1157,12 @@ collectLiveDependents session catalog ops =
                  in columnDeps `Set.union` constraintDeps
             _ -> Set.empty
 
-        depsForTarget :: NameRef -> Maybe (Set Ident) -> Set LiveDependent
-        depsForTarget target =
-            depsForTargetKeys (Set.fromList (resolveRelationKeys session catalog target))
+        depsForTarget :: Bool -> NameRef -> Maybe (Set Ident) -> Set LiveDependent
+        depsForTarget includeInherit target =
+            depsForTargetKeys includeInherit (Set.fromList (resolveRelationKeys session catalog target))
 
-        depsForTargetKeys :: Set RelationKey -> Maybe (Set Ident) -> Set LiveDependent
-        depsForTargetKeys targetKeys mCols
+        depsForTargetKeys :: Bool -> Set RelationKey -> Maybe (Set Ident) -> Set LiveDependent
+        depsForTargetKeys includeInherit targetKeys mCols
             | Set.null targetKeys = Set.empty
             | otherwise =
                 Set.unions
@@ -1166,7 +1170,29 @@ collectLiveDependents session catalog ops =
                     , fkDeps targetKeys mCols
                     , indexDeps targetKeys mCols
                     , triggerDeps targetKeys mCols
+                    , childDeps includeInherit targetKeys
                     ]
+
+        childDeps includeInherit targetKeys =
+            let partKeys =
+                    Set.fromList
+                        [ childKey
+                        | key <- Set.toList targetKeys
+                        , childKey <- partitionChildrenOf session catalog key
+                        , not (Set.member childKey targetKeys)
+                        ]
+                inheritKeys
+                    | includeInherit =
+                        Set.fromList
+                            [ childKey
+                            | key <- Set.toList targetKeys
+                            , childKey <- childrenOf session catalog key
+                            , not (Set.member childKey targetKeys)
+                            , not (Set.member childKey partKeys)
+                            ]
+                    | otherwise = Set.empty
+             in Set.map (LiveDependent DepPartition . relationKeyName) partKeys
+                    `Set.union` Set.map (LiveDependent DepInheritance . relationKeyName) inheritKeys
 
         viewDeps targetKeys mCols =
             Set.fromList

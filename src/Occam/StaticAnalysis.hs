@@ -60,7 +60,7 @@ import Occam.Core.Schema (
     IndexRef (..),
     Name (..),
     NameRef (nameRefName),
-    PartitionLink (linkChild),
+    PartitionLink (linkChild, linkParent),
     RefreshOp (refreshTarget),
     RenameOp (..),
     SchemaDef (schemaName),
@@ -168,6 +168,9 @@ data DestructiveKind
     | DestructiveTruncate
     | DestructiveRename
     | DestructiveAlter
+    | DestructiveDetachPartition
+    | DestructiveDetachInherit
+    | DestructivePurgeHistory
     deriving (Eq, Show)
 
 instance ToJSON DestructiveKind where
@@ -176,6 +179,9 @@ instance ToJSON DestructiveKind where
         DestructiveTruncate -> toJSON ("truncate" :: Text)
         DestructiveRename -> toJSON ("rename" :: Text)
         DestructiveAlter -> toJSON ("alter" :: Text)
+        DestructiveDetachPartition -> toJSON ("detach_partition" :: Text)
+        DestructiveDetachInherit -> toJSON ("detach_inherit" :: Text)
+        DestructivePurgeHistory -> toJSON ("purge_history" :: Text)
 
 -- | Source location of a finding in 1-based line/column and UTF-8 byte offsets.
 data FindingLocation = FindingLocation
@@ -221,6 +227,8 @@ dependentKindText = \case
     DepForeignKey -> "foreign_key"
     DepIndex -> "index"
     DepTrigger -> "trigger"
+    DepPartition -> "partition"
+    DepInheritance -> "inherited_table"
 
 -- | Single diagnostic produced by static migration/SQL analysis.
 data StaticFinding = StaticFinding
@@ -846,6 +854,9 @@ mkDestructiveFinding loc formatRef kind targets actions liveObjs dependents =
             DestructiveTruncate -> "TRUNCATE statement"
             DestructiveRename -> "RENAME statement"
             DestructiveAlter -> "Potentially breaking ALTER TABLE"
+            DestructiveDetachPartition -> "DETACH PARTITION statement"
+            DestructiveDetachInherit -> "NO INHERIT statement"
+            DestructivePurgeHistory -> "DELETE HISTORY statement"
 
 -- | Render a 'LintReport' as concise single-line diagnostics.
 renderLintText :: LintReport -> Text
@@ -1111,6 +1122,12 @@ destructiveTargets = \case
     AlterTableOp at
         | actions@(_ : _) <- mapMaybe breakingAlterChange (alterTableChanges at) ->
             [(DestructiveAlter, [nameRefName (alterTableTarget at)], actions)]
+    DetachPartitionOp link ->
+        [(DestructiveDetachPartition, [nameRefName (linkParent link), nameRefName (linkChild link)], [])]
+    DetachInheritOp link ->
+        [(DestructiveDetachInherit, [nameRefName (linkParent link), nameRefName (linkChild link)], [])]
+    PurgeMariaDBHistoryOp target _ ->
+        [(DestructivePurgeHistory, [nameRefName target], [])]
     _ -> []
 
 breakingActionText :: BreakingAlter -> Text

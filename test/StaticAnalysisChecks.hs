@@ -1796,4 +1796,100 @@ tests =
                 case staticSliceMultiSQL PostgreSQL initSess dupFiles SliceBackward [SliceFileLine "001.sql" 1] [] of
                     Left err -> assertBool ("ambiguous error: " ++ T.unpack err) ("ambiguous" `T.isInfixOf` err)
                     Right _ -> assertFailure "expected ambiguous file error"
+        , testCase
+            "lint reports partition, inheritance, detach, history purge, and cross-file autocommit-off DDL risks"
+            $ do
+                -- 1. Partition child dependents and DETACH PARTITION.
+                let partSQL =
+                        "CREATE TABLE events (id INT, note TEXT) PARTITION BY RANGE (id);\n"
+                            <> "CREATE TABLE events_p1 PARTITION OF events FOR VALUES FROM (1) TO (10);\n"
+                            <> "ALTER TABLE events DROP COLUMN note;\n"
+                            <> "ALTER TABLE events DETACH PARTITION events_p1;\n"
+                pPart <- parseOrFail PostgreSQL partSQL
+                let partReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pPart)
+                            [MigrationFile "part.sql" partSQL (parsedUnits pPart) True]
+                case lintFindings partReport of
+                    [alterF, detachF] -> do
+                        assertEqual
+                            "alter flags partition child"
+                            [DependentObject DepPartition "public.events_p1"]
+                            (findingDependents alterF)
+                        assertEqual "alter elevated to warning" SeverityWarning (findingSeverity alterF)
+                        assertBool "detach message" ("DETACH PARTITION statement" `T.isInfixOf` findingMessage detachF)
+                        assertEqual "detach targets parent and child" ["events", "events_p1"] (findingTargets detachF)
+                    other -> assertFailure ("expected alter + detach findings, got " ++ show other)
+
+                -- Joint DROP TABLE parent, partition does not falsely report the dropped partition.
+                let jointPartSQL = partSQL <> "DROP TABLE events_p1, events;\n"
+                pJoint <- parseOrFail PostgreSQL jointPartSQL
+                let jointReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pJoint)
+                            [MigrationFile "joint.sql" jointPartSQL (parsedUnits pJoint) True]
+                case reverse (lintFindings jointReport) of
+                    dropF : _ ->
+                        assertEqual "joint drop omits co-dropped partition" [] (findingDependents dropF)
+                    [] -> assertFailure "expected DROP finding"
+
+                -- 2. Inheritance child dependents respect ALTER TABLE ONLY and flag NO INHERIT.
+                let inhSQL =
+                        "CREATE TABLE base (id INT, note TEXT);\n"
+                            <> "CREATE TABLE sub () INHERITS (base);\n"
+                            <> "ALTER TABLE ONLY base DROP COLUMN note;\n"
+                            <> "ALTER TABLE base DROP COLUMN note;\n"
+                            <> "ALTER TABLE sub NO INHERIT base;\n"
+                pInh <- parseOrFail PostgreSQL inhSQL
+                let inhReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pInh)
+                            [MigrationFile "inh.sql" inhSQL (parsedUnits pInh) True]
+                case lintFindings inhReport of
+                    [onlyF, allF, detachInhF] -> do
+                        assertEqual "ALTER TABLE ONLY omits inherited child" [] (findingDependents onlyF)
+                        assertEqual
+                            "ALTER TABLE flags inherited child"
+                            [DependentObject DepInheritance "public.sub"]
+                            (findingDependents allF)
+                        assertBool "NO INHERIT message" ("NO INHERIT statement" `T.isInfixOf` findingMessage detachInhF)
+                    other -> assertFailure ("expected 3 inheritance findings, got " ++ show other)
+
+                -- 3. MariaDB DELETE HISTORY is reported as destructive DDL.
+                let histSQL =
+                        "CREATE TABLE h (id INT) WITH SYSTEM VERSIONING;\n"
+                            <> "DELETE HISTORY FROM h;\n"
+                pHist <- parseOrFail MariaDB histSQL
+                let histReport =
+                        analyzeStaticRisksMulti
+                            MariaDB
+                            (parsedInitialSession pHist)
+                            [MigrationFile "hist.sql" histSQL (parsedUnits pHist) True]
+                case lintFindings histReport of
+                    [hF] -> do
+                        assertBool "DELETE HISTORY message" ("DELETE HISTORY statement" `T.isInfixOf` findingMessage hF)
+                        assertEqual "DELETE HISTORY target" ["h"] (findingTargets hF)
+                    other -> assertFailure ("expected single DELETE HISTORY finding, got " ++ show other)
+
+                -- 4. Cross-file SET autocommit = 0 followed by CREATE TABLE flags implicit-ddl-commit.
+                let autoSQL = "SET autocommit = 0;\n"
+                    ddlSQL = "CREATE TABLE t (x INT);\n"
+                pAuto <- parseOrFail MySQL autoSQL
+                pDdl <- parseOrFail MySQL ddlSQL
+                let autoReport =
+                        analyzeStaticRisksMulti
+                            MySQL
+                            (parsedInitialSession pAuto)
+                            [ MigrationFile "001_session.sql" autoSQL (parsedUnits pAuto) False
+                            , MigrationFile "002_ddl.sql" ddlSQL (parsedUnits pDdl) True
+                            ]
+                case lintFindings autoReport of
+                    [cF] -> do
+                        assertEqual "implicit-ddl-commit code" "implicit-ddl-commit" (findingCode cF)
+                        assertEqual "implicit-ddl-commit warning severity" SeverityWarning (findingSeverity cF)
+                        assertBool "mentions autocommit disabled" ("autocommit disabled" `T.isInfixOf` findingMessage cF)
+                    other -> assertFailure ("expected single cross-file autocommit-off finding, got " ++ show other)
         ]
