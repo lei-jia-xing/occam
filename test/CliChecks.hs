@@ -1421,6 +1421,38 @@ tests =
                             Right stats -> assertBool err ((" (" ++ show (cliAttempts stats) ++ " oracle attempts") `isInfixOf` err)
                 run [] "SELECT 1;" "SELECT 1;" "Unchanged 1 stmt · 9 B"
                 run ["--scope", "syntax"] "SELECT 1 WHERE 1 = 1;" "SELECT 1;" "Reduced 1 stmt · 21 B → 9 B"
+        , testCase "stderr barrier and stall diagnostics pinpoint global fences and actionable flags" $ do
+            -- 1. Large single statement stalled in statement-only mode suggests --scope syntax.
+            let fatStmt = "SELECT 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20;"
+            (code1, out1, err1) <-
+                runOccamCLIWithStdin ["-", "-d", "sqlite", "--result-oracle"] fatStmt
+            assertEqual err1 (ExitSuccess, fatStmt) (code1, out1)
+            assertBool err1 ("Hint try --scope syntax" `isInfixOf` err1)
+            -- --quiet suppresses stall notes cleanly.
+            (codeQ, outQ, errQ) <-
+                runOccamCLIWithStdin ["-", "-d", "sqlite", "--result-oracle", "--quiet"] fatStmt
+            assertEqual errQ (ExitSuccess, fatStmt) (codeQ, outQ)
+            assertEqual "quiet mode emits no stderr notes" "" errQ
+            -- 2. Conservative global fence reports statement ID, line number, BarrierReason, and --explain-slice.
+            let fencedSQL =
+                    "CREATE TABLE t(x INT);\n"
+                        <> "\n"
+                        <> "SELECT * FROM generate_series(1, 5);\n"
+                        <> "SELECT 1;\n"
+                keepAll =
+                    "awk 'BEGIN{a=b=c=0} /CREATE TABLE t/{a=1} /generate_series/{b=1} /SELECT 1/{c=1} END{exit !(a&&b&&c)}'"
+            (code2, out2, err2) <-
+                runOccamCLIWithStdin ["-", "-d", "mysql", "-c", keepAll] fencedSQL
+            assertEqual err2 (ExitSuccess, fencedSQL) (code2, out2)
+            assertBool err2 ("Barrier global fence at #2 (line 3): SyntaxErrorBarrier" `isInfixOf` err2)
+            assertBool err2 ("verify --dialect mysql or SQL syntax at line 3" `isInfixOf` err2)
+            assertBool err2 ("--explain-slice 3:2" `isInfixOf` err2)
+            -- --log-format json keeps stderr machine-readable without text Barrier/Hint banners.
+            (codeJ, outJ, errJ) <-
+                runOccamCLIWithStdin ["-", "-d", "mysql", "--log-format", "json", "-c", keepAll] fencedSQL
+            assertEqual errJ (ExitSuccess, fencedSQL) (codeJ, outJ)
+            assertBool errJ (not ("Barrier global fence" `isInfixOf` errJ))
+            assertBool errJ (not ("Hint " `isInfixOf` errJ))
         , testCase "budget exit distinguishes saved checkpoints from failed reductions" $ do
             let sql = "CREATE TABLE t(a); INSERT INTO t VALUES(1); SELECT a FROM t;"
             forM_ [("1", "validation not run"), ("3", "validation incomplete"), ("4", "validation passed")] $ \(limit, result) -> do

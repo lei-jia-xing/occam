@@ -4,6 +4,8 @@
 module Occam.UI (
     UIConfig (..),
     UI (..),
+    FinishNoteKind (..),
+    FinishNote (..),
     FinishSummary (..),
     newUI,
     formatSize,
@@ -11,7 +13,7 @@ module Occam.UI (
     formatInt,
 ) where
 
-import Control.Monad (when)
+import Control.Monad (forM_, when)
 import Data.Char (toUpper)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Map.Strict qualified as Map
@@ -77,11 +79,25 @@ data NonTTYState = NonTTYState
     , ntBytes :: !Int
     }
 
+-- | Category of a post-reduction diagnostic note emitted on @stderr@.
+data FinishNoteKind
+    = NoteBarrier
+    | NoteHint
+    deriving (Eq, Show)
+
+-- | Concise actionable diagnostic line appended to the terminal summary.
+data FinishNote = FinishNote
+    { noteKind :: !FinishNoteKind
+    , noteText :: !Text
+    }
+    deriving (Eq, Show)
+
 -- | Parameters required to render the final reduction summary.
 data FinishSummary = FinishSummary
     { finishStats :: !Stats
     , finishMinimalPath :: !(Maybe FilePath)
     , finishStatsPath :: !FilePath
+    , finishNotes :: ![FinishNote]
     }
 
 -- | Callbacks consuming reduction progress updates and final run summaries.
@@ -412,4 +428,7 @@ printSummary useColor FinishSummary {..} = do
         EvaluationError -> failed "runtime error"
         EvaluationValidationFailed -> failed "final validation"
         EvaluationValidationIncomplete -> failed "validation incomplete"
+    forM_ finishNotes \FinishNote {..} -> case noteKind of
+        NoteBarrier -> line Yellow "Barrier" (T.unpack noteText)
+        NoteHint -> line Cyan "Hint" (T.unpack noteText)
     hFlush stderr

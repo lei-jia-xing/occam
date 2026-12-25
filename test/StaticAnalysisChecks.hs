@@ -11,6 +11,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Occam.Core (
+    BarrierReason (..),
     CatalogOp (AdvanceMariaSequenceOp, ReadMariaSequencePreviousOp),
     ScopedBarrier (barrierDetail),
     SemanticFacts (factOps),
@@ -32,11 +33,17 @@ import Occam.StaticAnalysis (
     DependentObject (..),
     FindingLocation (..),
     FindingSeverity (..),
+    GlobalBarrierHit (..),
     LintReport (..),
     LintSummary (..),
     SliceDirection (..),
+    StallDiagnostics (..),
+    StallDiagnosticsInput (..),
+    StallStatus (..),
     StaticFinding (..),
     analyzeStaticRisks,
+    buildStallDiagnostics,
+    collectGlobalBarriers,
     renderLintText,
     selectLineStatements,
     selectObjectStatements,
@@ -1422,4 +1429,120 @@ tests =
                         []
                         (findingDependents jd)
                 other -> assertFailure ("expected one DROP finding, got " ++ show other)
+        , testCase "collectGlobalBarriers pinpoints statement IDs, line numbers, and BarrierReasons" $ do
+            let sql =
+                    "CREATE TABLE t(x INT);\n"
+                        <> "\n"
+                        <> "SELECT * FROM generate_series(1, 5);\n"
+                        <> "SELECT 1;\n"
+            parsed <- parseOrFail MySQL sql
+            let hits = collectGlobalBarriers sql (parsedInitialSession parsed) (parsedUnits parsed)
+            assertEqual
+                "only the unparsed MySQL TVF statement introduces a global SyntaxErrorBarrier on line 3"
+                [GlobalBarrierHit {gbhStatementId = 2, gbhLine = 3, gbhReasons = [SyntaxErrorBarrier]}]
+                hits
+            pgParsed <- parseOrFail PostgreSQL sql
+            assertEqual
+                "valid PostgreSQL TVF script has no global barriers"
+                []
+                (collectGlobalBarriers sql (parsedInitialSession pgParsed) (parsedUnits pgParsed))
+        , testCase
+            "buildStallDiagnostics emits actionable barrier and flag hints without spamming minimal runs"
+            $ do
+                let baseInput =
+                        StallDiagnosticsInput
+                            { sdiStatus = StallCompleted
+                            , sdiReducedBytes = 9
+                            , sdiReducedStatements = 1
+                            , sdiReductionRatio = 0.0
+                            , sdiDialect = "sqlite"
+                            , sdiIntraStatement = False
+                            , sdiSupportsSyntaxScope = True
+                            , sdiUnrestricted = True
+                            , sdiJobs = 1
+                            , sdiGlobalBarriers = []
+                            }
+                -- Tiny already-minimal SQL stays quiet.
+                assertEqual
+                    "tiny unchanged SQL emits no stall notes"
+                    (StallDiagnostics Nothing Nothing)
+                    (buildStallDiagnostics baseInput)
+                -- Healthy high-shrink run without fences stays quiet.
+                assertEqual
+                    "high-shrink clean run emits no stall notes"
+                    (StallDiagnostics Nothing Nothing)
+                    ( buildStallDiagnostics
+                        baseInput {sdiReducedBytes = 120, sdiReducedStatements = 2, sdiReductionRatio = 85.0}
+                    )
+                -- Single fat statement stalled in default statement scope recommends --scope syntax.
+                assertEqual
+                    "large single statement recommends --scope syntax"
+                    (StallDiagnostics Nothing (Just "try --scope syntax to shrink inside remaining statements"))
+                    ( buildStallDiagnostics
+                        baseInput {sdiReducedBytes = 256, sdiReducedStatements = 1, sdiReductionRatio = 0.0}
+                    )
+                -- Multi-statement global fence names statement ID, line, BarrierReason, and concrete flags.
+                let fenceHit = GlobalBarrierHit 2 4 [UnknownDDLBarrier]
+                    fenceDiag =
+                        buildStallDiagnostics
+                            baseInput
+                                { sdiReducedBytes = 200
+                                , sdiReducedStatements = 3
+                                , sdiReductionRatio = 10.0
+                                , sdiUnrestricted = False
+                                , sdiGlobalBarriers = [fenceHit]
+                                }
+                assertEqual
+                    "barrier note names statement ID, line, and reason"
+                    (Just "global fence at #2 (line 4): UnknownDDLBarrier")
+                    (sdBarrierNote fenceDiag)
+                assertEqual
+                    "hint note lists --explain-slice, --scope syntax, and --no-unrestricted removal"
+                    ( Just
+                        "inspect retention with --explain-slice 3:2; try --scope syntax to shrink inside remaining statements; remove --no-unrestricted to allow ddmin fallback past conservative fences"
+                    )
+                    (sdHintNote fenceDiag)
+                -- All-syntax-error script suggests checking --dialect and omits --scope syntax.
+                let synDiag =
+                        buildStallDiagnostics
+                            baseInput
+                                { sdiDialect = "mysql"
+                                , sdiReducedBytes = 120
+                                , sdiReducedStatements = 1
+                                , sdiGlobalBarriers = [GlobalBarrierHit 1 1 [SyntaxErrorBarrier]]
+                                }
+                assertEqual
+                    "syntax error barrier note"
+                    (Just "global fence at #1 (line 1): SyntaxErrorBarrier")
+                    (sdBarrierNote synDiag)
+                assertEqual
+                    "syntax error hint checks dialect without suggesting --scope syntax"
+                    (Just "verify --dialect mysql or SQL syntax at line 1")
+                    (sdHintNote synDiag)
+                -- More than 3 global barriers caps output with (+N more) and timeout suggests budget + jobs.
+                let manyHits =
+                        [ GlobalBarrierHit 1 1 [UnknownDDLBarrier]
+                        , GlobalBarrierHit 2 2 [UnknownStatementBarrier]
+                        , GlobalBarrierHit 3 3 [UnknownSessionEffectBarrier]
+                        , GlobalBarrierHit 4 4 [SyntaxErrorBarrier]
+                        ]
+                    manyDiag =
+                        buildStallDiagnostics
+                            baseInput
+                                { sdiStatus = StallTimeout
+                                , sdiReducedBytes = 300
+                                , sdiReducedStatements = 5
+                                , sdiReductionRatio = 40.0
+                                , sdiIntraStatement = True
+                                , sdiGlobalBarriers = manyHits
+                                }
+                assertEqual
+                    "barrier note caps at 3 entries with overflow count"
+                    ( Just
+                        "global fence at #1 (line 1): UnknownDDLBarrier; #2 (line 2): UnknownStatementBarrier; #3 (line 3): UnknownSessionEffectBarrier (+1 more)"
+                    )
+                    (sdBarrierNote manyDiag)
+                assertBool
+                    "timeout hint includes --budget and --jobs"
+                    (maybe False ("raise --budget or add --jobs N" `T.isInfixOf`) (sdHintNote manyDiag))
         ]

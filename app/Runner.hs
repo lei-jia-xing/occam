@@ -85,8 +85,17 @@ import Occam.Reducer.Exact (
     reduceExactRewriteDomain,
     reduceExactStatementDomain,
  )
+import Occam.StaticAnalysis (
+    StallDiagnostics (..),
+    StallDiagnosticsInput (..),
+    StallStatus (..),
+    buildStallDiagnostics,
+    collectGlobalBarriers,
+ )
 import Occam.Trace (TraceRun (..))
 import Occam.UI (
+    FinishNote (..),
+    FinishNoteKind (..),
     FinishSummary (..),
     UI (..),
     UIConfig (..),
@@ -296,6 +305,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
             prepared
             reductionConfig
             initialSQL
+            (if spanOnly then Nothing else initialParsed)
             initialBytes
             initialStmts
             outputs
@@ -308,12 +318,13 @@ finalizeReductionSession ::
     PreparedOracle ->
     ReductionConfig ->
     BS.ByteString ->
+    Maybe (BS.ByteString, (SessionInit, [StatementUnit])) ->
     Int ->
     Int ->
     OutputPlan ->
     EvaluationResult ->
     IO ()
-finalizeReductionSession logger ui ValidatedOptions {..} prepared reductionConfig initialSQL initialBytes initialStmts outputs result = do
+finalizeReductionSession logger ui opts@ValidatedOptions {..} prepared reductionConfig initialSQL initialFullParsed initialBytes initialStmts outputs result = do
     let reducedSQL = result.sql
         evaluation = result.metrics
     reducedStmts <-
@@ -354,14 +365,77 @@ finalizeReductionSession logger ui ValidatedOptions {..} prepared reductionConfi
         , ("elapsed_seconds", toJSON evaluation.totalSeconds)
         ]
 
+    notes <- collectFinishNotes opts reductionConfig initialSQL initialFullParsed reducedSQL stats
     uiFinish
         ui
         FinishSummary
             { finishStats = stats
             , finishMinimalPath = writtenPath
             , finishStatsPath = fromMaybe "" (statsDestination outputs)
+            , finishNotes = notes
             }
     exitEvaluationStatus evaluation
+
+collectFinishNotes ::
+    ValidatedOptions ->
+    ReductionConfig ->
+    BS.ByteString ->
+    Maybe (BS.ByteString, (SessionInit, [StatementUnit])) ->
+    BS.ByteString ->
+    Stats ->
+    IO [FinishNote]
+collectFinishNotes ValidatedOptions {..} reductionConfig initialSQL initialFullParsed reducedSQL stats
+    | valQuiet || valLogFormat == FormatJSON || valVerbose || getSpecified valLogLevel == LevelDebug =
+        pure []
+    | otherwise = case stallStatus of
+        Nothing -> pure []
+        Just status -> do
+            globalBarriers <- findGlobalBarriers status
+            let StallDiagnostics {..} =
+                    buildStallDiagnostics
+                        StallDiagnosticsInput
+                            { sdiStatus = status
+                            , sdiReducedBytes = stats.reduced_bytes
+                            , sdiReducedStatements = stats.reduced_statements
+                            , sdiReductionRatio = stats.reduction_ratio
+                            , sdiDialect = sqlDialectName valDialect
+                            , sdiIntraStatement = reductionIntraStatement reductionConfig
+                            , sdiSupportsSyntaxScope =
+                                valStrategy == StrategyFull || valStrategy == StrategyExact
+                            , sdiUnrestricted = reductionUnrestricted reductionConfig
+                            , sdiJobs = valJobs
+                            , sdiGlobalBarriers = globalBarriers
+                            }
+            pure
+                ( [FinishNote NoteBarrier txt | Just txt <- [sdBarrierNote]]
+                    ++ [FinishNote NoteHint txt | Just txt <- [sdHintNote]]
+                )
+    where
+        stallStatus = case (stats.status, stats.evaluation_metrics.validationPassed) of
+            (EvaluationCompleted, True) -> Just StallCompleted
+            (EvaluationTimeout, _) -> Just StallTimeout
+            (EvaluationExecutionBudget, _) -> Just StallExecutionBudget
+            _ -> Nothing
+
+        maxDiagnosticParseBytes = 4 * 1024 * 1024
+
+        findGlobalBarriers status
+            | BS.null reducedSQL || BS.length reducedSQL > maxDiagnosticParseBytes = pure []
+            | status == StallCompleted && stats.reduction_ratio >= 25.0 && stats.reduced_statements < 3 =
+                pure []
+            | reducedSQL == initialSQL
+            , Just (_, (initSession, units)) <- initialFullParsed =
+                pure (collectGlobalBarriers reducedSQL initSession units)
+            | otherwise =
+                parseSQL (defaultParseOptions valDialect) reducedSQL >>= \case
+                    Left _ -> pure []
+                    Right parsed ->
+                        pure
+                            ( collectGlobalBarriers
+                                reducedSQL
+                                (parsedInitialSession parsed)
+                                (parsedUnits parsed)
+                            )
 
 prepareSessionOracle ::
     Logger ->

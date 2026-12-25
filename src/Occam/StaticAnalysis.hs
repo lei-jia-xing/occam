@@ -8,11 +8,17 @@ module Occam.StaticAnalysis (
     StaticFinding (..),
     LintSummary (..),
     LintReport (..),
+    GlobalBarrierHit (..),
+    StallStatus (..),
+    StallDiagnosticsInput (..),
+    StallDiagnostics (..),
     selectObjectStatements,
     selectLineStatements,
     staticSliceSQL,
     analyzeStaticRisks,
     renderLintText,
+    collectGlobalBarriers,
+    buildStallDiagnostics,
 ) where
 
 import Data.Aeson (ToJSON (..), object, (.=))
@@ -24,6 +30,7 @@ import Data.List (isSuffixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -65,11 +72,13 @@ import Occam.Core.Semantics (
         MySQLMergeTableBarrier,
         SQLiteExecutionModeBarrier,
         SQLiteSequenceAccessBarrier,
+        SyntaxErrorBarrier,
         UnknownDDLBarrier,
         UnknownStatementBarrier
     ),
+    BarrierScope (GlobalScope),
     CatalogOp (..),
-    ScopedBarrier (barrierReason),
+    ScopedBarrier (barrierReason, barrierScope),
     SemanticFacts (factBarriers, factOps),
     SessionInit,
     TriggerDef (triggerRef, triggerTable),
@@ -80,6 +89,7 @@ import Occam.Dependency (
     DependencyGraph (..),
     DependentKind (..),
     LiveDependent (..),
+    analyzeStatementsWithBarriers,
     breakingAlterChange,
  )
 import Occam.Facts (StatementUnit (..))
@@ -662,3 +672,153 @@ renameSourceNames = \case
 
 appendIdent :: Name -> Ident -> Name
 appendIdent (Name parts) ident = Name (parts ++ [ident])
+
+-- | A statement carrying one or more conservative global barriers.
+data GlobalBarrierHit = GlobalBarrierHit
+    { gbhStatementId :: !Int
+    , gbhLine :: !Int
+    , gbhReasons :: ![BarrierReason]
+    }
+    deriving (Eq, Show)
+
+-- | Terminal session outcome category relevant to stall diagnostics.
+data StallStatus
+    = StallCompleted
+    | StallTimeout
+    | StallExecutionBudget
+    deriving (Eq, Show)
+
+-- | Inputs deciding whether to emit actionable barrier and stall notes.
+data StallDiagnosticsInput = StallDiagnosticsInput
+    { sdiStatus :: !StallStatus
+    , sdiReducedBytes :: !Int
+    , sdiReducedStatements :: !Int
+    , sdiReductionRatio :: !Double
+    , sdiDialect :: !Text
+    , sdiIntraStatement :: !Bool
+    , sdiSupportsSyntaxScope :: !Bool
+    , sdiUnrestricted :: !Bool
+    , sdiJobs :: !Int
+    , sdiGlobalBarriers :: ![GlobalBarrierHit]
+    }
+    deriving (Eq, Show)
+
+-- | Rendered single-line barrier summary and next-step hint for @stderr@.
+data StallDiagnostics = StallDiagnostics
+    { sdBarrierNote :: !(Maybe Text)
+    , sdHintNote :: !(Maybe Text)
+    }
+    deriving (Eq, Show)
+
+{- | Extract 1-based statement IDs, 1-based line numbers, and deduplicated
+'BarrierReason' values for statements introducing at least one 'GlobalScope'
+barrier under static dependency analysis.
+-}
+collectGlobalBarriers :: ByteString -> SessionInit -> [StatementUnit] -> [GlobalBarrierHit]
+collectGlobalBarriers sql initialSession units =
+    mapMaybe hitForUnit units
+    where
+        sourceIdx = indexSource sql
+        (_, barriers) = analyzeStatementsWithBarriers initialSession units
+        hitForUnit unit =
+            let stmt = unitStatement unit
+                sid = stmtId stmt
+                Span start _ = stmtSpan stmt
+                scoped = Map.findWithDefault [] sid barriers
+                reasons = dedupOrd [barrierReason b | b <- scoped, barrierScope b == GlobalScope]
+             in if null reasons
+                    then Nothing
+                    else
+                        Just
+                            GlobalBarrierHit
+                                { gbhStatementId = unStatementId sid
+                                , gbhLine = lineNumber sourceIdx start
+                                , gbhReasons = reasons
+                                }
+
+dedupOrd :: (Ord a) => [a] -> [a]
+dedupOrd = go Set.empty
+    where
+        go _ [] = []
+        go seen (x : xs)
+            | Set.member x seen = go seen xs
+            | otherwise = x : go (Set.insert x seen) xs
+
+-- | Build concise, actionable barrier and next-step diagnostic notes for @stderr@.
+buildStallDiagnostics :: StallDiagnosticsInput -> StallDiagnostics
+buildStallDiagnostics StallDiagnosticsInput {..} =
+    StallDiagnostics
+        { sdBarrierNote = barrierNote
+        , sdHintNote = if null suggestions then Nothing else Just (T.intercalate "; " suggestions)
+        }
+    where
+        isBudgetStop = sdiStatus /= StallCompleted
+        isLowShrink = sdiReductionRatio < 25.0
+        hasGlobalBarriers = not (null sdiGlobalBarriers)
+        reportBarriers = hasGlobalBarriers && (isLowShrink || isBudgetStop || sdiReducedStatements >= 3)
+        allSyntaxErrors =
+            sdiReducedStatements > 0
+                && length sdiGlobalBarriers == sdiReducedStatements
+                && all ((SyntaxErrorBarrier `elem`) . gbhReasons) sdiGlobalBarriers
+
+        barrierNote
+            | not reportBarriers = Nothing
+            | otherwise =
+                let shown = take 3 sdiGlobalBarriers
+                    extra = length sdiGlobalBarriers - length shown
+                    suffix = if extra > 0 then " (+" <> T.pack (show extra) <> " more)" else ""
+                 in Just ("global fence at " <> T.intercalate "; " (map formatHit shown) <> suffix)
+
+        formatHit GlobalBarrierHit {..} =
+            "#"
+                <> T.pack (show gbhStatementId)
+                <> " (line "
+                <> T.pack (show gbhLine)
+                <> "): "
+                <> T.intercalate ", " (map (T.pack . show) gbhReasons)
+
+        syntaxErrorLine =
+            case [gbhLine hit | hit <- sdiGlobalBarriers, SyntaxErrorBarrier `elem` gbhReasons hit] of
+                ln : _ -> Just ln
+                [] -> Nothing
+
+        explainPair
+            | sdiReducedStatements >= 2 && (reportBarriers || (isLowShrink && sdiReducedBytes >= 64)) =
+                case sdiGlobalBarriers of
+                    hit : _
+                        | reportBarriers ->
+                            let b = gbhStatementId hit
+                             in Just (sdiReducedStatements, if b < sdiReducedStatements then b else 1)
+                    _ -> Just (sdiReducedStatements, 1)
+            | otherwise = Nothing
+
+        budgetHint = case sdiStatus of
+            StallTimeout ->
+                "raise --budget" <> if sdiJobs == 1 then " or add --jobs N" else ""
+            StallExecutionBudget -> "raise --max-oracle-executions"
+            StallCompleted -> ""
+
+        suggestions =
+            [ "verify --dialect " <> sdiDialect <> " or SQL syntax at line " <> T.pack (show ln)
+            | reportBarriers
+            , Just ln <- [syntaxErrorLine]
+            ]
+                ++ [ "inspect retention with --explain-slice "
+                        <> T.pack (show rootId)
+                        <> ":"
+                        <> T.pack (show targetId)
+                   | Just (rootId, targetId) <- [explainPair]
+                   ]
+                ++ [ "try --scope syntax to shrink inside remaining statements"
+                   | isLowShrink
+                   , not sdiIntraStatement
+                   , sdiSupportsSyntaxScope
+                   , sdiReducedBytes >= 64
+                   , not allSyntaxErrors
+                   ]
+                ++ [ "remove --no-unrestricted to allow ddmin fallback past conservative fences"
+                   | reportBarriers
+                   , sdiReducedStatements >= 2
+                   , not sdiUnrestricted
+                   ]
+                ++ [budgetHint | isBudgetStop]
