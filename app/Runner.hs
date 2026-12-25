@@ -221,8 +221,8 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                 , uiInitialBytes = initialBytes
                 , uiInitialStmts = initialStmts
                 , uiDialect = sqlDialectName valDialect
-                , uiQuiet = valQuiet || valLogFormat == FormatJSON
-                , uiVerbose = valVerbose || getSpecified valLogLevel == LevelDebug
+                , uiQuiet = isQuietOutput opts
+                , uiVerbose = isVerboseOutput opts
                 , uiUseColor = useColor
                 }
 
@@ -391,6 +391,12 @@ finalizeReductionSession logger ui opts@ValidatedOptions {..} prepared reduction
             }
     exitEvaluationStatus evaluation
 
+isQuietOutput :: ValidatedOptions -> Bool
+isQuietOutput ValidatedOptions {..} = valQuiet || valLogFormat == FormatJSON
+
+isVerboseOutput :: ValidatedOptions -> Bool
+isVerboseOutput ValidatedOptions {..} = valVerbose || getSpecified valLogLevel == LevelDebug
+
 collectFinishNotes ::
     ValidatedOptions ->
     ReductionConfig ->
@@ -399,8 +405,8 @@ collectFinishNotes ::
     BS.ByteString ->
     Stats ->
     IO [FinishNote]
-collectFinishNotes ValidatedOptions {..} reductionConfig initialSQL initialFullParsed reducedSQL stats
-    | valQuiet || valLogFormat == FormatJSON || valVerbose || getSpecified valLogLevel == LevelDebug =
+collectFinishNotes opts@ValidatedOptions {..} reductionConfig initialSQL initialFullParsed reducedSQL stats
+    | isQuietOutput opts || isVerboseOutput opts =
         pure []
     | otherwise = case stallStatus of
         Nothing -> pure []
@@ -607,7 +613,11 @@ buildReductionAction valStrategy anonymize initialParsed failPrefixCache lookupT
                 , ("rejected_bundles", toJSON (anonBundlesRejected anonStats))
                 , ("oracle_calls", toJSON (anonOracleCalls anonStats))
                 ]
-            pure (ReductionActionResult anonSQL (if anonSQL == sql then evidence else Nothing))
+            pure
+                ( ReductionActionResult
+                    anonSQL
+                    (if anonSQL == sql then evidence else Just (VerifiedReplacement anonSQL))
+                )
 
 exitEvaluationStatus :: EvaluationMetrics -> IO a
 exitEvaluationStatus evaluation = case evaluation.runStatus of

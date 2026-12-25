@@ -7,6 +7,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (elemIndex)
+import Data.Maybe (fromMaybe)
 import Occam.Anonymize (
     AnonymizeBundle (..),
     AnonymizeKind (..),
@@ -858,4 +859,63 @@ checks =
                 "multi-digit numbers anonymized"
                 (not (BSC.isInfixOf "99999" fbAnon) && not (BSC.isInfixOf "88888" fbAnon))
             assertBool "rejected bundles recorded" (anonBundlesRejected fbStats >= 2)
+    , testCase
+        "Anonymize avoids string/schema/position collisions and stays idempotent on CTEs and aliases"
+        $ do
+            -- Existing 's0' must never collide with newly allocated string canonical names.
+            let strCollSql = "SELECT 's0' = 'foo';"
+                strBundles = planAnonymizePhase SQLite AnonString strCollSql
+            assertEqual
+                "existing 's0' forces 'foo' to 's1'"
+                (Just "SELECT 's0' = 's1';")
+                (applySpanReplacements strCollSql (concatMap abReplacements strBundles))
+
+            -- Positional ORDER BY / GROUP BY / LIMIT integers are never rewritten.
+            let posSql = "SELECT 1,2,3,4,5,6,7,8,9,10,11,12 GROUP BY 12 ORDER BY 12 LIMIT 10;"
+                posBundles = planAnonymizePhase SQLite AnonNumber posSql
+                posOut = fromMaybe posSql (applySpanReplacements posSql (concatMap abReplacements posBundles))
+            assertBool
+                "positional GROUP BY/ORDER BY/LIMIT preserved"
+                ( BSC.isInfixOf "GROUP BY 12" posOut
+                    && BSC.isInfixOf "ORDER BY 12" posOut
+                    && BSC.isInfixOf "LIMIT 10" posOut
+                )
+
+            -- CTE and alias canonical names stay idempotent across re-runs.
+            assertEqual
+                "canonical CTE idempotent"
+                []
+                (planAnonymizePhase SQLite AnonCTE "WITH q0 AS (SELECT 1 AS x) SELECT q0.x FROM q0;")
+            assertEqual
+                "canonical alias idempotent"
+                []
+                (planAnonymizePhase SQLite AnonAlias "SELECT a0.x FROM t0 AS a0;")
+
+            -- Non-recursive chained CTEs and qualified CTE references stay consistent.
+            let chainSql =
+                    "WITH first_cte AS (SELECT 1 AS x), second_cte AS (SELECT first_cte.x FROM first_cte) SELECT second_cte.x FROM second_cte;"
+                chainBundles = planAnonymizePhase SQLite AnonCTE chainSql
+            assertEqual
+                "chained CTEs and qualified refs renamed consistently"
+                (Just "WITH q0 AS (SELECT 1 AS x), q1 AS (SELECT q0.x FROM q0) SELECT q1.x FROM q1;")
+                (applySpanReplacements chainSql (concatMap abReplacements chainBundles))
+
+            -- Cross-schema same-named tables get distinct canonical names.
+            let xSchemaSql =
+                    "CREATE TABLE s1.users (a INT); CREATE TABLE s2.users (b INT); SELECT s1.users.a, s2.users.b FROM s1.users JOIN s2.users ON 1=1;"
+                xSchemaBundles = planAnonymizePhase PostgreSQL AnonRelation xSchemaSql
+            assertEqual
+                "cross-schema same-named tables stay distinct"
+                ( Just
+                    "CREATE TABLE s1.t0 (a INT); CREATE TABLE s2.t1 (b INT); SELECT s1.t0.a, s2.t1.b FROM s1.t0 JOIN s2.t1 ON 1=1;"
+                )
+                (applySpanReplacements xSchemaSql (concatMap abReplacements xSchemaBundles))
+
+            -- SQLite user default schema `main` is not mistakenly skipped as a system schema.
+            let sqliteMainSql = "CREATE TABLE main.secret (x INT); SELECT main.secret.x FROM main.secret;"
+                sqliteMainBundles = planAnonymizePhase SQLite AnonRelation sqliteMainSql
+            assertEqual
+                "SQLite main.secret anonymized cleanly"
+                (Just "CREATE TABLE main.t0 (x INT); SELECT main.t0.x FROM main.t0;")
+                (applySpanReplacements sqliteMainSql (concatMap abReplacements sqliteMainBundles))
     ]

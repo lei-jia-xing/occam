@@ -252,15 +252,18 @@ data ExactDomain = OriginalStatementDomain | RewriteDomain
 data ReductionEvidence
     = ReductionEvidence !ByteString !Bool
     | ExactReductionEvidence !ByteString !Bool !ExactDomain
+    | VerifiedReplacement !ByteString
     deriving (Eq, Show)
 
 evidenceBytes :: ReductionEvidence -> ByteString
 evidenceBytes (ReductionEvidence bytes _) = bytes
 evidenceBytes (ExactReductionEvidence bytes _ _) = bytes
+evidenceBytes (VerifiedReplacement bytes) = bytes
 
 evidenceAuditMinimal :: ReductionEvidence -> Bool
 evidenceAuditMinimal (ReductionEvidence _ confirmed) = confirmed
 evidenceAuditMinimal (ExactReductionEvidence _ confirmed _) = confirmed
+evidenceAuditMinimal (VerifiedReplacement _) = False
 
 data ReductionResult = ReductionResult
     { reductionSQL :: !ByteString

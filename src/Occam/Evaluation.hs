@@ -311,6 +311,7 @@ runEvaluationRequestWithKey sink run candidateKey timeoutMicros observe validate
                 { envDialect = dialect
                 , envValidate = validate
                 , envLogger = parentLogger
+                , envCheckpoint = checkpoint
                 , envReductionStart = reductionStart
                 , envTotalDeadline = totalDeadline
                 , envValidationReserve = validationReserve

@@ -370,6 +370,7 @@ resultSize stats =
             | otherwise = formatInt stats.reduced_statements ++ " stmts"
         bytes
             | saved == 0 = after
+            | saved < 0 = after ++ " (+" ++ formatInt (negate saved) ++ " B)"
             | before == after || pct == "0.0%" = after ++ " (-" ++ formatInt saved ++ " B)"
             | otherwise = before ++ " → " ++ after ++ " (-" ++ pct ++ ")"
 

@@ -1201,6 +1201,22 @@ staticSliceAndLintTests =
                         assertEqual badErr (ExitFailure 2) badCode
                         assertEqual "no stdout on flag conflict" "" badOut
                         assertContains "reports --anonymize conflict" "cannot be combined with --anonymize" badErr
+        , testCase "--anonymize commits oracle-verified output even when longer than reduced SQL" $ do
+            let shortSql = "CREATE TABLE u(i INT); SELECT i FROM u;\n"
+            (code, out, err) <-
+                runOccamCLIWithStdin
+                    [ "-"
+                    , "-d"
+                    , "sqlite"
+                    , "-c"
+                    , "awk '/CREATE TABLE/ {c=1} /SELECT/ {s=1} END {exit !(c && s)}'"
+                    , "--anonymize"
+                    ]
+                    shortSql
+            assertEqual err ExitSuccess code
+            assertBool
+                ("short identifiers replaced with canonical names even when output grows: " ++ out)
+                (not (" u(" `isInfixOf` out) && "t0" `isInfixOf` out && "c0" `isInfixOf` out)
         ]
 
 tests :: TestTree

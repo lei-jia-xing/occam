@@ -145,6 +145,7 @@ data EvalEnv = EvalEnv
     { envDialect :: !SQLDialect
     , envValidate :: !EvaluationObserver
     , envLogger :: !Logger
+    , envCheckpoint :: !FilePath
     , envReductionStart :: !Ticks
     , envTotalDeadline :: !(Maybe Ticks)
     , envValidationReserve :: !Integer
@@ -185,6 +186,9 @@ runReductionPhase env state pool metricsStore collectCurve reporter action = do
     where
         runAction = do
             result <- action reporter (envLogger env) pool
+            case result.evidence of
+                Just (VerifiedReplacement bytes) -> commitAccepted state (envCheckpoint env) bytes
+                _ -> pure ()
             runAuditPhase env state pool reporter result.evidence
             pure result
 
@@ -459,3 +463,8 @@ checkpointIfSmaller state path candidate statements = do
             modifyEvalState state (\s -> s {evalAccepted = candidate, evalAcceptedStatements = statements})
             pure True
         else pure False
+
+commitAccepted :: IORef EvalState -> FilePath -> ByteString -> IO ()
+commitAccepted state path candidate = mask_ $ do
+    unless (null path) $ writeAtomicBytes path candidate
+    modifyEvalState state (\s -> s {evalAccepted = candidate, evalAcceptedStatements = Nothing})
