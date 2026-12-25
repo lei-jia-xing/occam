@@ -9,7 +9,6 @@ module Occam.Oracle.DuckDB (
     generateDuckDBContractWithResultStatement,
     generateDuckDBContractWithTrace,
     generateDuckDBContractWithFootprintTrace,
-    executeDuckDBCandidate,
     executeDuckDBCandidateTimeout,
     executeDuckDBCandidateDetailedTimeout,
     duckdbContractOracle,
@@ -99,10 +98,6 @@ executeDuckDBCandidateTimeout micros sql = do
         Left (DuckDBUnsupportedResultTypes types) -> Left (unsupportedResultTypes types)
         Left (DuckDBInfrastructureError err) -> Left ("infrastructure error: " <> err)
         Right rows -> Right rows
-
--- | Execute DuckDB SQL using 'defaultDuckDBCandidateTimeoutMicros'.
-executeDuckDBCandidate :: ByteString -> IO (Either Text [[Value]])
-executeDuckDBCandidate = executeDuckDBCandidateTimeout defaultDuckDBCandidateTimeoutMicros
 
 -- | Generate a DuckDB contract using 'defaultDuckDBCandidateTimeoutMicros'.
 generateDuckDBContract :: ByteString -> IO (Either Text DuckDBContract)
