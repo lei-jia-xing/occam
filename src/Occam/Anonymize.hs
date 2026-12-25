@@ -445,6 +445,103 @@ buildIdBundles kind prefix initialUsed entries =
                         else (used', AnonymizeBundle kind key fresh reps : acc)
 
 -- ---------------------------------------------------------------------------
+-- Shared parameterized AST expression/window/group walkers
+-- ---------------------------------------------------------------------------
+
+data ExprHooks m = ExprHooks
+    { ehOnExpr :: !(Located AST.Expr -> m ())
+    , ehOnQuery :: !(AST.Query -> m ())
+    , ehSkipPositional :: !Bool
+    }
+
+walkGroupItem :: (Monad m) => ExprHooks m -> AST.GroupByItem -> m ()
+walkGroupItem h = \case
+    AST.GroupByExpr e -> unless (ehSkipPositional h && isBareLiteralExpr e) $ walkExprLoc h e
+    AST.GroupByDirected e _ -> unless (ehSkipPositional h && isBareLiteralExpr e) $ walkExprLoc h e
+    AST.GroupByParens items -> traverse_ (walkGroupItem h . locValue) items
+    AST.GroupByGroupingSets items -> traverse_ (walkGroupItem h . locValue) items
+    AST.GroupByRollup items -> traverse_ (walkGroupItem h . locValue) items
+    AST.GroupByCube items -> traverse_ (walkGroupItem h . locValue) items
+
+walkWindowRef :: (Monad m) => ExprHooks m -> AST.WindowRef -> m ()
+walkWindowRef h = \case
+    AST.WindowRefName _ -> pure ()
+    AST.WindowRefSpec spec -> walkWindowSpec h spec
+
+walkWindowSpec :: (Monad m) => ExprHooks m -> AST.WindowSpec -> m ()
+walkWindowSpec h spec = do
+    traverse_ (walkExprLoc h) (AST.windowPartitionBy spec)
+    traverse_ (walkExprLoc h . AST.orderExpr . locValue) (AST.windowOrderBy spec)
+
+walkFuncCall :: (Monad m) => ExprHooks m -> AST.FunctionCall -> m ()
+walkFuncCall h fc = do
+    traverse_ (walkFuncArg h . locValue) (AST.functionParamArgs fc)
+    traverse_ (walkFuncArg h . locValue) (AST.functionArgs fc)
+    traverse_ (walkExprLoc h . AST.orderExpr . locValue) (AST.functionOrderBy fc)
+    traverse_ (walkExprLoc h . AST.orderExpr . locValue) (AST.functionWithinGroup fc)
+    traverse_ (walkExprLoc h) (AST.functionFilter fc)
+    traverse_ (walkWindowRef h) (AST.functionOver fc)
+
+walkFuncArg :: (Monad m) => ExprHooks m -> AST.FunctionArg -> m ()
+walkFuncArg h = \case
+    AST.FunctionArgExpr e -> walkExprLoc h e
+    AST.FunctionArgNamed _ e -> walkExprLoc h e
+    AST.FunctionArgVariadic e -> walkExprLoc h e
+    AST.FunctionArgNulls e _ -> walkExprLoc h e
+    AST.FunctionArgStar -> pure ()
+
+walkExprLoc :: (Monad m) => ExprHooks m -> Located AST.Expr -> m ()
+walkExprLoc h lexpr@(L _ node) = do
+    ehOnExpr h lexpr
+    case node of
+        AST.ExprSubquery q -> ehOnQuery h (locValue q)
+        AST.ExprExists q -> ehOnQuery h (locValue q)
+        AST.ExprArrayQuery q -> ehOnQuery h (locValue q)
+        AST.ExprInSubquery _ _ e q -> walkExprLoc h e >> ehOnQuery h (locValue q)
+        AST.ExprSubscript b i1 i2 i3 -> do
+            walkExprLoc h b
+            traverse_ (walkExprLoc h) i1
+            traverse_ (walkExprLoc h) i2
+            traverse_ (walkExprLoc h) i3
+        AST.ExprField e _ -> walkExprLoc h e
+        AST.ExprFieldIndex e _ -> walkExprLoc h e
+        AST.ExprFieldStar e -> walkExprLoc h e
+        AST.ExprCollate e _ -> walkExprLoc h e
+        AST.ExprQuantified _ _ l r -> walkExprLoc h l >> walkExprLoc h r
+        AST.ExprUnary _ e -> walkExprLoc h e
+        AST.ExprBinary _ l r -> walkExprLoc h l >> walkExprLoc h r
+        AST.ExprParen e -> walkExprLoc h e
+        AST.ExprCast _ e _ -> walkExprLoc h e
+        AST.ExprCastExpr e t -> walkExprLoc h e >> walkExprLoc h t
+        AST.ExprCall fc -> walkFuncCall h (locValue fc)
+        AST.ExprCase ce -> do
+            traverse_ (walkExprLoc h) (AST.caseOperand ce)
+            forM_ (AST.caseWhens ce) \(w, t) -> walkExprLoc h w >> walkExprLoc h t
+            traverse_ (walkExprLoc h) (AST.caseElse ce)
+        AST.ExprBetween _ e lo hi -> walkExprLoc h e >> walkExprLoc h lo >> walkExprLoc h hi
+        AST.ExprInList _ e xs -> walkExprLoc h e >> traverse_ (walkExprLoc h) xs
+        AST.ExprIsNull _ e -> walkExprLoc h e
+        AST.ExprIsTrue _ e -> walkExprLoc h e
+        AST.ExprIsFalse _ e -> walkExprLoc h e
+        AST.ExprIsUnknown _ e -> walkExprLoc h e
+        AST.ExprIsDistinct _ l r -> walkExprLoc h l >> walkExprLoc h r
+        AST.ExprLike _ _ e p mEsc -> do
+            walkExprLoc h e
+            walkExprLoc h p
+            traverse_ (walkExprLoc h) mEsc
+        AST.ExprTuple xs -> traverse_ (walkExprLoc h) xs
+        AST.ExprArray xs -> traverse_ (walkExprLoc h) xs
+        AST.ExprSpecialFunc sf -> do
+            traverse_ (walkExprLoc h) (AST.specialFuncExprs sf)
+            traverse_ (walkExprLoc h . AST.orderExpr . locValue) (AST.specialFuncOrderBy sf)
+            traverse_ (walkExprLoc h) (AST.specialFuncFilter sf)
+            traverse_ (walkWindowRef h) (AST.specialFuncOver sf)
+        _ -> pure ()
+
+walkExpr :: (Monad m) => ExprHooks m -> AST.Expr -> m ()
+walkExpr h expr = walkExprLoc h (L (ByteSpan 0 0) expr)
+
+-- ---------------------------------------------------------------------------
 -- Phase 1: Relations (tables, views, virtual tables)
 -- ---------------------------------------------------------------------------
 
@@ -996,6 +1093,28 @@ visitOrderRel ::
 visitOrderRel dialect profile rules defs shadowed oi =
     visitExprRel dialect profile rules defs shadowed (locValue (AST.orderExpr oi))
 
+relHooks ::
+    SQLDialect ->
+    DialectProfile ->
+    IdentifierRules ->
+    Set [Text] ->
+    Set Text ->
+    ExprHooks (State RelCollect)
+relHooks dialect profile rules defs shadowed =
+    ExprHooks
+        { ehOnExpr = \(L _ node) -> case node of
+            AST.ExprColumn (L _ (AST.Name parts))
+                | length parts >= 2 -> case reverse parts of
+                    (_ : qual : rest) ->
+                        recordRelRefIfDef dialect rules defs shadowed (AST.Name (reverse (qual : rest)))
+                    _ -> pure ()
+            AST.ExprQualifiedStar (L _ qName) ->
+                recordRelRefIfDef dialect rules defs shadowed qName
+            _ -> pure ()
+        , ehOnQuery = visitQueryRel dialect profile rules defs shadowed
+        , ehSkipPositional = False
+        }
+
 visitGroupItemRel ::
     SQLDialect ->
     DialectProfile ->
@@ -1004,25 +1123,8 @@ visitGroupItemRel ::
     Set Text ->
     AST.GroupByItem ->
     State RelCollect ()
-visitGroupItemRel dialect profile rules defs shadowed = \case
-    AST.GroupByExpr e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.GroupByDirected e _ -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.GroupByParens items -> traverse_ (visitGroupItemRel dialect profile rules defs shadowed . locValue) items
-    AST.GroupByGroupingSets items -> traverse_ (visitGroupItemRel dialect profile rules defs shadowed . locValue) items
-    AST.GroupByRollup items -> traverse_ (visitGroupItemRel dialect profile rules defs shadowed . locValue) items
-    AST.GroupByCube items -> traverse_ (visitGroupItemRel dialect profile rules defs shadowed . locValue) items
-
-visitWindowRefRel ::
-    SQLDialect ->
-    DialectProfile ->
-    IdentifierRules ->
-    Set [Text] ->
-    Set Text ->
-    AST.WindowRef ->
-    State RelCollect ()
-visitWindowRefRel dialect profile rules defs shadowed = \case
-    AST.WindowRefName _ -> pure ()
-    AST.WindowRefSpec spec -> visitWindowSpecRel dialect profile rules defs shadowed spec
+visitGroupItemRel dialect profile rules defs shadowed =
+    walkGroupItem (relHooks dialect profile rules defs shadowed)
 
 visitWindowSpecRel ::
     SQLDialect ->
@@ -1032,9 +1134,8 @@ visitWindowSpecRel ::
     Set Text ->
     AST.WindowSpec ->
     State RelCollect ()
-visitWindowSpecRel dialect profile rules defs shadowed spec = do
-    traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) (AST.windowPartitionBy spec)
-    traverse_ (visitOrderRel dialect profile rules defs shadowed . locValue) (AST.windowOrderBy spec)
+visitWindowSpecRel dialect profile rules defs shadowed =
+    walkWindowSpec (relHooks dialect profile rules defs shadowed)
 
 visitFuncCallRel ::
     SQLDialect ->
@@ -1044,32 +1145,8 @@ visitFuncCallRel ::
     Set Text ->
     AST.FunctionCall ->
     State RelCollect ()
-visitFuncCallRel dialect profile rules defs shadowed fc = do
-    traverse_
-        (visitFuncArgRel dialect profile rules defs shadowed . locValue)
-        (AST.functionParamArgs fc)
-    traverse_ (visitFuncArgRel dialect profile rules defs shadowed . locValue) (AST.functionArgs fc)
-    traverse_ (visitOrderRel dialect profile rules defs shadowed . locValue) (AST.functionOrderBy fc)
-    traverse_
-        (visitOrderRel dialect profile rules defs shadowed . locValue)
-        (AST.functionWithinGroup fc)
-    traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) (AST.functionFilter fc)
-    traverse_ (visitWindowRefRel dialect profile rules defs shadowed) (AST.functionOver fc)
-
-visitFuncArgRel ::
-    SQLDialect ->
-    DialectProfile ->
-    IdentifierRules ->
-    Set [Text] ->
-    Set Text ->
-    AST.FunctionArg ->
-    State RelCollect ()
-visitFuncArgRel dialect profile rules defs shadowed = \case
-    AST.FunctionArgExpr e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.FunctionArgNamed _ e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.FunctionArgVariadic e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.FunctionArgNulls e _ -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.FunctionArgStar -> pure ()
+visitFuncCallRel dialect profile rules defs shadowed =
+    walkFuncCall (relHooks dialect profile rules defs shadowed)
 
 visitExprRel ::
     SQLDialect ->
@@ -1079,74 +1156,8 @@ visitExprRel ::
     Set Text ->
     AST.Expr ->
     State RelCollect ()
-visitExprRel dialect profile rules defs shadowed = \case
-    AST.ExprColumn (L _ (AST.Name parts))
-        | length parts >= 2 -> case reverse parts of
-            (_ : qual : rest) ->
-                recordRelRefIfDef dialect rules defs shadowed (AST.Name (reverse (qual : rest)))
-            _ -> pure ()
-    AST.ExprQualifiedStar (L _ qName) ->
-        recordRelRefIfDef dialect rules defs shadowed qName
-    AST.ExprSubquery q -> visitQueryRel dialect profile rules defs shadowed (locValue q)
-    AST.ExprExists q -> visitQueryRel dialect profile rules defs shadowed (locValue q)
-    AST.ExprInSubquery _ _ e q -> do
-        visitExprRel dialect profile rules defs shadowed (locValue e)
-        visitQueryRel dialect profile rules defs shadowed (locValue q)
-    AST.ExprArrayQuery q -> visitQueryRel dialect profile rules defs shadowed (locValue q)
-    AST.ExprSubscript base i1 i2 i3 -> do
-        visitExprRel dialect profile rules defs shadowed (locValue base)
-        traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) i1
-        traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) i2
-        traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) i3
-    AST.ExprField e _ -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprFieldIndex e _ -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprFieldStar e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprCollate e _ -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprQuantified _ _ l r -> do
-        visitExprRel dialect profile rules defs shadowed (locValue l)
-        visitExprRel dialect profile rules defs shadowed (locValue r)
-    AST.ExprUnary _ e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprBinary _ l r -> do
-        visitExprRel dialect profile rules defs shadowed (locValue l)
-        visitExprRel dialect profile rules defs shadowed (locValue r)
-    AST.ExprParen e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprCast _ e _ -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprCastExpr e t -> do
-        visitExprRel dialect profile rules defs shadowed (locValue e)
-        visitExprRel dialect profile rules defs shadowed (locValue t)
-    AST.ExprCall fc -> visitFuncCallRel dialect profile rules defs shadowed (locValue fc)
-    AST.ExprCase ce -> do
-        traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) (AST.caseOperand ce)
-        forM_ (AST.caseWhens ce) \(w, t) -> do
-            visitExprRel dialect profile rules defs shadowed (locValue w)
-            visitExprRel dialect profile rules defs shadowed (locValue t)
-        traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) (AST.caseElse ce)
-    AST.ExprBetween _ e lo hi -> do
-        visitExprRel dialect profile rules defs shadowed (locValue e)
-        visitExprRel dialect profile rules defs shadowed (locValue lo)
-        visitExprRel dialect profile rules defs shadowed (locValue hi)
-    AST.ExprInList _ e xs -> do
-        visitExprRel dialect profile rules defs shadowed (locValue e)
-        traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) xs
-    AST.ExprIsNull _ e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprIsTrue _ e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprIsFalse _ e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprIsUnknown _ e -> visitExprRel dialect profile rules defs shadowed (locValue e)
-    AST.ExprIsDistinct _ l r -> do
-        visitExprRel dialect profile rules defs shadowed (locValue l)
-        visitExprRel dialect profile rules defs shadowed (locValue r)
-    AST.ExprLike _ _ e p mEsc -> do
-        visitExprRel dialect profile rules defs shadowed (locValue e)
-        visitExprRel dialect profile rules defs shadowed (locValue p)
-        traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) mEsc
-    AST.ExprTuple xs -> traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) xs
-    AST.ExprArray xs -> traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) xs
-    AST.ExprSpecialFunc sf -> do
-        traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) (AST.specialFuncExprs sf)
-        traverse_ (visitOrderRel dialect profile rules defs shadowed . locValue) (AST.specialFuncOrderBy sf)
-        traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) (AST.specialFuncFilter sf)
-        traverse_ (visitWindowRefRel dialect profile rules defs shadowed) (AST.specialFuncOver sf)
-    _ -> pure ()
+visitExprRel dialect profile rules defs shadowed =
+    walkExpr (relHooks dialect profile rules defs shadowed)
 
 -- ---------------------------------------------------------------------------
 -- Phase 2: CTEs (q0, q1, ...)
@@ -1341,104 +1352,40 @@ collectCteRef rules env tr = do
             AST.TableSourceFunction fc -> collectCteFunc r e (locValue fc)
             _ -> pure ()
 
+scopedNameHooks ::
+    IdentifierRules ->
+    Map Text Text ->
+    (AST.Query -> State (Map Text [Located AST.NamePart]) ()) ->
+    ExprHooks (State (Map Text [Located AST.NamePart]))
+scopedNameHooks rules env onQuery =
+    ExprHooks
+        { ehOnExpr = \(L _ node) -> case node of
+            AST.ExprColumn (L _ (AST.Name [lp@(L _ np), _])) ->
+                forM_ (Map.lookup (foldPart rules IdentRelation np) env) \sk ->
+                    modify' (addReplacement sk lp)
+            AST.ExprQualifiedStar (L _ (AST.Name [lp@(L _ np)])) ->
+                forM_ (Map.lookup (foldPart rules IdentRelation np) env) \sk ->
+                    modify' (addReplacement sk lp)
+            _ -> pure ()
+        , ehOnQuery = onQuery
+        , ehSkipPositional = False
+        }
+
 collectCteGroup ::
     IdentifierRules -> Map Text Text -> AST.GroupByItem -> State (Map Text [Located AST.NamePart]) ()
-collectCteGroup rules env = \case
-    AST.GroupByExpr e -> collectCteExpr rules env (locValue e)
-    AST.GroupByDirected e _ -> collectCteExpr rules env (locValue e)
-    AST.GroupByParens xs -> traverse_ (collectCteGroup rules env . locValue) xs
-    AST.GroupByGroupingSets xs -> traverse_ (collectCteGroup rules env . locValue) xs
-    AST.GroupByRollup xs -> traverse_ (collectCteGroup rules env . locValue) xs
-    AST.GroupByCube xs -> traverse_ (collectCteGroup rules env . locValue) xs
+collectCteGroup rules env = walkGroupItem (scopedNameHooks rules env (collectCteQuery rules env))
 
 collectCteWindowSpec ::
     IdentifierRules -> Map Text Text -> AST.WindowSpec -> State (Map Text [Located AST.NamePart]) ()
-collectCteWindowSpec rules env spec = do
-    traverse_ (collectCteExpr rules env . locValue) (AST.windowPartitionBy spec)
-    traverse_ (collectCteExpr rules env . locValue . AST.orderExpr . locValue) (AST.windowOrderBy spec)
+collectCteWindowSpec rules env = walkWindowSpec (scopedNameHooks rules env (collectCteQuery rules env))
 
 collectCteFunc ::
     IdentifierRules -> Map Text Text -> AST.FunctionCall -> State (Map Text [Located AST.NamePart]) ()
-collectCteFunc rules env fc = do
-    traverse_ (collectCteFuncArg rules env . locValue) (AST.functionParamArgs fc)
-    traverse_ (collectCteFuncArg rules env . locValue) (AST.functionArgs fc)
-    traverse_ (collectCteExpr rules env . locValue . AST.orderExpr . locValue) (AST.functionOrderBy fc)
-    traverse_
-        (collectCteExpr rules env . locValue . AST.orderExpr . locValue)
-        (AST.functionWithinGroup fc)
-    traverse_ (collectCteExpr rules env . locValue) (AST.functionFilter fc)
-    forM_ (AST.functionOver fc) \case
-        AST.WindowRefSpec spec -> collectCteWindowSpec rules env spec
-        AST.WindowRefName _ -> pure ()
-
-collectCteFuncArg ::
-    IdentifierRules -> Map Text Text -> AST.FunctionArg -> State (Map Text [Located AST.NamePart]) ()
-collectCteFuncArg rules env = \case
-    AST.FunctionArgExpr e -> collectCteExpr rules env (locValue e)
-    AST.FunctionArgNamed _ e -> collectCteExpr rules env (locValue e)
-    AST.FunctionArgVariadic e -> collectCteExpr rules env (locValue e)
-    AST.FunctionArgNulls e _ -> collectCteExpr rules env (locValue e)
-    AST.FunctionArgStar -> pure ()
+collectCteFunc rules env = walkFuncCall (scopedNameHooks rules env (collectCteQuery rules env))
 
 collectCteExpr ::
     IdentifierRules -> Map Text Text -> AST.Expr -> State (Map Text [Located AST.NamePart]) ()
-collectCteExpr rules env = \case
-    AST.ExprColumn (L _ (AST.Name [lp@(L _ np), _])) ->
-        forM_ (Map.lookup (foldPart rules IdentRelation np) env) \sk ->
-            modify' (addReplacement sk lp)
-    AST.ExprQualifiedStar (L _ (AST.Name [lp@(L _ np)])) ->
-        forM_ (Map.lookup (foldPart rules IdentRelation np) env) \sk ->
-            modify' (addReplacement sk lp)
-    AST.ExprSubquery q -> collectCteQuery rules env (locValue q)
-    AST.ExprExists q -> collectCteQuery rules env (locValue q)
-    AST.ExprArrayQuery q -> collectCteQuery rules env (locValue q)
-    AST.ExprInSubquery _ _ e q -> collectCteExpr rules env (locValue e) >> collectCteQuery rules env (locValue q)
-    AST.ExprSubscript b i1 i2 i3 -> do
-        collectCteExpr rules env (locValue b)
-        traverse_ (collectCteExpr rules env . locValue) i1
-        traverse_ (collectCteExpr rules env . locValue) i2
-        traverse_ (collectCteExpr rules env . locValue) i3
-    AST.ExprField e _ -> collectCteExpr rules env (locValue e)
-    AST.ExprFieldIndex e _ -> collectCteExpr rules env (locValue e)
-    AST.ExprFieldStar e -> collectCteExpr rules env (locValue e)
-    AST.ExprCollate e _ -> collectCteExpr rules env (locValue e)
-    AST.ExprQuantified _ _ l r -> collectCteExpr rules env (locValue l) >> collectCteExpr rules env (locValue r)
-    AST.ExprBinary _ l r -> collectCteExpr rules env (locValue l) >> collectCteExpr rules env (locValue r)
-    AST.ExprUnary _ e -> collectCteExpr rules env (locValue e)
-    AST.ExprParen e -> collectCteExpr rules env (locValue e)
-    AST.ExprCast _ e _ -> collectCteExpr rules env (locValue e)
-    AST.ExprCastExpr e t -> collectCteExpr rules env (locValue e) >> collectCteExpr rules env (locValue t)
-    AST.ExprCall fc -> collectCteFunc rules env (locValue fc)
-    AST.ExprCase ce -> do
-        traverse_ (collectCteExpr rules env . locValue) (AST.caseOperand ce)
-        forM_ (AST.caseWhens ce) \(w, t) -> collectCteExpr rules env (locValue w) >> collectCteExpr rules env (locValue t)
-        traverse_ (collectCteExpr rules env . locValue) (AST.caseElse ce)
-    AST.ExprBetween _ e lo hi ->
-        collectCteExpr rules env (locValue e)
-            >> collectCteExpr rules env (locValue lo)
-            >> collectCteExpr rules env (locValue hi)
-    AST.ExprInList _ e xs -> collectCteExpr rules env (locValue e) >> traverse_ (collectCteExpr rules env . locValue) xs
-    AST.ExprIsNull _ e -> collectCteExpr rules env (locValue e)
-    AST.ExprIsTrue _ e -> collectCteExpr rules env (locValue e)
-    AST.ExprIsFalse _ e -> collectCteExpr rules env (locValue e)
-    AST.ExprIsUnknown _ e -> collectCteExpr rules env (locValue e)
-    AST.ExprIsDistinct _ l r -> collectCteExpr rules env (locValue l) >> collectCteExpr rules env (locValue r)
-    AST.ExprLike _ _ e pat mEsc -> do
-        collectCteExpr rules env (locValue e)
-        collectCteExpr rules env (locValue pat)
-        traverse_ (collectCteExpr rules env . locValue) mEsc
-    AST.ExprTuple xs -> traverse_ (collectCteExpr rules env . locValue) xs
-    AST.ExprArray xs -> traverse_ (collectCteExpr rules env . locValue) xs
-    AST.ExprSpecialFunc sf -> do
-        traverse_ (collectCteExpr rules env . locValue) (AST.specialFuncExprs sf)
-        traverse_
-            (collectCteExpr rules env . locValue . AST.orderExpr . locValue)
-            (AST.specialFuncOrderBy sf)
-        traverse_ (collectCteExpr rules env . locValue) (AST.specialFuncFilter sf)
-        forM_ (AST.specialFuncOver sf) \case
-            AST.WindowRefSpec spec -> collectCteWindowSpec rules env spec
-            AST.WindowRefName _ -> pure ()
-    _ -> pure ()
+collectCteExpr rules env = walkExpr (scopedNameHooks rules env (collectCteQuery rules env))
 
 recordCteRef ::
     IdentifierRules -> Map Text Text -> AST.Name -> State (Map Text [Located AST.NamePart]) ()
@@ -1620,111 +1567,19 @@ collectAliasSelect rules env sc = do
 
 collectAliasGroup ::
     IdentifierRules -> Map Text Text -> AST.GroupByItem -> State (Map Text [Located AST.NamePart]) ()
-collectAliasGroup rules env = \case
-    AST.GroupByExpr e -> collectAliasExpr rules env (locValue e)
-    AST.GroupByDirected e _ -> collectAliasExpr rules env (locValue e)
-    AST.GroupByParens xs -> traverse_ (collectAliasGroup rules env . locValue) xs
-    AST.GroupByGroupingSets xs -> traverse_ (collectAliasGroup rules env . locValue) xs
-    AST.GroupByRollup xs -> traverse_ (collectAliasGroup rules env . locValue) xs
-    AST.GroupByCube xs -> traverse_ (collectAliasGroup rules env . locValue) xs
+collectAliasGroup rules env = walkGroupItem (scopedNameHooks rules env (collectAliasQuery rules env))
 
 collectAliasWindowSpec ::
     IdentifierRules -> Map Text Text -> AST.WindowSpec -> State (Map Text [Located AST.NamePart]) ()
-collectAliasWindowSpec rules env spec = do
-    traverse_ (collectAliasExpr rules env . locValue) (AST.windowPartitionBy spec)
-    traverse_
-        (collectAliasExpr rules env . locValue . AST.orderExpr . locValue)
-        (AST.windowOrderBy spec)
+collectAliasWindowSpec rules env = walkWindowSpec (scopedNameHooks rules env (collectAliasQuery rules env))
 
 collectAliasFunc ::
     IdentifierRules -> Map Text Text -> AST.FunctionCall -> State (Map Text [Located AST.NamePart]) ()
-collectAliasFunc rules env fc = do
-    traverse_ (collectFuncArgAlias rules env . locValue) (AST.functionParamArgs fc)
-    traverse_ (collectFuncArgAlias rules env . locValue) (AST.functionArgs fc)
-    traverse_
-        (collectAliasExpr rules env . locValue . AST.orderExpr . locValue)
-        (AST.functionOrderBy fc)
-    traverse_
-        (collectAliasExpr rules env . locValue . AST.orderExpr . locValue)
-        (AST.functionWithinGroup fc)
-    traverse_ (collectAliasExpr rules env . locValue) (AST.functionFilter fc)
-    forM_ (AST.functionOver fc) \case
-        AST.WindowRefSpec spec -> collectAliasWindowSpec rules env spec
-        AST.WindowRefName _ -> pure ()
+collectAliasFunc rules env = walkFuncCall (scopedNameHooks rules env (collectAliasQuery rules env))
 
 collectAliasExpr ::
     IdentifierRules -> Map Text Text -> AST.Expr -> State (Map Text [Located AST.NamePart]) ()
-collectAliasExpr rules env = \case
-    AST.ExprColumn (L _ (AST.Name [lp@(L _ np), _])) ->
-        forM_ (Map.lookup (foldPart rules IdentRelation np) env) \sk ->
-            modify' (addReplacement sk lp)
-    AST.ExprQualifiedStar (L _ (AST.Name [lp@(L _ np)])) ->
-        forM_ (Map.lookup (foldPart rules IdentRelation np) env) \sk ->
-            modify' (addReplacement sk lp)
-    AST.ExprSubquery q -> collectAliasQuery rules env (locValue q)
-    AST.ExprExists q -> collectAliasQuery rules env (locValue q)
-    AST.ExprArrayQuery q -> collectAliasQuery rules env (locValue q)
-    AST.ExprInSubquery _ _ e q -> do
-        collectAliasExpr rules env (locValue e)
-        collectAliasQuery rules env (locValue q)
-    AST.ExprSubscript b i1 i2 i3 -> do
-        collectAliasExpr rules env (locValue b)
-        traverse_ (collectAliasExpr rules env . locValue) i1
-        traverse_ (collectAliasExpr rules env . locValue) i2
-        traverse_ (collectAliasExpr rules env . locValue) i3
-    AST.ExprField e _ -> collectAliasExpr rules env (locValue e)
-    AST.ExprFieldIndex e _ -> collectAliasExpr rules env (locValue e)
-    AST.ExprFieldStar e -> collectAliasExpr rules env (locValue e)
-    AST.ExprCollate e _ -> collectAliasExpr rules env (locValue e)
-    AST.ExprQuantified _ _ l r -> collectAliasExpr rules env (locValue l) >> collectAliasExpr rules env (locValue r)
-    AST.ExprBinary _ l r -> collectAliasExpr rules env (locValue l) >> collectAliasExpr rules env (locValue r)
-    AST.ExprUnary _ e -> collectAliasExpr rules env (locValue e)
-    AST.ExprParen e -> collectAliasExpr rules env (locValue e)
-    AST.ExprCall fc -> collectAliasFunc rules env (locValue fc)
-    AST.ExprCase ce -> do
-        traverse_ (collectAliasExpr rules env . locValue) (AST.caseOperand ce)
-        forM_ (AST.caseWhens ce) \(w, t) ->
-            collectAliasExpr rules env (locValue w) >> collectAliasExpr rules env (locValue t)
-        traverse_ (collectAliasExpr rules env . locValue) (AST.caseElse ce)
-    AST.ExprBetween _ e lo hi ->
-        collectAliasExpr rules env (locValue e)
-            >> collectAliasExpr rules env (locValue lo)
-            >> collectAliasExpr rules env (locValue hi)
-    AST.ExprInList _ e xs ->
-        collectAliasExpr rules env (locValue e)
-            >> traverse_ (collectAliasExpr rules env . locValue) xs
-    AST.ExprIsNull _ e -> collectAliasExpr rules env (locValue e)
-    AST.ExprIsTrue _ e -> collectAliasExpr rules env (locValue e)
-    AST.ExprIsFalse _ e -> collectAliasExpr rules env (locValue e)
-    AST.ExprIsUnknown _ e -> collectAliasExpr rules env (locValue e)
-    AST.ExprIsDistinct _ l r -> collectAliasExpr rules env (locValue l) >> collectAliasExpr rules env (locValue r)
-    AST.ExprLike _ _ e p mEsc -> do
-        collectAliasExpr rules env (locValue e)
-        collectAliasExpr rules env (locValue p)
-        traverse_ (collectAliasExpr rules env . locValue) mEsc
-    AST.ExprTuple xs -> traverse_ (collectAliasExpr rules env . locValue) xs
-    AST.ExprArray xs -> traverse_ (collectAliasExpr rules env . locValue) xs
-    AST.ExprCast _ e _ -> collectAliasExpr rules env (locValue e)
-    AST.ExprCastExpr e t -> collectAliasExpr rules env (locValue e) >> collectAliasExpr rules env (locValue t)
-    AST.ExprSpecialFunc sf -> do
-        traverse_ (collectAliasExpr rules env . locValue) (AST.specialFuncExprs sf)
-        traverse_
-            (collectAliasExpr rules env . locValue . AST.orderExpr . locValue)
-            (AST.specialFuncOrderBy sf)
-        traverse_ (collectAliasExpr rules env . locValue) (AST.specialFuncFilter sf)
-        forM_ (AST.specialFuncOver sf) \case
-            AST.WindowRefSpec spec -> collectAliasWindowSpec rules env spec
-            AST.WindowRefName _ -> pure ()
-    _ -> pure ()
-
-collectFuncArgAlias ::
-    IdentifierRules -> Map Text Text -> AST.FunctionArg -> State (Map Text [Located AST.NamePart]) ()
-collectFuncArgAlias rules env = \case
-    AST.FunctionArgExpr e -> collectAliasExpr rules env (locValue e)
-    AST.FunctionArgNamed _ e -> collectAliasExpr rules env (locValue e)
-    AST.FunctionArgVariadic e -> collectAliasExpr rules env (locValue e)
-    AST.FunctionArgNulls e _ -> collectAliasExpr rules env (locValue e)
-    AST.FunctionArgStar -> pure ()
+collectAliasExpr rules env = walkExpr (scopedNameHooks rules env (collectAliasQuery rules env))
 
 -- ---------------------------------------------------------------------------
 -- Phase 4: Unambiguously owned user-table columns (c0, c1, ...)
@@ -1998,10 +1853,21 @@ colSelect rules allowed sc = do
     traverse_ (colExpr rules allowed . locValue . locValue) (AST.selectQualify sc)
     forM_ (AST.selectWindows sc) \(L _ wd) -> colWindowSpec rules allowed (AST.windowDefSpec wd)
 
+colHooks :: IdentifierRules -> Set Text -> ExprHooks (State ColCollect)
+colHooks rules allowed =
+    ExprHooks
+        { ehOnExpr = \(L _ node) -> case node of
+            AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
+                [lp] -> recordColRef rules allowed lp
+                [_, lp] -> recordColRef rules allowed lp
+                _ -> pure ()
+            _ -> pure ()
+        , ehOnQuery = colQuery rules allowed
+        , ehSkipPositional = False
+        }
+
 colWindowSpec :: IdentifierRules -> Set Text -> AST.WindowSpec -> State ColCollect ()
-colWindowSpec rules allowed spec = do
-    traverse_ (colExpr rules allowed . locValue) (AST.windowPartitionBy spec)
-    traverse_ (colExpr rules allowed . locValue . AST.orderExpr . locValue) (AST.windowOrderBy spec)
+colWindowSpec rules allowed = walkWindowSpec (colHooks rules allowed)
 
 colFrom :: IdentifierRules -> Set Text -> AST.FromClause -> State ColCollect ()
 colFrom rules allowed (AST.FromClause refs) = traverse_ (colRef rules allowed . locValue) refs
@@ -2023,87 +1889,13 @@ colRef rules allowed tr = do
             Nothing -> pure ()
 
 colGroup :: IdentifierRules -> Set Text -> AST.GroupByItem -> State ColCollect ()
-colGroup rules allowed = \case
-    AST.GroupByExpr e -> colExpr rules allowed (locValue e)
-    AST.GroupByDirected e _ -> colExpr rules allowed (locValue e)
-    AST.GroupByParens items -> traverse_ (colGroup rules allowed . locValue) items
-    AST.GroupByGroupingSets items -> traverse_ (colGroup rules allowed . locValue) items
-    AST.GroupByRollup items -> traverse_ (colGroup rules allowed . locValue) items
-    AST.GroupByCube items -> traverse_ (colGroup rules allowed . locValue) items
+colGroup rules allowed = walkGroupItem (colHooks rules allowed)
 
 colFunc :: IdentifierRules -> Set Text -> AST.FunctionCall -> State ColCollect ()
-colFunc rules allowed fc = do
-    traverse_ (colFuncArg rules allowed . locValue) (AST.functionParamArgs fc)
-    traverse_ (colFuncArg rules allowed . locValue) (AST.functionArgs fc)
-    traverse_ (colExpr rules allowed . locValue . AST.orderExpr . locValue) (AST.functionOrderBy fc)
-    traverse_ (colExpr rules allowed . locValue . AST.orderExpr . locValue) (AST.functionWithinGroup fc)
-    traverse_ (colExpr rules allowed . locValue) (AST.functionFilter fc)
-    forM_ (AST.functionOver fc) \case
-        AST.WindowRefSpec spec -> colWindowSpec rules allowed spec
-        AST.WindowRefName _ -> pure ()
-
-colFuncArg :: IdentifierRules -> Set Text -> AST.FunctionArg -> State ColCollect ()
-colFuncArg rules allowed = \case
-    AST.FunctionArgExpr e -> colExpr rules allowed (locValue e)
-    AST.FunctionArgNamed _ e -> colExpr rules allowed (locValue e)
-    AST.FunctionArgVariadic e -> colExpr rules allowed (locValue e)
-    AST.FunctionArgNulls e _ -> colExpr rules allowed (locValue e)
-    AST.FunctionArgStar -> pure ()
+colFunc rules allowed = walkFuncCall (colHooks rules allowed)
 
 colExpr :: IdentifierRules -> Set Text -> AST.Expr -> State ColCollect ()
-colExpr rules allowed = \case
-    AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-        [lp] -> recordColRef rules allowed lp
-        [_, lp] -> recordColRef rules allowed lp
-        _ -> pure ()
-    AST.ExprSubquery q -> colQuery rules allowed (locValue q)
-    AST.ExprExists q -> colQuery rules allowed (locValue q)
-    AST.ExprArrayQuery q -> colQuery rules allowed (locValue q)
-    AST.ExprInSubquery _ _ e q -> colExpr rules allowed (locValue e) >> colQuery rules allowed (locValue q)
-    AST.ExprSubscript b i1 i2 i3 -> do
-        colExpr rules allowed (locValue b)
-        traverse_ (colExpr rules allowed . locValue) i1
-        traverse_ (colExpr rules allowed . locValue) i2
-        traverse_ (colExpr rules allowed . locValue) i3
-    AST.ExprField e _ -> colExpr rules allowed (locValue e)
-    AST.ExprFieldIndex e _ -> colExpr rules allowed (locValue e)
-    AST.ExprFieldStar e -> colExpr rules allowed (locValue e)
-    AST.ExprCollate e _ -> colExpr rules allowed (locValue e)
-    AST.ExprQuantified _ _ l r -> colExpr rules allowed (locValue l) >> colExpr rules allowed (locValue r)
-    AST.ExprBinary _ l r -> colExpr rules allowed (locValue l) >> colExpr rules allowed (locValue r)
-    AST.ExprUnary _ e -> colExpr rules allowed (locValue e)
-    AST.ExprParen e -> colExpr rules allowed (locValue e)
-    AST.ExprCast _ e _ -> colExpr rules allowed (locValue e)
-    AST.ExprCastExpr e t -> colExpr rules allowed (locValue e) >> colExpr rules allowed (locValue t)
-    AST.ExprCall fc -> colFunc rules allowed (locValue fc)
-    AST.ExprCase ce -> do
-        traverse_ (colExpr rules allowed . locValue) (AST.caseOperand ce)
-        forM_ (AST.caseWhens ce) \(w, t) -> colExpr rules allowed (locValue w) >> colExpr rules allowed (locValue t)
-        traverse_ (colExpr rules allowed . locValue) (AST.caseElse ce)
-    AST.ExprBetween _ e lo hi ->
-        colExpr rules allowed (locValue e)
-            >> colExpr rules allowed (locValue lo)
-            >> colExpr rules allowed (locValue hi)
-    AST.ExprInList _ e xs -> colExpr rules allowed (locValue e) >> traverse_ (colExpr rules allowed . locValue) xs
-    AST.ExprIsNull _ e -> colExpr rules allowed (locValue e)
-    AST.ExprIsTrue _ e -> colExpr rules allowed (locValue e)
-    AST.ExprIsFalse _ e -> colExpr rules allowed (locValue e)
-    AST.ExprIsUnknown _ e -> colExpr rules allowed (locValue e)
-    AST.ExprIsDistinct _ l r -> colExpr rules allowed (locValue l) >> colExpr rules allowed (locValue r)
-    AST.ExprLike _ _ e p mEsc -> do
-        colExpr rules allowed (locValue e)
-        colExpr rules allowed (locValue p)
-        traverse_ (colExpr rules allowed . locValue) mEsc
-    AST.ExprTuple xs -> traverse_ (colExpr rules allowed . locValue) xs
-    AST.ExprArray xs -> traverse_ (colExpr rules allowed . locValue) xs
-    AST.ExprSpecialFunc sf -> do
-        traverse_ (colExpr rules allowed . locValue) (AST.specialFuncExprs sf)
-        traverse_ (colExpr rules allowed . locValue . AST.orderExpr . locValue) (AST.specialFuncOrderBy sf)
-        traverse_ (colExpr rules allowed . locValue) (AST.specialFuncFilter sf)
-        forM_ (AST.specialFuncOver sf) \case
-            AST.WindowRefSpec spec -> colWindowSpec rules allowed spec
-            AST.WindowRefName _ -> pure ()
-    _ -> pure ()
+colExpr rules allowed = walkExpr (colHooks rules allowed)
 
 -- ---------------------------------------------------------------------------
 -- Phases 5 & 6: Plain string and multi-digit integer literals
@@ -2289,57 +2081,21 @@ litRef sp p tr = do
             Just (AST.JoinOn e) -> litExpr sp p e
             _ -> pure ()
 
+litHooks :: Bool -> (AST.Literal -> Bool) -> ExprHooks (State LitCollect)
+litHooks sp p =
+    ExprHooks
+        { ehOnExpr = \case
+            L exprSpan (AST.ExprLiteral lit) -> recordLit p (L exprSpan lit)
+            _ -> pure ()
+        , ehOnQuery = litQuery sp p
+        , ehSkipPositional = sp
+        }
+
 litGroup :: Bool -> (AST.Literal -> Bool) -> AST.GroupByItem -> State LitCollect ()
-litGroup sp p = \case
-    AST.GroupByExpr e -> unless (sp && isBareLiteralExpr e) $ litExpr sp p e
-    AST.GroupByDirected e _ -> unless (sp && isBareLiteralExpr e) $ litExpr sp p e
-    AST.GroupByParens xs -> traverse_ (litGroup sp p . locValue) xs
-    AST.GroupByGroupingSets xs -> traverse_ (litGroup sp p . locValue) xs
-    AST.GroupByRollup xs -> traverse_ (litGroup sp p . locValue) xs
-    AST.GroupByCube xs -> traverse_ (litGroup sp p . locValue) xs
+litGroup sp p = walkGroupItem (litHooks sp p)
 
 litFunc :: Bool -> (AST.Literal -> Bool) -> AST.FunctionCall -> State LitCollect ()
-litFunc sp p fc = do
-    traverse_ (litFuncArg sp p . locValue) (AST.functionParamArgs fc)
-    traverse_ (litFuncArg sp p . locValue) (AST.functionArgs fc)
-    traverse_ (litExpr sp p . AST.orderExpr . locValue) (AST.functionOrderBy fc)
-    traverse_ (litExpr sp p) (AST.functionFilter fc)
-
-litFuncArg :: Bool -> (AST.Literal -> Bool) -> AST.FunctionArg -> State LitCollect ()
-litFuncArg sp p = \case
-    AST.FunctionArgExpr e -> litExpr sp p e
-    AST.FunctionArgNamed _ e -> litExpr sp p e
-    AST.FunctionArgVariadic e -> litExpr sp p e
-    AST.FunctionArgNulls e _ -> litExpr sp p e
-    AST.FunctionArgStar -> pure ()
+litFunc sp p = walkFuncCall (litHooks sp p)
 
 litExpr :: Bool -> (AST.Literal -> Bool) -> Located AST.Expr -> State LitCollect ()
-litExpr sp p (L exprSpan node) = case node of
-    AST.ExprLiteral lit -> recordLit p (L exprSpan lit)
-    AST.ExprSubquery q -> litQuery sp p (locValue q)
-    AST.ExprExists q -> litQuery sp p (locValue q)
-    AST.ExprInSubquery _ _ e q -> litExpr sp p e >> litQuery sp p (locValue q)
-    AST.ExprBinary _ l r -> litExpr sp p l >> litExpr sp p r
-    AST.ExprUnary _ e -> litExpr sp p e
-    AST.ExprParen e -> litExpr sp p e
-    AST.ExprCast _ e _ -> litExpr sp p e
-    AST.ExprCall fc -> litFunc sp p (locValue fc)
-    AST.ExprCase ce -> do
-        traverse_ (litExpr sp p) (AST.caseOperand ce)
-        forM_ (AST.caseWhens ce) \(w, t) -> litExpr sp p w >> litExpr sp p t
-        traverse_ (litExpr sp p) (AST.caseElse ce)
-    AST.ExprBetween _ e lo hi -> litExpr sp p e >> litExpr sp p lo >> litExpr sp p hi
-    AST.ExprInList _ e xs -> litExpr sp p e >> traverse_ (litExpr sp p) xs
-    AST.ExprIsNull _ e -> litExpr sp p e
-    AST.ExprIsTrue _ e -> litExpr sp p e
-    AST.ExprIsFalse _ e -> litExpr sp p e
-    AST.ExprIsUnknown _ e -> litExpr sp p e
-    AST.ExprIsDistinct _ l r -> litExpr sp p l >> litExpr sp p r
-    AST.ExprLike _ _ e pat mEsc -> litExpr sp p e >> litExpr sp p pat >> traverse_ (litExpr sp p) mEsc
-    AST.ExprTuple xs -> traverse_ (litExpr sp p) xs
-    AST.ExprArray xs -> traverse_ (litExpr sp p) xs
-    AST.ExprSpecialFunc sf -> do
-        traverse_ (litExpr sp p) (AST.specialFuncExprs sf)
-        traverse_ (litExpr sp p . AST.orderExpr . locValue) (AST.specialFuncOrderBy sf)
-        traverse_ (litExpr sp p) (AST.specialFuncFilter sf)
-    _ -> pure ()
+litExpr sp p = walkExprLoc (litHooks sp p)
