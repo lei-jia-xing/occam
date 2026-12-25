@@ -29,6 +29,8 @@ import Occam.Certificate (
  )
 import Occam.Core.Oracle (OracleOutcome (..))
 import Occam.Core.Schema (Ident (..), nameText)
+import Occam.Core.Types (Span (..), Statement (stmtSpan))
+import Occam.Frontend.Edits.Label qualified as L
 import Occam.Logger (logInfo')
 import Occam.Metrics (
     FamilyTag (..),
@@ -39,7 +41,7 @@ import Occam.Parser (
     ColumnTarget (..),
     ParserEdit (..),
     ParserEditCategory (..),
-    StatementUnit,
+    StatementUnit (unitStatement),
  )
 import Occam.Pool (
     poolTrace,
@@ -47,15 +49,17 @@ import Occam.Pool (
     testOrderedGenerated,
     testOrderedTagged,
  )
-import Occam.Reducer.Config (ColumnMode (..))
+import Occam.Reducer.Config (ColumnMode (..), LiteralDeferralMode (..))
 import Occam.Reducer.Support (rejectTraced)
 import Occam.Reducer.Syntax.Index (
+    EditBucket (..),
     SyntaxCandidate (..),
     SyntaxContext (..),
     SyntaxIndex,
     SyntaxStats (..),
     phaseCandidatesFrom,
     selectSyntaxUnits,
+    unitBucketFirstMatchOrdinal,
  )
 import Occam.Reducer.Syntax.Snapshot (
     applyParserEdits,
@@ -79,13 +83,14 @@ exhaustSyntaxCategory ::
     ParserEditCategory ->
     IO (ByteString, [StatementUnit], SyntaxIndex, [ColumnTarget], Bool)
 exhaustSyntaxCategory context stats sql units phases bundles selection category =
-    exhaustSyntaxStream
+    exhaustSyntaxStreamSelected
         context
         stats
         sql
         units
         phases
         bundles
+        selection
         (Just category)
         (\buckets targets -> initialSyntaxStream context (selected buckets) targets category)
     where
@@ -102,7 +107,21 @@ exhaustSyntaxStream ::
     Maybe ParserEditCategory ->
     (SyntaxIndex -> [ColumnTarget] -> Int -> [SyntaxCandidate]) ->
     IO (ByteString, [StatementUnit], SyntaxIndex, [ColumnTarget], Bool)
-exhaustSyntaxStream context stats sourceSQL sourceUnits phases bundles mCategory stream =
+exhaustSyntaxStream context stats sourceSQL sourceUnits phases bundles =
+    exhaustSyntaxStreamSelected context stats sourceSQL sourceUnits phases bundles Nothing
+
+exhaustSyntaxStreamSelected ::
+    SyntaxContext ->
+    IORef SyntaxStats ->
+    ByteString ->
+    [StatementUnit] ->
+    SyntaxIndex ->
+    [ColumnTarget] ->
+    Maybe IntSet ->
+    Maybe ParserEditCategory ->
+    (SyntaxIndex -> [ColumnTarget] -> Int -> [SyntaxCandidate]) ->
+    IO (ByteString, [StatementUnit], SyntaxIndex, [ColumnTarget], Bool)
+exhaustSyntaxStreamSelected context stats sourceSQL sourceUnits phases bundles selection mCategory stream =
     sweep False 0 sourceSQL sourceUnits phases bundles (stream phases bundles 0)
     where
         sweep changed _ currentSQL currentUnits currentPhases currentBundles [] =
@@ -124,8 +143,71 @@ exhaustSyntaxStream context stats sourceSQL sourceUnits phases bundles mCategory
                             currentBundles
                             candidate
                             acceptedBytes
-                    let freshCandidates = stream freshPhases freshBundles acceptedOrdinal
-                    sweep True acceptedOrdinal acceptedBytes freshUnits freshPhases freshBundles freshCandidates
+                    let nextOrdinal =
+                            restartOrdinalForEdit
+                                context
+                                mCategory
+                                selection
+                                currentUnits
+                                freshPhases
+                                acceptedOrdinal
+                                candidate
+                        freshCandidates = stream freshPhases freshBundles nextOrdinal
+                    sweep True nextOrdinal acceptedBytes freshUnits freshPhases freshBundles freshCandidates
+
+{- | Restart bisection at the matching list/literal edits inside the edited
+statement after accepting a coarse list-chunk deletion or logarithmic
+literal-halving edit, without re-testing earlier statements, unrelated lists,
+or already-rejected @simplify-literal@ candidates.
+-}
+restartOrdinalForEdit ::
+    SyntaxContext ->
+    Maybe ParserEditCategory ->
+    Maybe IntSet ->
+    [StatementUnit] ->
+    SyntaxIndex ->
+    Int ->
+    SyntaxCandidate ->
+    Int
+restartOrdinalForEdit context mCategory selection currentUnits freshPhases acceptedOrdinal = \case
+    SingleCandidate edit
+        | mCategory == Just EditList
+        , Just baseLabel <- T.stripSuffix "-chunk" (parserEditLabel edit) ->
+            let label = parserEditLabel edit
+                sameListKind e = parserEditLabel e == label || parserEditLabel e == baseLabel
+             in restartAt Lists edit sameListKind
+        | mCategory == Just EditLiteral
+        , parserEditLabel edit == shrinkLabel ->
+            let bucket =
+                    if syntaxDeferLiteralVariants context == DeferLiteralsOff
+                        then PrimaryLiterals
+                        else DeferredLiterals
+                !targetStart = parserEditStart edit
+                sameLiteralShrink e =
+                    parserEditStart e == targetStart && parserEditLabel e == shrinkLabel
+             in restartAt bucket edit sameLiteralShrink
+    _ -> acceptedOrdinal
+    where
+        shrinkLabel = L.editLabelText L.shrinkLiteral
+        restartAt bucket edit predicate =
+            case findUnitIndex (parserEditStart edit) currentUnits of
+                Nothing -> acceptedOrdinal
+                Just uIdx ->
+                    let active = maybe id selectSyntaxUnits selection freshPhases
+                     in maybe
+                            acceptedOrdinal
+                            (min acceptedOrdinal)
+                            (unitBucketFirstMatchOrdinal bucket uIdx predicate active)
+
+findUnitIndex :: Int -> [StatementUnit] -> Maybe Int
+findUnitIndex offset = go 0
+    where
+        go _ [] = Nothing
+        go !idx (unit : rest)
+            | let Span s e = stmtSpan (unitStatement unit)
+            , offset >= s && offset < e =
+                Just idx
+            | otherwise = go (idx + 1) rest
 
 refreshAcceptedSyntaxSnapshot ::
     SyntaxContext ->

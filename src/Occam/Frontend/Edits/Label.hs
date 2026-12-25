@@ -60,6 +60,7 @@ module Occam.Frontend.Edits.Label (
     simplifyIsNull,
     simplifyLike,
     simplifyLiteral,
+    shrinkLiteral,
     simplifyParenthesizedExpression,
     simplifyScalarSubquery,
     simplifySetOperationLeft,
@@ -248,6 +249,9 @@ simplifyLike = EditLabel "simplify-like"
 
 simplifyLiteral :: EditLabel
 simplifyLiteral = EditLabel "simplify-literal"
+
+shrinkLiteral :: EditLabel
+shrinkLiteral = EditLabel "shrink-literal"
 
 simplifyParenthesizedExpression :: EditLabel
 simplifyParenthesizedExpression = EditLabel "simplify-parenthesized_expression"

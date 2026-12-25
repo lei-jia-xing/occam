@@ -8,8 +8,45 @@
 - [Decoupled Boundary & Exact Spans] Statement splitting and UTF-8 `ByteSpan` tracking are decoupled from statement-level grammar parsing; AST rewrites emit exact source-byte edits only and never regenerate SQL via AST pretty-printing.
 - [Speed-First Default] High-throughput statement-level reductions (backward slicing, closure search, ddmin, audit) remain the default; intra-statement AST rewrites remain opt-in using ordinal-forward category sweeps until a full unchanged cycle or explicit budget interruption.
 - [Unix-Native Ergonomics] Pure reduced SQL on `stdout` when piped, diagnostics and dynamic progress on `stderr`, and native shell auto-completions.
+- [Stateless Execution] Every invocation is self-contained and leaves no hidden disk state or cross-run cache files behind.
 
 * Active Tasks
+** TODO [#A] Issue-ready reduction: bulk data shrinking, verified anonymization & stall diagnostics
+Goal: make reduced SQL directly usable in bug reports across all six dialects and explain what blocked reduction when shrink progress stalls, strictly staying stateless and preserving exact byte-span edits and oracle verification.
+*** 1. Logarithmic shrinking for bulk ~VALUES~ and large literals
+- [X] Restart coarse-to-fine list bisection on the matching list kind inside the edited statement in ~Occam.Reducer.Syntax.{Index,Execute}~ (~unitBucketFirstMatchOrdinal~ + ~restartOrdinalForEdit~) after accepting a ~-chunk~ edit, keeping earlier statements and unrelated lists untouched. On a 256-row SQLite ~INSERT INTO t VALUES ...~ control, reduction collapsed ~1.5 KB → 68 B~ (-95.5%) in 31 oracle attempts (~<0.1s~).
+- [X] Add deferred low-yield ~shrink-literal~ edits in ~Occam.Frontend.Edits.Expr~ (scale steps for decimal integers ~>= 100~ and dialect-safe UTF-8/escape-aware half + quarter trims for plain strings ~>= 8~ atoms) with targeted same-offset restart in ~Occam.Reducer.Syntax.Execute~. Verified across all six dialects: ~generate_series(1, 1000000)~ requiring ~>= 65~ shrank to ~99~ in 13 attempts, and a 1024-byte midpoint-straddling string shrank ~1.0 KB → 18 B~ (~SELECT 'aCRASHb';~) in 27 attempts; all 2,665 tests in ~make buck2-test~ passed.
+*** 2. Oracle-verified SQL anonymization (~--anonymize~)
+- [ ] Add an opt-in post-reduction pass using exact lexer spans and dialect identifier rules (~Occam.Frontend.Context~) to canonically alpha-rename user-defined relations, views, CTEs, aliases, and unambiguously scoped columns (~t0~, ~c0~, ...) plus string/numeric literals, committing each coordinated rename bundle only after oracle acceptance and final double validation.
+- [ ] Never rename built-ins, keywords, system catalogs, or ambiguous scopes; cover quoting and identifier-folding edge cases across all six dialects.
+*** 3. Actionable barrier & stall diagnostics on ~stderr~
+- [ ] When reduction ends with low shrink ratio or hits a conservative global fence, emit a short summary naming the blocking statement ID(s), line number(s), and ~BarrierReason~ alongside concrete next-step flags (~--scope syntax~, ~--explain-slice~).
+
+** TODO [#A] Six-dialect stateless oracle ergonomics & fast server resets
+Goal: reduce wrapper friction across all six supported DBMSes while staying completely stateless, preserving the existing ~--oracle~ / ~--reset~ contract, and keeping ~exe:occam~ free of extra runtime bloat.
+*** 1. Declarative local CLI error/signal matching across all six DBMSes
+- [ ] Add a declarative error/signal matching preset (~--match-error REGEX~ / ~--match-signal~) over local engine CLIs (~sqlite3~, ~duckdb~, ~psql~, ~mysql~, ~mariadb~, ~clickhouse-client~), reusing ~Occam.Harness.Evidence~ anti-spoofing rules so SQL literals cannot forge verdicts.
+*** 2. Static-aware fast-path reset for server DBMSes (~occam-harness reset~)
+- [ ] Use frontend ~SemanticFacts~ to identify non-crashing candidates without implicit-commit DDL or persistent global session mutations, allowing an opt-in ~ROLLBACK~ fast path before falling back to ~DROP~/~CREATE DATABASE~; measure wall-time savings on PostgreSQL, MySQL, and MariaDB.
+
+** TODO [#B] Multi-file migration linting, SARIF output & cross-dialect risk audit
+Goal: make ~Occam.StaticAnalysis~ practical in everyday CI and schema reviews without requiring a live shadow database.
+*** 1. Multi-file ordered migration replay (~--lint~ / ~--slice~)
+- [ ] Support an ordered list of SQL files (or ~--schema-prefix~ historical files) so ~Occam.Dependency~ builds live catalog state across prior migrations and reports findings and slices with file-qualified locations scoped to the target file(s).
+*** 2. CI output & high-signal migration checks
+- [ ] Add ~--lint sarif~ output in ~Occam.StaticAnalysis~ for GitHub Code Scanning / PR annotations alongside existing ~text~ and ~json~ formats.
+- [ ] Expand high-signal, zero-guesswork findings backed by modeled semantics: cross-file dependent breakage (views, triggers, FKs, partitions, indexes), MySQL/MariaDB implicit DDL commits inside explicit transactions, and modeled blocking/destructive DDL forms.
+*** 3. Cross-dialect semantic portability audit (~--audit-target DIALECT~)
+- [ ] Compare modeled ~GrammarProfile~ and ~SemanticsProfile~ behavior between source and target dialects (view binding, temporary shadowing, implicit commits, identifier folding, unsupported syntax) to flag silent behavior changes before engine migrations.
+
+** TODO [#B] CLI ergonomics & isolated MCP wrapper
+Goal: reduce command-flag recall friction and integrate Occam cleanly into terminal and agent-assisted debugging without adding dependencies to ~lib:occam~ or ~exe:occam~.
+*** 1. Subcommand-friendly CLI surface (backward-compatible)
+- [ ] Add intuitive subcommands (~reduce~, ~lint~, ~slice~, ~deps~, ~explain~) in ~app/Options/Parser.hs~ while preserving existing flat-flag invocation (~occam FILE -d ...~), keeping ~config/dhall/OccamDefaults.dhall~ and ~CliChecks~ in sync.
+- [ ] Improve preflight and option validation errors with concise, runnable fix suggestions.
+*** 2. Thin MCP stdio server wrapper (isolated non-release package)
+- [ ] Expose ~reduce_sql~, ~lint_sql~, ~slice_sql~, and ~explain_slice~ via a minimal MCP stdio wrapper isolated outside ~occam.cabal~ (mirroring ~tui/occam-tui.cabal~), enforcing explicit timeouts and execution budgets on every reduction call.
+
 ** DONE [#A] Reduction Algorithm Visualization TUI & Structured Event Trace (Dev-Only, Non-Release)
 Goal: build an interactive terminal visualizer (~occam-tui~) to step through every reducer decision—statement slicing, dependency/barrier retention, semantic groups, closure/ddmin, audit, intra-statement byte-span rewrites, exact search bounds, early-rejection certificates, and concurrent ~--jobs > 1~ speculative windows—while keeping release builds (~exe:occam~, ~nix/package.nix~, ~.github/workflows/release.yml~) completely free of TUI dependencies.
 *** 1. Core Structured Trace Stream (~Occam.Trace~ in ~lib:occam~ + ~--trace-out~ hook)

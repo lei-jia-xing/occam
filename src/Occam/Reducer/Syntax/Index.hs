@@ -18,6 +18,7 @@ module Occam.Reducer.Syntax.Index (
     replaceIndexedUnit,
     selectSyntaxUnits,
     bucketCandidatesFrom,
+    unitBucketFirstMatchOrdinal,
     phaseCandidatesFrom,
     phaseCandidates,
     isPrimaryLiteralEdit,
@@ -276,6 +277,32 @@ selectSyntaxUnits selectedIds index = select 1 (fst (IntSet.split (indexUnitCoun
                 (before, present, later) = IntSet.splitMember mid wanted
                 after = if present then IntSet.insert mid later else later
 
+bucketCount :: Int -> SyntaxIndex -> Int
+bucketCount _ EmptySyntaxIndex = 0
+bucketCount key (IndexedUnit _ edits) = maybe 0 Seq.length (IntMap.lookup key edits)
+bucketCount key (IndexedUnits _ _ totals _ _) = IntMap.findWithDefault 0 key totals
+
+{- | Starting candidate ordinal of the first edit in 0-based statement
+@unitOrdinal@ within a single 'EditBucket' satisfying @predicate@ (evaluated
+at absolute source offsets).
+-}
+unitBucketFirstMatchOrdinal :: EditBucket -> Int -> (ParserEdit -> Bool) -> SyntaxIndex -> Maybe Int
+unitBucketFirstMatchOrdinal bucket unitOrdinal predicate =
+    go (fromEnum bucket) unitOrdinal 0
+    where
+        go _ _ _ EmptySyntaxIndex = Nothing
+        go key _ shift (IndexedUnit _ edits) = do
+            seqEdits <- IntMap.lookup key edits
+            let matches edit = predicate (if shift == 0 then edit else shiftParserEdit shift edit)
+            Seq.findIndexL matches seqEdits
+        go key pos shift (IndexedUnits _ _ _ left right)
+            | pos < leftCount = go key pos shift left
+            | otherwise =
+                (bucketCount key left +)
+                    <$> go key (pos - leftCount) (shift + indexDelta left) right
+            where
+                leftCount = indexUnitCount left
+
 bucketCandidatesFrom :: [EditBucket] -> SyntaxIndex -> Int -> [ParserEdit]
 bucketCandidatesFrom buckets index = visitBuckets buckets
     where
@@ -286,10 +313,6 @@ bucketCandidatesFrom buckets index = visitBuckets buckets
             where
                 key = fromEnum bucket
                 count = bucketCount key index
-
-        bucketCount _ EmptySyntaxIndex = 0
-        bucketCount key (IndexedUnit _ edits) = maybe 0 Seq.length (IntMap.lookup key edits)
-        bucketCount key (IndexedUnits _ _ totals _ _) = IntMap.findWithDefault 0 key totals
 
         visit _ _ _ EmptySyntaxIndex rest = rest
         visit key ordinal shift (IndexedUnit _ edits) rest =

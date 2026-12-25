@@ -601,4 +601,128 @@ checks =
                 (not (BSC.isInfixOf "e.v > 0" duckOn))
             duckVerdict <- duckdbContractOracleTimeout duckTimeoutMicros duckContract duckOn
             assertEqual "DuckDB output satisfies contract" OracleAccepted duckVerdict
+    , testCase "Bulk VALUES bisection restarts chunk search per statement in O(log n) calls" $ do
+        let rows =
+                BSC.intercalate "," [BSC.pack ("(" ++ show i ++ ")") | i <- [1 .. 256 :: Int]]
+            sql =
+                "CREATE TABLE t(x INT);\n"
+                    <> "INSERT INTO t VALUES "
+                    <> rows
+                    <> ";\n"
+                    <> "SELECT x FROM t WHERE x = 173;\n"
+        contract <- either (assertFailure . show) pure =<< generateSqliteContract sql
+        callsRef <- newIORef (0 :: Int)
+        pool <- outcomePool $ \cand -> do
+            modifyIORef' callsRef (+ 1)
+            sqliteContractOracle contract cand
+        let cfg =
+                (defaultReductionConfigFor SQLite)
+                    { reductionSlicing = False
+                    , reductionClosure = False
+                    , reductionUnrestricted = False
+                    , reductionIntraStatement = True
+                    }
+        reduced <- reduceSQLWithConfig cfg nullLogger pool sql
+        calls <- readIORef callsRef
+        assertEqual
+            "256-row VALUES collapses to the single surviving row"
+            "CREATE TABLE t(x INT);\nINSERT INTO t VALUES (173);\nSELECT x FROM t;\n"
+            reduced
+        assertBool
+            ("logarithmic oracle calls on 256-row VALUES (got " ++ show calls ++ ")")
+            (calls < 60)
+        -- Multi-statement control: earlier irreducible list is not re-probed when later VALUES bisects.
+        let twoStmtSql =
+                "SELECT 1, 2, 3;\nINSERT INTO t VALUES " <> rows <> ";\n"
+            acceptTwo cand =
+                BSC.isInfixOf "SELECT 1, 2, 3;" cand && BSC.isInfixOf "(173)" cand
+        twoCallsRef <- newIORef (0 :: Int)
+        twoPool <- outcomePool $ \cand -> do
+            modifyIORef' twoCallsRef (+ 1)
+            pure (if acceptTwo cand then OracleAccepted else OracleRejected)
+        twoReduced <- reduceSQLWithConfig cfg nullLogger twoPool twoStmtSql
+        twoCalls <- readIORef twoCallsRef
+        assertEqual
+            "later VALUES bisects while earlier list stays intact"
+            "SELECT 1, 2, 3;\nINSERT INTO t VALUES (173);\n"
+            twoReduced
+        assertBool
+            ("two-statement VALUES bisection stays logarithmic (got " ++ show twoCalls ++ ")")
+            (twoCalls < 50)
+    , testCase
+        "Deferred literal halving shrinks large numeric bounds and midpoint-straddling strings across dialects"
+        $ do
+            -- Large numeric bound requiring n >= 65 shrinks logarithmically across all 6 dialects.
+            let numSql = "SELECT f(1, 1000000);"
+                acceptNum prefix cand =
+                    case BSC.readInt (BSC.dropWhile (\c -> c < '0' || c > '9') (snd (BSC.breakSubstring ", " cand))) of
+                        Just (n, _) -> BSC.isInfixOf prefix cand && n >= 65
+                        Nothing -> False
+            forM_ [PostgreSQL, DuckDB, ClickHouse, MySQL, MariaDB, SQLite] \dialect -> do
+                callsRef <- newIORef (0 :: Int)
+                pool <- outcomePool $ \cand -> do
+                    modifyIORef' callsRef (+ 1)
+                    pure (if acceptNum "f(1, " cand then OracleAccepted else OracleRejected)
+                let cfg =
+                        (defaultReductionConfigFor dialect)
+                            { reductionSlicing = False
+                            , reductionClosure = False
+                            , reductionUnrestricted = False
+                            , reductionIntraStatement = True
+                            }
+                reduced <- reduceSQLWithConfig cfg nullLogger pool numSql
+                calls <- readIORef callsRef
+                assertEqual
+                    (show dialect ++ " shrinks 1000000 to 99")
+                    "SELECT f(1, 99);"
+                    reduced
+                assertBool
+                    (show dialect ++ " numeric halving stays bounded (got " ++ show calls ++ ")")
+                    (calls < 50)
+
+            -- Table-valued function numeric bound also shrinks on dialects with general TVF syntax.
+            let tvfSql = "SELECT * FROM generate_series(1, 1000000);"
+            forM_ [PostgreSQL, DuckDB, ClickHouse, SQLite] \dialect -> do
+                tvfCallsRef <- newIORef (0 :: Int)
+                pool <- outcomePool $ \cand -> do
+                    modifyIORef' tvfCallsRef (+ 1)
+                    pure (if acceptNum "generate_series(1, " cand then OracleAccepted else OracleRejected)
+                let cfg =
+                        (defaultReductionConfigFor dialect)
+                            { reductionSlicing = False
+                            , reductionClosure = False
+                            , reductionUnrestricted = False
+                            , reductionIntraStatement = True
+                            }
+                reduced <- reduceSQLWithConfig cfg nullLogger pool tvfSql
+                tvfCalls <- readIORef tvfCallsRef
+                assertEqual
+                    (show dialect ++ " TVF shrinks 1000000 to 99")
+                    "SELECT * FROM generate_series(1, 99);"
+                    reduced
+                assertBool
+                    (show dialect ++ " TVF numeric halving stays bounded (got " ++ show tvfCalls ++ ")")
+                    (tvfCalls < 25)
+
+            -- 1024-byte string with trigger straddling midpoint collapses in O(log n) calls.
+            let longStr = BSC.replicate 700 'a' <> "CRASH" <> BSC.replicate 319 'b'
+                strSql = "SELECT '" <> longStr <> "';"
+            strCallsRef <- newIORef (0 :: Int)
+            strPool <- outcomePool $ \cand -> do
+                modifyIORef' strCallsRef (+ 1)
+                pure (if BSC.isInfixOf "CRASH" cand then OracleAccepted else OracleRejected)
+            let strCfg =
+                    (defaultReductionConfigFor MySQL)
+                        { reductionSlicing = False
+                        , reductionClosure = False
+                        , reductionUnrestricted = False
+                        , reductionIntraStatement = True
+                        }
+            strReduced <- reduceSQLWithConfig strCfg nullLogger strPool strSql
+            strCalls <- readIORef strCallsRef
+            assertBool
+                ("string reduced below 25 bytes, got: " ++ BSC.unpack strReduced)
+                (BS.length strReduced < 25)
+            assertBool "trigger preserved" (BSC.isInfixOf "CRASH" strReduced)
+            assertBool ("string halving stays logarithmic (got " ++ show strCalls ++ ")") (strCalls < 40)
     ]

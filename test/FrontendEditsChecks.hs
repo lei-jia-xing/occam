@@ -40,6 +40,9 @@ tests =
         , testCase "VALUES rows and data types keep exact AST boundaries" testValuesAndTypes
         , testCase "chunked list edits delete contiguous VALUES rows before singles" testChunkedValuesRows
         , testCase "chunked list edits carry comments and preserve Unicode and CRLF" testChunkedCommentsCrlf
+        , testCase
+            "deferred literal shrink edits preserve numeric scale, UTF-8, and dialect escapes"
+            testLiteralShrinkEdits
         , testCase "clause edits use full clause boundaries" testClauseBoundaries
         , testCase "clause and scalar subquery edits cover parentheses" testParenthesesAndSubquery
         , testCase "MariaDB nested ROWS EXAMINED suppresses edits even without semantics" $ do
@@ -1431,3 +1434,46 @@ testDialectSpecificEdgeCases = do
     assertBool
         "SQLite CURRENT_ROLE is not treated as a niladic built-in"
         (not (any ((== editLabelText L.simplifyFunctionLiteral) . parserEditLabel) sqliteRoleEdits))
+
+testLiteralShrinkEdits :: IO ()
+testLiteralShrinkEdits = do
+    -- Large unsigned decimal integers emit strictly shorter deferred scale steps.
+    let numSql = "SELECT 1000000, 42, 007, 3.14;"
+    (_, numEdits) <- firstUnitEdits PostgreSQL False numSql
+    let numShrinks = filter ((== editLabelText L.shrinkLiteral) . parserEditLabel) numEdits
+    assertEqual
+        "only multi-digit integer >= 100 emits shrink-literal edits"
+        ["100", "100000", "999999"]
+        (map parserEditReplacement numShrinks)
+    assertBool "all numeric shrink edits are deferred low-yield" (all parserEditLowYield numShrinks)
+    forM_ numShrinks \e -> applyEdit numSql e >>= assertReparses PostgreSQL numSql (parserEditLabel e)
+
+    -- Long plain strings with UTF-8 and doubled quotes never split a codepoint or escape pair.
+    let utf8Sql = encodeUtf8 "SELECT 'café''alpha''beta''gamma';"
+    forM_ [PostgreSQL, SQLite, DuckDB, MySQL, MariaDB, ClickHouse] \dialect -> do
+        (_, edits) <- firstUnitEdits dialect False utf8Sql
+        let shrinks = filter ((== editLabelText L.shrinkLiteral) . parserEditLabel) edits
+        assertBool (show dialect ++ " emits string shrink edits") (not (null shrinks))
+        assertBool (show dialect ++ " marks string shrink edits low-yield") (all parserEditLowYield shrinks)
+        forM_ shrinks \e -> do
+            cand <- applyEdit utf8Sql e
+            assertBool "strict shrink" (BS.length cand < BS.length utf8Sql)
+            assertReparses dialect utf8Sql (parserEditLabel e) cand
+
+    -- Backslash-escaping dialects keep \' and \\ pairs atomic when splitting strings.
+    let escapedSql = "SELECT 'a\\'b\\'c\\'d\\'e\\'f\\'g\\'h';"
+    forM_ [MySQL, MariaDB, ClickHouse] \dialect -> do
+        (_, edits) <- firstUnitEdits dialect False escapedSql
+        let shrinks = filter ((== editLabelText L.shrinkLiteral) . parserEditLabel) edits
+        assertBool (show dialect ++ " emits escaped-string shrink edits") (not (null shrinks))
+        forM_ shrinks \e -> applyEdit escapedSql e >>= assertReparses dialect escapedSql (parserEditLabel e)
+
+    -- Short strings and non-plain string forms emit no shrink-literal edits.
+    forM_
+        [ (PostgreSQL, "SELECT 'short', E'escaped\\nstring\\nlong', $$dollar_quoted_long_string$$;")
+        , (SQLite, "SELECT 'short', X'0102030405060708090a';")
+        ]
+        \(dialect, sql) -> do
+            (_, edits) <- firstUnitEdits dialect False sql
+            let shrinks = filter ((== editLabelText L.shrinkLiteral) . parserEditLabel) edits
+            assertEqual (show dialect ++ " skips short/non-plain strings") [] shrinks

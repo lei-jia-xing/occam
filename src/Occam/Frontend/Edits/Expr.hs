@@ -10,10 +10,13 @@ module Occam.Frontend.Edits.Expr (
 ) where
 
 import Control.Monad (forM_, guard, when)
+import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable (traverse_)
 import Data.Maybe (catMaybes, isJust, isNothing)
+import Data.Vector.Unboxed qualified as VU
+import Data.Word (Word8)
 import Occam.Facts (ClauseTier (..), EditTier (..), ExprTier (..), ParserEditCategory (..))
 import Occam.Frontend.AST.Expr qualified as AST
 import Occam.Frontend.AST.Query qualified as AST
@@ -48,7 +51,11 @@ import Occam.Frontend.Edits.Tokens (
 import Occam.Frontend.Lexer (LiteralKind (..), Token (..))
 import Occam.Frontend.Span (ByteSpan (..), Located (..))
 import Occam.Parser.Builtins (isDialectNiladicBuiltin)
-import Occam.Parser.Dialect (DialectProfile (dialectEdit, dialectGrammar), EditProfile (..))
+import Occam.Parser.Dialect (
+    DialectProfile (dialectEdit, dialectGrammar, dialectLexical),
+    EditProfile (..),
+    LexicalProfile (lexBackslashEscapesInSingleQuote),
+ )
 
 -- | Compute the source byte range @(start, end)@ for expressions supported by Rust's @expression_source_span@.
 exprSpan :: AnalysisContext -> TokenIndex -> Located AST.Expr -> Maybe (Int, Int)
@@ -183,6 +190,125 @@ addScalarEdit sp isString = do
 isStringLiteral :: AST.Literal -> Bool
 isStringLiteral lit =
     AST.literalKind lit `elem` [LitString, LitUnicodeString] || BS.isPrefixOf "'" (AST.literalRaw lit)
+
+{- | Emit deferred logarithmic shrinking edits for large positive decimal integers
+and long plain single-quoted string literals when direct replacement with @0@,
+@1@, or @''@ fails. Every emitted candidate strictly reduces byte length and
+stays syntactically valid under the active dialect's string-escaping rules.
+-}
+addLiteralShrinkEdits :: AST.Literal -> ByteSpan -> EditM ()
+addLiteralShrinkEdits lit sp = do
+    ctx <- askCtx
+    let (start, end) = absTuple ctx sp
+        !len = end - start
+        raw = AST.literalRaw lit
+        allowBackslash = lexBackslashEscapesInSingleQuote (dialectLexical (ctxProfile ctx))
+        (isStr, candidates) = case AST.literalKind lit of
+            LitNumber -> (False, numericShrinkCandidates raw)
+            LitString -> (True, stringShrinkCandidates allowBackslash raw)
+            _ -> (False, [])
+    forM_ candidates \repl ->
+        when (BS.length repl < len) $
+            addEditBytesWithFlags start end repl EditLiteral TierDefault L.shrinkLiteral isStr True
+
+numericShrinkCandidates :: ByteString -> [ByteString]
+numericShrinkCandidates raw
+    | d >= 3
+    , BS.index raw 0 /= 48
+    , BS.all isAsciiDigit raw =
+        dedupShort [pow10 halfLen, pow10 prevLen, BS.replicate prevLen 57]
+    | otherwise = []
+    where
+        !d = BS.length raw
+        !halfLen = max 2 (d `div` 2)
+        !prevLen = d - 1
+        pow10 n = BS.cons 49 (BS.replicate (n - 1) 48)
+        isAsciiDigit w = w >= 48 && w <= 57
+        dedupShort [] = []
+        dedupShort (x : xs) = x : dedupShort (filter (/= x) xs)
+
+stringShrinkCandidates :: Bool -> ByteString -> [ByteString]
+stringShrinkCandidates allowBackslash raw
+    | rawLen >= 2
+    , BS.index raw 0 == 39
+    , BS.index raw (rawLen - 1) == 39 =
+        let inner = BS.take (rawLen - 2) (BS.drop 1 raw)
+         in case stringAtomEnds allowBackslash inner of
+                Just ends
+                    | let !atomCount = VU.length ends
+                    , atomCount >= 8 ->
+                        let !mid = atomCount `div` 2
+                            !q1 = atomCount `div` 4
+                            !q3 = atomCount - q1
+                            !midByte = VU.unsafeIndex ends (mid - 1)
+                            !q1Byte = VU.unsafeIndex ends (q1 - 1)
+                            !q3Byte = VU.unsafeIndex ends (q3 - 1)
+                            !firstHalf = quote (BS.take midByte inner)
+                            !secondHalf = quote (BS.drop midByte inner)
+                            !dropLeadQuarter = quote (BS.drop q1Byte inner)
+                            !dropTrailQuarter = quote (BS.take q3Byte inner)
+                         in dedupBytes [firstHalf, secondHalf, dropLeadQuarter, dropTrailQuarter]
+                _ -> []
+    | otherwise = []
+    where
+        !rawLen = BS.length raw
+        quote bytes = BS.cons 39 (BS.snoc bytes 39)
+        dedupBytes [] = []
+        dedupBytes (x : xs) = x : dedupBytes (filter (/= x) xs)
+
+stringAtomEnds :: Bool -> ByteString -> Maybe (VU.Vector Int)
+stringAtomEnds allowBackslash inner = VU.fromList . reverse <$> go 0 []
+    where
+        !len = BS.length inner
+        go !i acc
+            | i >= len = Just acc
+            | otherwise = case BS.index inner i of
+                39 ->
+                    if i + 1 < len && BS.index inner (i + 1) == 39
+                        then go (i + 2) (i + 2 : acc)
+                        else Nothing
+                92
+                    | allowBackslash ->
+                        if i + 1 >= len
+                            then Nothing
+                            else do
+                                !w <- utf8CharWidth inner (i + 1)
+                                let !next = i + 1 + w
+                                go next (next : acc)
+                _ -> do
+                    !w <- utf8CharWidth inner i
+                    let !next = i + w
+                    go next (next : acc)
+
+utf8CharWidth :: ByteString -> Int -> Maybe Int
+utf8CharWidth bs !i
+    | i >= len = Nothing
+    | b0 < 0x80 = Just 1
+    | b0 >= 0xC2 && b0 <= 0xDF =
+        if i + 1 < len && isCont (BS.index bs (i + 1)) then Just 2 else Nothing
+    | b0 >= 0xE0 && b0 <= 0xEF =
+        if i + 2 < len
+            && isCont (BS.index bs (i + 1))
+            && isCont (BS.index bs (i + 2))
+            && not (b0 == 0xE0 && BS.index bs (i + 1) < 0xA0)
+            && not (b0 == 0xED && BS.index bs (i + 1) > 0x9F)
+            then Just 3
+            else Nothing
+    | b0 >= 0xF0 && b0 <= 0xF4 =
+        if i + 3 < len
+            && isCont (BS.index bs (i + 1))
+            && isCont (BS.index bs (i + 2))
+            && isCont (BS.index bs (i + 3))
+            && not (b0 == 0xF0 && BS.index bs (i + 1) < 0x90)
+            && not (b0 == 0xF4 && BS.index bs (i + 1) > 0x8F)
+            then Just 4
+            else Nothing
+    | otherwise = Nothing
+    where
+        !len = BS.length bs
+        !b0 = BS.index bs i
+        isCont :: Word8 -> Bool
+        isCont b = (b .&. 0xC0) == 0x80
 
 -- | Emit window specification clause and list edits for an inline @OVER (...)@ window.
 windowSpecEdits :: AST.WindowSpec -> Int -> EditM ()
@@ -470,7 +596,9 @@ visitExpr visitQuery expr@(L sp node) = do
                     addExprEdit AggressiveExpr start end repl L.simplifyFunctionLiteral
             visitExpr visitQuery inner
             visitExpr visitQuery tyExpr
-        AST.ExprLiteral lit -> addScalarEdit sp (isStringLiteral lit)
+        AST.ExprLiteral lit -> do
+            addScalarEdit sp (isStringLiteral lit)
+            addLiteralShrinkEdits lit sp
         AST.ExprNull -> addScalarEdit sp False
         AST.ExprBoolean _ -> addScalarEdit sp False
         AST.ExprParam AST.ParamPositional _ -> addScalarEdit sp False
