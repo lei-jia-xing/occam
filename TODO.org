@@ -11,7 +11,7 @@
 - [Stateless Execution] Every invocation is self-contained and leaves no hidden disk state or cross-run cache files behind.
 
 * Active Tasks
-** TODO [#A] Issue-ready reduction: bulk data shrinking, verified anonymization & stall diagnostics
+** DONE [#A] Issue-ready reduction: bulk data shrinking, verified anonymization & stall diagnostics
 Goal: make reduced SQL directly usable in bug reports across all six dialects and explain what blocked reduction when shrink progress stalls, strictly staying stateless and preserving exact byte-span edits and oracle verification.
 *** 1. Logarithmic shrinking for bulk ~VALUES~ and large literals
 - [X] Restart coarse-to-fine list bisection on the matching list kind inside the edited statement in ~Occam.Reducer.Syntax.{Index,Execute}~ (~unitBucketFirstMatchOrdinal~ + ~restartOrdinalForEdit~) after accepting a ~-chunk~ edit, keeping earlier statements and unrelated lists untouched. On a 256-row SQLite ~INSERT INTO t VALUES ...~ control, reduction collapsed ~1.5 KB → 68 B~ (-95.5%) in 31 oracle attempts (~<0.1s~).
@@ -22,30 +22,18 @@ Goal: make reduced SQL directly usable in bug reports across all six dialects an
 *** 3. Actionable barrier & stall diagnostics on ~stderr~
 - [X] Added ~collectGlobalBarriers~ and ~buildStallDiagnostics~ in ~Occam.StaticAnalysis~ plus styled ~Barrier~/~Hint~ finish notes in ~Occam.UI~ and ~app/Runner.hs~. When reduction stalls (<25% shrink), exhausts budget, or retains conservative global fences, ~stderr~ names the blocking statement ID(s), 1-based line number(s), and ~BarrierReason~ alongside exact next-step flags (~--explain-slice ROOT:STMT~, ~--scope syntax~, ~--dialect~, ~--budget~ / ~--max-oracle-executions~), while staying silent on minimal/high-shrink runs, ~--quiet~, and ~--log-format json~. Verified with unit + CLI tests (2,668 / 2,668 passing).
 
-** TODO [#A] Six-dialect stateless oracle ergonomics & fast server resets
+** TODO [#A] Six-dialect stateless oracle ergonomics
 Goal: reduce wrapper friction across all six supported DBMSes while staying completely stateless, preserving the existing ~--oracle~ / ~--reset~ contract, and keeping ~exe:occam~ free of extra runtime bloat.
 *** 1. Declarative local CLI error/signal matching across all six DBMSes
 - [ ] Add a declarative error/signal matching preset (~--match-error REGEX~ / ~--match-signal~) over local engine CLIs (~sqlite3~, ~duckdb~, ~psql~, ~mysql~, ~mariadb~, ~clickhouse-client~), reusing ~Occam.Harness.Evidence~ anti-spoofing rules so SQL literals cannot forge verdicts.
-*** 2. Static-aware fast-path reset for server DBMSes (~occam-harness reset~)
-- [ ] Use frontend ~SemanticFacts~ to identify non-crashing candidates without implicit-commit DDL or persistent global session mutations, allowing an opt-in ~ROLLBACK~ fast path before falling back to ~DROP~/~CREATE DATABASE~; measure wall-time savings on PostgreSQL, MySQL, and MariaDB.
 
-** TODO [#B] Multi-file migration linting, SARIF output & cross-dialect risk audit
+** DONE [#B] Multi-file migration linting & SARIF output
 Goal: make ~Occam.StaticAnalysis~ practical in everyday CI and schema reviews without requiring a live shadow database.
 *** 1. Multi-file ordered migration replay (~--lint~ / ~--slice~)
 - [X] Added natural-order multi-file and directory expansion (~expandMigrationInputs~) plus ~--only FILE~ target scoping (~selectLintTargets~, ~analyzeStaticRisksMulti~, ~staticSliceMultiSQL~) in ~Occam.StaticAnalysis~ and ~app/{Options,Options/Parser,Output,Runner}.hs~. Directories expand in lexicographical ~*.sql~ order, live catalog and transaction state carry across migrations, ~--lint text|json|sarif~ emits file-qualified locations and per-file SARIF URIs scoped to ~--only~ targets, and ~--slice~ emits exact original bytes with dialect-valid ~-- source:~ headers and ~--line FILE:LINE~ support. Verified with unit + CLI tests (2,672 / 2,672 passing).
 *** 2. CI output & high-signal migration checks
 - [X] Added ~--lint sarif~ (SARIF v2.1.0) in ~Occam.StaticAnalysis~ (~renderLintSarif~) and wired ~LintSARIF~ in ~app/Options*~ / ~app/Output.hs~ / ~README.md~ alongside ~text~ and ~json~, mapping severities to SARIF ~error~/~warning~/~note~, recording normalized artifact URIs, exact 1-based line/column + UTF-8 byte regions, rule descriptors, and ~unmodeled_statements~ run properties. Verified with unit + CLI tests (2,669 / 2,669 passing).
 - [X] Extended ~DependentKind~ / ~collectLiveDependents~ in ~Occam.Dependency~ with ~DepPartition~ and ~DepInheritance~ (respecting ~ALTER TABLE ONLY~ and co-dropped parent+child), and expanded ~destructiveTargets~ in ~Occam.StaticAnalysis~ with ~DestructiveDetachPartition~ (~DETACH PARTITION~), ~DestructiveDetachInherit~ (~NO INHERIT~), and ~DestructivePurgeHistory~ (MariaDB ~DELETE HISTORY~). Verified cross-file ~SET autocommit = 0~ implicit DDL commits and all new lint checks (2,673 / 2,673 passing).
-*** 3. Cross-dialect semantic portability audit (~--audit-target DIALECT~)
-- [ ] Compare modeled ~GrammarProfile~ and ~SemanticsProfile~ behavior between source and target dialects (view binding, temporary shadowing, implicit commits, identifier folding, unsupported syntax) to flag silent behavior changes before engine migrations.
-
-** TODO [#B] CLI ergonomics & isolated MCP wrapper
-Goal: reduce command-flag recall friction and integrate Occam cleanly into terminal and agent-assisted debugging without adding dependencies to ~lib:occam~ or ~exe:occam~.
-*** 1. Subcommand-friendly CLI surface (backward-compatible)
-- [ ] Add intuitive subcommands (~reduce~, ~lint~, ~slice~, ~deps~, ~explain~) in ~app/Options/Parser.hs~ while preserving existing flat-flag invocation (~occam FILE -d ...~), keeping ~config/dhall/OccamDefaults.dhall~ and ~CliChecks~ in sync.
-- [ ] Improve preflight and option validation errors with concise, runnable fix suggestions.
-*** 2. Thin MCP stdio server wrapper (isolated non-release package)
-- [ ] Expose ~reduce_sql~, ~lint_sql~, ~slice_sql~, and ~explain_slice~ via a minimal MCP stdio wrapper isolated outside ~occam.cabal~ (mirroring ~tui/occam-tui.cabal~), enforcing explicit timeouts and execution budgets on every reduction call.
 
 ** DONE [#A] Reduction Algorithm Visualization TUI & Structured Event Trace (Dev-Only, Non-Release)
 Goal: build an interactive terminal visualizer (~occam-tui~) to step through every reducer decision—statement slicing, dependency/barrier retention, semantic groups, closure/ddmin, audit, intra-statement byte-span rewrites, exact search bounds, early-rejection certificates, and concurrent ~--jobs > 1~ speculative windows—while keeping release builds (~exe:occam~, ~nix/package.nix~, ~.github/workflows/release.yml~) completely free of TUI dependencies.
