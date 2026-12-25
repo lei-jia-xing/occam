@@ -24,13 +24,14 @@ import Control.Monad (filterM, forM_, unless, when)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
-import Data.Char (GeneralCategory (Format), generalCategory, isControl, toLower)
+import Data.Char (GeneralCategory (Format), generalCategory, isControl, isDigit, toLower)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
-import Data.List (sort)
+import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Sequence qualified as Seq
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -535,7 +536,9 @@ lintStaticSQL logger dialect rawInputs onlyFiles fmt outPath = do
     when (summaryErrors (lintSummary report) > 0) exitFailure
 
 expandMigrationInputs :: Logger -> [FilePath] -> IO [FilePath]
-expandMigrationInputs logger inputs = concat <$> traverse expandOne inputs
+expandMigrationInputs logger inputs = do
+    expanded <- concat <$> traverse expandOne inputs
+    dedupCanonical expanded
     where
         expandOne "-" = pure ["-"]
         expandOne path = do
@@ -543,12 +546,39 @@ expandMigrationInputs logger inputs = concat <$> traverse expandOne inputs
             if not isDir
                 then pure [path]
                 else do
-                    names <- sort <$> listDirectory path
+                    names <- sortOn naturalKey <$> listDirectory path
                     let sqlPaths = [path </> name | name <- names, map toLower (takeExtension name) == ".sql"]
                     files <- filterM doesFileExist sqlPaths
                     when (null files) $
                         failCliPath logger ("directory contains no .sql files: " <> T.pack path)
                     pure files
+
+        dedupCanonical = go Set.empty []
+            where
+                go _ acc [] = pure (reverse acc)
+                go seen acc ("-" : rest)
+                    | Set.member "-" seen = go seen acc rest
+                    | otherwise = go (Set.insert "-" seen) ("-" : acc) rest
+                go seen acc (p : rest) = do
+                    canon <- canonicalizePath p
+                    if Set.member canon seen
+                        then go seen acc rest
+                        else go (Set.insert canon seen) (p : acc) rest
+
+data NatChunk = NatText !String | NatNum !Integer
+    deriving (Eq, Ord)
+
+naturalKey :: String -> ([NatChunk], String)
+naturalKey s = (chunks s, s)
+    where
+        chunks [] = []
+        chunks str@(c : _)
+            | isDigit c =
+                let (ds, rest) = span isDigit str
+                 in NatNum (read ds) : chunks rest
+            | otherwise =
+                let (ts, rest) = break isDigit str
+                 in NatText (map toLower ts) : chunks rest
 
 readMigrationFiles ::
     Logger ->

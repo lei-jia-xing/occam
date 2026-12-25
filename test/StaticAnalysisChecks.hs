@@ -1745,6 +1745,36 @@ tests =
                             "message cites cross-file opener"
                             ("opened at 001_tx.sql:#1" `T.isInfixOf` findingMessage f)
                     other -> assertFailure ("expected single cross-file implicit commit finding, got " ++ show other)
+                -- Wrong-directory query must not fall back to matching another directory's basename.
+                assertBool
+                    "wrong directory --only does not match basename in another dir"
+                    ( case selectLintTargets
+                        ["other/001_tx.sql"]
+                        [ MigrationFile "dir_a/001_tx.sql" txSQL (parsedUnits ptx) False
+                        , MigrationFile "dir_b/002_ddl.sql" ddlSQL (parsedUnits pddl) False
+                        ] of
+                        Left _ -> True
+                        Right _ -> False
+                    )
+                -- Multi-file related_statements must not leak global statement IDs across files.
+                let multiTx = "BEGIN;\nSELECT 1;\n"
+                    multiDdl = "BEGIN;\nCREATE TABLE t2 (id INT);\n"
+                pmt <- parseOrFail MySQL multiTx
+                pmd <- parseOrFail MySQL multiDdl
+                let multiReport =
+                        analyzeStaticRisksMulti
+                            MySQL
+                            (parsedInitialSession pmt)
+                            [ MigrationFile "001_tx.sql" multiTx (parsedUnits pmt) False
+                            , MigrationFile "002_ddl.sql" multiDdl (parsedUnits pmd) True
+                            ]
+                case lintFindings multiReport of
+                    [f] ->
+                        assertEqual
+                            "same-file opener uses local statement id, not global id 3"
+                            [1]
+                            (findingRelatedStatements f)
+                    other -> assertFailure ("expected single implicit-commit finding, got " ++ show other)
         , testCase
             "staticSliceMultiSQL slices across ordered files with exact bytes and file-qualified lines"
             $ do

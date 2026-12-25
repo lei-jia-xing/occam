@@ -31,13 +31,14 @@ module Occam.StaticAnalysis (
 import Data.Aeson (ToJSON (..), Value, object, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Char (isAlpha, isAscii, isAsciiLower, isAsciiUpper, isDigit)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.List (isSuffixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, mapMaybe)
+import Data.Maybe (mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -45,6 +46,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Vector (Vector)
 import Data.Vector qualified as V
+import Numeric (showHex)
 import Occam.Core.Schema (
     AlterDomainDef (alterDomainTarget),
     AlterStatisticsDef (alterStatsTarget),
@@ -439,22 +441,23 @@ staticSliceMultiSQL dialect initialSession files direction lineRefs objects = do
     lineRoots <- resolveLineRoots
     objectRoots <- resolveObjectRoots
     let allRoots = IntSet.union lineRoots objectRoots
+        keptGlobal = case direction of
+            SliceBackward -> backwardSliceManyFast allRoots relaxedGraph
+            SliceForward -> forwardSliceMany allRoots relaxedGraph
         (keptByFile, combinedSQL) = case fileEntries of
             [(_, mf, pairs)] ->
-                let (keptStmts, sliced) =
-                        staticSliceSQL (mfBytes mf) (map snd pairs) relaxedGraph direction allRoots
-                    keptEntries = [(mfPath mf, keptStmts, sliced) | not (null keptStmts)]
+                let keptEntries = maybe [] pure (sliceEntry keptGlobal (0 :: Int, mf, pairs))
+                    sliced = case keptEntries of
+                        [(_, _, chunk)] -> chunk
+                        _ -> BS.empty
                  in (keptEntries, sliced)
             _ ->
-                let keptGlobal = case direction of
-                        SliceBackward -> backwardSliceManyFast allRoots relaxedGraph
-                        SliceForward -> forwardSliceMany allRoots relaxedGraph
-                    entries = mapMaybe (sliceEntry keptGlobal) fileEntries
+                let entries = mapMaybe (sliceEntry keptGlobal) fileEntries
                     combined =
                         BS.intercalate
                             "\n"
                             [ "-- source: "
-                                <> TE.encodeUtf8 (displayFileLabel path)
+                                <> TE.encodeUtf8 (sanitizeHeaderLabel (displayFileLabel path))
                                 <> "\n"
                                 <> ensureTrailingNewline chunk
                             | (path, _, chunk) <- entries
@@ -470,12 +473,13 @@ staticSliceMultiSQL dialect initialSession files direction lineRefs objects = do
         sqliteRollbackNotes =
             if direction == SliceBackward
                 then
-                    [ detail
-                    | (sid, actions) <- Map.toList barriers
-                    , possibleSqliteRollbackBarrier `elem` actions
-                    , isJust (IntSet.lookupGE (unStatementId sid) allRoots)
-                    , Just detail <- [barrierDetail possibleSqliteRollbackBarrier]
-                    ]
+                    dedupOrd
+                        [ detail
+                        | (sid, actions) <- Map.toList barriers
+                        , IntSet.member (unStatementId sid) keptGlobal
+                        , possibleSqliteRollbackBarrier `elem` actions
+                        , Just detail <- [barrierDetail possibleSqliteRollbackBarrier]
+                        ]
                 else []
     Right
         MultiSliceResult
@@ -568,22 +572,36 @@ matchIndexedFile flagName query entries =
     case exactMatches of
         [hit] -> Right hit
         _ : _ : _ -> Left (flagName <> " file is ambiguous across inputs: " <> query)
-        [] -> case basenameMatches of
-            [hit] -> Right hit
-            [] -> Left (flagName <> " file not found in inputs: " <> query)
-            _ : _ : _ ->
-                Left (flagName <> " file is ambiguous across inputs: " <> query <> " (use full path)")
+        []
+            | hasPathSep -> Left (flagName <> " file not found in inputs: " <> query)
+            | otherwise -> case basenameMatches of
+                [hit] -> Right hit
+                [] -> Left (flagName <> " file not found in inputs: " <> query)
+                _ : _ : _ ->
+                    Left (flagName <> " file is ambiguous across inputs: " <> query <> " (use full path)")
     where
         normQuery = normalizeFileKey query
         baseQuery = takeFileName (T.unpack normQuery)
+        hasPathSep = normQuery /= T.pack baseQuery
         exactMatches = filter (\(_, mf, _) -> normalizeFileKey (mfPath mf) == normQuery) entries
         basenameMatches =
             filter (\(_, mf, _) -> takeFileName (T.unpack (normalizeFileKey (mfPath mf))) == baseQuery) entries
 
 normalizeFileKey :: Text -> Text
-normalizeFileKey raw = stripDotSlash (T.replace "\\" "/" raw)
+normalizeFileKey raw
+    | raw == "stdin" || raw == "-" = "-"
+    | otherwise = collapse (T.replace "\\" "/" raw)
     where
+        collapse t =
+            let cleaned = stripDotSlash (T.replace "/./" "/" (collapseSlashes t))
+             in if cleaned == t then cleaned else collapse cleaned
+        collapseSlashes t =
+            let t' = T.replace "//" "/" t
+             in if t' == t then t' else collapseSlashes t'
         stripDotSlash t = maybe t stripDotSlash (T.stripPrefix "./" t)
+
+sanitizeHeaderLabel :: Text -> Text
+sanitizeHeaderLabel = T.map (\c -> if c == '\n' || c == '\r' then ' ' else c)
 
 displayFileLabel :: Text -> Text
 displayFileLabel path
@@ -636,6 +654,7 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
                             sidInt
                             formatSingleOpener
                             formatSingleRef
+                            id
                             unit
                             graph
                             relaxedGraph
@@ -669,6 +688,13 @@ analyzeStaticRisksMulti dialect initialSession files =
         relaxedGraph = buildRelaxedGraph initialSession globalStmts graph
         targetOrigins = [(gid, origin) | (gid, origin) <- IntMap.toAscList origins, soIsTarget origin]
 
+        localRelated origin gids =
+            [ soLocalStatementId other
+            | otherGid <- gids
+            , Just other <- [IntMap.lookup otherGid origins]
+            , soFileIndex other == soFileIndex origin
+            ]
+
         formatRef origin otherGid = case IntMap.lookup otherGid origins of
             Just other
                 | soFileIndex other == soFileIndex origin ->
@@ -680,13 +706,10 @@ analyzeStaticRisksMulti dialect initialSession files =
         formatOpener origin openGid = case IntMap.lookup openGid origins of
             Just other
                 | soFileIndex other == soFileIndex origin ->
-                    " opened at statement #" <> T.pack (show (soLocalStatementId other))
+                    " opened at statement " <> formatRef origin openGid
                 | otherwise ->
-                    " opened at "
-                        <> displayFileLabel (soFilePath other)
-                        <> ":#"
-                        <> T.pack (show (soLocalStatementId other))
-            Nothing -> " opened at statement #" <> T.pack (show openGid)
+                    " opened at " <> formatRef origin openGid
+            Nothing -> " opened at statement " <> formatRef origin openGid
 
         findings =
             concatMap
@@ -698,6 +721,7 @@ analyzeStaticRisksMulti dialect initialSession files =
                         gid
                         (formatOpener origin)
                         (formatRef origin)
+                        (localRelated origin)
                         (soLocalUnit origin)
                         graph
                         relaxedGraph
@@ -742,13 +766,14 @@ buildUnitFindings ::
     Int ->
     (Int -> Text) ->
     (Int -> Text) ->
+    ([Int] -> [Int]) ->
     StatementUnit ->
     DependencyGraph ->
     DependencyGraph ->
     Map StatementId (Maybe StatementId) ->
     Map StatementId [LiveDependent] ->
     [StaticFinding]
-buildUnitFindings mFile source localSid globalSid formatOpener formatRef unit graph relaxedGraph implicitCommits liveDependents =
+buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRelated unit graph relaxedGraph implicitCommits liveDependents =
     parseFindings ++ implicitCommitFindings ++ destructiveFindings
     where
         stmt = unitStatement unit
@@ -771,7 +796,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef unit gr
         implicitCommitFindings = case Map.lookup globalStmtId implicitCommits of
             Nothing -> []
             Just opener ->
-                let related = maybe [] (pure . unStatementId) opener
+                let related = mapRelated (maybe [] (pure . unStatementId) opener)
                     openerText = case opener of
                         Just (StatementId openId) -> formatOpener openId
                         Nothing -> " (active transaction or autocommit disabled)"
@@ -796,20 +821,21 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef unit gr
             | d <- Map.findWithDefault [] globalStmtId liveDependents
             ]
         destructiveFindings =
-            [ mkDestructiveFinding stmtLoc formatRef kind targets actions liveObjs dependents
+            [ mkDestructiveFinding stmtLoc formatRef mapRelated kind targets actions liveObjs dependents
             | (kind, targets, actions) <- concatMap destructiveTargets ops
             ]
 
 mkDestructiveFinding ::
     FindingLocation ->
     (Int -> Text) ->
+    ([Int] -> [Int]) ->
     DestructiveKind ->
     [Name] ->
     [BreakingAlter] ->
     [DependentObject] ->
     [Int] ->
     StaticFinding
-mkDestructiveFinding loc formatRef kind targets actions liveObjs dependents =
+mkDestructiveFinding loc formatRef mapRelated kind targets actions liveObjs dependents =
     StaticFinding
         { findingSeverity = severity
         , findingCode = "destructive-ddl"
@@ -818,7 +844,7 @@ mkDestructiveFinding loc formatRef kind targets actions liveObjs dependents =
         , findingLocation = loc
         , findingTargets = targetTexts
         , findingDependents = liveObjs
-        , findingRelatedStatements = dependents
+        , findingRelatedStatements = mapRelated dependents
         }
     where
         severity =
@@ -932,6 +958,7 @@ renderLintSarif rawArtifactUri LintReport {..} =
                                     , "rules" .= sarifRules
                                     ]
                             ]
+                    , "columnKind" .= ("unicodeCodePoints" :: Text)
                     , "results" .= map findingToSarif lintFindings
                     , "properties"
                         .= object
@@ -947,15 +974,17 @@ renderLintSarif rawArtifactUri LintReport {..} =
     where
         artifactUri = normalizeSarifUri rawArtifactUri
         knownRuleIds = Set.fromList (map fst builtinSarifRules)
-        extraRuleIds =
-            dedupOrd
-                [ findingCode f
-                | f <- lintFindings
-                , not (Set.member (findingCode f) knownRuleIds)
-                ]
+        extraRulePairs =
+            Map.toAscList $
+                Map.fromListWith
+                    min
+                    [ (findingCode f, findingSeverity f)
+                    | f <- lintFindings
+                    , not (Set.member (findingCode f) knownRuleIds)
+                    ]
         sarifRules =
             map mkBuiltinRule builtinSarifRules
-                ++ map (\rid -> mkRule rid ("Static SQL finding: " <> rid) ("warning" :: Text)) extraRuleIds
+                ++ map (\(rid, sev) -> mkRule rid ("Static SQL finding: " <> rid) (sarifLevel sev)) extraRulePairs
         mkBuiltinRule (rid, (desc, lvl)) = mkRule rid desc lvl
         mkRule rid desc lvl =
             object
@@ -1011,9 +1040,25 @@ sarifLevel = \case
 normalizeSarifUri :: Text -> Text
 normalizeSarifUri raw
     | raw == "-" || T.null raw = "stdin"
-    | otherwise = stripDotSlash (T.replace "\\" "/" raw)
+    | otherwise =
+        let norm = normalizeFileKey raw
+            encoded = percentEncodeUriPath norm
+         in if isWindowsDrivePath norm then "file:///" <> encoded else encoded
     where
-        stripDotSlash t = maybe t stripDotSlash (T.stripPrefix "./" t)
+        isWindowsDrivePath t = case T.uncons t of
+            Just (c, rest) -> isAlpha c && T.isPrefixOf ":/" rest
+            Nothing -> False
+        percentEncodeUriPath = T.concatMap encodeChar
+        encodeChar c
+            | isUriPathSafe c = T.singleton c
+            | otherwise = BS.foldl' appendPct T.empty (TE.encodeUtf8 (T.singleton c))
+        appendPct acc w =
+            let h = showHex w ""
+                padded = if length h == 1 then '0' : h else h
+             in acc <> T.pack ('%' : padded)
+        isUriPathSafe c =
+            (isAscii c && (isAsciiLower c || isAsciiUpper c || isDigit c))
+                || c `elem` ("/-._~" :: String)
 
 data SourceIndex = SourceIndex !ByteString !(Vector Int)
 
@@ -1029,15 +1074,17 @@ clampByteOffset sql = max 0 . min (BS.length sql)
 
 makeLocationWithFile :: Maybe Text -> SourceIndex -> Int -> Span -> FindingLocation
 makeLocationWithFile mFile source@(SourceIndex sql newlines) sid (Span start end) =
-    let line = lineNumber source start
-        lineStart = if line == 1 then 0 else newlines V.! (line - 2) + 1
-        prefix = BS.take (clampByteOffset sql start - lineStart) (BS.drop lineStart sql)
+    let clampedStart = clampByteOffset sql start
+        clampedEnd = max clampedStart (clampByteOffset sql end)
+        line = lineNumber source clampedStart
+        lineStart = if line == 1 then 0 else maybe 0 (+ 1) (newlines V.!? (line - 2))
+        prefix = BS.take (clampedStart - lineStart) (BS.drop lineStart sql)
         col = T.length (TE.decodeUtf8With lenientDecode prefix) + 1
      in FindingLocation
             { locFile = mFile
             , locStatement = sid
-            , locStartByte = start
-            , locEndByte = end
+            , locStartByte = clampedStart
+            , locEndByte = clampedEnd
             , locStartLine = line
             , locStartCol = col
             }
@@ -1102,10 +1149,10 @@ opTargetNames = \case
     AlterTypeOp at -> [alterTypeTarget at]
     AlterDomainOp ad -> [alterDomainTarget ad]
     AlterStatisticsOp as -> [alterStatsTarget as]
-    AttachPartitionOp link -> [nameRefName (linkChild link)]
-    DetachPartitionOp link -> [nameRefName (linkChild link)]
-    AttachInheritOp link -> [nameRefName (linkChild link)]
-    DetachInheritOp link -> [nameRefName (linkChild link)]
+    AttachPartitionOp link -> [nameRefName (linkParent link), nameRefName (linkChild link)]
+    DetachPartitionOp link -> [nameRefName (linkParent link), nameRefName (linkChild link)]
+    AttachInheritOp link -> [nameRefName (linkParent link), nameRefName (linkChild link)]
+    DetachInheritOp link -> [nameRefName (linkParent link), nameRefName (linkChild link)]
     DropCatalogOp dropOp -> concatMap dropObjectNames (dropObjects dropOp)
     RenameOp _ renameOp -> renameOpNames renameOp
     RefreshCatalogOp rf -> [nameRefName (refreshTarget rf)]
@@ -1227,6 +1274,9 @@ collectGlobalBarriers sql initialSession units =
             let stmt = unitStatement unit
                 sid = stmtId stmt
                 Span start _ = stmtSpan stmt
+                errStart = case unitParseError unit of
+                    Just err | SyntaxErrorBarrier `elem` reasons -> let ByteSpan es _ = parseErrorSpan err in es
+                    _ -> start
                 scoped = Map.findWithDefault [] sid barriers
                 reasons = dedupOrd [barrierReason b | b <- scoped, barrierScope b == GlobalScope]
              in if null reasons
@@ -1235,7 +1285,7 @@ collectGlobalBarriers sql initialSession units =
                         Just
                             GlobalBarrierHit
                                 { gbhStatementId = unStatementId sid
-                                , gbhLine = lineNumber sourceIdx start
+                                , gbhLine = lineNumber sourceIdx errStart
                                 , gbhReasons = reasons
                                 }
 

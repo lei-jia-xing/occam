@@ -21,7 +21,7 @@ import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Schema (
@@ -1126,7 +1126,7 @@ collectLiveDependents session catalog ops =
                             [ Set.fromList (resolveRelationKeys session catalog nr)
                             | DropRelation nr _ <- dropObjects dropOp
                             ]
-                 in depsForTargetKeys True droppedKeys Nothing
+                 in depsForTargetKeys True droppedKeys Nothing Set.empty
             RenameOp _ (RenameRelation src _ _) ->
                 depsForTarget True src Nothing
             RenameOp _ (RenamePermanentRelation src _ _) ->
@@ -1137,32 +1137,58 @@ collectLiveDependents session catalog ops =
                 let changes = alterTableChanges at
                     targets = Set.fromList (resolveRelationKeys session catalog (alterTableTarget at))
                     affectedCols = Set.fromList (mapMaybe (breakingAlterChange >=> breakingAlterColumn) changes)
+                    partitionCols =
+                        Set.fromList
+                            [ col
+                            | Just risk <- map breakingAlterChange changes
+                            , col <- case risk of
+                                DropColumnRisk c -> [c]
+                                ChangeColumnTypeRisk c -> [c]
+                                _ -> []
+                            ]
                     dropped = Set.fromList [columnDropName c | DropColumn c <- changes]
                     columnDeps
                         | Set.null affectedCols = Set.empty
                         | otherwise =
-                            depsForTargetKeys (not (alterTableOnly at)) targets (Just affectedCols)
+                            depsForTargetKeys
+                                (not (alterTableOnly at))
+                                targets
+                                (Just affectedCols)
+                                (if alterTableOnly at then partitionCols else affectedCols)
                                 `Set.union` sqliteDropColumnTriggerDeps targets dropped
                     constraintDeps
                         | sessDefaultRelationSchema session == Just PostgreSQLPublic =
-                            Set.fromList
-                                [ LiveDependent DepForeignKey (fkDisplayName ck fk)
-                                | key <- Set.toList targets
-                                , Just relation <- [lookupRelation catalog key]
-                                , DropConstraint name _ _ <- changes
-                                , ck <- dceDependentConstraints (dropConstraintEffects session catalog key relation name)
-                                , Just (_, fk) <- [Map.lookup ck (catalogForeignKeys catalog)]
-                                ]
+                            let fkDeps' =
+                                    Set.fromList
+                                        [ LiveDependent DepForeignKey (fkDisplayName ck fk)
+                                        | key <- Set.toList targets
+                                        , Just relation <- [lookupRelation catalog key]
+                                        , DropConstraint name _ _ <- changes
+                                        , ck <- dceDependentConstraints (dropConstraintEffects session catalog key relation name)
+                                        , Just (_, fk) <- [Map.lookup ck (catalogForeignKeys catalog)]
+                                        ]
+                                partConstraintDeps =
+                                    if any isDropConstraint changes
+                                        then Set.map (LiveDependent DepPartition . relationKeyName) (partitionChildKeys targets)
+                                        else Set.empty
+                             in fkDeps' `Set.union` partConstraintDeps
                         | otherwise = Set.empty
                  in columnDeps `Set.union` constraintDeps
             _ -> Set.empty
 
-        depsForTarget :: Bool -> NameRef -> Maybe (Set Ident) -> Set LiveDependent
-        depsForTarget includeInherit target =
-            depsForTargetKeys includeInherit (Set.fromList (resolveRelationKeys session catalog target))
+        isDropConstraint DropConstraint {} = True
+        isDropConstraint _ = False
 
-        depsForTargetKeys :: Bool -> Set RelationKey -> Maybe (Set Ident) -> Set LiveDependent
-        depsForTargetKeys includeInherit targetKeys mCols
+        depsForTarget :: Bool -> NameRef -> Maybe (Set Ident) -> Set LiveDependent
+        depsForTarget includeInherit target mCols =
+            depsForTargetKeys
+                includeInherit
+                (Set.fromList (resolveRelationKeys session catalog target))
+                mCols
+                (fromMaybe Set.empty mCols)
+
+        depsForTargetKeys :: Bool -> Set RelationKey -> Maybe (Set Ident) -> Set Ident -> Set LiveDependent
+        depsForTargetKeys includeInherit targetKeys mCols partCols
             | Set.null targetKeys = Set.empty
             | otherwise =
                 Set.unions
@@ -1170,17 +1196,21 @@ collectLiveDependents session catalog ops =
                     , fkDeps targetKeys mCols
                     , indexDeps targetKeys mCols
                     , triggerDeps targetKeys mCols
-                    , childDeps includeInherit targetKeys
+                    , childDeps includeInherit targetKeys (maybe True (const (not (Set.null partCols))) mCols)
                     ]
 
-        childDeps includeInherit targetKeys =
-            let partKeys =
-                    Set.fromList
-                        [ childKey
-                        | key <- Set.toList targetKeys
-                        , childKey <- partitionChildrenOf session catalog key
-                        , not (Set.member childKey targetKeys)
-                        ]
+        partitionChildKeys targetKeys =
+            Set.fromList
+                [ childKey
+                | key <- Set.toList targetKeys
+                , childKey <- partitionChildrenOf session catalog key
+                , not (Set.member childKey targetKeys)
+                ]
+
+        childDeps includeInherit targetKeys includePartition =
+            let partKeys
+                    | includePartition = partitionChildKeys targetKeys
+                    | otherwise = Set.empty
                 inheritKeys
                     | includeInherit =
                         Set.fromList

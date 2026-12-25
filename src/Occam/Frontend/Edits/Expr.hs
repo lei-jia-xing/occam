@@ -216,7 +216,7 @@ numericShrinkCandidates raw
     | d >= 3
     , BS.index raw 0 /= 48
     , BS.all isAsciiDigit raw =
-        dedupShort [pow10 halfLen, pow10 prevLen, BS.replicate prevLen 57]
+        dedupByteList [pow10 halfLen, pow10 prevLen, BS.replicate prevLen 57]
     | otherwise = []
     where
         !d = BS.length raw
@@ -224,8 +224,10 @@ numericShrinkCandidates raw
         !prevLen = d - 1
         pow10 n = BS.cons 49 (BS.replicate (n - 1) 48)
         isAsciiDigit w = w >= 48 && w <= 57
-        dedupShort [] = []
-        dedupShort (x : xs) = x : dedupShort (filter (/= x) xs)
+
+dedupByteList :: [ByteString] -> [ByteString]
+dedupByteList [] = []
+dedupByteList (x : xs) = x : dedupByteList (filter (/= x) xs)
 
 stringShrinkCandidates :: Bool -> ByteString -> [ByteString]
 stringShrinkCandidates allowBackslash raw
@@ -247,14 +249,12 @@ stringShrinkCandidates allowBackslash raw
                             !secondHalf = quote (BS.drop midByte inner)
                             !dropLeadQuarter = quote (BS.drop q1Byte inner)
                             !dropTrailQuarter = quote (BS.take q3Byte inner)
-                         in dedupBytes [firstHalf, secondHalf, dropLeadQuarter, dropTrailQuarter]
+                         in dedupByteList [firstHalf, secondHalf, dropLeadQuarter, dropTrailQuarter]
                 _ -> []
     | otherwise = []
     where
         !rawLen = BS.length raw
         quote bytes = BS.cons 39 (BS.snoc bytes 39)
-        dedupBytes [] = []
-        dedupBytes (x : xs) = x : dedupBytes (filter (/= x) xs)
 
 stringAtomEnds :: Bool -> ByteString -> Maybe (VU.Vector Int)
 stringAtomEnds allowBackslash inner = VU.fromList . reverse <$> go 0 []
