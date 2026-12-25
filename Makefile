@@ -57,9 +57,9 @@ fmt:
 		nix develop --command fourmolu -m inplace $$(find src app test bench eval-lib -name "*.hs"); \
 	fi
 	@if command -v cabal-gild >/dev/null 2>&1; then \
-		cabal-gild --mode=format --io=occam.cabal; \
+		cabal-gild --mode=format occam.cabal; \
 	else \
-		nix develop --command cabal-gild --mode=format --io=occam.cabal; \
+		nix develop --command cabal-gild --mode=format occam.cabal; \
 	fi
 
 fmt-check:
@@ -69,9 +69,9 @@ fmt-check:
 		nix develop --command fourmolu --mode check $$(find src app test bench eval-lib -name "*.hs"); \
 	fi
 	@if command -v cabal-gild >/dev/null 2>&1; then \
-		cabal-gild --mode=check --input=occam.cabal; \
+		cabal-gild --mode=check occam.cabal; \
 	else \
-		nix develop --command cabal-gild --mode=check --input=occam.cabal; \
+		nix develop --command cabal-gild --mode=check occam.cabal; \
 	fi
 
 lint:

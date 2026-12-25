@@ -339,8 +339,8 @@ checkSummaryAndSparkline = do
     unless (tsAccepted summary == 1 && tsCertSkips summary == 1 && tsPhysicalCalls summary == 1) $
         die ("Unexpected summary counts: " <> show summary)
     unless
-        (any (\ss -> ssName ss == "slicing" && ssBytesSaved ss == 20 && ssShrinks ss == 1) (tsStages summary)) $
-        die ("Unexpected stage summary: " <> show (tsStages summary))
+        (any (\ss -> ssName ss == "slicing" && ssBytesSaved ss == 20 && ssShrinks ss == 1) (tsStages summary))
+        $ die ("Unexpected stage summary: " <> show (tsStages summary))
 
 collectRecords :: BChan Update -> IO [TraceRecord]
 collectRecords channel =

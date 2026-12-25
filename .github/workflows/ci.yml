@@ -78,9 +78,9 @@ jobs:
 
       - name: Check Cabal formatting
         run: |
-          curl -sSL -o /tmp/cabal-gild.tar.gz https://github.com/tfausak/cabal-gild/releases/download/1.6.0.4/cabal-gild-1.6.0.4-linux-x64.tar.gz
+          curl -sSL -o /tmp/cabal-gild.tar.gz https://github.com/tfausak/cabal-gild/releases/download/1.8.4.2/cabal-gild-1.8.4.2-linux-x64.tar.gz
           mkdir -p /tmp/cabal-gild-bin && tar -xzf /tmp/cabal-gild.tar.gz -C /tmp/cabal-gild-bin
-          /tmp/cabal-gild-bin/cabal-gild --mode=check --input=occam.cabal
+          /tmp/cabal-gild-bin/cabal-gild --mode=check occam.cabal
 
       - name: Check Cabal package metadata
         # The test suite intentionally uses -O0 for fast iteration.

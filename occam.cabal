@@ -218,8 +218,8 @@ library
     Occam.Parser.Builtins.DuckDB
     Occam.Parser.Builtins.MySQL
     Occam.Parser.Builtins.PostgreSQL
-    Occam.Parser.Builtins.SQLite
     Occam.Parser.Builtins.Shared
+    Occam.Parser.Builtins.SQLite
     Occam.Parser.Facts
     Occam.Parser.Types
     Occam.Parser.Validate
@@ -461,13 +461,13 @@ test-suite occam-test
     occam:occam-harness,
 
   build-depends:
-    QuickCheck,
     direct-sqlite >=2.3 && <2.4,
     occam,
     occam:occam-harness-lib,
     occam:occam-oracle,
     optparse-applicative,
     process,
+    QuickCheck,
     safe-exceptions >=0.1 && <0.2,
     tasty,
     tasty-hunit,
