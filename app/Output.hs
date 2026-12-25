@@ -81,6 +81,7 @@ import Occam.StaticAnalysis (
     LintSummary (..),
     SliceDirection (SliceBackward),
     analyzeStaticRisks,
+    renderLintSarif,
     renderLintText,
     selectLineStatements,
     selectObjectStatements,
@@ -529,6 +530,7 @@ lintStaticSQL logger dialect inputFile fmt outPath = do
         rendered = case fmt of
             LintText -> TE.encodeUtf8 (renderLintText report)
             LintJSON -> BSL.toStrict (encode report <> "\n")
+            LintSARIF -> BSL.toStrict (encode (renderLintSarif (T.pack inputFile) report) <> "\n")
     writeBytesDestination logger inputFile outPath rendered
     when (summaryErrors (lintSummary report) > 0) exitFailure
 

@@ -34,7 +34,7 @@ Goal: make ~Occam.StaticAnalysis~ practical in everyday CI and schema reviews wi
 *** 1. Multi-file ordered migration replay (~--lint~ / ~--slice~)
 - [ ] Support an ordered list of SQL files (or ~--schema-prefix~ historical files) so ~Occam.Dependency~ builds live catalog state across prior migrations and reports findings and slices with file-qualified locations scoped to the target file(s).
 *** 2. CI output & high-signal migration checks
-- [ ] Add ~--lint sarif~ output in ~Occam.StaticAnalysis~ for GitHub Code Scanning / PR annotations alongside existing ~text~ and ~json~ formats.
+- [X] Added ~--lint sarif~ (SARIF v2.1.0) in ~Occam.StaticAnalysis~ (~renderLintSarif~) and wired ~LintSARIF~ in ~app/Options*~ / ~app/Output.hs~ / ~README.md~ alongside ~text~ and ~json~, mapping severities to SARIF ~error~/~warning~/~note~, recording normalized artifact URIs, exact 1-based line/column + UTF-8 byte regions, rule descriptors, and ~unmodeled_statements~ run properties. Verified with unit + CLI tests (2,669 / 2,669 passing).
 - [ ] Expand high-signal, zero-guesswork findings backed by modeled semantics: cross-file dependent breakage (views, triggers, FKs, partitions, indexes), MySQL/MariaDB implicit DDL commits inside explicit transactions, and modeled blocking/destructive DDL forms.
 *** 3. Cross-dialect semantic portability audit (~--audit-target DIALECT~)
 - [ ] Compare modeled ~GrammarProfile~ and ~SemanticsProfile~ behavior between source and target dialects (view binding, temporary shadowing, implicit commits, identifier folding, unsupported syntax) to flag silent behavior changes before engine migrations.

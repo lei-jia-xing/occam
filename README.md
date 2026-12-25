@@ -85,6 +85,7 @@ path does not mean deletion will pass.
 ```bash
 occam migration.sql -d postgresql --lint text
 occam migration.sql -d mysql --lint json -o lint.json
+occam migration.sql -d postgresql --lint sarif -o lint.sarif
 occam migration.sql -d postgresql --slice backward --object public.orders
 ```
 

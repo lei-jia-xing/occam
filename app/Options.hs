@@ -297,13 +297,14 @@ parseDumpDepsMode "full" = Right DumpFull
 parseDumpDepsMode _ = Left (ConfigOther "--dump-deps expects reduced or full")
 
 -- | Output format for @--lint@.
-data LintFormat = LintText | LintJSON
+data LintFormat = LintText | LintJSON | LintSARIF
     deriving (Eq, Show)
 
 parseLintFormat :: String -> Either ConfigError LintFormat
 parseLintFormat "text" = Right LintText
 parseLintFormat "json" = Right LintJSON
-parseLintFormat _ = Left (ConfigOther "--lint expects text or json")
+parseLintFormat "sarif" = Right LintSARIF
+parseLintFormat _ = Left (ConfigOther "--lint expects text, json, or sarif")
 
 parseSliceDirection :: String -> Either ConfigError SliceDirection
 parseSliceDirection "backward" = Right SliceBackward

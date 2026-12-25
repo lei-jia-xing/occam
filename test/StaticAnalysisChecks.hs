@@ -1,6 +1,8 @@
 module StaticAnalysisChecks (tests) where
 
 import Control.Monad (forM_)
+import Data.Aeson (withObject, (.:))
+import Data.Aeson.Types (parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (fold)
@@ -44,11 +46,13 @@ import Occam.StaticAnalysis (
     analyzeStaticRisks,
     buildStallDiagnostics,
     collectGlobalBarriers,
+    renderLintSarif,
     renderLintText,
     selectLineStatements,
     selectObjectStatements,
     staticSliceSQL,
  )
+import Occam.Version (version)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
@@ -1545,4 +1549,86 @@ tests =
                 assertBool
                     "timeout hint includes --budget and --jobs"
                     (maybe False ("raise --budget or add --jobs N" `T.isInfixOf`) (sdHintNote manyDiag))
+        , testCase "renderLintSarif produces valid SARIF 2.1.0 with severity mapping, URIs, and regions" $ do
+            let sql =
+                    "CREATE TABLE orders (id INT PRIMARY KEY);\n"
+                        <> "CREATE VIEW v_orders AS SELECT id FROM orders;\n"
+                        <> "DROP TABLE orders;\n"
+                        <> "DROP TABLE unused_tmp;\n"
+                        <> "SELECT INTERVAL '1' DAY TO 7;\n"
+            parsed <- parseOrFail PostgreSQL sql
+            let units = parsedUnits parsed
+                initSess = parsedInitialSession parsed
+                (graph, _, commits, deps) = analyzeStatementsForLint initSess units
+                report = analyzeStaticRisks PostgreSQL initSess sql units graph commits deps
+                sarifVal = renderLintSarif "./migrations\\001_drop.sql" report
+                parseSarif = withObject "sarif" $ \top -> do
+                    schema <- top .: "$schema"
+                    ver <- top .: "version"
+                    runs <- top .: "runs"
+                    case runs of
+                        [runVal] -> flip (withObject "run") runVal $ \runObj -> do
+                            tool <- runObj .: "tool"
+                            driver <- withObject "tool" (.: "driver") tool
+                            (dName, dVer, ruleIds) <- flip (withObject "driver") driver $ \drv -> do
+                                n <- drv .: "name"
+                                v <- drv .: "version"
+                                rs <- drv .: "rules"
+                                rids <- mapM (withObject "rule" (.: "id")) rs
+                                pure (n :: T.Text, v :: T.Text, rids :: [T.Text])
+                            results <- runObj .: "results"
+                            parsedResults <- forM_Results results
+                            props <- runObj .: "properties"
+                            dialect <- withObject "props" (.: "dialect") props
+                            pure (schema :: T.Text, ver :: T.Text, dName, dVer, ruleIds, parsedResults, dialect :: T.Text)
+                        _ -> fail "expected single SARIF run"
+                forM_Results = mapM $ withObject "result" $ \r -> do
+                    rid <- r .: "ruleId"
+                    lvl <- r .: "level"
+                    locs <- r .: "locations"
+                    (uri, sLine, sCol, bOff, bLen) <- case locs of
+                        [loc] -> flip (withObject "loc") loc $ \l -> do
+                            pl <- l .: "physicalLocation"
+                            flip (withObject "phys") pl $ \p -> do
+                                art <- p .: "artifactLocation"
+                                u <- withObject "art" (.: "uri") art
+                                reg <- p .: "region"
+                                flip (withObject "reg") reg $ \rg ->
+                                    (u,,,,)
+                                        <$> rg .: "startLine"
+                                        <*> rg .: "startColumn"
+                                        <*> rg .: "byteOffset"
+                                        <*> rg .: "byteLength"
+                        _ -> fail "expected one physical location"
+                    pure
+                        (rid :: T.Text, lvl :: T.Text, uri :: T.Text, sLine :: Int, sCol :: Int, bOff :: Int, bLen :: Int)
+            case parseEither parseSarif sarifVal of
+                Left err -> assertFailure ("SARIF decode failed: " ++ err)
+                Right (schema, ver, dName, dVer, ruleIds, results, dialect) -> do
+                    assertEqual "SARIF schema URL" "https://json.schemastore.org/sarif-2.1.0.json" schema
+                    assertEqual "SARIF version" "2.1.0" ver
+                    assertEqual "driver name" "occam" dName
+                    assertEqual "driver version matches Occam.Version" (T.pack version) dVer
+                    assertEqual "dialect property" "postgresql" dialect
+                    assertBool
+                        "all built-in rules declared"
+                        (all (`elem` ruleIds) ["parse-error", "implicit-ddl-commit", "destructive-ddl"])
+                    assertEqual
+                        "warning, note (info), and error findings map to valid SARIF 2.1.0 levels and normalized URI"
+                        [ ("destructive-ddl", "warning", "migrations/001_drop.sql", 3, 1)
+                        , ("destructive-ddl", "note", "migrations/001_drop.sql", 4, 1)
+                        , ("parse-error", "error", "migrations/001_drop.sql", 5, 28)
+                        ]
+                        [(rid, lvl, uri, sl, sc) | (rid, lvl, uri, sl, sc, _, _) <- results]
+                    assertBool
+                        "all regions have non-negative offsets and positive byte lengths"
+                        (all (\(_, _, _, _, _, bo, bl) -> bo >= 0 && bl > 0) results)
+            -- Stdin input maps to valid relative URI "stdin".
+            let stdinVal = renderLintSarif "-" report
+            case parseEither parseSarif stdinVal of
+                Left err -> assertFailure ("stdin SARIF decode failed: " ++ err)
+                Right (_, _, _, _, _, results, _) ->
+                    assertBool
+                        "stdin artifact URI is \"stdin\""
+                        (all (\(_, _, uri, _, _, _, _) -> uri == "stdin") results)
         ]

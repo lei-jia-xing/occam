@@ -353,9 +353,9 @@ lintFormatParser =
         option
             (eitherReader (configReader parseLintFormat))
             ( long "lint"
-                <> metavar "text|json"
+                <> metavar "text|json|sarif"
                 <> help "Report static migration and dependency risks without running SQL (exit 1 on parse errors)."
-                <> completeWith ["text", "json"]
+                <> completeWith ["text", "json", "sarif"]
             )
 
 optionSpecified :: ReadM a -> Mod OptionFields (Specified a) -> Specified a -> Parser (Specified a)
@@ -453,7 +453,7 @@ quickHelp =
         , ""
         , "Inspect instead (no SQL execution):"
         , "  --slice DIR           Exact slice (backward|forward) via --object/--line"
-        , "  --lint text|json      Check syntax, implicit DDL commits, and breaking DDL"
+        , "  --lint FORMAT         Check syntax/DDL risks (text|json|sarif)"
         , "  --explain-slice 7:5   Why does statement 7 depend on 5? IDs start at 1"
         , "  --dump-deps reduced   Graphviz DOT; full keeps all edges, --root ID to slice"
         , ""

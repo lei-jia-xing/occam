@@ -1051,6 +1051,27 @@ staticSliceAndLintTests =
                 Left e -> assertFailure ("--lint json invalid on parse error: " ++ e)
                 Right _ -> assertContains "json still emitted with parse-error" "\"parse-error\"" pOut
 
+            -- SARIF 2.1.0 output supports warnings (exit 0), parse errors (exit 1), and file URI recording.
+            withCLIInput (BSC.pack dropViewSQL) $ \migFile _ -> do
+                (sCode, sOut, sErr) <- runOccamCLI [migFile, "-d", "postgresql", "--lint", "sarif"]
+                assertEqual sErr ExitSuccess sCode
+                case eitherDecodeStrict' (BSC.pack sOut) :: Either String Value of
+                    Left e -> assertFailure ("--lint sarif invalid JSON: " ++ e)
+                    Right _ -> do
+                        assertContains "sarif version 2.1.0" "\"version\":\"2.1.0\"" sOut
+                        assertContains "sarif schema URL" "sarif-2.1.0.json" sOut
+                        assertContains "sarif destructive-ddl rule" "\"ruleId\":\"destructive-ddl\"" sOut
+                        assertContains "sarif warning level" "\"level\":\"warning\"" sOut
+                        assertContains "sarif records input file URI" (takeFileName migFile) sOut
+            (spCode, spOut, _) <- runOccamCLIWithStdin ["-d", "postgresql", "--lint", "sarif", "-"] badPG
+            assertEqual "sarif parse error exits 1" (ExitFailure 1) spCode
+            case eitherDecodeStrict' (BSC.pack spOut) :: Either String Value of
+                Left e -> assertFailure ("--lint sarif invalid on parse error: " ++ e)
+                Right _ -> do
+                    assertContains "sarif parse-error rule" "\"ruleId\":\"parse-error\"" spOut
+                    assertContains "sarif error level" "\"level\":\"error\"" spOut
+                    assertContains "sarif stdin URI" "\"uri\":\"stdin\"" spOut
+
             (xCode, xOut, xErr) <-
                 runOccamCLIWithStdin ["-d", "sqlite", "--lint", "text", "--oracle", "false", "-"] "SELECT 1;"
             assertEqual xErr (ExitFailure 2) xCode

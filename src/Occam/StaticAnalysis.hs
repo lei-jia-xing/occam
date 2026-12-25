@@ -17,11 +17,12 @@ module Occam.StaticAnalysis (
     staticSliceSQL,
     analyzeStaticRisks,
     renderLintText,
+    renderLintSarif,
     collectGlobalBarriers,
     buildStallDiagnostics,
 ) where
 
-import Data.Aeson (ToJSON (..), object, (.=))
+import Data.Aeson (ToJSON (..), Value, object, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IntSet (IntSet)
@@ -106,6 +107,7 @@ import Occam.Parser.Types (SQLDialect, defaultServerConfig, dialectName)
 import Occam.Proposals (buildRelaxedGraph)
 import Occam.Reducer.Statement (cutRemovedStatementInts)
 import Occam.Slicer (backwardSliceManyFast, forwardSliceMany)
+import Occam.Version (version)
 
 -- | Direction of traversal when slicing the static dependency graph.
 data SliceDirection
@@ -518,6 +520,104 @@ renderLintText LintReport {..} =
                 <> " warning(s), "
                 <> T.pack (show summaryInfo)
                 <> " info."
+
+-- | Render a 'LintReport' as a SARIF v2.1.0 JSON document for CI code scanning.
+renderLintSarif :: Text -> LintReport -> Value
+renderLintSarif rawArtifactUri LintReport {..} =
+    object
+        [ "$schema" .= ("https://json.schemastore.org/sarif-2.1.0.json" :: Text)
+        , "version" .= ("2.1.0" :: Text)
+        , "runs"
+            .= [ object
+                    [ "tool"
+                        .= object
+                            [ "driver"
+                                .= object
+                                    [ "name" .= ("occam" :: Text)
+                                    , "version" .= T.pack version
+                                    , "informationUri" .= ("https://github.com/lei-jia-xing/occam" :: Text)
+                                    , "rules" .= sarifRules
+                                    ]
+                            ]
+                    , "results" .= map findingToSarif lintFindings
+                    , "properties"
+                        .= object
+                            [ "dialect" .= dialectName lintDialect
+                            , "statements" .= lintStatements
+                            , "unmodeled_statements" .= lintUnmodeledStatements
+                            ]
+                    ]
+               ]
+        ]
+    where
+        artifactUri = normalizeSarifUri rawArtifactUri
+        knownRuleIds = Set.fromList (map fst builtinSarifRules)
+        extraRuleIds =
+            dedupOrd
+                [ findingCode f
+                | f <- lintFindings
+                , not (Set.member (findingCode f) knownRuleIds)
+                ]
+        sarifRules =
+            map mkBuiltinRule builtinSarifRules
+                ++ map (\rid -> mkRule rid ("Static SQL finding: " <> rid) ("warning" :: Text)) extraRuleIds
+        mkBuiltinRule (rid, (desc, lvl)) = mkRule rid desc lvl
+        mkRule rid desc lvl =
+            object
+                [ "id" .= rid
+                , "shortDescription" .= object ["text" .= desc]
+                , "defaultConfiguration" .= object ["level" .= lvl]
+                ]
+        findingToSarif StaticFinding {..} =
+            let FindingLocation {..} = findingLocation
+                byteLen = max 0 (locEndByte - locStartByte)
+             in object
+                    [ "ruleId" .= findingCode
+                    , "level" .= sarifLevel findingSeverity
+                    , "message" .= object ["text" .= findingMessage]
+                    , "locations"
+                        .= [ object
+                                [ "physicalLocation"
+                                    .= object
+                                        [ "artifactLocation" .= object ["uri" .= artifactUri]
+                                        , "region"
+                                            .= object
+                                                [ "startLine" .= locStartLine
+                                                , "startColumn" .= locStartCol
+                                                , "byteOffset" .= locStartByte
+                                                , "byteLength" .= byteLen
+                                                ]
+                                        ]
+                                ]
+                           ]
+                    , "properties"
+                        .= object
+                            [ "statement" .= locStatement
+                            , "targets" .= findingTargets
+                            , "dependents" .= findingDependents
+                            , "related_statements" .= findingRelatedStatements
+                            ]
+                    ]
+
+builtinSarifRules :: [(Text, (Text, Text))]
+builtinSarifRules =
+    [ ("parse-error", ("SQL syntax error under target dialect", "error"))
+    , ("implicit-ddl-commit", ("DDL forces an implicit commit inside an active transaction", "warning"))
+    , ("destructive-ddl", ("Destructive or breaking DDL statement", "warning"))
+    ]
+
+sarifLevel :: FindingSeverity -> Text
+sarifLevel = \case
+    SeverityError -> "error"
+    SeverityWarning -> "warning"
+    SeverityInfo -> "note"
+
+normalizeSarifUri :: Text -> Text
+normalizeSarifUri raw
+    | raw == "-" || T.null raw = "stdin"
+    | otherwise = stripDotSlash (T.replace "\\" "/" raw)
+    where
+        stripDotSlash t = maybe t stripDotSlash (T.stripPrefix "./" t)
 
 data SourceIndex = SourceIndex !ByteString !(Vector Int)
 
