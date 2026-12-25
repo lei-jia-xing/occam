@@ -1169,6 +1169,38 @@ staticSliceAndLintTests =
                     runOccamCLIWithStdin ["-", "-", "-d", "postgresql", "--lint", "text"] "SELECT 1;"
                 assertEqual err5 (ExitFailure 2) bad5
                 assertContains "rejects duplicate stdin" "at most once" err5
+        , testCase
+            "--anonymize alpha-renames via CLI, preserves result oracle, and rejects static inspection flags"
+            $ do
+                let sql =
+                        "CREATE TABLE customer_orders (order_id INT, customer_email TEXT, total_cents INT);\n"
+                            <> "INSERT INTO customer_orders (order_id, customer_email, total_cents) VALUES (424242, 'alice@acme.com', 9900);\n"
+                            <> "WITH big_orders AS (SELECT o.order_id, o.customer_email FROM customer_orders AS o WHERE o.total_cents > 5000 AND o.customer_email = 'alice@acme.com') "
+                            <> "SELECT b.order_id FROM big_orders AS b;\n"
+                (code, out, err) <-
+                    runOccamCLIWithStdin ["-", "-d", "sqlite", "--result-oracle", "--anonymize"] sql
+                assertEqual err ExitSuccess code
+                assertBool ("table anonymized: " ++ out) (not ("customer_orders" `isInfixOf` out))
+                assertBool ("CTE anonymized: " ++ out) (not ("big_orders" `isInfixOf` out))
+                assertBool
+                    ("non-output columns anonymized: " ++ out)
+                    (not ("customer_email" `isInfixOf` out) && not ("total_cents" `isInfixOf` out))
+                assertBool
+                    ("string anonymized: " ++ out)
+                    (not ("alice@acme.com" `isInfixOf` out) && "'s0'" `isInfixOf` out)
+                assertBool ("output column preserved for result oracle: " ++ out) ("order_id" `isInfixOf` out)
+                forM_
+                    [ ["--lint", "text"]
+                    , ["--slice", "backward", "--line", "1"]
+                    , ["--dump-deps", "reduced"]
+                    , ["--explain-slice", "1:1"]
+                    ]
+                    \modeFlags -> do
+                        (badCode, badOut, badErr) <-
+                            runOccamCLIWithStdin (["-", "-d", "sqlite", "--anonymize"] ++ modeFlags) "SELECT 1;"
+                        assertEqual badErr (ExitFailure 2) badCode
+                        assertEqual "no stdout on flag conflict" "" badOut
+                        assertContains "reports --anonymize conflict" "cannot be combined with --anonymize" badErr
         ]
 
 tests :: TestTree

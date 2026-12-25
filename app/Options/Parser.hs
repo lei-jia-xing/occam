@@ -291,6 +291,10 @@ baseOptionsParser =
             )
         <*> strategyParser
         <*> switch
+            ( long "anonymize"
+                <> help "After reduction, canonically rename user identifiers and literals with oracle verification"
+            )
+        <*> switch
             ( long "dump-facts"
                 <> internal
             )

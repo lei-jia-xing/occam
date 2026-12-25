@@ -225,6 +225,7 @@ data RawOptions = RawOptions
     , rawCache :: !(Specified Bool)
     , rawDialect :: !(Maybe SQLDialect)
     , rawStrategy :: !(Specified ReductionStrategy)
+    , rawAnonymize :: !Bool
     , rawDumpFacts :: !Bool
     , rawDumpFactsFkOn :: !Bool
     , rawExplainSlice :: !(Maybe String)
@@ -271,6 +272,7 @@ defaultRawOptions =
         , rawCache = Default True
         , rawDialect = Nothing
         , rawStrategy = Default StrategyFull
+        , rawAnonymize = False
         , rawDumpFacts = False
         , rawDumpFactsFkOn = False
         , rawExplainSlice = Nothing
@@ -535,6 +537,7 @@ data ValidatedOptions = ValidatedOptions
     , valCache :: !Bool
     , valDialect :: !SQLDialect
     , valStrategy :: !ReductionStrategy
+    , valAnonymize :: !Bool
     , valDumpFacts :: !Bool
     , valDumpFactsFkOn :: !Bool
     , valDependencyReport :: !(Maybe DependencyReport)
@@ -584,12 +587,16 @@ validateCliOptions opts@RawOptions {..} = do
                     ( ConfigMutuallyExclusive
                         (reportFlag mode <> " cannot be combined with oracle, in-place, stats, trace, or fact-dump options")
                     )
-    forM_ report \mode ->
+    forM_ report \mode -> do
+        when rawAnonymize $
+            Left (ConfigMutuallyExclusive (reportFlag mode <> " cannot be combined with --anonymize"))
         case mode of
             ExplainSlice _ -> forbidAll mode
             DumpDependencies _ _ -> forbidAll mode
             StaticSlice {} -> forbidNonStatic mode
             LintSQL {} -> forbidNonStatic mode
+    when (rawDumpFacts && rawAnonymize) $
+        Left (ConfigMutuallyExclusive "--anonymize requires a reduction run")
     when (rawDumpFacts && isJust rawTraceFile) $
         Left (ConfigMutuallyExclusive "--trace-out requires a reduction run")
     when (verbose && quiet) $
@@ -666,6 +673,7 @@ validateCliOptions opts@RawOptions {..} = do
             , valCache = getSpecified rawCache
             , valDialect = dialect
             , valStrategy = strategy
+            , valAnonymize = rawAnonymize
             , valDumpFacts = rawDumpFacts
             , valDumpFactsFkOn = rawDumpFactsFkOn
             , valDependencyReport = report

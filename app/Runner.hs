@@ -13,6 +13,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text qualified as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
+import Occam.Anonymize (AnonymizeStats (..), anonymizeSQL)
 import Occam.Certificate (FailingPrefixCache, newFailingPrefixCacheFor)
 import Occam.Core (ResultTrace, SessionInit)
 import Occam.Evaluation (
@@ -283,6 +284,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
         let reductionAction =
                 buildReductionAction
                     valStrategy
+                    valAnonymize
                     initialParsed
                     (poFailPrefixCache prepared)
                     (poLookupTrace prepared)
@@ -530,6 +532,7 @@ resolveMetricsPolicy _ (Just _) strategy _ jobs =
 
 buildReductionAction ::
     ReductionStrategy ->
+    Bool ->
     Maybe (BS.ByteString, (SessionInit, [StatementUnit])) ->
     Maybe FailingPrefixCache ->
     (BS.ByteString -> IO (Maybe ResultTrace)) ->
@@ -539,10 +542,10 @@ buildReductionAction ::
     Logger ->
     OraclePool ->
     IO ReductionActionResult
-buildReductionAction valStrategy initialParsed failPrefixCache lookupTrace reductionConfig initialSQL reporter reducerLogger pool =
-    case valStrategy of
+buildReductionAction valStrategy anonymize initialParsed failPrefixCache lookupTrace reductionConfig initialSQL reporter reducerLogger pool = do
+    ReductionActionResult sql evidence <- case valStrategy of
         StrategyFull -> do
-            ReductionResult sql evidence <-
+            ReductionResult out ev <-
                 reduceSQLWithResultTraceFull
                     initialParsed
                     failPrefixCache
@@ -552,10 +555,10 @@ buildReductionAction valStrategy initialParsed failPrefixCache lookupTrace reduc
                     reducerLogger
                     pool
                     initialSQL
-            pure (ReductionActionResult sql evidence)
+            pure (ReductionActionResult out ev)
         StrategyExact -> do
             let dialect = reductionDialect reductionConfig
-            ReductionResult sql evidence <-
+            ReductionResult out ev <-
                 if reductionIntraStatement reductionConfig
                     then reduceExactRewriteDomain failPrefixCache reporter reductionConfig reducerLogger pool initialSQL
                     else
@@ -568,13 +571,13 @@ buildReductionAction valStrategy initialParsed failPrefixCache lookupTrace reduc
                             reducerLogger
                             pool
                             initialSQL
-            pure (ReductionActionResult sql evidence)
+            pure (ReductionActionResult out ev)
         StrategyDdminOnly -> do
             parse <-
                 reuseLatestSQLWithSeed
                     initialParsed
                     (parseStatementsFast (poolMetricsStore pool) (reductionDialect reductionConfig))
-            (sql, ()) <-
+            (out, ()) <-
                 timedCliStage reporter StageGraphFreeSearch initialSQL $
                     (,())
                         <$> statementDdminWithParser
@@ -582,16 +585,29 @@ buildReductionAction valStrategy initialParsed failPrefixCache lookupTrace reduc
                             parse
                             pool
                             initialSQL
-            pure (ReductionActionResult sql Nothing)
+            pure (ReductionActionResult out Nothing)
         StrategyAuditOnly -> do
             parse <-
                 reuseLatestSQLWithSeed
                     initialParsed
                     (parseStatementsFast (poolMetricsStore pool) (reductionDialect reductionConfig))
-            (sql, stats) <-
+            (out, stats) <-
                 timedCliStage reporter StageStatementAudit initialSQL $
                     statementAuditWithParser reducerLogger parse pool initialSQL
-            pure (ReductionActionResult sql (Just (ReductionEvidence sql (auditMinimalityConfirmed stats))))
+            pure (ReductionActionResult out (Just (ReductionEvidence out (auditMinimalityConfirmed stats))))
+    if not anonymize
+        then pure (ReductionActionResult sql evidence)
+        else do
+            (anonSQL, anonStats) <- anonymizeSQL (reductionDialect reductionConfig) pool sql
+            logInfo'
+                reducerLogger
+                "anonymize"
+                "Anonymization pass finished"
+                [ ("accepted_bundles", toJSON (anonBundlesAccepted anonStats))
+                , ("rejected_bundles", toJSON (anonBundlesRejected anonStats))
+                , ("oracle_calls", toJSON (anonOracleCalls anonStats))
+                ]
+            pure (ReductionActionResult anonSQL (if anonSQL == sql then evidence else Nothing))
 
 exitEvaluationStatus :: EvaluationMetrics -> IO a
 exitEvaluationStatus evaluation = case evaluation.runStatus of

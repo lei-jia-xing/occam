@@ -79,6 +79,7 @@ library
   import: warnings, language, core-deps, io-deps
   exposed-modules:
     Occam
+    Occam.Anonymize
     Occam.AtomicFile
     Occam.Cache
     Occam.Certificate

@@ -7,6 +7,15 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (elemIndex)
+import Occam.Anonymize (
+    AnonymizeBundle (..),
+    AnonymizeKind (..),
+    AnonymizeStats (..),
+    SpanReplacement (..),
+    anonymizeSQL,
+    applySpanReplacements,
+    planAnonymizePhase,
+ )
 import Occam.Core (
     OracleInconclusiveError,
     OracleOutcome (..),
@@ -16,6 +25,7 @@ import Occam.Facts (
     StatementFacts (..),
     StatementUnit (..),
  )
+import Occam.Frontend.Span (ByteSpan (..))
 import Occam.Logger (nullLogger)
 import Occam.Oracle.DuckDB (
     duckdbContractOracleTimeout,
@@ -725,4 +735,127 @@ checks =
                 (BS.length strReduced < 25)
             assertBool "trigger preserved" (BSC.isInfixOf "CRASH" strReduced)
             assertBool ("string halving stays logarithmic (got " ++ show strCalls ++ ")") (strCalls < 40)
+    , testCase
+        "Oracle-verified anonymization alpha-renames across all six dialects with exact spans and idempotency"
+        $ do
+            -- applySpanReplacements enforces bounds, non-overlap, and UTF-8 boundaries.
+            assertEqual
+                "rejects overlapping replacements"
+                Nothing
+                ( applySpanReplacements
+                    "abcdef"
+                    [SpanReplacement (ByteSpan 1 4) "x", SpanReplacement (ByteSpan 3 5) "y"]
+                )
+            assertEqual
+                "rejects mid-UTF-8 boundary replacement"
+                Nothing
+                (applySpanReplacements "a\xC3\xA9z" [SpanReplacement (ByteSpan 1 2) "x"])
+
+            -- All 6 dialects preserve their native quote styles during relation renaming.
+            forM_
+                [
+                    ( PostgreSQL
+                    , "CREATE TABLE \"SecretUsers\" (secret_col INT); SELECT \"SecretUsers\".secret_col FROM \"SecretUsers\";"
+                    , "\"t0\""
+                    )
+                ,
+                    ( DuckDB
+                    , "CREATE TABLE \"SecretUsers\" (secret_col INT); SELECT \"SecretUsers\".secret_col FROM \"SecretUsers\";"
+                    , "\"t0\""
+                    )
+                ,
+                    ( MySQL
+                    , "CREATE TABLE `SecretUsers` (secret_col INT); SELECT `SecretUsers`.secret_col FROM `SecretUsers`;"
+                    , "`t0`"
+                    )
+                ,
+                    ( MariaDB
+                    , "CREATE TABLE `SecretUsers` (secret_col INT); SELECT `SecretUsers`.secret_col FROM `SecretUsers`;"
+                    , "`t0`"
+                    )
+                ,
+                    ( SQLite
+                    , "CREATE TABLE [SecretUsers] (secret_col INT); SELECT [SecretUsers].secret_col FROM [SecretUsers];"
+                    , "[t0]"
+                    )
+                ,
+                    ( ClickHouse
+                    , "CREATE TABLE `SecretUsers` (secret_col Int32) ENGINE=Memory; SELECT `SecretUsers`.secret_col FROM `SecretUsers`;"
+                    , "`t0`"
+                    )
+                ]
+                \(dialect, sql, expectedQuoted) -> do
+                    pool <- outcomePool (const (pure OracleAccepted))
+                    (anon1, stats1) <- anonymizeSQL dialect pool sql
+                    assertBool
+                        (show dialect ++ " preserves quoted relation style, got: " ++ BSC.unpack anon1)
+                        (BSC.isInfixOf expectedQuoted anon1 && not (BSC.isInfixOf "SecretUsers" anon1))
+                    assertBool
+                        (show dialect ++ " renames unambiguous column to c0, got: " ++ BSC.unpack anon1)
+                        (BSC.isInfixOf "c0" anon1 && not (BSC.isInfixOf "secret_col" anon1))
+                    assertBool (show dialect ++ " accepted bundles > 0") (anonBundlesAccepted stats1 > 0)
+                    -- Idempotency: second run makes zero oracle calls and leaves SQL unchanged.
+                    (anon2, stats2) <- anonymizeSQL dialect pool anon1
+                    assertEqual (show dialect ++ " anonymization is idempotent") anon1 anon2
+                    assertEqual (show dialect ++ " second run issues zero oracle calls") 0 (anonOracleCalls stats2)
+
+            -- PostgreSQL folding shares one bundle for unquoted Orders/orders and keeps "Orders" distinct.
+            let pgFoldSql =
+                    "CREATE TABLE Orders (id INT); CREATE TABLE \"Orders\" (id INT); SELECT * FROM orders JOIN \"Orders\" ON 1=1;"
+                pgRelBundles = planAnonymizePhase PostgreSQL AnonRelation pgFoldSql
+            assertEqual
+                "PostgreSQL creates 2 distinct relation bundles for folded vs quoted Orders"
+                ["t0", "t1"]
+                (map abTarget pgRelBundles)
+
+            -- ClickHouse case sensitivity keeps unquoted Orders and orders as distinct bundles.
+            let chFoldSql =
+                    "CREATE TABLE Orders (id Int32) ENGINE=Memory; CREATE TABLE orders (id Int32) ENGINE=Memory; SELECT * FROM Orders JOIN orders ON 1=1;"
+                chRelBundles = planAnonymizePhase ClickHouse AnonRelation chFoldSql
+            assertEqual
+                "ClickHouse keeps Orders and orders distinct"
+                ["t0", "t1"]
+                (map abTarget chRelBundles)
+
+            -- System catalogs are never renamed.
+            let sysSql =
+                    "SELECT * FROM pg_catalog.pg_class; SELECT * FROM information_schema.tables; SELECT * FROM sqlite_master;"
+            assertEqual
+                "PostgreSQL system catalogs untouched"
+                []
+                (planAnonymizePhase PostgreSQL AnonRelation sysSql)
+            assertEqual "SQLite system catalog untouched" [] (planAnonymizePhase SQLite AnonRelation sysSql)
+
+            -- Opaque trigger/routine bodies suppress identifier renaming conservatively.
+            let opaqueSql =
+                    "CREATE TABLE secret_t (x INT); CREATE TRIGGER tr AFTER INSERT ON secret_t BEGIN UPDATE secret_t SET x = 1; END;"
+            assertEqual
+                "SQLite raw trigger body skips relation renaming"
+                []
+                (planAnonymizePhase SQLite AnonRelation opaqueSql)
+
+            -- Oracle fallback keeps rejected trigger table/string while anonymizing everything else.
+            let fallbackSql =
+                    "CREATE TABLE keep_tbl (id INT, pii TEXT); CREATE TABLE drop_tbl (val INT); "
+                        <> "INSERT INTO keep_tbl (id, pii) VALUES (99999, 'KEEP_ME'), (88888, 'alice@acme.com'); "
+                        <> "SELECT k.id, k.pii FROM keep_tbl AS k WHERE k.pii = 'KEEP_ME' GROUP BY k.id, k.pii ORDER BY k.id;"
+                keepTrigger cand =
+                    BSC.isInfixOf "keep_tbl" cand && BSC.isInfixOf "'KEEP_ME'" cand
+            fbPool <- outcomePool (\cand -> pure (if keepTrigger cand then OracleAccepted else OracleRejected))
+            (fbAnon, fbStats) <- anonymizeSQL SQLite fbPool fallbackSql
+            assertBool "trigger table preserved" (BSC.isInfixOf "keep_tbl" fbAnon)
+            assertBool "trigger string preserved" (BSC.isInfixOf "'KEEP_ME'" fbAnon)
+            assertBool
+                "other table anonymized"
+                (not (BSC.isInfixOf "drop_tbl" fbAnon) && BSC.isInfixOf "t1" fbAnon)
+            assertBool
+                "alias anonymized across SELECT/WHERE/GROUP BY/ORDER BY"
+                (not (BSC.isInfixOf "k." fbAnon) && BSC.isInfixOf "a0." fbAnon)
+            assertBool
+                "non-trigger string anonymized"
+                (not (BSC.isInfixOf "alice@acme.com" fbAnon) && BSC.isInfixOf "'s1'" fbAnon)
+            assertBool
+                "multi-digit numbers anonymized"
+                (not (BSC.isInfixOf "99999" fbAnon) && not (BSC.isInfixOf "88888" fbAnon))
+            assertBool "rejected bundles recorded" (anonBundlesRejected fbStats >= 2)
     ]
