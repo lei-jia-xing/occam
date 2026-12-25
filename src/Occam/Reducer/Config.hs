@@ -211,6 +211,7 @@ data ReductionStage
     | StageStatementAudit
     | StageIntraStatementRewrites
     | StageExactSearch
+    | StageAnonymize
     deriving (Eq, Ord, Show, Enum, Bounded)
 
 reductionStageName :: ReductionStage -> T.Text
@@ -221,6 +222,7 @@ reductionStageName StageUnrestrictedFallback = "unrestricted-fallback"
 reductionStageName StageStatementAudit = "statement-audit"
 reductionStageName StageIntraStatementRewrites = "intra-statement-rewrites"
 reductionStageName StageExactSearch = "exact-search"
+reductionStageName StageAnonymize = "anonymize"
 
 -- | Legacy log-stage labels, kept stable for user-visible logs.
 stageLogName :: ReductionStage -> T.Text
@@ -231,6 +233,7 @@ stageLogName StageUnrestrictedFallback = "unrestricted-fallback"
 stageLogName StageStatementAudit = "statement-audit"
 stageLogName StageIntraStatementRewrites = "intra-statement-rewrites"
 stageLogName StageExactSearch = "exact-search"
+stageLogName StageAnonymize = "anonymize"
 
 -- | Stage boundaries and progress evidence from the exact statement search.
 data StageEvent

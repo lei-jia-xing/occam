@@ -107,7 +107,7 @@ import Occam.Trace (
     TraceSink (..),
     nullTraceSink,
  )
-import Occam.Trace.Runtime (emitTrace, newTraceRuntime, recordIncumbent)
+import Occam.Trace.Runtime (emitTrace, newTraceRuntime, recordIncumbentIfChanged)
 
 -- | Execute an evaluated reduction workflow.
 runEvaluatedReduction ::
@@ -434,7 +434,7 @@ runEvaluationRequestWithKey sink run candidateKey timeoutMicros observe validate
         Nothing -> pure ()
         Just _ -> do
             let size = BS.length finalSQL
-            when (finalSQL /= acceptedFinal) $ recordIncumbent runtime finalSQL
+            recordIncumbentIfChanged runtime finalSQL
             emitTrace runtime (TraceStageFinished "validation" (round (validationSeconds * 1000000)) size size)
             count <- case evalAcceptedStatements st of
                 Just value | finalSQL == acceptedFinal -> pure value

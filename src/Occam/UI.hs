@@ -155,6 +155,7 @@ stageVerbTable =
     , ("unrestricted-fallback", "Fallback")
     , ("statement-audit", "Audit")
     , ("intra-statement-rewrites", "Rewriting")
+    , ("anonymize", "Anonymize")
     ]
 
 -- | Map internal stage identifiers to human-readable action verbs.

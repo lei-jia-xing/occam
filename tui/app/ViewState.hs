@@ -878,6 +878,7 @@ compactFamilyLabel = readableName . snd . T.breakOnEnd "/" . candidateLabel
 compactStage :: Text -> Text
 compactStage "slicing" = "Slice"
 compactStage "intra-statement-rewrites" = "Rewrites"
+compactStage "anonymize" = "Anonymize"
 compactStage name = readableName name
 
 readableName :: Text -> Text

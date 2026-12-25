@@ -10,6 +10,7 @@ module Occam.Trace.Runtime (
     recordResultEvidence,
     traceStage,
     recordIncumbent,
+    recordIncumbentIfChanged,
     traceSnapshotFor,
     noteTraceCandidate,
     clearTraceCandidates,
@@ -114,6 +115,13 @@ recordIncumbent (Just runtime) sql = do
     snapshot <- traceSnapshotFor runtime sql
     writeIORef (incumbent runtime) sql
     emitTrace (Just runtime) (TraceIncumbentChanged (snapshotId snapshot))
+
+-- | Publish a new incumbent snapshot only when @sql@ differs from the last recorded incumbent.
+recordIncumbentIfChanged :: Maybe TraceRuntime -> ByteString -> IO ()
+recordIncumbentIfChanged Nothing _ = pure ()
+recordIncumbentIfChanged active@(Just runtime) sql = do
+    current <- readIORef (incumbent runtime)
+    when (sql /= current) $ recordIncumbent active sql
 
 traceSnapshotFor :: TraceRuntime -> ByteString -> IO TraceSnapshot
 traceSnapshotFor runtime sql = do

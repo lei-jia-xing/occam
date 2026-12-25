@@ -91,7 +91,10 @@ occam migrations/ -d postgresql --slice backward --object public.orders
 ```
 
 Lint reports parser errors, modeled implicit DDL commits in MySQL and
-MariaDB, and potentially destructive DDL. It reports dependents visible
+MariaDB, and potentially destructive DDL. Directory arguments expand `*.sql`
+files in natural order so catalog and transaction state carry across
+migrations; `--only FILE` scopes reported findings while still replaying the
+full sequence. Lint reports dependents visible
 from the supplied script; it does not inspect a live catalog, execute SQL,
 or certify that a migration is safe. Parse errors produce a nonzero exit
 status after writing the report; warnings alone do not fail the command.
@@ -117,6 +120,7 @@ Neither operation runs an oracle.
 | Use only statement search or only its singleton audit | `--strategy ddmin-only` or `--strategy audit-only` |
 | Look for a global byte minimum in a defined search domain | `--strategy exact`; see [what exact proves](docs/ARCHITECTURE.md#exact-search-and-its-claims) |
 | Choose what can change | `--scope statements` (default) deletes statements; `--scope syntax` also simplifies them; `--scope syntax+columns` also removes linked columns and values |
+| Anonymize identifiers & literals for bug reports | `--anonymize` (runs an oracle-verified SSA-style renaming pass after reduction; reduction modes only) |
 | Change the statement search order | `--statement-order ranked` also tries subset candidates; `full` defaults to `bisect` |
 | Bound work and record what happened | `--timeout` per check (default 10 s), `--budget` total wall time, `--max-oracle-executions` physical calls, `--stats FILE` JSON |
 | Use a checked-in configuration | `--config FILE` (JSON; e.g. `config/generated/profiles/`); CLI overrides it; use `"scope": "syntax+columns"` for syntax and column reduction |
@@ -225,7 +229,8 @@ time-limited comparisons.
 
 In the visualizer, navigate the timeline with `j`/`k` (or `↓`/`↑`), switch focus
 with `Enter`/`Tab`/`Esc`, toggle diff vs. full SQL with `v`, inspect statement
-relationships for the selected step with `p`, filter events with `f`, search
+relationships for the selected step with `p`, view the run summary and shrink
+sparkline with `s`, filter events with `f`, search
 with `/`, and pause live following with `Space`. Press `?` for the full keymap
 and `q` to quit (interrupting a live run).
 

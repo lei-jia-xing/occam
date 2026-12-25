@@ -358,6 +358,7 @@ finalizeReductionSession logger ui opts@ValidatedOptions {..} prepared reduction
                 (poInitialStart prepared)
                 (poInitialEnd prepared)
                 valCache
+                valAnonymize
                 reductionConfig
                 valStrategy
                 (poBudgetConfig prepared)
@@ -604,7 +605,9 @@ buildReductionAction valStrategy anonymize initialParsed failPrefixCache lookupT
     if not anonymize
         then pure (ReductionActionResult sql evidence)
         else do
-            (anonSQL, anonStats) <- anonymizeSQL (reductionDialect reductionConfig) pool sql
+            (anonSQL, anonStats) <-
+                timedCliStage reporter StageAnonymize sql $
+                    anonymizeSQL (reductionDialect reductionConfig) pool sql
             logInfo'
                 reducerLogger
                 "anonymize"

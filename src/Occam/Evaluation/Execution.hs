@@ -47,7 +47,7 @@ import Occam.Oracle (
     oracleObservationMatches,
  )
 import Occam.Parser (SQLDialect)
-import Occam.Pool (OraclePool, closeOraclePool, mapPoolRetire)
+import Occam.Pool (OraclePool, closeOraclePool, mapPoolRetire, poolTrace)
 import Occam.Reducer (
     AuditStats (..),
     ReductionEvidence (..),
@@ -60,7 +60,7 @@ import Occam.Reducer (
     statementAuditWithLogger,
  )
 import Occam.Trace (TraceEvent (..))
-import Occam.Trace.Runtime (TraceRuntime, emitTrace, recordIncumbent)
+import Occam.Trace.Runtime (TraceRuntime, emitTrace, recordIncumbent, recordIncumbentIfChanged)
 import System.Timeout (timeout)
 
 -- | Mutable reduction state shared across all execution phases.
@@ -187,7 +187,9 @@ runReductionPhase env state pool metricsStore collectCurve reporter action = do
         runAction = do
             result <- action reporter (envLogger env) pool
             case result.evidence of
-                Just (VerifiedReplacement bytes) -> commitAccepted state (envCheckpoint env) bytes
+                Just (VerifiedReplacement bytes) -> do
+                    commitAccepted state (envCheckpoint env) bytes
+                    recordIncumbentIfChanged (poolTrace pool) bytes
                 _ -> pure ()
             runAuditPhase env state pool reporter result.evidence
             pure result

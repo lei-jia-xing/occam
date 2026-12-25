@@ -65,7 +65,8 @@ import Occam.Frontend.Splitter (SplitUnit (..))
 import Occam.Parser.Builtins (isDialectNiladicBuiltin)
 import Occam.Parser.Dialect (DialectProfile (dialectGrammar), dialectProfile)
 import Occam.Parser.Types (SQLDialect (..), defaultServerConfig)
-import Occam.Pool (OraclePool, poolOracle)
+import Occam.Pool (OraclePool, poolOracle, poolTrace)
+import Occam.Trace.Runtime (recordIncumbentIfChanged)
 
 -- | Category of a canonical anonymization rename bundle.
 data AnonymizeKind
@@ -128,8 +129,11 @@ Each phase re-parses the current accepted SQL, attempts all non-overlapping
 bundles together first, and falls back to per-bundle probing on rejection.
 -}
 anonymizeSQL :: SQLDialect -> OraclePool -> ByteString -> IO (ByteString, AnonymizeStats)
-anonymizeSQL dialect pool initialSQL =
-    foldPhases (initialSQL, AnonymizeStats 0 0 0) allAnonymizePhases
+anonymizeSQL dialect pool initialSQL = do
+    result@(finalSQL, _) <- foldPhases (initialSQL, AnonymizeStats 0 0 0) allAnonymizePhases
+    when (finalSQL /= initialSQL) $
+        recordIncumbentIfChanged (poolTrace pool) finalSQL
+    pure result
     where
         foldPhases state [] = pure state
         foldPhases (!sql, !stats) (phase : rest) = do

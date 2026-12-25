@@ -482,6 +482,7 @@ quickHelp =
         , "  --timeout SECONDS     Per oracle run (default: 10)"
         , "  --budget SECONDS      Total time; exit 124 keeps the last checkpoint"
         , "  --scope LEVEL         statements (default), syntax, or syntax+columns"
+        , "  --anonymize           Rename identifiers & literals with oracle verification"
         , ""
         , "Example: occam case.sql -d sqlite --result-oracle -o small.sql"
         , "See --list-dialects for dialects or --help-all for every option."

@@ -1745,6 +1745,7 @@ tests =
                 , "--help-all"
                 , "--scope"
                 , "syntax+columns"
+                , "--anonymize"
                 ]
                 $ \part ->
                     assertContains "guide" part guide
@@ -2549,6 +2550,48 @@ traceCliTests =
                             assertEqual "terminal status" "preflight-failed" (resultStatus summary)
                             assertEqual "no successful validation" False (resultValidationPassed summary)
                         _ -> assertFailure "trace should include the failed preflight status"
+        , testCase "--anonymize updates trace incumbent, emits anonymize stage, and records setting in stats" $ do
+            let shortSql = "CREATE TABLE u(i INT); SELECT i FROM u;\n"
+                predicate = "awk '/CREATE TABLE/ {c=1} /SELECT/ {s=1} END {exit !(c && s)}'"
+            withCLIInput shortSql $ \input outFile ->
+                withCLIInput "" $ \tracePath _ -> do
+                    (code, statsOut, err) <-
+                        runOccamCLI
+                            [ input
+                            , "-d"
+                            , "sqlite"
+                            , "-c"
+                            , predicate
+                            , "--anonymize"
+                            , "--out"
+                            , outFile
+                            , "--stats"
+                            , "-"
+                            , "--trace-out"
+                            , tracePath
+                            , "--quiet"
+                            ]
+                    assertEqual err ExitSuccess code
+                    anonOut <- BS.readFile outFile
+                    assertBool
+                        ("anonymized output grew past initial short names: " ++ BSC.unpack anonOut)
+                        (BS.length anonOut > BS.length shortSql && "t0" `BS.isInfixOf` anonOut && "c0" `BS.isInfixOf` anonOut)
+                    entries <- readTrace tracePath
+                    checkTrace anonOut entries
+                    let events = map traceEvent entries
+                    assertBool
+                        "trace records anonymize stage start"
+                        (TraceStageStarted "anonymize" `elem` events)
+                    assertBool
+                        "trace records anonymize stage finish"
+                        (any (\case TraceStageFinished "anonymize" _ _ _ -> True; _ -> False) events)
+                    case ( eitherDecodeStrict' (BSC.pack statsOut)
+                            >>= parseEither (withObject "stats" (.: "reduction_settings"))
+                         ) ::
+                            Either String (Map.Map String Value) of
+                        Left decodeErr -> assertFailure decodeErr
+                        Right settings ->
+                            assertEqual "anonymize recorded in stats" (Just (Bool True)) (Map.lookup "anonymize" settings)
         ]
     where
         readTrace path = do

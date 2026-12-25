@@ -24,7 +24,14 @@ import Control.Monad (filterM, forM_, unless, when)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
-import Data.Char (GeneralCategory (Format), generalCategory, isControl, isDigit, toLower)
+import Data.Char (
+    GeneralCategory (Format),
+    digitToInt,
+    generalCategory,
+    isControl,
+    isDigit,
+    toLower,
+ )
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
 import Data.List (sortOn)
@@ -282,12 +289,13 @@ computeSessionStats ::
     UTCTime ->
     UTCTime ->
     Bool ->
+    Bool ->
     ReductionConfig ->
     ReductionStrategy ->
     EvaluationConfig ->
     EvaluationMetrics ->
     Stats
-computeSessionStats initialBytes initialStmts reducedSQL reducedStmts initialStart initialEnd cacheEnabled reductionConfig strategy budgetConfig evaluation =
+computeSessionStats initialBytes initialStmts reducedSQL reducedStmts initialStart initialEnd cacheEnabled anonymize reductionConfig strategy budgetConfig evaluation =
     Stats
         { initial_bytes = initialBytes
         , reduced_bytes = reducedBytes
@@ -303,7 +311,7 @@ computeSessionStats initialBytes initialStmts reducedSQL reducedStmts initialSta
         , cache_hit_ratio = hitRatio
         , cancelled_observations = evaluation.cancelledObservations
         , status = evaluation.runStatus
-        , reduction_settings = reductionSettings cacheEnabled reductionConfig strategy
+        , reduction_settings = reductionSettings cacheEnabled anonymize reductionConfig strategy
         , evaluation_budget = budgetConfig
         , evaluation_metrics = evaluation
         , initial_oracle_seconds = initialOracleSeconds
@@ -332,8 +340,8 @@ computeSessionStats initialBytes initialStmts reducedSQL reducedStmts initialSta
                 + evaluation.oracleAttempts
                 + evaluation.validationObservations
 
-reductionSettings :: Bool -> ReductionConfig -> ReductionStrategy -> Value
-reductionSettings cacheEnabled ReductionConfig {..} strategy =
+reductionSettings :: Bool -> Bool -> ReductionConfig -> ReductionStrategy -> Value
+reductionSettings cacheEnabled anonymize ReductionConfig {..} strategy =
     object
         [ "slicing" .= reductionSlicing
         , "closure" .= reductionClosure
@@ -342,6 +350,7 @@ reductionSettings cacheEnabled ReductionConfig {..} strategy =
         , "ast_batching" .= reductionAstBatching
         , "unrestricted" .= reductionUnrestricted
         , "cache" .= cacheEnabled
+        , "anonymize" .= anonymize
         , "dialect" .= sqlDialectName reductionDialect
         , "strategy" .= strategyName strategy
         ]
@@ -465,7 +474,7 @@ dumpDependencyGraph logger dialect inputFile root fullEdges = do
 {- | Emit an exact-byte backward or forward SQL slice derived from the static
 dependency graph with global barriers relaxed so dump boilerplate does not glue
 unrelated objects together. Supports an ordered sequence of SQL files and
-directories (expanded in lexicographical @*.sql@ order). No SQL is executed.
+directories (expanded in natural @*.sql@ order). No SQL is executed.
 -}
 sliceStaticSQL ::
     Logger ->
@@ -575,7 +584,8 @@ naturalKey s = (chunks s, s)
         chunks str@(c : _)
             | isDigit c =
                 let (ds, rest) = span isDigit str
-                 in NatNum (read ds) : chunks rest
+                    num = foldl' (\acc d -> acc * 10 + toInteger (digitToInt d)) 0 ds
+                 in NatNum num : chunks rest
             | otherwise =
                 let (ts, rest) = break isDigit str
                  in NatText (map toLower ts) : chunks rest
