@@ -10,7 +10,8 @@ import Data.Int (Int64)
 import Data.Maybe (isNothing)
 import Data.Text qualified as T
 import Occam.Core (
-    OracleOutcome (OracleRejected),
+    EarlyRejectReason (EarlyRejectExactPrefix),
+    OracleOutcome (OracleAccepted, OracleRejected),
     ResultStatement (..),
     Span (..),
     StatementId (..),
@@ -52,6 +53,7 @@ main =
             checkRewritePreview
             checkSourceWindow
             checkSqlDiff
+            checkSummaryAndSparkline
         ["append", tracePath, suffix] -> BL.readFile suffix >>= BL.appendFile tracePath
         _ -> die "Unexpected trace-input-test arguments"
 
@@ -295,6 +297,50 @@ checkSourceWindow = do
         badges = map lineBadges . toList . sourceLines . sqlSource
     unless (badges initial == [""] && badges after == ["  #1 result"] && badges before == [""]) $
         die "Full SQL should refresh cached badges when the trace republishes the same snapshot"
+
+checkSummaryAndSparkline :: IO ()
+checkSummaryAndSparkline = do
+    unless (T.null (renderSparkline 10 []) && T.null (renderSparkline 0 [1, 2])) $
+        die "renderSparkline should return empty text for empty input or zero width"
+    unless (renderSparkline 8 [50, 50, 50] == "▄▄▄") $
+        die "renderSparkline should render flat series at mid height"
+    let curve = renderSparkline 4 [100, 90, 50, 10]
+    unless (T.length curve == 4 && T.head curve == '█' && T.last curve == '▁') $
+        die ("renderSparkline should descend from full to lowest block, got: " <> T.unpack curve)
+    let snap0 =
+            TraceSnapshot
+                0
+                (TraceBytes "SELECT 1; SELECT 2; SELECT 3;")
+                [(StatementId 1, Span 0 8)]
+                []
+                []
+                Nothing
+                False
+        snap1 = TraceSnapshot 1 (TraceBytes "SELECT 1;") [(StatementId 1, Span 0 8)] [] [] Nothing False
+        cand = TraceCandidate 1 0 TagUnknown "drop" (PatchStatementDeletions [StatementId 2]) 9 Nothing
+        events =
+            [ TraceRunStarted (TraceRun "sqlite" "default" "fast" 1 29 3)
+            , TraceAnalysisSnapshot snap0
+            , TraceIncumbentChanged 0
+            , TraceStageStarted "slicing"
+            , TraceCandidateEarlyRejected cand EarlyRejectExactPrefix 100
+            , TraceCandidateQueued cand
+            , TraceCandidateRetired
+                1
+                (TraceExecution (Just OracleAccepted) TraceCacheMiss True 5000 Nothing Nothing)
+            , TraceAnalysisSnapshot snap1
+            , TraceIncumbentChanged 1
+            , TraceStageFinished "slicing" 12000 29 9
+            ]
+        st = appendUpdate (TraceBatch (zipWith TraceRecord [0 ..] events)) (initialState False)
+        summary = buildTraceSummary st
+    unless (tsInitialBytes summary == 29 && tsCurrentBytes summary == 9) $
+        die ("Unexpected summary bytes: " <> show summary)
+    unless (tsAccepted summary == 1 && tsCertSkips summary == 1 && tsPhysicalCalls summary == 1) $
+        die ("Unexpected summary counts: " <> show summary)
+    unless
+        (any (\ss -> ssName ss == "slicing" && ssBytesSaved ss == 20 && ssShrinks ss == 1) (tsStages summary)) $
+        die ("Unexpected stage summary: " <> show (tsStages summary))
 
 collectRecords :: BChan Update -> IO [TraceRecord]
 collectRecords channel =

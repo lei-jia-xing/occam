@@ -4,6 +4,8 @@ module ViewState (
     Focus (..),
     Filter (..),
     InputMode (..),
+    StageSummary (..),
+    TraceSummary (..),
     CandidateState (..),
     SliceRetention (..),
     StatementRelations (..),
@@ -46,6 +48,8 @@ module ViewState (
     relationSourceView,
     statementBytes,
     sliceSummary,
+    buildTraceSummary,
+    renderSparkline,
 ) where
 
 import Control.Applicative ((<|>))
@@ -83,7 +87,7 @@ data Update = TraceBatch ![TraceRecord] | InputEnded !(Maybe ExitCode) !(Maybe T
 data Focus = SqlFocus | TimelineFocus deriving (Eq, Show)
 data Filter = Changes | All | Accepted | CertSkips | Window | Stage
     deriving (Eq, Show, Enum, Bounded)
-data InputMode = Browse | PendingG | SearchInput !Text | FilterMenu !Filter | HelpView
+data InputMode = Browse | PendingG | SearchInput !Text | FilterMenu !Filter | HelpView | SummaryView
 
 data CandidateState = CandidateState
     { proposal :: !TraceCandidate
@@ -896,3 +900,132 @@ settlementLabel ExecutionFailed = "execution failed"
 
 showText :: (Show a) => a -> Text
 showText = T.pack . show
+
+-- ---------------------------------------------------------------------------
+-- Run summary & shrink sparkline
+-- ---------------------------------------------------------------------------
+
+data StageSummary = StageSummary
+    { ssName :: !Text
+    , ssEvents :: !Int
+    , ssShrinks :: !Int
+    , ssBytesSaved :: !Int
+    , ssMicros :: !Int
+    }
+    deriving (Eq, Show)
+
+data TraceSummary = TraceSummary
+    { tsInitialBytes :: !Int
+    , tsCurrentBytes :: !Int
+    , tsCurrentStmts :: !(Maybe Int)
+    , tsTotalEvents :: !Int
+    , tsAccepted :: !Int
+    , tsRejected :: !Int
+    , tsCertSkips :: !Int
+    , tsCacheHits :: !Int
+    , tsPhysicalCalls :: !Int
+    , tsStages :: ![StageSummary]
+    , tsSeries :: ![Int]
+    }
+    deriving (Eq, Show)
+
+-- | Compute aggregate shrink curve, outcome counts, and per-stage breakdown for a trace.
+buildTraceSummary :: ViewState -> TraceSummary
+buildTraceSummary state =
+    TraceSummary
+        { tsInitialBytes = initialBytes
+        , tsCurrentBytes = currentBytes
+        , tsCurrentStmts = currentStmts
+        , tsTotalEvents = Seq.length allFrames
+        , tsAccepted = accAccepted
+        , tsRejected = accRejected
+        , tsCertSkips = accCertSkips
+        , tsCacheHits = accCacheHits
+        , tsPhysicalCalls = physicalCalls endWorld
+        , tsStages = reverse revStages
+        , tsSeries = reverse revSeries
+        }
+    where
+        allFrames = frames state
+        endWorld = tailWorld state
+        incumbentSnap = incumbent endWorld >>= lookupSnapshot endWorld
+        currentBytes = maybe initialBytes (BS.length . unTraceBytes . snapshotSQL) incumbentSnap
+        currentStmts = length . snapshotStatements <$> incumbentSnap
+        initialBytes = maybe 0 runInitialBytes (run endWorld)
+
+        frameIncumbentBytes frame =
+            let w = world frame
+             in BS.length . unTraceBytes . snapshotSQL <$> (incumbent w >>= lookupSnapshot w)
+
+        (accAccepted, accRejected, accCertSkips, accCacheHits, _, revStages, revSeries) =
+            foldl' step (0, 0, 0, 0, initialBytes, [], [initialBytes | initialBytes > 0]) allFrames
+
+        step (!accepted, !rejected, !skips, !hits, !prevBytes, !stagesAcc, !seriesAcc) frame =
+            let w = world frame
+                sName = case stages w of
+                    (s : _) -> s
+                    [] -> "setup"
+                mCurBytes = frameIncumbentBytes frame
+                curBytes = fromMaybe prevBytes mCurBytes
+                saved = if acceptedShrink frame then max 0 (prevBytes - curBytes) else 0
+                ev = traceEvent (record frame)
+                (accepted', rejected', skips', hits') = case ev of
+                    TraceCandidateEarlyRejected {} -> (accepted, rejected, skips + 1, hits)
+                    TraceCandidateRetired _ exec ->
+                        let a' = if executionOutcome exec == Just OracleAccepted then accepted + 1 else accepted
+                            r' = if executionOutcome exec == Just OracleRejected then rejected + 1 else rejected
+                            h' = if executionCache exec == TraceCacheHit then hits + 1 else hits
+                         in (a', r', skips, h')
+                    _ -> (accepted, rejected, skips, hits)
+                stages' = updateStage sName (acceptedShrink frame) saved ev stagesAcc
+                series' = case mCurBytes of
+                    Just b -> b : seriesAcc
+                    Nothing -> seriesAcc
+                nextPrev = if curBytes > 0 then curBytes else prevBytes
+             in (accepted', rejected', skips', hits', nextPrev, stages', series')
+
+        updateStage name isShrink saved ev = \case
+            (cur : rest)
+                | ssName cur == name ->
+                    let elapsed = case ev of
+                            TraceStageFinished _ us _ _ -> us
+                            _ -> ssMicros cur
+                     in cur
+                            { ssEvents = ssEvents cur + 1
+                            , ssShrinks = ssShrinks cur + if isShrink then 1 else 0
+                            , ssBytesSaved = ssBytesSaved cur + saved
+                            , ssMicros = elapsed
+                            }
+                            : rest
+            acc ->
+                let elapsed = case ev of
+                        TraceStageFinished _ us _ _ -> us
+                        _ -> 0
+                 in StageSummary name 1 (if isShrink then 1 else 0) saved elapsed : acc
+
+-- | Render a compact Unicode sparkline (@▁▂▃▄▅▆▇█@) resampled to at most @maxWidth@ columns.
+renderSparkline :: Int -> [Int] -> Text
+renderSparkline maxWidth rawValues
+    | maxWidth <= 0 || null rawValues = ""
+    | hi == lo = T.replicate (length sampled) "▄"
+    | otherwise = T.pack (map toBlock sampled)
+    where
+        sampled = resample maxWidth rawValues
+        lo = minimum sampled
+        hi = maximum sampled
+        spanVal = hi - lo
+        blocks = "▁▂▃▄▅▆▇█" :: String
+        maxIdx = length blocks - 1
+        toBlock v =
+            let idx = ((v - lo) * maxIdx + (spanVal `div` 2)) `div` spanVal
+             in blocks !! max 0 (min maxIdx idx)
+        resample width xs
+            | len <= width = xs
+            | otherwise =
+                [ let start = (i * len) `div` width
+                      end = max (start + 1) (((i + 1) * len) `div` width)
+                   in minimum (take (end - start) (drop start xs))
+                | i <- [0 .. width - 1]
+                ]
+            where
+                len = length xs

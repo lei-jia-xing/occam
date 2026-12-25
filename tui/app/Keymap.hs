@@ -18,6 +18,7 @@ data Panel
     | RelationsPane
     | RelationSQL
     | HelpPane
+    | SummaryPane
     | FilterPane
     | SelectedRelation
     | SelectedEvent
@@ -54,6 +55,7 @@ dispatch (VtyEvent (V.EvKey key modifiers)) = do
         SearchInput draft -> editSearch draft pressed
         FilterMenu choice -> chooseFilter choice pressed
         HelpView -> helpKey pressed
+        SummaryView -> summaryKey pressed
 dispatch (VtyEvent (V.EvResize _ _)) = do
     revealSelection
     makeVisible SelectedFilter
@@ -129,6 +131,10 @@ shortcuts =
         "v"
         "Switch between the candidate diff and the full best SQL."
         (bind [V.KChar 'v'] (navigate (\s -> s {diffView = not (diffView s)})))
+    , Shortcut
+        "s"
+        "Show or close the run summary and shrink curve."
+        (bind [V.KChar 's'] (setInputMode SummaryView >> vScrollToBeginning (viewportScroll SummaryPane)))
     , Shortcut
         "? / F1"
         "Show or close this help."
@@ -289,22 +295,27 @@ chooseFilter choice = \case
             makeVisible SelectedFilter
 
 helpKey :: KeyPress -> Action
-helpKey = \case
-    (V.KEsc, []) -> closeHelp
-    (V.KChar '?', []) -> closeHelp
-    (V.KFun 1, []) -> closeHelp
+helpKey = overlayKey HelpPane [V.KChar '?', V.KFun 1]
+
+summaryKey :: KeyPress -> Action
+summaryKey = overlayKey SummaryPane [V.KChar 's']
+
+overlayKey :: Panel -> [V.Key] -> KeyPress -> Action
+overlayKey pane toggleKeys = \case
+    (V.KEsc, []) -> closeOverlay
+    (key, []) | key `elem` toggleKeys -> closeOverlay
     (V.KChar 'j', []) -> vScrollBy scroll 1
     (V.KDown, []) -> vScrollBy scroll 1
     (V.KChar 'k', []) -> vScrollBy scroll (-1)
     (V.KUp, []) -> vScrollBy scroll (-1)
     (V.KPageDown, []) -> vScrollPage scroll Down
     (V.KPageUp, []) -> vScrollPage scroll Up
-    (V.KChar 'd', [V.MCtrl]) -> pageLines HelpPane Down 2 >>= vScrollBy scroll
-    (V.KChar 'u', [V.MCtrl]) -> pageLines HelpPane Up 2 >>= vScrollBy scroll
+    (V.KChar 'd', [V.MCtrl]) -> pageLines pane Down 2 >>= vScrollBy scroll
+    (V.KChar 'u', [V.MCtrl]) -> pageLines pane Up 2 >>= vScrollBy scroll
     _ -> pure ()
     where
-        scroll = viewportScroll HelpPane
-        closeHelp = do
+        scroll = viewportScroll pane
+        closeOverlay = do
             setInputMode Browse
             state <- get
             when (following state) revealSelection

@@ -38,6 +38,7 @@ draw state =
         , hBorder
         , case inputMode state of
             HelpView -> keyboardHelp
+            SummaryView -> summaryView state
             _ -> panels
         , hBorder
         , footer state
@@ -71,6 +72,81 @@ keyboardHelp =
                     then txtWrap (keys <> "  ·  " <> description)
                     else withAttr headingAttr (txt (T.justifyLeft 20 ' ' keys)) <+> txtWrap description
 
+summaryView :: ViewState -> Widget Panel
+summaryView state =
+    padLeftRight 1 $
+        vBox
+            [ withAttr headingAttr (txt "Run summary")
+            , viewport SummaryPane Vertical $
+                Widget Greedy Fixed $ do
+                    width <- availWidth <$> getContext
+                    let barWidth = max 12 (min 64 (width - 2))
+                        curve = renderSparkline barWidth (tsSeries summary)
+                    render $
+                        vBox
+                            ( [ txt " "
+                              , withAttr headingAttr (txt "Shrink curve")
+                              , withAttr dimAttr (txt sizeLine)
+                              ]
+                                ++ [withAttr focusAttr (txt curve) | not (T.null curve)]
+                                ++ [ txt " "
+                                   , withAttr headingAttr (txt "Totals")
+                                   , txtWrap totalsLine
+                                   ]
+                                ++ [ withAttr dimAttr (txtWrap ("Minimality: " <> resultMinimality res))
+                                   | Just res <- [finalResult (tailWorld state)]
+                                   ]
+                                ++ [ txt " "
+                                   , withAttr headingAttr (txt "Stages")
+                                   , withAttr dimAttr (txt stageHeader)
+                                   ]
+                                ++ map stageRow (tsStages summary)
+                            )
+            ]
+    where
+        summary = buildTraceSummary state
+        pctText
+            | tsInitialBytes summary <= 0 = "0.0%"
+            | otherwise =
+                let saved = max 0 (tsInitialBytes summary - tsCurrentBytes summary)
+                    tenths = (saved * 1000) `div` tsInitialBytes summary
+                 in showText (tenths `div` 10) <> "." <> showText (tenths `mod` 10) <> "%"
+        sizeLine =
+            showText (tsInitialBytes summary)
+                <> " B → "
+                <> showText (tsCurrentBytes summary)
+                <> " B (-"
+                <> pctText
+                <> ")"
+                <> maybe "" (\n -> " · " <> showText n <> " stmts") (tsCurrentStmts summary)
+        totalsLine =
+            T.intercalate
+                "  ·  "
+                [ showText (tsTotalEvents summary) <> " events"
+                , showText (tsPhysicalCalls summary) <> " oracle calls"
+                , showText (tsAccepted summary) <> " accepted"
+                , showText (tsRejected summary) <> " rejected"
+                , showText (tsCertSkips summary) <> " cert skips"
+                , showText (tsCacheHits summary) <> " cache hits"
+                ]
+        stageHeader =
+            T.justifyLeft 26 ' ' "Stage"
+                <> T.justifyRight 8 ' ' "Events"
+                <> T.justifyRight 9 ' ' "Shrinks"
+                <> T.justifyRight 10 ' ' "Saved"
+                <> T.justifyRight 10 ' ' "Time"
+        stageRow StageSummary {..} =
+            let label = safeText (T.take 25 ssName)
+                savedText = if ssBytesSaved > 0 then "-" <> showText ssBytesSaved <> " B" else "0 B"
+                timeText = if ssMicros > 0 then showText (ssMicros `div` 1000) <> " ms" else "—"
+                rowText =
+                    T.justifyLeft 26 ' ' label
+                        <> T.justifyRight 8 ' ' (showText ssEvents)
+                        <> T.justifyRight 9 ' ' (showText ssShrinks)
+                        <> T.justifyRight 10 ' ' savedText
+                        <> T.justifyRight 10 ' ' timeText
+             in if ssShrinks > 0 then txt rowText else withAttr dimAttr (txt rowText)
+
 header :: ViewState -> Widget Panel
 header state = padLeftRight 1 (statusLine <=> notice)
     where
@@ -100,12 +176,19 @@ header state = padLeftRight 1 (statusLine <=> notice)
                 let bytes = BS.length (unTraceBytes (snapshotSQL snapshot))
                     original = maybe bytes runInitialBytes (run selected)
                     initial = if original == bytes then "" else showText original <> " → "
+                    miniSeries = tsSeries (buildTraceSummary state)
+                    spark =
+                        [ renderSparkline 10 miniSeries
+                        | length miniSeries >= 2 && minimum miniSeries /= maximum miniSeries
+                        ]
                  in T.intercalate
                         " · "
-                        [ initial <> showText bytes <> " B"
-                        , countLabel (length (snapshotStatements snapshot)) "stmt"
-                        , countLabel (physicalCalls selected) "oracle call"
-                        ]
+                        ( spark
+                            ++ [ initial <> showText bytes <> " B"
+                               , countLabel (length (snapshotStatements snapshot)) "stmt"
+                               , countLabel (physicalCalls selected) "oracle call"
+                               ]
+                        )
         notice = case problem state of
             Just message -> withAttr removedAttr (txtWrap (safeText message))
             Nothing
@@ -135,12 +218,13 @@ footer state =
                 ]
         FilterMenu _ -> hints "j/k select  Enter apply  Esc cancel"
         HelpView -> hints "j/k scroll  Ctrl-d/u half page  Esc back"
+        SummaryView -> hints "j/k scroll  Ctrl-d/u half page  s/Esc back"
     where
         hints = withAttr dimAttr . txtWrap
         browseHints =
             T.intercalate
                 "  "
-                (paneHints ++ searchHint ++ followHint ++ ["? keys", "q quit"])
+                (paneHints ++ searchHint ++ followHint ++ ["s summary", "? keys", "q quit"])
         compactHints
             | isJust (relationPreview state) = "j/k pick  Enter follow  Esc back"
             | focus state == SqlFocus = "j/k scroll  p relations  Esc back"
