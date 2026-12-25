@@ -22,11 +22,6 @@ Goal: make reduced SQL directly usable in bug reports across all six dialects an
 *** 3. Actionable barrier & stall diagnostics on ~stderr~
 - [X] Added ~collectGlobalBarriers~ and ~buildStallDiagnostics~ in ~Occam.StaticAnalysis~ plus styled ~Barrier~/~Hint~ finish notes in ~Occam.UI~ and ~app/Runner.hs~. When reduction stalls (<25% shrink), exhausts budget, or retains conservative global fences, ~stderr~ names the blocking statement ID(s), 1-based line number(s), and ~BarrierReason~ alongside exact next-step flags (~--explain-slice ROOT:STMT~, ~--scope syntax~, ~--dialect~, ~--budget~ / ~--max-oracle-executions~), while staying silent on minimal/high-shrink runs, ~--quiet~, and ~--log-format json~. Verified with unit + CLI tests (2,668 / 2,668 passing).
 
-** TODO [#A] Six-dialect stateless oracle ergonomics
-Goal: reduce wrapper friction across all six supported DBMSes while staying completely stateless, preserving the existing ~--oracle~ / ~--reset~ contract, and keeping ~exe:occam~ free of extra runtime bloat.
-*** 1. Declarative local CLI error/signal matching across all six DBMSes
-- [ ] Add a declarative error/signal matching preset (~--match-error REGEX~ / ~--match-signal~) over local engine CLIs (~sqlite3~, ~duckdb~, ~psql~, ~mysql~, ~mariadb~, ~clickhouse-client~), reusing ~Occam.Harness.Evidence~ anti-spoofing rules so SQL literals cannot forge verdicts.
-
 ** DONE [#B] Multi-file migration linting & SARIF output
 Goal: make ~Occam.StaticAnalysis~ practical in everyday CI and schema reviews without requiring a live shadow database.
 *** 1. Multi-file ordered migration replay (~--lint~ / ~--slice~)
