@@ -26,6 +26,7 @@ import Occam.Core (
     Constraint (..),
     DataWrite (..),
     DeleteScope (..),
+    DmlOutput (..),
     DomainDef (..),
     DropMode (..),
     DropObject (..),
@@ -734,6 +735,23 @@ mysqlAndMariaDbTests =
                             [] -> assertFailure "expected writes"
                     )
                     [MySQL, MariaDB]
+        , testCase "MariaDB 13.1 UPDATE RETURNING records returned column dependencies" do
+            facts <- parseSingleFacts MariaDB "UPDATE t SET v=v+1 WHERE id=1 RETURNING note;"
+            assertEqual "no barriers" [] (factBarriers facts)
+            case writeFacts facts of
+                [w] -> do
+                    assertEqual "output" DmlReturning (dataWriteOutput w)
+                    assertEqual "no qualified assignments" [] (dataWriteColumns w)
+                    assertEqual "unqualified assignment" [Ident "v"] (dataWriteUnqualifiedColumns w)
+                    assertBool
+                        "returning observes note"
+                        ( any
+                            (\r -> readSource r == plainRef [Ident "t"] && Ident "note" `elem` readColumns r)
+                            (dataWriteReads w)
+                        )
+                other -> assertFailure ("expected one UPDATE write, got " <> show other)
+            old <- parseSingleFacts MariaDB "UPDATE t SET v=v+1 WHERE id=1 RETURNING OLD_VALUE(v);"
+            assertBool "not-yet-modeled OLD_VALUE remains conservative" (not (null (factBarriers old)))
         , testCase "MariaDB/MySQL inline KEY sets notNull+PK and named prefix INDEX lifts routine barrier" do
             fKey <- parseSingleFacts MariaDB "CREATE TABLE t (id INT KEY, a VARCHAR(16), INDEX sk (a(4)));"
             assertEqual "no barriers" [] (factBarriers fKey)

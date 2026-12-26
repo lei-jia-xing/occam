@@ -517,7 +517,9 @@ visitReturning target aliases items = do
             Just StarAll | ctxDialect ctx == PostgreSQL -> recordStars ctx [StarAll]
             Just StarAll -> recordTarget
             Just (StarQualified _) | ctxDialect ctx == DuckDB -> recordTarget
-            -- PostgreSQL qualified stars are visited as expressions below.
+            -- PostgreSQL's recordStar is a no-op for qualified stars;
+            -- its general expression visitor records composite rows below.
+            Just star@(StarQualified _) -> recordStars ctx [star]
             _ -> pure ()
     case (ctxDialect ctx, target) of
         (PostgreSQL, Just (L sp _))

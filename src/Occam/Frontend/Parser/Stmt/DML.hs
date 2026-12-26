@@ -427,6 +427,8 @@ parseGeneralUpdate start mWith = do
         _ <- requireSupport (tailSupport . gramDml) (locSpan tok) (tailName <> " ... LIMIT")
         parseDmlLimit
     (returningAliases, returning) <- parseOptionalReturningFor True
+    when (multiTargetSyntax && not (null returning)) $
+        throwParse ParseUnsupported start "multi-table UPDATE does not support RETURNING in MariaDB/MySQL"
     locatedSpanning
         start
         UpdateStmt
