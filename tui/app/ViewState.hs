@@ -1008,12 +1008,15 @@ buildTraceSummary state =
                 ev = traceEvent (record frame)
                 (accepted', rejected', skips', hits') = case ev of
                     TraceCandidateEarlyRejected {} -> (accepted, rejected, skips + 1, hits)
-                    TraceCandidateRetired _ exec ->
-                        let a' = if executionOutcome exec == Just OracleAccepted then accepted + 1 else accepted
-                            r' = if executionOutcome exec == Just OracleRejected then rejected + 1 else rejected
-                            h' = if executionCache exec == TraceCacheHit then hits + 1 else hits
-                         in (a', r', skips, h')
+                    TraceCandidateRetired _ exec -> countExecution exec
+                    TraceSpeculationSettled _ _ exec -> countExecution exec
                     _ -> (accepted, rejected, skips, hits)
+                countExecution exec =
+                    ( accepted + fromEnum (executionOutcome exec == Just OracleAccepted)
+                    , rejected + fromEnum (executionOutcome exec == Just OracleRejected)
+                    , skips
+                    , hits + fromEnum (executionCache exec == TraceCacheHit)
+                    )
                 stages' = case ev of
                     TraceRunFinished {} -> stagesAcc
                     _ -> updateStage sName (frameChange frame) ev stagesAcc
