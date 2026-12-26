@@ -846,7 +846,7 @@ constraintColumnsOf constraint =
         PrimaryKeyConstraint _ columns -> columns
         UniqueConstraint _ columns -> columns
         ForeignKeyConstraint foreignKey -> foreignKeyChildColumns foreignKey
-        CheckConstraint _ columns _ _ -> columns
+        CheckConstraint _ columns _ _ _ -> columns
         IndexConstraint _ columns _ -> columns
         UsingIndexConstraint {} -> []
         ColumnConflictConstraint column _ -> [column]
@@ -1042,7 +1042,7 @@ duckDBUpdateOrderImpact eval key relation kind columns output
         checkedInputs =
             Set.unions
                 [ group
-                | CheckConstraint _ cs _ _ <- constraints
+                | CheckConstraint _ cs _ _ _ <- constraints
                 , let group = Set.fromList cs
                 , Set.size group > 1
                 ]
@@ -1853,7 +1853,7 @@ constraintInputWriteDeps session catalog key relation probe
         rowChecks =
             map (: []) (Map.keys (relGeneratedInputs relation))
                 ++ [cols | (ComputedIndex, cols) <- nonUnique]
-                ++ [cols | CheckConstraint _ cols _ _ <- constraints]
+                ++ [cols | CheckConstraint _ cols _ _ _ <- constraints]
                 ++ [ foreignKeyChildColumns fk
                    | sessForeignKeyChecks session
                    , ForeignKeyConstraint fk <- constraints
@@ -1989,7 +1989,7 @@ constraintNameIdent constraint =
         PrimaryKeyConstraint name _ -> name
         UniqueConstraint name _ -> name
         ForeignKeyConstraint foreignKey -> foreignKeyName foreignKey
-        CheckConstraint name _ _ _ -> name
+        CheckConstraint name _ _ _ _ -> name
         IndexConstraint name _ _ -> name
         UsingIndexConstraint name _ _ _ -> name
         ColumnConflictConstraint {} -> Nothing

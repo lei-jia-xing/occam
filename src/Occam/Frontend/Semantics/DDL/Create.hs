@@ -125,6 +125,8 @@ import Occam.Frontend.Semantics.Query.Columns (
     materializedOutputPeerFeatures,
     queryInsertProjection,
  )
+import Occam.Frontend.Semantics.Query.Relations (relationVisible)
+import Occam.Frontend.Semantics.Query.Types (RelationUse (relFactor, relScope))
 import Occam.Frontend.Semantics.Sequence (
     SequenceEffect (SeqMariaNext, SeqWrite),
     SequenceState (..),
@@ -262,6 +264,7 @@ constraintFromTable ctx = \case
                 (exprColumns ctx expr)
                 Core.ConstraintValid
                 (storedColumnReads ctx locatedExpr)
+                Nothing
     AST.TableConstraintIndex opts keys ->
         Just (nonUniqueIndexConstraint ctx (AST.constraintName opts <|> AST.constraintIndexName opts) keys)
     AST.TableConstraintUsingIndex mName isPrimary (L _ idxPart) ->
@@ -417,6 +420,7 @@ columnDefinition ctx col =
                     (exprColumns ctx expr)
                     Core.ConstraintValid
                     (storedColumnReads ctx locatedExpr)
+                    (if ctxDialect ctx == SQLite then Just colName else Nothing)
                     : cons
                 )
             _ -> acc
@@ -1339,44 +1343,51 @@ triggerDefinition analyzeStmt ctx createStmt tr = do
             , Core.triggerReferencedTable = Nothing
             , Core.triggerTemporary = AST.createTemp createStmt
             , Core.triggerCreateMode = mode
-            , Core.triggerOwnerColumnRefs = triggerOwnerColumnRefs ctx tr body
+            , Core.triggerOwnerColumnRefs = ownerRefs
             }
     where
-        body = triggerBody analyzeStmt ctx tr
+        (body, bodyOwnerRefs) = triggerBody analyzeStmt ctx tr
+        ownerRefs =
+            Set.union
+                <$> bodyOwnerRefs
+                <*> sqliteTriggerOwnerRefs ctx (maybe [] (pure . wrapCondQuery . locValue) (AST.createTriggerWhen tr))
         mode
             | AST.createOrReplace createStmt = Core.ReplaceTrigger
             | not (AST.createTriggerIfNotExists tr) = Core.NewTrigger
             | ctxDialect ctx == MySQL = Core.SkipTriggerOnSameTable
             | otherwise = Core.SkipNamedTrigger
 
-{- | For SQLite triggers, conservatively collect every identifier token that could
-reference a column on the owning table in the WHEN clause or trigger body.
-UPDATE OF header names are excluded because SQLite permits nonexistent columns there.
-Returns 'Nothing' when the trigger body is opaque or cannot be lexed cleanly.
+{- | SQLite OLD/NEW references are owner-row reads. Ordinary relation reads
+are tracked by the trigger validation visitor, not guessed from identifier
+tokens. An unbound expression with no visible source is uncertain.
 -}
-triggerOwnerColumnRefs ::
-    AnalysisContext -> AST.CreateTrigger -> Core.TriggerBody -> Maybe (Set.Set Core.Ident)
-triggerOwnerColumnRefs ctx tr body
+sqliteTriggerOwnerRefs :: AnalysisContext -> [AST.Statement] -> Maybe (Set.Set Core.Ident)
+sqliteTriggerOwnerRefs ctx statements
     | ctxDialect ctx /= SQLite = Nothing
-    | Core.TriggerOpaque <- body = Nothing
-    | otherwise = do
-        whenCols <- maybe (Just Set.empty) (tokenWordCols . locSpan) (AST.createTriggerWhen tr)
-        bodyCols <- case AST.createTriggerAction tr of
-            AST.TriggerRawBody opaque -> tokenWordCols (AST.opaqueBodySpan opaque)
-            AST.TriggerInvoke {} -> Just Set.empty
-        pure (Set.union whenCols bodyCols)
+    | otherwise = Set.unions <$> traverse collect statements
     where
-        tokenWordCols sp = do
-            bytes <- sliceSource ctx sp
-            let res = lexSQL (ctxProfile ctx) bytes
-            case lexError res of
-                Just _ -> Nothing
-                Nothing ->
-                    Just $
-                        Set.fromList
-                            [ canonicalIdent ctx IdentColumn (AST.NamePart (wordRaw wt) (isJust (wordQuote wt)))
-                            | L _ (TokWord wt) <- V.toList (lexTokens res)
-                            ]
+        collect stmt =
+            let visitor = runAnalysisVisitor ctx True [] [] Nothing stmt
+                columns = vsColumns visitor
+                relations = vsRelations visitor
+                aliases = vsAliases visitor
+                visible scope = any (\u -> relationVisible (relScope u) (relFactor u) scope aliases) relations
+                unknown =
+                    any
+                        ( \(parts, scope) -> case parts of
+                            [qualifier, _] | qualifier `elem` ["old", "new"] -> False
+                            _ -> not (visible scope)
+                        )
+                        columns
+             in if unknown
+                    then Nothing
+                    else
+                        Just $
+                            Set.fromList
+                                [ Core.Ident column
+                                | ([qualifier, column], _) <- columns
+                                , qualifier `elem` ["old", "new"]
+                                ]
 
 triggerTiming :: AST.CreateTrigger -> Core.TriggerTiming
 triggerTiming tr = case fmap (T.toUpper . TE.decodeUtf8 . locValue) (AST.createTriggerTiming tr) of
@@ -1459,17 +1470,17 @@ triggerBody ::
     (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
     AnalysisContext ->
     AST.CreateTrigger ->
-    Core.TriggerBody
+    (Core.TriggerBody, Maybe (Set.Set Core.Ident))
 triggerBody _ _ tr
     | hasTriggerOrder tr =
         -- The body boundary is known; the evaluation order relative to other
         -- triggers is not. Keep the existing conservative firing behavior.
-        Core.TriggerOpaque
+        (Core.TriggerOpaque, Nothing)
 triggerBody analyzeStmt ctx tr = case AST.createTriggerAction tr of
     AST.TriggerInvoke (L _ fnName) args ->
         case nameFromAST ctx IdentOther fnName of
-            Just fn -> Core.TriggerFunction fn (map (TE.decodeUtf8 . unsafeSliceSource ctx . locSpan) args)
-            Nothing -> Core.TriggerOpaque
+            Just fn -> (Core.TriggerFunction fn (map (TE.decodeUtf8 . unsafeSliceSource ctx . locSpan) args), Nothing)
+            Nothing -> (Core.TriggerOpaque, Nothing)
     AST.TriggerRawBody body ->
         let bodySpan = AST.opaqueBodySpan body
             bodyBytes = fromMaybe BS.empty (sliceSource ctx bodySpan)
@@ -1486,10 +1497,12 @@ triggerBody analyzeStmt ctx tr = case AST.createTriggerAction tr of
                     , ctxSqliteValidationReads = ctxDialect ctx == SQLite
                     }
          in either
-                (const Core.TriggerOpaque)
-                ( Core.TriggerInline
-                    . concatMap (triggerEffectsFromFacts . analyzeStmt subCtx . locValue)
-                    . parsedScriptStatements
+                (const (Core.TriggerOpaque, Nothing))
+                ( \parsed ->
+                    let statements = map locValue (parsedScriptStatements parsed)
+                     in ( Core.TriggerInline (concatMap (triggerEffectsFromFacts . analyzeStmt subCtx) statements)
+                        , sqliteTriggerOwnerRefs subCtx statements
+                        )
                 )
                 (parseScript (ctxProfile ctx) interiorBytes)
 

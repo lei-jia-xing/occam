@@ -249,7 +249,7 @@ data Constraint
     = PrimaryKeyConstraint !(Maybe Ident) ![Ident]
     | UniqueConstraint !(Maybe Ident) ![Ident]
     | ForeignKeyConstraint !ForeignKey
-    | CheckConstraint !(Maybe Ident) ![Ident] !ConstraintValidity !(Set ColumnReadInput)
+    | CheckConstraint !(Maybe Ident) ![Ident] !ConstraintValidity !(Set ColumnReadInput) !(Maybe Ident)
     | IndexConstraint !(Maybe Ident) ![Ident] !InlineIndexKind
     | UsingIndexConstraint !(Maybe Ident) !Ident !IndexRole !IndexSchemaPlacement
     | -- | An independent non-error effect of a SQLite column constraint.

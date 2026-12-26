@@ -1561,7 +1561,7 @@ checkExpressionEffects relation catalog =
                 [ effects
                 | key <- Set.toList (relConstraints relation)
                 , Just state <- [Map.lookup key (catalogConstraints catalog)]
-                , CheckConstraint _ _ _ effects <- [constraintValue state]
+                , CheckConstraint _ _ _ effects _ <- [constraintValue state]
                 ]
 
 duckStoredWrite :: WriteKind -> Bool

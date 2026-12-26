@@ -761,7 +761,7 @@ alterChange ctx visitor table actionSpan stmt action =
                     unknownAlter
                     (\constraint -> ([Core.AddConstraint constraint], checkTypeOps, []))
                     value
-        notValid (Core.CheckConstraint name columns _ inputs) = Just (Core.CheckConstraint name columns Core.ConstraintNotValid inputs)
+        notValid (Core.CheckConstraint name columns _ inputs owner) = Just (Core.CheckConstraint name columns Core.ConstraintNotValid inputs owner)
         notValid (Core.ForeignKeyConstraint fk) = Just (Core.ForeignKeyConstraint fk {Core.foreignKeyNotValid = True})
         notValid _ = Nothing
         detail = TE.decodeUtf8 (unsafeSliceSource ctx actionSpan)

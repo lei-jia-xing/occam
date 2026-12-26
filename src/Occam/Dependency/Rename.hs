@@ -164,8 +164,13 @@ renameConstraintChildColumns rename constraint =
                 foreignKey
                     { foreignKeyChildColumns = map rename (foreignKeyChildColumns foreignKey)
                     }
-        CheckConstraint name columns notValid inputs ->
-            CheckConstraint name (map rename columns) notValid (Set.map (renameReadInput rename) inputs)
+        CheckConstraint name columns notValid inputs owner ->
+            CheckConstraint
+                name
+                (map rename columns)
+                notValid
+                (Set.map (renameReadInput rename) inputs)
+                (fmap rename owner)
         IndexConstraint name columns unique ->
             IndexConstraint name (map rename columns) unique
         UsingIndexConstraint name index primary placement ->

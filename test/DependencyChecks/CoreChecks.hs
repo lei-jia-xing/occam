@@ -4411,7 +4411,7 @@ checks =
                 "installation still checks key compatibility and expression types"
                 (graphHasGlobalBarrier graph)
             case changes 6 graph of
-                [AddConstraint (CheckConstraint _ _ ConstraintNotValid _)] -> assertEqual "check" check declaration
+                [AddConstraint (CheckConstraint _ _ ConstraintNotValid _ _)] -> assertEqual "check" check declaration
                 [AddConstraint (ForeignKeyConstraint fk)] -> do
                     assertBool "pending foreign key" (foreignKeyNotValid fk)
                 bad -> assertFailure (show bad)
