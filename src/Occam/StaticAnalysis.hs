@@ -18,6 +18,7 @@ module Occam.StaticAnalysis (
     selectObjectStatements,
     selectLineStatements,
     selectLintTargets,
+    sameFileKey,
     displayFileLabel,
     staticSliceSQL,
     staticSliceMultiSQL,
