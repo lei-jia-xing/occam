@@ -51,7 +51,8 @@ import Occam.Core.Semantics (
         MariaDBAnonymousBlockBarrier,
         MySQLMergeTableBarrier,
         SQLiteExecutionModeBarrier,
-        SQLiteSequenceAccessBarrier
+        SQLiteSequenceAccessBarrier,
+        UnknownIndexBarrier
     ),
     BarrierScope (GlobalScope),
     CatalogOp (..),
@@ -123,6 +124,7 @@ relaxableGlobalBarrier b =
                       , MySQLMergeTableBarrier
                       , SQLiteExecutionModeBarrier
                       , SQLiteSequenceAccessBarrier
+                      , UnknownIndexBarrier
                       ]
 
 -- | Relax global barriers for static slicing and oracle-gated proposals.

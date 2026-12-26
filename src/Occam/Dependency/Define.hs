@@ -1380,6 +1380,11 @@ processDefineView sid definition =
                     , relCreationFallbacks = creationFallbacks session catalog viewRef
                     , relViewPopulation = viewPopulation definition
                     , relViewPopulationUncertain = viewIfNotExists definition && isJust (viewPopulation definition)
+                    , relViewIndexInventoryKnown =
+                        kind == MaterializedViewRelation
+                            && not (viewIfNotExists definition)
+                            && isNothing existing
+                            && Set.null occupant
                     , relDeferredSequenceEffects = viewDeferredSequenceEffects definition
                     , relViewTypeNames = if bindSources then [] else typeNames
                     , relColumnTypes = outputTypesMap
@@ -1623,7 +1628,12 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                     ( \oldKey ->
                         modifyRelation
                             oldKey
-                            (\relation -> relation {relIndexes = Set.delete indexKey (relIndexes relation)})
+                            ( \relation ->
+                                relation
+                                    { relIndexes = Set.delete indexKey (relIndexes relation)
+                                    , relViewIndexInventoryKnown = False
+                                    }
+                            )
                             (evalCatalog current1)
                     )
                     (existing >>= indexStateTable)
@@ -1642,7 +1652,12 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                     ( \cat' tableKey ->
                         modifyRelation
                             tableKey
-                            (\relation -> relation {relIndexes = Set.insert indexKey (relIndexes relation)})
+                            ( \relation ->
+                                relation
+                                    { relIndexes = Set.insert indexKey (relIndexes relation)
+                                    , relViewIndexInventoryKnown = relViewIndexInventoryKnown relation && isNothing existing
+                                    }
+                            )
                             cat'
                     )
                     catalog1

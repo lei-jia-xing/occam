@@ -903,6 +903,12 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
                                 <> suffix
                             , mapRelated (maybe [] (pure . unStatementId) mOrigin)
                             )
+                    RefreshConcurrentlyMissingUniqueIndex ->
+                        ( "REFRESH MATERIALIZED VIEW CONCURRENTLY on "
+                            <> targetText
+                            <> " requires a unique non-partial column index"
+                        , []
+                        )
              in StaticFinding
                     { findingSeverity = SeverityWarning
                     , findingCode = "invalid-concurrent-refresh"

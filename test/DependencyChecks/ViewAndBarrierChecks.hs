@@ -625,6 +625,24 @@ checks =
                     , "SELECT 42;"
                     ]
         assertBool "external placeholder is not a proved non-view" (not (graphHasGlobalBarrier graph))
+    , testCase "concurrent materialized refresh retains a preceding unique-index release" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE src(k INT);"
+                    , "INSERT INTO src VALUES (1);"
+                    , "CREATE MATERIALIZED VIEW v AS SELECT k FROM src;"
+                    , "CREATE UNIQUE INDEX v_k ON v(k);"
+                    , "SELECT k FROM v;"
+                    , "DROP INDEX v_k;"
+                    , "INSERT INTO src VALUES (7);"
+                    , "REFRESH MATERIALIZED VIEW CONCURRENTLY v;"
+                    , "SELECT k FROM v;"
+                    ]
+        let deps = backwardSlice (StatementId 9) graph
+        assertBool "missing index rejects refresh" (graphHasGlobalBarrier graph)
+        assertBool "later scan retains release and rejected refresh" $
+            all (\sid -> has (StatementId sid) deps) [6, 8]
     , testCase "valid concurrent refresh after rollback retains the new snapshot" $ do
         graph <-
             analyzeParsed PostgreSQL $
