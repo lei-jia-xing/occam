@@ -3777,6 +3777,36 @@ tests =
                     (BSC.unpack query)
                     expected
                     (any ((== "dropped-object-reference") . findingCode) (lintFindings report))
+        , testCase "MySQL-family lint binds unqualified SET only for a proven single-table target" $
+            forM_ [MySQL, MariaDB] $ \dialect ->
+                forM_
+                    [ ("UPDATE t SET b=1;", True)
+                    , ("UPDATE (t) SET b=1;", True)
+                    , ("UPDATE ((t AS x)) SET b=1;", True)
+                    , ("UPDATE t SET t.b=1;", True)
+                    , ("UPDATE t SET a=1;", False)
+                    , ("UPDATE t JOIN u ON t.a=u.a SET b=1;", False)
+                    , ("UPDATE t,u SET b=1 WHERE t.a=u.a;", False)
+                    , ("UPDATE t JOIN external_table e ON t.a=e.a SET b=1;", False)
+                    , ("UPDATE (t JOIN u ON t.a=u.a) SET b=1;", False)
+                    ]
+                    $ \(stmt, expected) -> do
+                        let sql =
+                                "CREATE TABLE t(a INT,b INT);\n"
+                                    <> "CREATE TABLE u(a INT,b INT);\n"
+                                    <> "ALTER TABLE t DROP COLUMN b;\n"
+                                    <> stmt
+                        parsed <- parseOrFail dialect sql
+                        let report =
+                                analyzeStaticRisksMulti
+                                    dialect
+                                    (parsedInitialSession parsed)
+                                    [MigrationFile "set-target.sql" sql (parsedUnits parsed) True]
+                            hits = filter ((== "dropped-object-reference") . findingCode) (lintFindings report)
+                        assertEqual
+                            (show dialect <> ": " <> BSC.unpack stmt)
+                            [4 | expected]
+                            (map (locStatement . findingLocation) hits)
         , testCase "self-ref FK, scoped SELECT alias, SQLite trigger cols, and boolean fallback" $ do
             -- 1. Recreating a dropped PG table with a self-referential FK must not warn.
             let selfFkSQL =
