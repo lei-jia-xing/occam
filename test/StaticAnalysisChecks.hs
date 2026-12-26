@@ -2297,6 +2297,72 @@ tests =
                         (parsedInitialSession pDk)
                         [MigrationFile "dk.sql" duckVacSQL (parsedUnits pDk) True]
             assertEqual "DuckDB VACUUM inside BEGIN is clean" [] (lintFindings dkReport)
+        , testCase "PostgreSQL constraint index attachment retains coupled pg_class name history" $ do
+            let setup =
+                    [ "CREATE TABLE t(id INT);"
+                    , "INSERT INTO t VALUES (1);"
+                    , "CREATE UNIQUE INDEX old_idx ON t(id);"
+                    , "SELECT id FROM t;"
+                    ]
+                attach = "ALTER TABLE t ADD CONSTRAINT renamed_key UNIQUE USING INDEX old_idx;"
+                reuse =
+                    [ "CREATE TABLE old_idx(v INT);"
+                    , "INSERT INTO old_idx VALUES (2);"
+                    , "SELECT v FROM old_idx;"
+                    ]
+                destination =
+                    [ "CREATE TABLE renamed_key(v INT);"
+                    , "INSERT INTO renamed_key VALUES (2);"
+                    , "SELECT v FROM renamed_key;"
+                    ]
+                retained rows = do
+                    let sql = BSC.unlines rows
+                    parsed <- parseOrFail PostgreSQL sql
+                    let units = parsedUnits parsed
+                        statements = map unitStatement units
+                        session = parsedInitialSession parsed
+                        (graph, _, _, _) = analyzeStatementsForLint session units
+                        (kept, _) =
+                            staticSliceSQL
+                                sql
+                                statements
+                                (buildRelaxedGraph session statements graph)
+                                SliceBackward
+                                (IntSet.fromList [4, length rows])
+                    assertEqual "fixture parses" (replicate (length rows) Nothing) (map unitParseError units)
+                    pure (map (unStatementId . stmtId) kept)
+            forM_ [reuse, destination] $ \later -> do
+                kept <- retained (setup ++ [attach] ++ later)
+                assertBool "reuse or collision keeps possible rename" (5 `elem` kept)
+            prior <- retained (setup ++ ["DROP INDEX old_idx;", attach] ++ reuse)
+            assertBool "attempted attachment keeps prior actual release" (all (`elem` prior) [5, 6])
+            blocker <- retained (setup ++ ["CREATE TABLE renamed_key(v INT);", attach] ++ reuse)
+            assertBool "attempted attachment keeps destination occupant" (all (`elem` blocker) [5, 6])
+            foreignOwner <-
+                retained
+                    ( setup
+                        ++ [ "DROP INDEX old_idx;"
+                           , "CREATE TABLE other(id INT);"
+                           , "CREATE UNIQUE INDEX old_idx ON other(id);"
+                           , attach
+                           ]
+                        ++ reuse
+                    )
+            assertBool "attempted attachment keeps different source owner" (all (`elem` foreignOwner) [5 .. 8])
+            forM_
+                [ "ALTER TABLE t ADD CONSTRAINT old_idx UNIQUE USING INDEX old_idx;"
+                , "ALTER TABLE t ADD UNIQUE USING INDEX old_idx;"
+                ]
+                $ \sameName -> do
+                    same <- retained (setup ++ [sameName] ++ reuse)
+                    assertBool "same-name attachment releases no name" (5 `notElem` same)
+            other <- retained (setup ++ [attach, "CREATE TABLE unrelated(v INT);", "SELECT v FROM unrelated;"])
+            assertBool "unrelated name does not require attachment" (5 `notElem` other)
+            rejected <-
+                retained (take 2 setup ++ ["CREATE INDEX old_idx ON t(id);", "SELECT id FROM t;", attach] ++ reuse)
+            assertBool "unproven attachment preserves attempted release" (5 `elem` rejected)
+            rolledBack <- retained (setup ++ ["BEGIN;", attach, "ROLLBACK;"] ++ reuse)
+            assertBool "rollback restores name-event snapshot" (6 `notElem` rolledBack)
         , testCase "concurrent materialized-view refresh requires a suitable unique index" $ do
             let cases =
                     [ ([], True)

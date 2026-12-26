@@ -55,6 +55,7 @@ import Occam.Core.Schema (
     DuckColumnAddTypeCheck (..),
     ForeignKey (..),
     Ident (..),
+    IndexSchemaPlacement (IndexTableSchema),
     Name (..),
     NameRef (..),
     PartitionLink (..),
@@ -105,8 +106,10 @@ import Occam.Dependency.Query (
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
+    indexRelationKey,
     installConstraints,
     knownIndex,
+    ownedReleaseDeps,
     partitionChildrenOf,
     reachableRelations,
     recordForeignKeyRemovals,
@@ -117,6 +120,7 @@ import Occam.Dependency.Query (
     relationDefinitionDeps,
     relationOwnedIndexes,
     relationReadDeps,
+    relationSlotDeps,
     relationTargetDeps,
     releaseGeneratedObjects,
     releaseNamedObject,
@@ -140,6 +144,7 @@ import Occam.Dependency.Resolve (
     resolveRelationKeys,
     resolveStatisticsKeys,
     resolveTypeKeys,
+    tableSchemaIndexKey,
     uncertainTypeOwner,
  )
 import Occam.Dependency.State (
@@ -155,6 +160,7 @@ import Occam.Dependency.State (
     IndexState (..),
     OwnedKey (..),
     RelationKey (..),
+    RelationNameEvent (CoupledName),
     RelationState (..),
     RemovalInfo (..),
     RemovalKind (..),
@@ -184,6 +190,7 @@ import Occam.Dependency.State (
     nameLast,
     newRelation,
     recordExternalInputs,
+    recordRelationNameEvent,
     recordRemovedColumn,
     recordRemovedRelation,
     relColumns,
@@ -738,6 +745,27 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                     `Set.union` columnReleases
                     `Set.union` (if any needsIndexRelease changes then duckDBIndexReleaseDeps session relation else Set.empty)
                     `Set.union` constraintIndexDeps session currentCatalog key newConstraints
+                    `Set.union` foldMap attachmentDeps possibleAttachments
+            -- A named USING INDEX attachment can release its original name
+            -- and reserve the constraint's name in pg_class. Eligibility
+            -- and index ownership transfer are not modeled; couple the two
+            -- possible name events without asserting a catalog mutation.
+            possibleAttachments
+                | sessDefaultRelationSchema session == Just PostgreSQLPublic =
+                    [ (tableSchemaIndexKey session key index, tableSchemaIndexKey session key constraint)
+                    | AddConstraint (UsingIndexConstraint (Just constraint) index _ IndexTableSchema) <- changes
+                    , constraint /= index
+                    ]
+                | otherwise = []
+            attachmentDeps (old, new) = endpointDeps old `Set.union` endpointDeps new
+            endpointDeps index =
+                ownedReleaseDeps session currentCatalog (OwnedIndex index)
+                    `Set.union` case index of
+                        NamedIndexKey name -> relationSlotDeps session currentCatalog (indexRelationKey session name)
+                        _ -> Set.empty
+            attachmentDestination cat (_, NamedIndexKey name) =
+                recordRelationNameEvent (indexRelationKey session name) (CoupledName sid) cat
+            attachmentDestination cat _ = cat
             newConstraints =
                 [ constraintValue state
                 | ck <- Set.toList (relConstraints relation1 `Set.difference` relConstraints relation)
@@ -748,9 +776,14 @@ alterRelationKey session sid only changes foreignKeyDeps key =
             (catalog1, relation1) = Foldable.foldl' (applyAlterChange session sid key) (currentCatalog, relation) changes
             relation2 = relation1 {relSchemaWrites = Set.insert sid (relSchemaWrites relation1)}
             -- ALTER can also free a name by dropping an indexed column.
-            released = relIndexes relation `Set.difference` relIndexes relation1
+            released =
+                (relIndexes relation `Set.difference` relIndexes relation1)
+                    `Set.union` Set.fromList (map fst possibleAttachments)
             catalog2 =
-                Foldable.foldl' (\cat idx -> releaseNamedObject session sid (OwnedIndex idx) cat) catalog1 released
+                Foldable.foldl'
+                    attachmentDestination
+                    (Foldable.foldl' (\cat idx -> releaseNamedObject session sid (OwnedIndex idx) cat) catalog1 released)
+                    possibleAttachments
             catalog3 = detachRelationBindings session sid relation (Just relation2) catalog2
             mark rel = rel {relSchemaWrites = Set.insert sid (relSchemaWrites rel)}
             withDescendantWrites = Set.foldl' (\cat child -> modifyRelation child mark cat) catalog3 descendants
