@@ -566,11 +566,11 @@ are not silently re-emitted as opaque bodies unless listed as opaque.
   `DROP FUNCTION`/`PROCEDURE`/`AGGREGATE` argument signatures are parsed, with
   unmodeled objects fenced via `ParseOnly` scoped barriers).
 - PostgreSQL: `SELECT INTO` variants other than the table form, `ALTER TABLE
-  ... SET STATISTICS`/`SET (...)`/`VALIDATE CONSTRAINT`, `CREATE TABLE ... LIKE`
-  outside the parenthesized element list, and `DROP TABLE`/`DROP INDEX`
-  option combinations outside the AST fields (`VACUUM (...)` options and
-  `ALTER TABLE/VIEW ... OWNER TO` / `SET LOGGED` / `DISABLE TRIGGER` /
-  row-level security are parsed).
+  ... SET STATISTICS`/`SET (...)`/`VALIDATE CONSTRAINT`,
+  `ALTER TABLE ... ENABLE/DISABLE TRIGGER`, `CREATE TABLE ... LIKE` outside the
+  parenthesized element list, and `DROP TABLE`/`DROP INDEX` option combinations
+  outside the AST fields (`VACUUM (...)` options and
+  `ALTER TABLE/VIEW ... OWNER TO` / `SET LOGGED` / row-level security are parsed).
 - MySQL/MariaDB: `LOAD DATA`, `HANDLER`, `CREATE/DROP EVENT`,
   `CREATE/DROP SPATIAL`, `CHECK TABLE`, and multi-option `SHOW` forms beyond
   `ShowStmt`. `RETURNING` is rejected for MySQL and supported for MariaDB.
