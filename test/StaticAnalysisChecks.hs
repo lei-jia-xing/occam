@@ -64,6 +64,7 @@ import Occam.StaticAnalysis (
     staticSliceSQL,
  )
 import Occam.Version (version)
+import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
@@ -1578,6 +1579,35 @@ tests =
                 assertBool
                     "timeout hint includes --budget and --jobs"
                     (maybe False ("raise --budget or add --jobs N" `T.isInfixOf`) (sdHintNote manyDiag))
+        , testCase "migration stdin alias does not collapse actual paths" $ do
+            let files =
+                    [ MigrationFile "-" "" [] False
+                    , MigrationFile "stdin" "" [] False
+                    , MigrationFile (T.pack ("." </> "-")) "" [] False
+                    ]
+                selected query = fmap (map mfIsTarget) (selectLintTargets [query] files)
+            assertEqual "stdin spelling selects actual file" (Right [False, True, False]) (selected "stdin")
+            assertEqual "dash selects stdin" (Right [True, False, False]) (selected "-")
+            assertEqual
+                "explicit dash path selects file"
+                (Right [False, False, True])
+                (selected (T.pack ("." </> "-")))
+            assertEqual
+                "stdin alias remains available"
+                (Right [True])
+                (fmap (map mfIsTarget) (selectLintTargets ["stdin"] (take 1 files)))
+            let sql = "DROP TABLE t;"
+            parsed <- parseOrFail PostgreSQL sql
+            let report =
+                    analyzeStaticRisksMulti
+                        PostgreSQL
+                        (parsedInitialSession parsed)
+                        [ MigrationFile "-" sql (parsedUnits parsed) True
+                        , MigrationFile "stdin" sql (parsedUnits parsed) True
+                        ]
+                labels = renderLintText report
+            assertBool "text identifies stream" ("<stdin>:1:1:" `T.isInfixOf` labels)
+            assertBool "text identifies file" ("stdin:1:1:" `T.isInfixOf` labels)
         , testCase "renderLintSarif produces valid SARIF 2.1.0 with severity mapping, URIs, and regions" $ do
             let sql =
                     "CREATE TABLE orders (id INT PRIMARY KEY);\n"
@@ -1590,7 +1620,7 @@ tests =
                 initSess = parsedInitialSession parsed
                 (graph, _, commits, deps) = analyzeStatementsForLint initSess units
                 report = analyzeStaticRisks PostgreSQL initSess sql units graph commits deps
-                sarifVal = renderLintSarif "./migrations\\001_drop.sql" report
+                sarifVal = renderLintSarif (T.pack ("." </> "migrations" </> "001_drop.sql")) report
                 parseSarif = withObject "sarif" $ \top -> do
                     schema <- top .: "$schema"
                     ver <- top .: "version"
@@ -1652,14 +1682,14 @@ tests =
                     assertBool
                         "all regions have non-negative offsets and positive byte lengths"
                         (all (\(_, _, _, _, _, bo, bl) -> bo >= 0 && bl > 0) results)
-            -- Stdin input maps to valid relative URI "stdin".
-            let stdinVal = renderLintSarif "-" report
-            case parseEither parseSarif stdinVal of
-                Left err -> assertFailure ("stdin SARIF decode failed: " ++ err)
-                Right (_, _, _, _, _, results, _) ->
-                    assertBool
-                        "stdin artifact URI is \"stdin\""
-                        (all (\(_, _, uri, _, _, _, _) -> uri == "stdin") results)
+            -- A stream artifact is not the real file named stdin (nor the real file named -).
+            forM_ [("-", "stdin:"), ("stdin", "stdin"), (T.pack ("." </> "-"), "-")] $ \(path, expectedUri) ->
+                case parseEither parseSarif (renderLintSarif path report) of
+                    Left err -> assertFailure ("SARIF artifact decode failed: " ++ err)
+                    Right (_, _, _, _, _, results, _) ->
+                        assertBool
+                            "SARIF keeps stream and filesystem artifacts distinct"
+                            (all (\(_, _, uri, _, _, _, _) -> uri == expectedUri) results)
         , testCase
             "analyzeStaticRisksMulti replays ordered files, scopes via selectLintTargets, and emits per-file SARIF URIs"
             $ do
