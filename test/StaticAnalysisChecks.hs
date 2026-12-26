@@ -3478,4 +3478,103 @@ tests =
                                 (parsedInitialSession pSqBool)
                                 [MigrationFile "sq_bool.sql" sqBoolSQL (parsedUnits pSqBool) True]
             assertEqual "SQLite TRUE/FALSE boolean fallback stays clean" [] sqBoolRefs
+        , testCase "alias clause visibility, SQLite UPDATE OF/DQS, conditional rename, and ALTER IF EXISTS" $ do
+            -- 1. PG SELECT b AS b and WHERE b = 1 still catch dropped b, while ORDER BY b stays suppressed.
+            let pgAliasVisSQL =
+                    "CREATE TABLE t (a INT, b INT);\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "SELECT b AS b FROM t;\n"
+                        <> "SELECT 1 AS b FROM t WHERE b = 1;\n"
+                        <> "SELECT 1 AS b FROM t ORDER BY b;\n"
+            pPgAliasVis <- parseOrFail PostgreSQL pgAliasVisSQL
+            let pgAliasVisRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pPgAliasVis)
+                                [MigrationFile "pg_alias_vis.sql" pgAliasVisSQL (parsedUnits pPgAliasVis) True]
+            assertEqual
+                "PG alias does not hide SELECT b AS b (#3) or WHERE b (#4), hides ORDER BY b (#5)"
+                [3, 4]
+                (map (locStatement . findingLocation) pgAliasVisRefs)
+
+            -- 2. SQLite UPDATE OF header does not block DROP COLUMN tracking.
+            let sqUofSQL =
+                    "CREATE TABLE t (a INT, b INT);\n"
+                        <> "CREATE TRIGGER tr AFTER UPDATE OF b ON t BEGIN SELECT NEW.a; END;\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "SELECT b FROM t;\n"
+            pSqUof <- parseOrFail SQLite sqUofSQL
+            let sqUofRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                SQLite
+                                (parsedInitialSession pSqUof)
+                                [MigrationFile "sq_uof.sql" sqUofSQL (parsedUnits pSqUof) True]
+            assertEqual
+                "SQLite UPDATE OF header does not hide dropped column (#4)"
+                [4]
+                (map (locStatement . findingLocation) sqUofRefs)
+
+            -- 3. Conditional RENAME of a known-dropped source preserves destination removal history.
+            let condRenSQL =
+                    "CREATE TABLE public.a (id INT);\n"
+                        <> "CREATE TABLE public.b (id INT);\n"
+                        <> "DROP TABLE public.a;\n"
+                        <> "DROP TABLE public.b;\n"
+                        <> "ALTER TABLE IF EXISTS public.a RENAME TO b;\n"
+                        <> "SELECT * FROM public.b;\n"
+            pCondRen <- parseOrFail PostgreSQL condRenSQL
+            let condRenRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pCondRen)
+                                [MigrationFile "cond_ren.sql" condRenSQL (parsedUnits pCondRen) True]
+            assertEqual
+                "conditional RENAME of dropped source preserves dropped target (#6)"
+                [6]
+                (map (locStatement . findingLocation) condRenRefs)
+
+            -- 4. SQLite unqualified double-quoted name stays clean (DQS fallback), while qualified/bracket/backtick warn.
+            let sqDqsSQL =
+                    "CREATE TABLE t (a INT, b INT);\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "SELECT \"b\" FROM t;\n"
+                        <> "SELECT t.\"b\" FROM t;\n"
+                        <> "SELECT [b] FROM t;\n"
+                        <> "SELECT `b` FROM t;\n"
+            pSqDqs <- parseOrFail SQLite sqDqsSQL
+            let sqDqsRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                SQLite
+                                (parsedInitialSession pSqDqs)
+                                [MigrationFile "sq_dqs.sql" sqDqsSQL (parsedUnits pSqDqs) True]
+            assertEqual
+                "SQLite unqualified \"b\" clean, qualified/bracket/backtick caught (#4, #5, #6)"
+                [4, 5, 6]
+                (map (locStatement . findingLocation) sqDqsRefs)
+
+            -- 5. PG ALTER TABLE IF EXISTS still checks dropped columns when the table exists.
+            let altIfExistsSQL =
+                    "CREATE TABLE t (a INT, b INT);\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "ALTER TABLE IF EXISTS t ALTER COLUMN b SET NOT NULL;\n"
+            pAltIfE <- parseOrFail PostgreSQL altIfExistsSQL
+            let altIfERefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pAltIfE)
+                                [MigrationFile "alt_ife.sql" altIfExistsSQL (parsedUnits pAltIfE) True]
+            assertEqual
+                "ALTER TABLE IF EXISTS catches dropped column on existing table (#3)"
+                [3]
+                (map (locStatement . findingLocation) altIfERefs)
         ]

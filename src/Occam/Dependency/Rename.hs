@@ -241,19 +241,36 @@ processRename scan sid eval RequireRenameSource operation
             RenamePermanentRelation from _ _ -> from
             RenameColumnOp from _ _ _ -> from
 processRename _ sid eval (RequireProvenRenameSource kind) (RenameRelation from to placement) =
-    renameRelationWith sid resolveRelationKeys (Just kind) eval from to placement
-processRename _ sid eval _ (RenameRelation from to placement)
+    renameRelationWith sid resolveRelationKeys (Just kind) False eval from to placement
+processRename _ sid eval req (RenameRelation from to placement)
     | Just old <- tableSequenceOwner session catalog from
     , Just state <- Map.lookup old (catalogSequences catalog) =
         let name = relationRenameDestination session placement (sequenceKeyTemp old) (sequenceKeyName old) to
             new = SequenceKey (sequenceKeyTemp old) name
          in moveSequenceSlot sid from old new state eval
-    | otherwise = renameRelationWith sid resolveRelationKeys Nothing eval from to placement
+    | otherwise =
+        renameRelationWith
+            sid
+            resolveRelationKeys
+            Nothing
+            (req == RenameSourceIfExists)
+            eval
+            from
+            to
+            placement
     where
         session = evalSession eval
         catalog = evalCatalog eval
-processRename _ sid eval _ (RenamePermanentRelation from to placement) =
-    renameRelationWith sid resolvePermanentRelationKeys Nothing eval from to placement
+processRename _ sid eval req (RenamePermanentRelation from to placement) =
+    renameRelationWith
+        sid
+        resolvePermanentRelationKeys
+        Nothing
+        (req == RenameSourceIfExists)
+        eval
+        from
+        to
+        placement
 processRename _ sid eval _ (RenameColumnOp table from to only) =
     case keys of
         []
@@ -405,12 +422,13 @@ renameRelationWith ::
     StatementId ->
     (SessionState -> Catalog -> NameRef -> [RelationKey]) ->
     Maybe RelationKind ->
+    Bool ->
     Eval ->
     NameRef ->
     Name ->
     RenamePlacement ->
     Eval
-renameRelationWith sid resolveFn requiredKind eval from to placement =
+renameRelationWith sid resolveFn requiredKind ignoreMissing eval from to placement =
     case requiredKind of
         Just kind
             | not (provenSourceKind kind) ->
@@ -421,17 +439,20 @@ renameRelationWith sid resolveFn requiredKind eval from to placement =
             []
                 | [oldKey] <- resolved
                 , unambiguousExternalRelation session from ->
-                    let target = relationRenameDestination session placement (relationKeyTemp oldKey) (relationKeyName oldKey) to
-                        newKey = RelationKey (relationKeyTemp oldKey) target
-                     in if oldKey == newKey
-                            then eval
-                            else
-                                eval
-                                    { evalCatalog =
-                                        recordRemovedRelation oldKey (RemovalInfo RemovedByRename sid (Just target)) $
-                                            clearRemovedRelationTarget newKey $
-                                                moveRemovedColumns oldKey newKey catalog
-                                    }
+                    if ignoreMissing && Map.member oldKey (catalogRemovedRelations catalog)
+                        then eval
+                        else
+                            let target = relationRenameDestination session placement (relationKeyTemp oldKey) (relationKeyName oldKey) to
+                                newKey = RelationKey (relationKeyTemp oldKey) target
+                             in if oldKey == newKey
+                                    then eval
+                                    else
+                                        eval
+                                            { evalCatalog =
+                                                recordRemovedRelation oldKey (RemovalInfo RemovedByRename sid (Just target)) $
+                                                    clearRemovedRelationTarget newKey $
+                                                        moveRemovedColumns oldKey newKey catalog
+                                            }
             _ -> mutateResolved stepKey eval keys
     where
         session = evalSession eval

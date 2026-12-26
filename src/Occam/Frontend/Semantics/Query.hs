@@ -55,6 +55,7 @@ import Control.Monad.Trans.State.Strict (
     gets,
     modify',
  )
+import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum)
 import Data.Foldable as Foldable (
     traverse_,
@@ -825,7 +826,8 @@ visitQuery q = do
     when (nested == 0) (recordTableCommands (locSpan (AST.queryBody q)) (locValue (AST.queryBody q)))
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.queryWith q))
     prevSuppress <- gets vsExactSuppress
-    modify' (\s -> s {vsExactSuppress = False})
+    prevAllowAliases <- gets vsExactAllowSelectAliases
+    modify' (\s -> s {vsExactSuppress = False, vsExactAllowSelectAliases = False})
     visitQueryBody (locValue (AST.queryBody q))
     ctx <- gets vsContext
     when (nested == 0) $
@@ -837,9 +839,15 @@ visitQuery q = do
     let isSetOp = case locValue (AST.queryBody q) of
             AST.QueryBodySet {} -> True
             _ -> False
-    when isSetOp $ modify' (\s -> s {vsExactSuppress = True})
+    modify'
+        ( \s ->
+            s
+                { vsExactSuppress = isSetOp
+                , vsExactAllowSelectAliases = not isSetOp
+                }
+        )
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
-    modify' (\s -> s {vsExactSuppress = prevSuppress})
+    modify' (\s -> s {vsExactSuppress = prevSuppress, vsExactAllowSelectAliases = prevAllowAliases})
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.
     forM_ (AST.queryOrderBy q) \case
@@ -1396,9 +1404,18 @@ visitSelectCore sc = do
     case AST.selectQuantifier sc of
         AST.SelectDistinctOn exprs -> traverse_ visitLocatedExpr exprs
         _ -> pure ()
-    traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) (AST.selectItems sc)
+    let dialect = ctxDialect ctx
+        lateralAliases = dialect `elem` [DuckDB, ClickHouse]
+        allowWhere = dialect `elem` [SQLite, DuckDB, ClickHouse]
+        allowHaving = dialect `elem` [SQLite, MySQL, MariaDB, DuckDB, ClickHouse]
+        withAllowAliases flag act = do
+            prev <- gets vsExactAllowSelectAliases
+            modify' (\s -> s {vsExactAllowSelectAliases = flag})
+            _ <- act
+            modify' (\s -> s {vsExactAllowSelectAliases = prev})
     selectScopeIdx <- currentAliasScope
-    forM_ (AST.selectItems sc) \(L _ item) ->
+    forM_ (AST.selectItems sc) \(L _ item) -> do
+        withAllowAliases lateralAliases (visitLocatedExpr (AST.selectItemExpr item))
         forM_ (AST.selectItemAlias item) \(L _ alias) ->
             let ident = canonicalIdent ctx IdentColumn (locValue (AST.aliasName alias))
              in modify' (\s -> s {vsSelectAliases = Set.insert (selectScopeIdx, ident) (vsSelectAliases s)})
@@ -1407,13 +1424,17 @@ visitSelectCore sc = do
             forM_ vars \(L _ raw) ->
                 recordUserVar (canonicalIdent ctx IdentOther (AST.NamePart raw False))
         _ -> pure ()
-    traverse_ visitFromClause (AST.selectFrom sc)
-    traverse_ (visitLocatedExpr . locValue) (AST.selectPrewhere sc)
-    traverse_ visitLocatedExpr (AST.selectWhere sc)
-    traverse_ (visitGroupByItem . locValue) (AST.selectGroupBy sc)
-    traverse_ visitLocatedExpr (AST.selectHaving sc)
-    forM_ (AST.selectWindows sc) \(L _ wd) -> visitWindowSpec (AST.windowDefSpec wd)
-    traverse_ (visitLocatedExpr . locValue) (AST.selectQualify sc)
+    withAllowAliases False (traverse_ visitFromClause (AST.selectFrom sc))
+    withAllowAliases
+        (dialect == ClickHouse)
+        (traverse_ (visitLocatedExpr . locValue) (AST.selectPrewhere sc))
+    withAllowAliases allowWhere (traverse_ visitLocatedExpr (AST.selectWhere sc))
+    withAllowAliases True (traverse_ (visitGroupByItem . locValue) (AST.selectGroupBy sc))
+    withAllowAliases allowHaving (traverse_ visitLocatedExpr (AST.selectHaving sc))
+    withAllowAliases
+        False
+        (forM_ (AST.selectWindows sc) \(L _ wd) -> visitWindowSpec (AST.windowDefSpec wd))
+    withAllowAliases lateralAliases (traverse_ (visitLocatedExpr . locValue) (AST.selectQualify sc))
 
 recordStars :: AnalysisContext -> [ProjectionStar] -> VisitM ()
 recordStars _ [] = pure ()
@@ -1564,7 +1585,7 @@ visitJoin dialect nested leftStart (leftRowsFrom, mBareLeft) (L sp j) = do
                 visitLocatedExpr (AST.arrayJoinExpr item)
                 forM_ (AST.arrayJoinAlias item) \(L _ aliasPart) ->
                     let ident = canonicalIdent ctx IdentColumn aliasPart
-                     in modify' (\s -> s {vsSelectAliases = Set.insert (scope, ident) (vsSelectAliases s)})
+                     in modify' (\s -> s {vsArrayJoinAliases = Set.insert (scope, ident) (vsArrayJoinAliases s)})
             visitConstraint [scope]
     pure (joinedRowsFrom, Nothing)
     where
@@ -2328,11 +2349,17 @@ visitLocatedExpr (L sp expr) = do
                                     && not (AST.namePartQuoted p)
                                     && asciiEqCI "USER" (AST.namePartRaw p)
                             _ -> False
+                        isSqliteDoubleQuoted = case parts of
+                            [L _ p] ->
+                                ctxDialect ctx == SQLite
+                                    && AST.namePartQuoted p
+                                    && BS.isPrefixOf "\"" (AST.namePartRaw p)
+                            _ -> False
                     modify' \s ->
                         s
                             { vsColumns = (folded, scopeIdx) : vsColumns s
                             , vsExactColumns =
-                                if isNiladicUser
+                                if isNiladicUser || isSqliteDoubleQuoted
                                     then vsExactColumns s
                                     else recordExactCol s folded scopeIdx
                             }
@@ -2452,5 +2479,5 @@ visitLocatedExpr (L sp expr) = do
             hd : _
                 | not (vsExactSuppress s)
                 , Set.notMember hd (vsExactShadowed s) ->
-                    (parts, scopeIdx) : vsExactColumns s
+                    (parts, scopeIdx, vsExactAllowSelectAliases s) : vsExactColumns s
             _ -> vsExactColumns s

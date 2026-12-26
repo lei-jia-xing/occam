@@ -371,13 +371,13 @@ visitorExactColumnRefs st excluded selectAliases
     | otherwise =
         dedupPreserve
             ( [ (ref, Core.Ident col, mQual)
-              | (parts, colScope) <- vsExactColumns st
+              | (parts, colScope, allowSelectAliases) <- vsExactColumns st
               , col : revQual <- [reverse parts]
               , let qualifier = reverse revQual
                     mQual = case qualifier of
                         [single] -> Just (Core.Ident single)
                         _ -> Nothing
-              , ref <- matchExact colScope qualifier (Core.Ident col)
+              , ref <- matchExact colScope allowSelectAliases qualifier (Core.Ident col)
               ]
                 ++ [ (ref, col, Nothing)
                    | (sp, ref, col) <- reverse (vsExactUsingCols st)
@@ -457,9 +457,11 @@ visitorExactColumnRefs st excluded selectAliases
                            )
                    )
 
-        matchExact colScope qualifier colIdent = case qualifier of
+        matchExact colScope allowSelectAliases qualifier colIdent = case qualifier of
             []
-                | Set.member (colScope, colIdent) selectAliases -> []
+                | Set.member (colScope, colIdent) (vsArrayJoinAliases st)
+                    || (allowSelectAliases && Set.member (colScope, colIdent) selectAliases) ->
+                    []
                 | otherwise ->
                     case [ (ref, usage)
                          | (ref, usage) <- exactPhysRelations

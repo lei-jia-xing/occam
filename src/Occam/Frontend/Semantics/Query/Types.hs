@@ -146,10 +146,12 @@ data VisitorState = VisitorState
     , vsHasQuery :: !Bool
     , vsSelectIntoCount :: !Int
     , vsColumns :: ![([Text], Int)]
-    , vsExactColumns :: ![([Text], Int)]
+    , vsExactColumns :: ![([Text], Int, Bool)]
     , vsExactSuppress :: !Bool
+    , vsExactAllowSelectAliases :: !Bool
     , vsExactShadowed :: !(Set Text)
     , vsSelectAliases :: !(Set (Int, Core.Ident))
+    , vsArrayJoinAliases :: !(Set (Int, Core.Ident))
     , vsOpaqueScopes :: !(Set Int)
     , vsColumnAliasedSpans :: !(Set ByteSpan)
     , vsColumnAliasedNames :: !(Set (Int, Text))

@@ -1350,7 +1350,8 @@ triggerDefinition analyzeStmt ctx createStmt tr = do
             | otherwise = Core.SkipNamedTrigger
 
 {- | For SQLite triggers, conservatively collect every identifier token that could
-reference a column on the owning table (UPDATE OF, WHEN, and trigger body).
+reference a column on the owning table in the WHEN clause or trigger body.
+UPDATE OF header names are excluded because SQLite permits nonexistent columns there.
 Returns 'Nothing' when the trigger body is opaque or cannot be lexed cleanly.
 -}
 triggerOwnerColumnRefs ::
@@ -1363,13 +1364,7 @@ triggerOwnerColumnRefs ctx tr body
         bodyCols <- case AST.createTriggerAction tr of
             AST.TriggerRawBody opaque -> tokenWordCols (AST.opaqueBodySpan opaque)
             AST.TriggerInvoke {} -> Just Set.empty
-        let eventCols =
-                Set.fromList
-                    [ col
-                    | Core.TriggerUpdate cols <- map (triggerEvent ctx . locValue) (AST.createTriggerEvents tr)
-                    , col <- cols
-                    ]
-        pure (Set.unions [eventCols, whenCols, bodyCols])
+        pure (Set.union whenCols bodyCols)
     where
         tokenWordCols sp = do
             bytes <- sliceSource ctx sp

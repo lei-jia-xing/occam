@@ -1446,20 +1446,19 @@ collectDroppedObjectRefs session catalog facts
                 (acc `Set.union` checkRelCols (statsTable st) (statsColumns st), renamedTargets)
             ChangeRuleOp owner _ _ ->
                 (acc `Set.union` checkRel owner, renamedTargets)
-            AlterTableOp at
-                | alterTableIfExists at -> (acc, renamedTargets)
-                | otherwise ->
-                    let target = alterTableTarget at
-                        relHits = checkRel target
-                        renamedHere =
-                            Set.unions
-                                [ Map.findWithDefault Set.empty key stmtRenamedCols
-                                | key <- resolveRelationKeys session catalog target
-                                ]
-                        hits
-                            | not (Set.null relHits) = relHits
-                            | otherwise = fst (foldl' (checkAlterChange target) (Set.empty, renamedHere) (alterTableChanges at))
-                     in (acc `Set.union` hits, renamedTargets)
+            AlterTableOp at ->
+                let target = alterTableTarget at
+                    relHits = checkRel target
+                    renamedHere =
+                        Set.unions
+                            [ Map.findWithDefault Set.empty key stmtRenamedCols
+                            | key <- resolveRelationKeys session catalog target
+                            ]
+                    hits
+                        | alterTableIfExists at && not (Set.null relHits) = Set.empty
+                        | not (Set.null relHits) = relHits
+                        | otherwise = fst (foldl' (checkAlterChange target) (Set.empty, renamedHere) (alterTableChanges at))
+                 in (acc `Set.union` hits, renamedTargets)
             RenameOp req renameOp -> case renameOp of
                 RenameRelation src dst placement ->
                     let (hits, renamedTargets') = resolveRenameStep resolveRelationKeys renamedTargets req src dst placement
