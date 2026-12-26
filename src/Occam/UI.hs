@@ -95,6 +95,8 @@ data FinishNote = FinishNote
 -- | Parameters required to render the final reduction summary.
 data FinishSummary = FinishSummary
     { finishStats :: !Stats
+    , finishChanged :: !Bool
+    , finishAnonymizeRequested :: !Bool
     , finishMinimalPath :: !(Maybe FilePath)
     , finishStatsPath :: !FilePath
     , finishNotes :: ![FinishNote]
@@ -371,7 +373,11 @@ resultSize stats =
             | otherwise = formatInt stats.reduced_statements ++ " stmts"
         bytes
             | saved == 0 = after
-            | saved < 0 = after ++ " (+" ++ formatInt (negate saved) ++ " B)"
+            | saved < 0 =
+                let grown = formatInt (negate saved) ++ " B"
+                 in if before == after
+                        then after ++ " (+" ++ grown ++ ")"
+                        else before ++ " → " ++ after ++ " (+" ++ grown ++ ")"
             | before == after || pct == "0.0%" = after ++ " (-" ++ formatInt saved ++ " B)"
             | otherwise = before ++ " → " ++ after ++ " (-" ++ pct ++ ")"
 
@@ -400,8 +406,12 @@ printSummary useColor FinishSummary {..} = do
             | metrics.cacheUsed && stats.cache_hits + stats.cache_misses > 0 =
                 " · " ++ formatRatio (100 * stats.cache_hit_ratio) ++ " cache hit"
             | otherwise = ""
+        anonymizeNote
+            | not finishAnonymizeRequested = ""
+            | metrics.anonymizeCompleted = " · anonymization complete"
+            | otherwise = " · anonymization incomplete"
         stopped reason = do
-            line Yellow "Stopped" (reason ++ " · " ++ validationLabel metrics)
+            line Yellow "Stopped" (reason ++ " · " ++ validationLabel metrics ++ anonymizeNote)
             line
                 Yellow
                 (maybe "Candidate" (const "Checkpoint") finishMinimalPath)
@@ -410,7 +420,10 @@ printSummary useColor FinishSummary {..} = do
     case stats.status of
         EvaluationCompleted
             | metrics.validationPassed -> do
-                let label = if stats.initial_bytes == stats.reduced_bytes then "Unchanged" else "Reduced"
+                let label
+                        | stats.reduced_bytes < stats.initial_bytes = "Reduced"
+                        | finishChanged = "Replaced"
+                        | otherwise = "Unchanged"
                 line Green label (resultSize stats)
                 line
                     Green

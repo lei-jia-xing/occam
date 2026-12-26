@@ -415,6 +415,7 @@ tests =
                                     , auditChecks = 1
                                     , auditCompleted = True
                                     , auditSkipped = False
+                                    , anonymizeCompleted = False
                                     , minimalityClaim =
                                         if st == EvaluationCompleted
                                             then StatementDeletionOneMinimal

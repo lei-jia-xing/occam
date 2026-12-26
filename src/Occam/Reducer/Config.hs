@@ -235,11 +235,12 @@ stageLogName StageIntraStatementRewrites = "intra-statement-rewrites"
 stageLogName StageExactSearch = "exact-search"
 stageLogName StageAnonymize = "anonymize"
 
--- | Stage boundaries and progress evidence from the exact statement search.
+-- | Stage boundaries and progress evidence from reduction and anonymization.
 data StageEvent
     = StageStarted !ReductionStage
     | StageFinished !ReductionStage !Double !Int !Int
     | StatementDeletionLowerBound !Int
+    | AcceptedReplacement !ByteString
     deriving (Eq, Show)
 
 type StageReporter = StageEvent -> IO ()

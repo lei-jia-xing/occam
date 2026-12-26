@@ -31,7 +31,7 @@ import Occam.Core.Schema (
     ColumnDrop (..),
     ColumnNullabilityChange (SetColumnNotNull),
     ConflictAction (ConflictExplicitRollback),
-    DataWrite (dataWriteColumns, dataWriteKind, dataWriteReads, dataWriteTarget),
+    DataWrite (dataWriteColumns, dataWriteKind, dataWriteOnly, dataWriteReads, dataWriteTarget),
     DropObject (DropRelation),
     DropOp (dropObjects),
     ForeignKey (..),
@@ -46,7 +46,7 @@ import Occam.Core.Schema (
     SqliteRowLayout (SqliteRowidTable),
     SqliteTableStorage (sqliteStorageRowLayout),
     UpdateScope (UpdateSqliteErrorRows, UpdateSqliteIgnoreRows, UpdateSqliteReplaceRows),
-    WriteKind (DeleteWrite, InsertWrite, UpdateWrite),
+    WriteKind (DeleteWrite, InsertWrite, TruncateWrite, UpdateWrite),
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
@@ -107,6 +107,7 @@ import Occam.Dependency.Query (
     duckCatalogAliasDeps,
     fieldReadDeps,
     partitionChildrenOf,
+    reachableRelations,
     relationIndexDeps,
     schemaAttachmentDeps,
     sqliteHeaderDeps,
@@ -264,7 +265,7 @@ data LiveDependent = LiveDependent
 
 {- | Analyze the graph together with emitted barrier actions, DDL implicit
 commits executed while a transaction or autocommit-off session is active, and
-live catalog objects referencing targets of @DROP@/@ALTER@/@RENAME@.
+live catalog objects affected by @DROP@/@ALTER@/@RENAME@/@TRUNCATE@.
 -}
 analyzeStatementsForLint ::
     SessionInit ->
@@ -1119,7 +1120,19 @@ collectLiveDependents :: SessionState -> Catalog -> [CatalogOp] -> [LiveDependen
 collectLiveDependents session catalog ops =
     Set.toAscList (Set.unions (map forOp ops))
     where
+        truncatedTargets =
+            Set.unions
+                [ Set.fromList (resolveRelationKeys session catalog (dataWriteTarget write))
+                | WriteDataOp write <- ops
+                , TruncateWrite {} <- [dataWriteKind write]
+                ]
+
         forOp = \case
+            WriteDataOp write
+                | TruncateWrite {} <- dataWriteKind write
+                , not (dataWriteOnly write) ->
+                    let targets = Set.fromList (resolveRelationKeys session catalog (dataWriteTarget write))
+                     in childDepsExcluding True targets truncatedTargets True
             DropCatalogOp dropOp ->
                 let droppedKeys =
                         Set.unions
@@ -1200,26 +1213,23 @@ collectLiveDependents session catalog ops =
                     ]
 
         partitionChildKeys targetKeys =
-            Set.fromList
-                [ childKey
-                | key <- Set.toList targetKeys
-                , childKey <- partitionChildrenOf session catalog key
-                , not (Set.member childKey targetKeys)
-                ]
+            reachableRelations (partitionChildrenOf session catalog) (Set.toList targetKeys)
+                `Set.difference` targetKeys
 
-        childDeps includeInherit targetKeys includePartition =
+        childDeps includeInherit targetKeys =
+            childDepsExcluding includeInherit targetKeys targetKeys
+
+        childDepsExcluding includeInherit targetKeys excluded includePartition =
             let partKeys
-                    | includePartition = partitionChildKeys targetKeys
+                    | includePartition =
+                        reachableRelations (partitionChildrenOf session catalog) (Set.toList targetKeys)
+                            `Set.difference` excluded
                     | otherwise = Set.empty
                 inheritKeys
                     | includeInherit =
-                        Set.fromList
-                            [ childKey
-                            | key <- Set.toList targetKeys
-                            , childKey <- childrenOf session catalog key
-                            , not (Set.member childKey targetKeys)
-                            , not (Set.member childKey partKeys)
-                            ]
+                        reachableRelations (childrenOf session catalog) (Set.toList targetKeys)
+                            `Set.difference` excluded
+                            `Set.difference` partKeys
                     | otherwise = Set.empty
              in Set.map (LiveDependent DepPartition . relationKeyName) partKeys
                     `Set.union` Set.map (LiveDependent DepInheritance . relationKeyName) inheritKeys

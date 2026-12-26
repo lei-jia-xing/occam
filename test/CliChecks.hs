@@ -1136,6 +1136,35 @@ staticSliceAndLintTests =
                 assertContains "slice keeps v_orders view" "CREATE VIEW v_orders" slOut
                 assertBool "slice drops unrelated audit table" (not ("CREATE TABLE audit" `isInfixOf` slOut))
                 assertBool "slice excludes later drop file" (not ("DROP TABLE orders" `isInfixOf` slOut))
+                -- 4b. DuckDB cross-file macro directory slice keeps macro definition for both backward and forward slices.
+                let macroDir = sentinel ++ "-macros"
+                createDirectory macroDir
+                flip finally (removeDirectoryRecursive macroDir) $ do
+                    BS.writeFile (macroDir </> "1.sql") "CREATE MACRO abs(i) AS i * 2;\n"
+                    BS.writeFile (macroDir </> "2.sql") "SELECT abs(21);\n"
+                    (macBackCode, macBackOut, macBackErr) <-
+                        runOccamCLI [macroDir, "-d", "duckdb", "--slice", "backward", "--line", "2.sql:1"]
+                    assertEqual macBackErr ExitSuccess macBackCode
+                    assertContains "DuckDB backward directory slice keeps macro" "CREATE MACRO abs" macBackOut
+                    assertContains "DuckDB backward directory slice keeps call" "SELECT abs(21);" macBackOut
+                    (macFwdCode, macFwdOut, macFwdErr) <-
+                        runOccamCLI [macroDir, "-d", "duckdb", "--slice", "forward", "--line", "1.sql:1"]
+                    assertEqual macFwdErr ExitSuccess macFwdCode
+                    assertContains "DuckDB forward directory slice keeps call" "SELECT abs(21);" macFwdOut
+                -- 4c. Joining SQLite files without trailing semicolons emits valid executable SQL.
+                let openDir = sentinel ++ "-open"
+                createDirectory openDir
+                flip finally (removeDirectoryRecursive openDir) $ do
+                    BS.writeFile (openDir </> "1.sql") "CREATE TABLE t(x)\n"
+                    BS.writeFile (openDir </> "2.sql") "INSERT INTO t VALUES (42)\n"
+                    BS.writeFile (openDir </> "10.sql") "SELECT * FROM t;\n"
+                    (openCode, openOut, openErr) <-
+                        runOccamCLI [openDir, "-d", "sqlite", "--slice", "backward", "--line", "10.sql:1"]
+                    assertEqual openErr ExitSuccess openCode
+                    (lintJoinedCode, lintJoinedOut, lintJoinedErr) <-
+                        runOccamCLIWithStdin ["-", "-d", "sqlite", "--lint", "text"] openOut
+                    assertEqual lintJoinedErr ExitSuccess lintJoinedCode
+                    assertContains "joined SQLite slice lints as 3 valid statements" "(3 statements)" lintJoinedOut
                 -- 5. Output collision protection covers files expanded from a directory.
                 (colCode, _, colErr) <-
                     runOccamCLI [migDir, "-d", "postgresql", "--lint", "json", "-o", f1]
@@ -1217,6 +1246,99 @@ staticSliceAndLintTests =
             assertBool
                 ("short identifiers replaced with canonical names even when output grows: " ++ out)
                 (not (" u(" `isInfixOf` out) && "t0" `isInfixOf` out && "c0" `isInfixOf` out)
+        , testCase
+            "--anonymize preserves catalog columns, 3-part refs, named windows, fixed points, and budget checkpoints"
+            $ do
+                -- 1. Named WINDOW literals anonymized cleanly via SQLite result oracle with zero skipped coverage.
+                let winSql =
+                        "SELECT row_number() OVER w AS n\nWINDOW w AS (PARTITION BY 'alice@example.org' ORDER BY 987654);\n"
+                (winCode, winOut, winErr) <-
+                    runOccamCLIWithStdin
+                        ["-", "-d", "sqlite", "--result-oracle", "--anonymize", "--log-format", "json"]
+                        winSql
+                assertEqual winErr ExitSuccess winCode
+                assertBool
+                    ("named window string anonymized: " ++ winOut)
+                    ("'s0'" `isInfixOf` winOut && not ("alice@example.org" `isInfixOf` winOut))
+                assertBool
+                    ("named window number anonymized: " ++ winOut)
+                    ("ORDER BY 10" `isInfixOf` winOut && not ("987654" `isInfixOf` winOut))
+                assertBool
+                    ("JSON logs zero skipped literals: " ++ winErr)
+                    ( "\"skipped_string_literals\":0" `isInfixOf` winErr
+                        && "\"skipped_number_literals\":0" `isInfixOf` winErr
+                    )
+                assertBool
+                    ("JSON logs anonymize_completed true: " ++ winErr)
+                    ("\"anonymize_completed\":true" `isInfixOf` winErr)
+
+                -- 2. System catalog qualifier sqlite_schema.name is never rewritten while private_users.name is renamed.
+                let sysSql =
+                        "CREATE TABLE private_users(name TEXT);\nSELECT count(*) AS n FROM private_users, sqlite_schema WHERE sqlite_schema.name IS NOT NULL;\n"
+                withCLIInput "" $ \tracePath _ -> do
+                    (sysCode, sysOut, sysErr) <-
+                        runOccamCLIWithStdin
+                            ["-", "-d", "sqlite", "--result-oracle", "--anonymize", "--trace-out", tracePath]
+                            sysSql
+                    assertEqual sysErr ExitSuccess sysCode
+                    assertEqual
+                        "private_users renamed while sqlite_schema.name stays intact"
+                        "CREATE TABLE t0(c0 TEXT);\nSELECT count(*) AS n FROM t0, sqlite_schema WHERE sqlite_schema.name IS NOT NULL;\n"
+                        sysOut
+                    traceBytes <- BS.readFile tracePath
+                    assertBool
+                        "trace never attempts sqlite_schema.c0"
+                        (not ("sqlite_schema.c0" `BS.isInfixOf` traceBytes))
+
+                -- 3. Three-part column ref and qualified table name reach an immediate fixed point.
+                let qualSql =
+                        "CREATE TABLE main.people(customer_id INT);\nSELECT count(main.people.customer_id) AS n FROM main.people;\n"
+                (qCode1, qOut1, qErr1) <-
+                    runOccamCLIWithStdin ["-", "-d", "sqlite", "--result-oracle", "--anonymize", "--quiet"] qualSql
+                assertEqual qErr1 ExitSuccess qCode1
+                assertEqual
+                    "3-part column reference renamed consistently"
+                    "CREATE TABLE main.t0(c0 INT);\nSELECT count(main.t0.c0) AS n FROM main.t0;\n"
+                    qOut1
+                (qCode2, qOut2, qErr2) <-
+                    runOccamCLIWithStdin ["-", "-d", "sqlite", "--result-oracle", "--anonymize", "--quiet"] qOut1
+                assertEqual qErr2 ExitSuccess qCode2
+                assertEqual "second pass on qualified names is a fixed point" qOut1 qOut2
+
+                -- 4. Equal-length verified rename survives budget exhaustion (exit 124) and exposes anonymize_completed=false.
+                let hrSql = "CREATE TABLE hr(id INT); SELECT count(*) AS n FROM hr;\n"
+                withCLIInput "" $ \statsPath _ -> do
+                    (hrCode, hrOut, hrErr) <-
+                        runOccamCLIWithStdin
+                            [ "-"
+                            , "-d"
+                            , "sqlite"
+                            , "--result-oracle"
+                            , "--anonymize"
+                            , "--strategy"
+                            , "exact"
+                            , "--max-oracle-executions"
+                            , "5"
+                            , "--stats"
+                            , statsPath
+                            ]
+                            hrSql
+                    assertEqual hrErr (ExitFailure 124) hrCode
+                    assertEqual
+                        "verified equal-length table rename retained on budget exhaustion"
+                        "CREATE TABLE t0(id INT); SELECT count(*) AS n FROM t0;\n"
+                        hrOut
+                    assertBool
+                        ("stderr marks anonymization incomplete: " ++ hrErr)
+                        ("anonymization incomplete" `isInfixOf` hrErr)
+                    encoded <- BS.readFile statsPath
+                    case eitherDecodeStrict' encoded of
+                        Left failure -> assertFailure failure
+                        Right parsedStats ->
+                            assertEqual
+                                "stats marks anonymizeCompleted False"
+                                False
+                                (anonymizeCompleted (cliMetrics parsedStats))
         ]
 
 tests :: TestTree
@@ -1576,6 +1698,16 @@ tests =
                             Right stats -> assertBool err ((" (" ++ show (cliAttempts stats) ++ " oracle attempts") `isInfixOf` err)
                 run [] "SELECT 1;" "SELECT 1;" "Unchanged 1 stmt · 9 B"
                 run ["--scope", "syntax"] "SELECT 1 WHERE 1 = 1;" "SELECT 1;" "Reduced 1 stmt · 21 B → 9 B"
+                run
+                    ["--anonymize"]
+                    "CREATE TABLE x(y); SELECT count(*) AS n FROM x;\n"
+                    "CREATE TABLE t0(c0); SELECT count(*) AS n FROM t0;\n"
+                    "Replaced 2 stmts · 48 B → 51 B (+3 B)"
+                run
+                    ["--anonymize"]
+                    "CREATE TABLE hr(id INT); SELECT count(*) AS n FROM hr;\n"
+                    "CREATE TABLE t0(c0 INT); SELECT count(*) AS n FROM t0;\n"
+                    "Replaced 2 stmts · 55 B"
         , testCase "stderr barrier and stall diagnostics pinpoint global fences and actionable flags" $ do
             -- 1. Large single statement stalled in statement-only mode suggests --scope syntax.
             let fatStmt = "SELECT 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20;"
@@ -1608,6 +1740,16 @@ tests =
             assertEqual errJ (ExitSuccess, fencedSQL) (codeJ, outJ)
             assertBool errJ (not ("Barrier global fence" `isInfixOf` errJ))
             assertBool errJ (not ("Hint " `isInfixOf` errJ))
+            -- Strategies without --unrestricted support never suggest removing --no-unrestricted.
+            let stratFenceSQL = "SELECT * FROM generate_series(1,5);\nSELECT 1;\n"
+                keepBoth = "awk '/generate_series/ {a=1} /SELECT 1/ {b=1} END {exit !(a&&b)}'"
+            forM_ ["exact", "audit-only", "ddmin-only"] \strat -> do
+                (codeS, outS, errS) <-
+                    runOccamCLIWithStdin ["-", "-d", "mysql", "--strategy", strat, "-c", keepBoth] stratFenceSQL
+                assertEqual errS (ExitSuccess, stratFenceSQL) (codeS, outS)
+                assertBool
+                    (strat ++ " should not suggest --no-unrestricted: " ++ errS)
+                    (not ("--no-unrestricted" `isInfixOf` errS))
         , testCase "budget exit distinguishes saved checkpoints from failed reductions" $ do
             let sql = "CREATE TABLE t(a); INSERT INTO t VALUES(1); SELECT a FROM t;"
             forM_ [("1", "validation not run"), ("3", "validation incomplete"), ("4", "validation passed")] $ \(limit, result) -> do

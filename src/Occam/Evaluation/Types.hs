@@ -249,6 +249,7 @@ data EvaluationMetrics = EvaluationMetrics
     , auditChecks :: !Int
     , auditCompleted :: !Bool
     , auditSkipped :: !Bool
+    , anonymizeCompleted :: !Bool
     , minimalityClaim :: !MinimalityClaim
     , statementDeletionBounds :: !(Maybe StatementDeletionBounds)
     , curve :: ![EvaluationPoint]

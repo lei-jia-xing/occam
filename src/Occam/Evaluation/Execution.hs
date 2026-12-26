@@ -96,6 +96,7 @@ data EvalState = EvalState
     , evalAuditSkipped :: !Bool
     , evalAuditUnchanged :: !Bool
     , evalAuditResult :: !(Maybe ByteString)
+    , evalAnonymizeCompleted :: !Bool
     }
     deriving (Eq, Show)
 
@@ -134,6 +135,7 @@ initialEvalState initialSQL seedCounts =
         , evalAuditSkipped = False
         , evalAuditUnchanged = False
         , evalAuditResult = Nothing
+        , evalAnonymizeCompleted = False
         }
 
 -- | Atomically apply a pure state transition to the shared 'EvalState' reference.
@@ -430,8 +432,8 @@ retireCandidate onProgress reductionStart checkpoint state collectCurve runtime 
 
 -- | Route reducer progress to the UI and retain the latest certified bound.
 evalStageReporter ::
-    (EvaluationProgress -> IO ()) -> IORef EvalState -> Maybe TraceRuntime -> StageReporter
-evalStageReporter onProgress state runtime = \case
+    (EvaluationProgress -> IO ()) -> FilePath -> IORef EvalState -> Maybe TraceRuntime -> StageReporter
+evalStageReporter onProgress checkpoint state runtime = \case
     StageStarted stage -> do
         emitTrace runtime (TraceStageStarted (reductionStageName stage))
         onProgress (ProgressStage (reductionStageName stage))
@@ -439,13 +441,18 @@ evalStageReporter onProgress state runtime = \case
         emitTrace
             runtime
             (TraceStageFinished (reductionStageName stage) (round (elapsed * 1000000)) before after)
-        modifyEvalState
-            state
-            (\s -> s {evalStages = stageSummary stage elapsed before after : evalStages s})
+        modifyEvalState state \s ->
+            s
+                { evalStages = stageSummary stage elapsed before after : evalStages s
+                , evalAnonymizeCompleted = evalAnonymizeCompleted s || stage == StageAnonymize
+                }
     StatementDeletionLowerBound bytes ->
         modifyEvalState
             state
             (\s -> s {evalStatementDeletionLowerBound = max (Just bytes) (evalStatementDeletionLowerBound s)})
+    AcceptedReplacement bytes -> do
+        commitAccepted state checkpoint bytes
+        recordIncumbentIfChanged runtime bytes
 
 stageSummary :: ReductionStage -> Double -> Int -> Int -> Value
 stageSummary stage elapsed before after =

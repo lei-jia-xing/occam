@@ -255,6 +255,7 @@ sampleEvaluationMetrics =
         , auditChecks = 0
         , auditCompleted = True
         , auditSkipped = False
+        , anonymizeCompleted = False
         , minimalityClaim = MinimalityNotEstablished
         , statementDeletionBounds = Nothing
         , curve =

@@ -316,7 +316,7 @@ runEvaluationRequestWithKey sink run candidateKey timeoutMicros observe validate
                 , envTotalDeadline = totalDeadline
                 , envValidationReserve = validationReserve
                 }
-        reporter = evalStageReporter onProgress state runtime
+        reporter = evalStageReporter onProgress checkpoint state runtime
     (reductionOutcome, reductionSeconds, costAttribution) <-
         if remainingCalls == Just 0
             then do
@@ -371,6 +371,7 @@ runEvaluationRequestWithKey sink run candidateKey timeoutMicros observe validate
         auditChecks = evalAuditChecks st
         auditCompleted = evalAuditCompleted st
         auditSkipped = evalAuditSkipped st
+        anonymizeCompleted = evalAnonymizeCompleted st
     totalEnd <- ticks
     let finalStatus =
             finalEvaluationStatus status validationPassed validationRejected validationObservations
@@ -424,6 +425,7 @@ runEvaluationRequestWithKey sink run candidateKey timeoutMicros observe validate
                 , auditChecks = auditChecks
                 , auditCompleted = auditCompleted
                 , auditSkipped = auditSkipped
+                , anonymizeCompleted = anonymizeCompleted
                 , minimalityClaim = claim
                 , statementDeletionBounds = bounds
                 , curve = if collectCurve then curve else []

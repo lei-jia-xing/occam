@@ -918,4 +918,132 @@ checks =
                 "SQLite main.secret anonymized cleanly"
                 (Just "CREATE TABLE main.t0 (x INT); SELECT main.t0.x FROM main.t0;")
                 (applySpanReplacements sqliteMainSql (concatMap abReplacements sqliteMainBundles))
+    , testCase
+        "Anonymize covers named windows, UPDATE/DELETE CTEs, column ownership, fixed points, and bulk ints"
+        $ do
+            pool <- outcomePool (const (pure OracleAccepted))
+
+            -- 1. Named WINDOW clauses and UPDATE/DELETE CTE literals are anonymized with zero skipped coverage.
+            let winSql =
+                    "SELECT row_number() OVER w AS n WINDOW w AS (PARTITION BY 'alice@example.org' ORDER BY 987654);"
+            (winAnon, winStats) <- anonymizeSQL SQLite pool winSql
+            assertEqual
+                "named window literals anonymized"
+                "SELECT row_number() OVER w AS n WINDOW w AS (PARTITION BY 's0' ORDER BY 10);"
+                winAnon
+            assertEqual "no skipped strings in named window" 0 (anonSkippedStrings winStats)
+            assertEqual "no skipped numbers in named window" 0 (anonSkippedNumbers winStats)
+            assertEqual "identifier phases ran" False (anonSkippedIdentifierPhases winStats)
+
+            let updCteSql =
+                    "WITH src AS (SELECT 'alice@example.org' AS v, 987654 AS k) UPDATE t SET a = (SELECT v FROM src), b = (SELECT k FROM src);"
+            (updAnon, updStats) <- anonymizeSQL SQLite pool updCteSql
+            assertBool
+                ("UPDATE CTE literals anonymized, got: " ++ BSC.unpack updAnon)
+                ( BSC.isInfixOf "'s0'" updAnon
+                    && BSC.isInfixOf "10 AS k" updAnon
+                    && not (BSC.isInfixOf "alice@example.org" updAnon)
+                )
+            assertEqual "UPDATE CTE has zero skipped strings" 0 (anonSkippedStrings updStats)
+            assertEqual "UPDATE CTE has zero skipped numbers" 0 (anonSkippedNumbers updStats)
+
+            let delCteSql =
+                    "WITH src AS (SELECT 'bob@example.org' AS v, 123456 AS k) DELETE FROM t WHERE a = (SELECT v FROM src) AND b = (SELECT k FROM src);"
+            (delAnon, delStats) <- anonymizeSQL SQLite pool delCteSql
+            assertBool
+                ("DELETE CTE literals anonymized, got: " ++ BSC.unpack delAnon)
+                ( BSC.isInfixOf "'s0'" delAnon
+                    && BSC.isInfixOf "10 AS k" delAnon
+                    && not (BSC.isInfixOf "bob@example.org" delAnon)
+                )
+            assertEqual "DELETE CTE has zero skipped strings" 0 (anonSkippedStrings delStats)
+            assertEqual "DELETE CTE has zero skipped numbers" 0 (anonSkippedNumbers delStats)
+
+            -- Opaque trigger body reports skipped literal counts and skipped identifier phases without exposing values.
+            let opaqueLitSql =
+                    "CREATE TABLE t (x TEXT, n INT); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t VALUES ('secret_pii', 987654); END;"
+            (_, opaqueStats) <- anonymizeSQL SQLite pool opaqueLitSql
+            assertEqual
+                "opaque trigger reports skipped identifier phases"
+                True
+                (anonSkippedIdentifierPhases opaqueStats)
+            assertEqual "opaque trigger reports 1 skipped string" 1 (anonSkippedStrings opaqueStats)
+            assertEqual "opaque trigger reports 1 skipped number" 1 (anonSkippedNumbers opaqueStats)
+
+            -- Type arguments (e.g. VARCHAR(255)) are not counted as skipped number literals.
+            (_, typeArgStats) <- anonymizeSQL SQLite pool "CREATE TABLE t (x VARCHAR(255)); SELECT 123456;"
+            assertEqual "type precision not reported as skipped number" 0 (anonSkippedNumbers typeArgStats)
+
+            -- 2. Column ownership excludes system catalog qualifiers and includes three-part table.column references.
+            let sysColSql =
+                    "CREATE TABLE private_users(name TEXT); SELECT count(*) AS n FROM private_users, sqlite_schema WHERE sqlite_schema.name IS NOT NULL;"
+                sysColBundles = planAnonymizePhase SQLite AnonColumn sysColSql
+            assertEqual
+                "sqlite_schema.name is untouched while private_users.name renames to c0"
+                ( Just
+                    "CREATE TABLE private_users(c0 TEXT); SELECT count(*) AS n FROM private_users, sqlite_schema WHERE sqlite_schema.name IS NOT NULL;"
+                )
+                (applySpanReplacements sysColSql (concatMap abReplacements sysColBundles))
+
+            let threePartSql =
+                    "CREATE TABLE main.people(customer_id INT); SELECT count(main.people.customer_id) AS n FROM main.people;"
+                threePartBundles = planAnonymizePhase SQLite AnonColumn threePartSql
+            assertEqual
+                "three-part main.people.customer_id renamed consistently"
+                (Just "CREATE TABLE main.people(c0 INT); SELECT count(main.people.c0) AS n FROM main.people;")
+                (applySpanReplacements threePartSql (concatMap abReplacements threePartBundles))
+
+            -- CTE column passthrough renames all sites consistently.
+            let cteColSql =
+                    "CREATE TABLE orders(secret_col INT); WITH q AS (SELECT o.secret_col FROM orders AS o) SELECT q.secret_col FROM q;"
+                cteColBundles = planAnonymizePhase SQLite AnonColumn cteColSql
+            assertEqual
+                "CTE passthrough column sites renamed together"
+                (Just "CREATE TABLE orders(c0 INT); WITH q AS (SELECT o.c0 FROM orders AS o) SELECT q.c0 FROM q;")
+                (applySpanReplacements cteColSql (concatMap abReplacements cteColBundles))
+
+            -- 3. Fixed-point idempotency on numbers, qualified relation names, and partial rejections.
+            let numSql = "SELECT 123456 = 123456 AS ok;"
+            (num1, _) <- anonymizeSQL SQLite pool numSql
+            assertEqual "first pass maps 123456 to 10" "SELECT 10 = 10 AS ok;" num1
+            (num2, numStats2) <- anonymizeSQL SQLite pool num1
+            assertEqual "second pass on numbers is a fixed point" num1 num2
+            assertEqual "second pass on numbers issues 0 oracle calls" 0 (anonOracleCalls numStats2)
+
+            let qualSql = "CREATE TABLE main.secret(age INT); SELECT count(*) AS n FROM main.secret;"
+            (qual1, _) <- anonymizeSQL SQLite pool qualSql
+            assertEqual
+                "first pass renames main.secret and age"
+                "CREATE TABLE main.t0(c0 INT); SELECT count(*) AS n FROM main.t0;"
+                qual1
+            (qual2, qualStats2) <- anonymizeSQL SQLite pool qual1
+            assertEqual "second pass on qualified name is a fixed point" qual1 qual2
+            assertEqual "second pass on qualified name issues 0 oracle calls" 0 (anonOracleCalls qualStats2)
+
+            -- Partial rejection of one number must not cause remaining anonymized numbers to oscillate.
+            rejPool <-
+                outcomePool (\cand -> pure (if BSC.isInfixOf "99999" cand then OracleAccepted else OracleRejected))
+            (rej1, _) <- anonymizeSQL SQLite rejPool "SELECT 99999, 88888;"
+            assertEqual "partial rejection keeps 99999 and maps 88888 to 11" "SELECT 99999, 11;" rej1
+            (rej2, _) <- anonymizeSQL SQLite rejPool rej1
+            assertEqual "partial rejection stays fixed without oscillating" rej1 rej2
+
+            -- 4. Monotonic integer allocation handles bulk distinct integers cleanly and stays idempotent.
+            let bulkInts =
+                    "INSERT INTO t VALUES "
+                        <> BSC.intercalate "," ["(" <> BSC.pack (show (1000000 + i)) <> ")" | i <- [0 .. 1023 :: Int]]
+                        <> ";"
+                bulkBundles = planAnonymizePhase SQLite AnonNumber bulkInts
+                bulkExpected =
+                    "INSERT INTO t VALUES "
+                        <> BSC.intercalate "," ["(" <> BSC.pack (show (10 + i)) <> ")" | i <- [0 .. 1023 :: Int]]
+                        <> ";"
+            assertEqual
+                "bulk 1024 distinct integers allocated monotonically"
+                (Just bulkExpected)
+                (applySpanReplacements bulkInts (concatMap abReplacements bulkBundles))
+            assertEqual
+                "bulk anonymized integers reach immediate fixed point"
+                []
+                (planAnonymizePhase SQLite AnonNumber bulkExpected)
     ]

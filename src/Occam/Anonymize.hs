@@ -21,10 +21,11 @@ module Occam.Anonymize (
     applySpanReplacements,
     planAnonymizePhase,
     anonymizeSQL,
+    anonymizeSQLWithCommit,
 ) where
 
 import Control.Monad (forM_, unless, when)
-import Control.Monad.Trans.State.Strict (State, execState, modify')
+import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -60,7 +61,7 @@ import Occam.Frontend.Lexer (
     lexSQLStrict,
  )
 import Occam.Frontend.Parser (parseScriptUnits)
-import Occam.Frontend.Span (ByteSpan (..), Located (..), isUtf8Boundary, spanStart)
+import Occam.Frontend.Span (ByteSpan (..), Located (..), isUtf8Boundary, spanEnd, spanStart)
 import Occam.Frontend.Splitter (SplitUnit (..))
 import Occam.Parser.Builtins (isDialectNiladicBuiltin)
 import Occam.Parser.Dialect (DialectProfile (dialectGrammar), dialectProfile)
@@ -99,6 +100,9 @@ data AnonymizeStats = AnonymizeStats
     { anonBundlesAccepted :: !Int
     , anonBundlesRejected :: !Int
     , anonOracleCalls :: !Int
+    , anonSkippedStrings :: !Int
+    , anonSkippedNumbers :: !Int
+    , anonSkippedIdentifierPhases :: !Bool
     }
     deriving (Eq, Show)
 
@@ -129,11 +133,28 @@ Each phase re-parses the current accepted SQL, attempts all non-overlapping
 bundles together first, and falls back to per-bundle probing on rejection.
 -}
 anonymizeSQL :: SQLDialect -> OraclePool -> ByteString -> IO (ByteString, AnonymizeStats)
-anonymizeSQL dialect pool initialSQL = do
-    result@(finalSQL, _) <- foldPhases (initialSQL, AnonymizeStats 0 0 0) allAnonymizePhases
-    when (finalSQL /= initialSQL) $
-        recordIncumbentIfChanged (poolTrace pool) finalSQL
-    pure result
+anonymizeSQL dialect pool =
+    anonymizeSQLWithCommit dialect pool (recordIncumbentIfChanged (poolTrace pool))
+
+{- | Like 'anonymizeSQL', invoking @onAccepted@ immediately after every
+oracle-verified replacement so checkpoints survive mid-pass budget exhaustion.
+-}
+anonymizeSQLWithCommit ::
+    SQLDialect ->
+    OraclePool ->
+    (ByteString -> IO ()) ->
+    ByteString ->
+    IO (ByteString, AnonymizeStats)
+anonymizeSQLWithCommit dialect pool onAccepted initialSQL = do
+    (finalSQL, stats) <- foldPhases (initialSQL, AnonymizeStats 0 0 0 0 0 False) allAnonymizePhases
+    let (skippedStrs, skippedNums, skippedId) = computeSkippedCoverage dialect finalSQL
+        finalStats =
+            stats
+                { anonSkippedStrings = skippedStrs
+                , anonSkippedNumbers = skippedNums
+                , anonSkippedIdentifierPhases = skippedId
+                }
+    pure (finalSQL, finalStats)
     where
         foldPhases state [] = pure state
         foldPhases (!sql, !stats) (phase : rest) = do
@@ -141,16 +162,17 @@ anonymizeSQL dialect pool initialSQL = do
             if null bundles
                 then foldPhases (sql, stats) rest
                 else do
-                    (sql', stats') <- applyPhaseWithOracle pool sql stats bundles
+                    (sql', stats') <- applyPhaseWithOracle pool onAccepted sql stats bundles
                     foldPhases (sql', stats') rest
 
 applyPhaseWithOracle ::
     OraclePool ->
+    (ByteString -> IO ()) ->
     ByteString ->
     AnonymizeStats ->
     [AnonymizeBundle] ->
     IO (ByteString, AnonymizeStats)
-applyPhaseWithOracle pool sql stats bundles =
+applyPhaseWithOracle pool onAccepted sql stats bundles =
     case bundles of
         [_] -> tryIndividually [] stats bundles
         _ ->
@@ -160,7 +182,8 @@ applyPhaseWithOracle pool sql stats bundles =
                         accepted <- oracleAccepts (poolOracle pool) batchCandidate
                         let stats1 = stats {anonOracleCalls = anonOracleCalls stats + 1}
                         if accepted
-                            then
+                            then do
+                                onAccepted batchCandidate
                                 pure
                                     ( batchCandidate
                                     , stats1 {anonBundlesAccepted = anonBundlesAccepted stats1 + length bundles}
@@ -185,7 +208,8 @@ applyPhaseWithOracle pool sql stats bundles =
                             ok <- oracleAccepts (poolOracle pool) candidate
                             let bumped = curStats {anonOracleCalls = anonOracleCalls curStats + 1}
                             if ok
-                                then
+                                then do
+                                    onAccepted candidate
                                     tryIndividually
                                         candidateReps
                                         bumped {anonBundlesAccepted = anonBundlesAccepted bumped + 1}
@@ -349,23 +373,250 @@ isMultiDigitUnsigned raw = case BS.uncons raw of
         firstByte /= 48 && isAsciiDigitByte firstByte && not (BS.null rest) && BS.all isAsciiDigitByte rest
     Nothing -> False
 
-allocFreshName :: Text -> Set Text -> (ByteString, Set Text)
-allocFreshName prefix used = go (0 :: Int)
-    where
-        go !n =
-            let candidate = prefix <> T.pack (show n)
-             in if Set.member candidate used
-                    then go (n + 1)
-                    else (TE.encodeUtf8 candidate, Set.insert candidate used)
+isAnonStringRaw :: ByteString -> Bool
+isAnonStringRaw raw =
+    BS.length raw > 2
+        && (case (BS.uncons raw, BS.unsnoc raw) of (Just (39, _), Just (_, 39)) -> True; _ -> False)
+        && raw /= "'0'"
+        && raw /= "'1'"
+        && not (isCanonicalString raw)
 
-allocFreshInt :: Set ByteString -> (ByteString, Set ByteString)
-allocFreshInt used = go (10 :: Int)
+isCanonicalInt :: Int -> ByteString -> Bool
+isCanonicalInt upper raw = go 0 0
     where
-        go !n =
-            let candidate = BSC.pack (show n)
-             in if Set.member candidate used
-                    then go (n + 1)
-                    else (candidate, Set.insert candidate used)
+        !len = BS.length raw
+        go !i !acc
+            | i >= len = acc >= 10 && acc <= upper
+            | otherwise =
+                let !d = fromIntegral (BS.index raw i) - 48
+                    !next = acc * 10 + d
+                 in d >= 0 && d <= 9 && next <= upper && go (i + 1) next
+
+computeSkippedCoverage :: SQLDialect -> ByteString -> (Int, Int, Bool)
+computeSkippedCoverage dialect sql =
+    case (parseScriptUnits profile sql, lexSQLStrict profile sql) of
+        (Right units, Right toks) ->
+            let parseOk = all (isJust . eitherToMaybe . snd) units
+                skippedId = not parseOk || hasOpaqueUnit units || hasUnicodeEscapeIdent toks
+                stmts = mapMaybe (fmap locValue . eitherToMaybe . snd) units
+                usedNums = collectUsedNumbers toks
+                canonicalUpper = 10 + Set.size usedNums - 1
+                stringTokSpans =
+                    Set.fromList
+                        [ sp
+                        | L sp (TokLiteral LitString raw) <- V.toList toks
+                        , isAnonStringRaw raw
+                        ]
+                numTokSpans =
+                    Set.fromList
+                        [ sp
+                        | L sp (TokLiteral LitNumber raw) <- V.toList toks
+                        , isMultiDigitUnsigned raw
+                        , not (isCanonicalInt canonicalUpper raw)
+                        ]
+                visitedStrSpans =
+                    if parseOk
+                        then
+                            Set.fromList . concat . Map.elems . lcSpans $
+                                execState
+                                    ( traverse_
+                                        (collectLitStmt False (\l -> AST.literalKind l == LitString && isAnonStringRaw (AST.literalRaw l)))
+                                        stmts
+                                    )
+                                    (LitCollect [] Map.empty)
+                        else Set.empty
+                visitedNumSpans =
+                    if parseOk
+                        then
+                            Set.fromList . concat . Map.elems . lcSpans $
+                                execState
+                                    ( traverse_
+                                        ( collectLitStmt
+                                            False
+                                            (\l -> AST.literalKind l == LitNumber && isMultiDigitUnsigned (AST.literalRaw l))
+                                        )
+                                        stmts
+                                    )
+                                    (LitCollect [] Map.empty)
+                        else Set.empty
+                typeSpans = if parseOk then collectTypeNameSpans stmts else []
+                inTypeSpan sp = any (\ts -> spanStart sp >= spanStart ts && spanEnd sp <= spanEnd ts) typeSpans
+                skippedStrs = Set.size (Set.difference stringTokSpans visitedStrSpans)
+                skippedNums =
+                    Set.size $
+                        Set.filter (not . inTypeSpan) (Set.difference numTokSpans visitedNumSpans)
+             in (skippedStrs, skippedNums, skippedId)
+        _ -> (0, 0, True)
+    where
+        profile = dialectProfile dialect
+
+collectTypeNameSpans :: [AST.Statement] -> [ByteSpan]
+collectTypeNameSpans stmts = execState (traverse_ walkStmt stmts) []
+    where
+        record sp = modify' (sp :)
+        walkStmt = \case
+            AST.StatementQuery q -> walkQuery (locValue q)
+            AST.StatementInsert (L _ ins) -> do
+                traverse_ (walkWith . locValue) (AST.insertWith ins)
+                case AST.insertSource ins of
+                    AST.InsertValues _ rows -> traverse_ (traverse_ walkExprT) rows
+                    AST.InsertSet assigns -> traverse_ (walkAssign . locValue) assigns
+                    AST.InsertQuery q -> walkQuery (locValue q)
+                    _ -> pure ()
+                forM_ (AST.insertOnConflict ins) \(L _ oc) -> do
+                    traverse_ (walkExprT . AST.indexKeyExpr . locValue) (AST.onConflictKeys oc)
+                    traverse_ walkExprT (AST.onConflictWhere oc)
+                    case AST.onConflictAction oc of
+                        AST.OnConflictDoNothing -> pure ()
+                        AST.OnConflictDoUpdate assigns mw ->
+                            traverse_ (walkAssign . locValue) assigns >> traverse_ walkExprT mw
+                traverse_ (traverse_ (walkAssign . locValue)) (AST.insertOnDuplicate ins)
+                traverse_ (walkExprT . AST.selectItemExpr . locValue) (AST.insertReturning ins)
+            AST.StatementUpdate (L _ upd) -> do
+                traverse_ (walkWith . locValue) (AST.updateWith upd)
+                walkFrom (AST.updateTargets upd)
+                traverse_ walkFrom (AST.updateFrom upd)
+                traverse_ (walkAssign . locValue) (AST.updateAssignments upd)
+                traverse_ walkExprT (AST.dmlFilterExpressions (AST.updateFilter upd))
+                traverse_ (walkExprT . AST.orderExpr . locValue) (AST.updateOrderBy upd)
+                traverse_ (walkExprT . AST.selectItemExpr . locValue) (AST.updateReturning upd)
+            AST.StatementDelete (L _ del) -> do
+                traverse_ (walkWith . locValue) (AST.deleteWith del)
+                traverse_ walkFrom (AST.deleteFromTables del)
+                traverse_ walkFrom (AST.deleteUsing del)
+                traverse_ walkExprT (AST.dmlFilterExpressions (AST.deleteFilter del))
+                traverse_ (walkExprT . AST.orderExpr . locValue) (AST.deleteOrderBy del)
+                traverse_ (walkExprT . AST.selectItemExpr . locValue) (AST.deleteReturning del)
+            AST.StatementMerge (L _ mg) -> do
+                traverse_ (walkWith . locValue) (AST.mergeWith mg)
+                walkRef (locValue (AST.mergeSource mg))
+                traverse_ walkExprT (AST.mergeMatchExpression (AST.mergeMatch mg))
+                forM_ (AST.mergeClauses mg) \(L _ cl) -> do
+                    traverse_ walkExprT (AST.mergeClauseCondition cl)
+                    case AST.mergeClauseAction cl of
+                        AST.MergeUpdate assigns -> traverse_ (walkAssign . locValue) assigns
+                        AST.MergeInsert _ exprs -> traverse_ walkExprT exprs
+                        _ -> pure ()
+                traverse_ (walkExprT . AST.selectItemExpr . locValue) (AST.mergeReturning mg)
+            AST.StatementCreate (L _ cs) -> case locValue (AST.createObject cs) of
+                AST.CreateTableObject ct -> do
+                    forM_ (AST.createTableElements ct) \(L _ el) -> case el of
+                        AST.TableElementColumn (L _ cd) -> do
+                            forM_ (AST.columnType cd) (record . locSpan)
+                            forM_ (AST.columnConstraints cd) \(L _ cc) -> walkColConstraint cc
+                        AST.TableElementConstraint (L _ tc) -> case tc of
+                            AST.TableConstraintCheck _ e -> walkExprT e
+                            _ -> pure ()
+                        AST.TableElementProjection (L _ pr) -> walkQuery (locValue (AST.projectionQuery pr))
+                        AST.TableElementSkippingIndex (L _ si) -> do
+                            record (locSpan (AST.skippingIndexType si))
+                            walkExprT (AST.skippingIndexExpr si)
+                        _ -> pure ()
+                    traverse_ (walkQuery . locValue) (AST.createTableAs ct)
+                AST.CreateViewObject cv -> case AST.createViewBody cv of
+                    AST.ViewBodyQuery q -> walkQuery (locValue q)
+                    AST.ViewBodyOpaque _ -> pure ()
+                AST.CreateIndexObject ci -> do
+                    traverse_ (walkExprT . AST.indexKeyExpr . locValue) (AST.createIndexKeys ci)
+                    traverse_ walkExprT (AST.createIndexWhere ci)
+                AST.CreateDomainObject dm -> do
+                    record (locSpan (AST.createDomainType dm))
+                    traverse_ walkExprT (AST.createDomainDefault dm)
+                    traverse_ walkExprT (AST.createDomainChecks dm)
+                AST.CreateTypeObject ty -> case AST.createTypeKind ty of
+                    AST.CreateTypeComposite attrs ->
+                        forM_ attrs \(L _ attr) -> record (locSpan (AST.typeAttrType attr))
+                    AST.CreateTypeAlias tn -> record (locSpan tn)
+                    AST.CreateTypeRange mtn _ -> forM_ mtn (record . locSpan)
+                    _ -> pure ()
+                _ -> pure ()
+            AST.StatementAlter (L _ al) ->
+                forM_ (AST.alterActions al) \(L _ act) -> case act of
+                    AST.AlterAddColumn _ cds _ ->
+                        forM_ cds \(L _ cd) -> forM_ (AST.columnType cd) (record . locSpan)
+                    AST.AlterModifyColumn cds _ ->
+                        forM_ cds \(L _ cd) -> forM_ (AST.columnType cd) (record . locSpan)
+                    AST.AlterChangeColumn _ (L _ cd) _ ->
+                        forM_ (AST.columnType cd) (record . locSpan)
+                    AST.AlterViewAsQuery q -> walkQuery (locValue q)
+                    _ -> pure ()
+            AST.StatementExplain (L _ ex) -> walkStmt (locValue (AST.explainStatement ex))
+            AST.StatementPrepare (L _ pr) -> case AST.prepareSource pr of
+                AST.PrepareStatement st -> walkStmt (locValue st)
+                AST.PrepareExpression ex -> walkExprT ex
+            AST.StatementCursor (L _ (AST.DeclareCursor _ _ _ q)) -> walkQuery (locValue q)
+            _ -> pure ()
+        walkColConstraint = \case
+            AST.ColumnConstraintNamed _ inner -> walkColConstraint inner
+            AST.ColumnConstraintDefault e -> walkExprT e
+            AST.ColumnConstraintCheck e -> walkExprT e
+            AST.ColumnConstraintGenerated _ e -> walkExprT e
+            AST.ColumnConstraintOnConflict inner _ -> walkColConstraint inner
+            _ -> pure ()
+        walkAssign a = do
+            traverse_ walkExprT (AST.assignmentTargetExpressions a)
+            walkExprT (AST.assignValue a)
+        walkWith wc = forM_ (AST.withCtes wc) \(L _ c) -> case locValue (AST.cteBody c) of
+            AST.CteQuery q -> walkQuery (locValue q)
+            AST.CteStatement st -> walkStmt (locValue st)
+        walkQuery q = do
+            traverse_ (walkWith . locValue) (AST.queryWith q)
+            walkBody (locValue (AST.queryBody q))
+            traverse_ walkExprT (AST.queryOrderExpressions q)
+            traverse_ walkExprT (AST.queryLimitExpressions q)
+        walkBody = \case
+            AST.QueryBodySelect sc -> walkSelect sc
+            AST.QueryBodyFrom sc -> walkSelect sc
+            AST.QueryBodySet _ _ l r -> walkBody (locValue l) >> walkBody (locValue r)
+            AST.QueryBodyValues rows -> traverse_ (traverse_ walkExprT) rows
+            AST.QueryBodyParen q -> walkQuery (locValue q)
+            _ -> pure ()
+        walkSelect sc = do
+            traverse_ walkFrom (AST.selectFrom sc)
+            case AST.selectQuantifier sc of
+                AST.SelectDistinctOn exprs -> traverse_ walkExprT exprs
+                _ -> pure ()
+            traverse_ (walkExprT . AST.selectItemExpr . locValue) (AST.selectItems sc)
+            traverse_ walkExprT (AST.selectWhere sc)
+            traverse_ (walkExprT . locValue) (AST.selectPrewhere sc)
+            traverse_ (walkGroupItem hooks . locValue) (AST.selectGroupBy sc)
+            traverse_ walkExprT (AST.selectHaving sc)
+            traverse_ (walkExprT . locValue) (AST.selectQualify sc)
+            forM_ (AST.selectWindows sc) \(L _ wd) -> walkWindowSpec hooks (AST.windowDefSpec wd)
+        walkFrom (AST.FromClause refs) = traverse_ (walkRef . locValue) refs
+        walkRef tr = do
+            walkSource (locValue (AST.tableRefSource tr))
+            forM_ (AST.tableRefJoins tr) \(L _ jc) -> do
+                case AST.joinTarget jc of
+                    AST.JoinTargetTable rhs -> walkRef (locValue rhs)
+                    AST.JoinTargetArray items -> traverse_ (walkExprT . AST.arrayJoinExpr . locValue) items
+                case AST.joinConstraint jc of
+                    Just (AST.JoinOn e) -> walkExprT e
+                    _ -> pure ()
+        walkSource = \case
+            AST.TableSourceSubquery q -> walkQuery (locValue q)
+            AST.TableSourceParens fc -> walkFrom fc
+            AST.TableSourceValues rows -> traverse_ (traverse_ walkExprT) rows
+            AST.TableSourceFunction fc -> walkFuncCall hooks (locValue fc)
+            AST.TableSourceSpecialFunc _ args -> traverse_ walkExprT args
+            AST.TableSourceRowsFrom items -> traverse_ (walkFuncCall hooks . locValue . AST.rowsFromCall . locValue) items
+            AST.TableSourceFixedPivot inner _ _ -> walkSource (locValue inner)
+            AST.TableSourceUnpivot inner _ _ -> walkSource (locValue inner)
+            AST.TableSourceSimplifiedPivot (L _ ps) ->
+                walkRef (locValue (AST.pivotSource ps)) >> traverse_ walkExprT (AST.pivotExpressions ps)
+            AST.TableSourceLateral inner -> walkSource (locValue inner)
+            _ -> pure ()
+        hooks =
+            ExprHooks
+                { ehOnExpr = \(L _ node) -> case node of
+                    AST.ExprCast _ _ tn -> record (locSpan tn)
+                    AST.ExprTypedQueryParam _ tn -> record (locSpan tn)
+                    AST.ExprSpecialFunc sf -> forM_ (AST.specialFuncTypes sf) (record . locSpan)
+                    _ -> pure ()
+                , ehOnQuery = walkQuery
+                , ehSkipPositional = False
+                }
+        walkExprT = walkExprLoc hooks
 
 formatNamePart :: AST.NamePart -> ByteString -> Maybe ByteString
 formatNamePart np fresh
@@ -428,15 +679,21 @@ buildIdBundles ::
     AnonymizeKind ->
     Text ->
     Set Text ->
-    [(Text, [Located AST.NamePart])] ->
+    [(Text, Text, [Located AST.NamePart])] ->
     [AnonymizeBundle]
 buildIdBundles kind prefix initialUsed entries =
-    reverse (snd (foldl' step (initialUsed, []) entries))
+    reverse (third (foldl' step (initialUsed, 0 :: Int, []) entries))
     where
-        step (!used, !acc) (key, sites)
-            | isCanonicalName prefix (stripScopeKey key) = (used, acc)
+        third (_, _, c) = c
+        nextName used !n =
+            let candidate = prefix <> T.pack (show n)
+             in if Set.member candidate used
+                    then nextName used (n + 1)
+                    else (TE.encodeUtf8 candidate, Set.insert candidate used, n + 1)
+        step (!used, !cursor, !acc) (key, baseName, sites)
+            | isCanonicalName prefix baseName = (used, cursor, acc)
             | otherwise =
-                let (fresh, used') = allocFreshName prefix used
+                let (fresh, used', cursor') = nextName used cursor
                     reps =
                         dedupBySpan
                             [ SpanReplacement sp wrapped
@@ -445,8 +702,8 @@ buildIdBundles kind prefix initialUsed entries =
                             ]
                     uniqueSiteCount = Set.size (Set.fromList (map locSpan sites))
                  in if length reps /= uniqueSiteCount || null reps
-                        then (used, acc)
-                        else (used', AnonymizeBundle kind key fresh reps : acc)
+                        then (used, cursor, acc)
+                        else (used', cursor', AnonymizeBundle kind key fresh reps : acc)
 
 -- ---------------------------------------------------------------------------
 -- Shared parameterized AST expression/window/group walkers
@@ -476,12 +733,26 @@ walkWindowSpec :: (Monad m) => ExprHooks m -> AST.WindowSpec -> m ()
 walkWindowSpec h spec = do
     traverse_ (walkExprLoc h) (AST.windowPartitionBy spec)
     traverse_ (walkExprLoc h . AST.orderExpr . locValue) (AST.windowOrderBy spec)
+    forM_ (AST.windowFrame spec) \wf -> do
+        walkWindowBound h (AST.windowFrameStart wf)
+        traverse_ (walkWindowBound h) (AST.windowFrameEnd wf)
+
+walkWindowBound :: (Monad m) => ExprHooks m -> AST.WindowBound -> m ()
+walkWindowBound h = \case
+    AST.BoundPreceding e -> walkExprLoc h e
+    AST.BoundFollowing e -> walkExprLoc h e
+    _ -> pure ()
 
 walkFuncCall :: (Monad m) => ExprHooks m -> AST.FunctionCall -> m ()
 walkFuncCall h fc = do
     traverse_ (walkFuncArg h . locValue) (AST.functionParamArgs fc)
     traverse_ (walkFuncArg h . locValue) (AST.functionArgs fc)
     traverse_ (walkExprLoc h . AST.orderExpr . locValue) (AST.functionOrderBy fc)
+    traverse_ (walkExprLoc h) (AST.functionSeparator fc)
+    unless (ehSkipPositional h) $
+        forM_ (AST.functionLimit fc) \(L _ fl) -> do
+            walkExprLoc h (AST.funcLimitFirst fl)
+            traverse_ (walkExprLoc h) (AST.funcLimitSecond fl)
     traverse_ (walkExprLoc h . AST.orderExpr . locValue) (AST.functionWithinGroup fc)
     traverse_ (walkExprLoc h) (AST.functionFilter fc)
     traverse_ (walkWindowRef h) (AST.functionOver fc)
@@ -535,6 +806,17 @@ walkExprLoc h lexpr@(L _ node) = do
             traverse_ (walkExprLoc h) mEsc
         AST.ExprTuple xs -> traverse_ (walkExprLoc h) xs
         AST.ExprArray xs -> traverse_ (walkExprLoc h) xs
+        AST.ExprLambda _ body -> walkExprLoc h body
+        AST.ExprKeyValues _ kvs -> forM_ kvs \(k, v) -> walkExprLoc h k >> walkExprLoc h v
+        AST.ExprIsNormalized _ _ e -> walkExprLoc h e
+        AST.ExprWildcardModifier base _ replaces _ -> do
+            walkExprLoc h base
+            forM_ replaces \(e, _) -> walkExprLoc h e
+        AST.ExprWildcardApply base fn _ -> walkExprLoc h base >> walkExprLoc h fn
+        AST.ExprListComprehension body _ list mCond -> do
+            walkExprLoc h body
+            walkExprLoc h list
+            traverse_ (walkExprLoc h) mCond
         AST.ExprSpecialFunc sf -> do
             traverse_ (walkExprLoc h) (AST.specialFuncExprs sf)
             traverse_ (walkExprLoc h . AST.orderExpr . locValue) (AST.specialFuncOrderBy sf)
@@ -578,7 +860,7 @@ planRelations dialect profile rules usedNames stmts =
                 (traverse_ (collectRelRefs dialect profile rules (rcDefSet defState) Set.empty) stmts)
                 defState
         eligible =
-            [ (relKeyLabel key, sites)
+            [ (relKeyLabel key, base, sites)
             | key <- reverse (rcDefs defState)
             , let base = relKeyBase key
             , not (Set.member base (rcCteNames refState))
@@ -1169,7 +1451,7 @@ visitExprRel dialect profile rules defs shadowed =
 
 planCTEs :: IdentifierRules -> Set Text -> [AST.Statement] -> [AnonymizeBundle]
 planCTEs rules usedNames stmts =
-    buildIdBundles AnonCTE "q" usedNames entries
+    buildIdBundles AnonCTE "q" usedNames [(sk, stripScopeKey sk, sites) | (sk, sites) <- entries]
     where
         entries = Map.toAscList (execState (traverse_ (collectCteStmt rules Map.empty) stmts) Map.empty)
 
@@ -1244,6 +1526,29 @@ collectCteStmt rules env = \case
             AST.ViewBodyQuery q -> collectCteQuery rules env (locValue q)
             AST.ViewBodyOpaque _ -> pure ()
         _ -> pure ()
+    AST.StatementMerge (L _ mg) -> do
+        env' <- maybe (pure env) (collectCteWith rules env . locValue) (AST.mergeWith mg)
+        let localShadow =
+                Set.union
+                    (aliasShadowSet rules (AST.mergeTargetAlias mg))
+                    (aliasShadowSet rules (AST.tableRefAlias (locValue (AST.mergeSource mg))))
+            exprEnv = shadowMap localShadow env'
+        collectCteRef rules env' (locValue (AST.mergeSource mg))
+        traverse_ (collectCteExpr rules exprEnv . locValue) (AST.mergeMatchExpression (AST.mergeMatch mg))
+        forM_ (AST.mergeClauses mg) \(L _ cl) -> do
+            traverse_ (collectCteExpr rules exprEnv . locValue) (AST.mergeClauseCondition cl)
+            case AST.mergeClauseAction cl of
+                AST.MergeUpdate assigns -> traverse_ (collectCteExpr rules exprEnv . locValue . AST.assignValue . locValue) assigns
+                AST.MergeInsert _ exprs -> traverse_ (collectCteExpr rules exprEnv . locValue) exprs
+                _ -> pure ()
+        traverse_
+            (collectCteExpr rules exprEnv . locValue . AST.selectItemExpr . locValue)
+            (AST.mergeReturning mg)
+    AST.StatementExplain (L _ ex) -> collectCteStmt rules env (locValue (AST.explainStatement ex))
+    AST.StatementPrepare (L _ pr) -> case AST.prepareSource pr of
+        AST.PrepareStatement st -> collectCteStmt rules env (locValue st)
+        AST.PrepareExpression ex -> collectCteExpr rules env (locValue ex)
+    AST.StatementCursor (L _ (AST.DeclareCursor _ _ _ q)) -> collectCteQuery rules env (locValue q)
     _ -> pure ()
 
 shadowMap :: Set Text -> Map Text Text -> Map Text Text
@@ -1404,17 +1709,41 @@ recordCteRef _ _ _ = pure ()
 
 planAliases :: IdentifierRules -> Set Text -> [AST.Statement] -> [AnonymizeBundle]
 planAliases rules usedNames stmts =
-    buildIdBundles AnonAlias "a" usedNames entries
+    buildIdBundles AnonAlias "a" usedNames [(sk, stripScopeKey sk, sites) | (sk, sites) <- entries]
     where
         entries = Map.toAscList (execState (traverse_ (collectAliasStmt rules Map.empty) stmts) Map.empty)
+
+collectAliasWith ::
+    IdentifierRules -> Map Text Text -> AST.WithClause -> State (Map Text [Located AST.NamePart]) ()
+collectAliasWith rules env wc =
+    forM_ (AST.withCtes wc) \(L _ c) -> case locValue (AST.cteBody c) of
+        AST.CteQuery cq -> collectAliasQuery rules env (locValue cq)
+        AST.CteStatement st -> collectAliasStmt rules env (locValue st)
 
 collectAliasStmt ::
     IdentifierRules -> Map Text Text -> AST.Statement -> State (Map Text [Located AST.NamePart]) ()
 collectAliasStmt rules env = \case
     AST.StatementQuery q -> collectAliasQuery rules env (locValue q)
-    AST.StatementInsert (L _ ins) -> case AST.insertSource ins of
-        AST.InsertQuery q -> collectAliasQuery rules env (locValue q)
-        _ -> pure ()
+    AST.StatementInsert (L _ ins) -> do
+        traverse_ (collectAliasWith rules env . locValue) (AST.insertWith ins)
+        case AST.insertSource ins of
+            AST.InsertValues _ rows -> traverse_ (traverse_ (collectAliasExpr rules env . locValue)) rows
+            AST.InsertSet assigns -> traverse_ (collectAliasExpr rules env . locValue . AST.assignValue . locValue) assigns
+            AST.InsertQuery q -> collectAliasQuery rules env (locValue q)
+            _ -> pure ()
+        forM_ (AST.insertOnConflict ins) \(L _ oc) -> do
+            traverse_ (collectAliasExpr rules env . locValue) (AST.onConflictWhere oc)
+            case AST.onConflictAction oc of
+                AST.OnConflictDoNothing -> pure ()
+                AST.OnConflictDoUpdate assigns mw -> do
+                    traverse_ (collectAliasExpr rules env . locValue . AST.assignValue . locValue) assigns
+                    traverse_ (collectAliasExpr rules env . locValue) mw
+        traverse_
+            (traverse_ (collectAliasExpr rules env . locValue . AST.assignValue . locValue))
+            (AST.insertOnDuplicate ins)
+        traverse_
+            (collectAliasExpr rules env . locValue . AST.selectItemExpr . locValue)
+            (AST.insertReturning ins)
     AST.StatementCreate (L _ cs) -> case locValue (AST.createObject cs) of
         AST.CreateTableObject ct -> traverse_ (collectAliasQuery rules env . locValue) (AST.createTableAs ct)
         AST.CreateViewObject cv -> case AST.createViewBody cv of
@@ -1422,6 +1751,7 @@ collectAliasStmt rules env = \case
             AST.ViewBodyOpaque _ -> pure ()
         _ -> pure ()
     AST.StatementUpdate (L _ upd) -> do
+        traverse_ (collectAliasWith rules env . locValue) (AST.updateWith upd)
         let tEnv = collectDirectFromAliasDefs rules env (AST.updateTargets upd)
             fEnv = maybe tEnv (collectDirectFromAliasDefs rules tEnv) (AST.updateFrom upd)
         registerAliasFrom rules env tEnv (AST.updateTargets upd)
@@ -1441,6 +1771,7 @@ collectAliasStmt rules env = \case
             (collectAliasExpr rules fEnv . locValue . AST.selectItemExpr . locValue)
             (AST.updateReturning upd)
     AST.StatementDelete (L _ del) -> do
+        traverse_ (collectAliasWith rules env . locValue) (AST.deleteWith del)
         let dEnv = case AST.deleteAlias del of
                 Just (L _ al) ->
                     let L sp np = AST.aliasName al
@@ -1468,6 +1799,36 @@ collectAliasStmt rules env = \case
         traverse_
             (collectAliasExpr rules uEnv . locValue . AST.selectItemExpr . locValue)
             (AST.deleteReturning del)
+    AST.StatementMerge (L _ mg) -> do
+        traverse_ (collectAliasWith rules env . locValue) (AST.mergeWith mg)
+        let tEnv = case AST.mergeTargetAlias mg of
+                Just (L _ al) ->
+                    let L sp np = AST.aliasName al
+                        k = foldPart rules IdentRelation np
+                        sk = k <> "@" <> T.pack (show (spanStart sp))
+                     in Map.insert k sk env
+                Nothing -> env
+        forM_ (AST.mergeTargetAlias mg) \(L _ al) ->
+            let lp@(L _ np) = AST.aliasName al
+             in forM_ (Map.lookup (foldPart rules IdentRelation np) tEnv) \sk ->
+                    modify' (addReplacement sk lp)
+        let sEnv = collectDirectFromAliasDefs rules tEnv (AST.FromClause [AST.mergeSource mg])
+        registerAliasFrom rules env sEnv (AST.FromClause [AST.mergeSource mg])
+        traverse_ (collectAliasExpr rules sEnv . locValue) (AST.mergeMatchExpression (AST.mergeMatch mg))
+        forM_ (AST.mergeClauses mg) \(L _ cl) -> do
+            traverse_ (collectAliasExpr rules sEnv . locValue) (AST.mergeClauseCondition cl)
+            case AST.mergeClauseAction cl of
+                AST.MergeUpdate assigns -> traverse_ (collectAliasExpr rules sEnv . locValue . AST.assignValue . locValue) assigns
+                AST.MergeInsert _ exprs -> traverse_ (collectAliasExpr rules sEnv . locValue) exprs
+                _ -> pure ()
+        traverse_
+            (collectAliasExpr rules sEnv . locValue . AST.selectItemExpr . locValue)
+            (AST.mergeReturning mg)
+    AST.StatementExplain (L _ ex) -> collectAliasStmt rules env (locValue (AST.explainStatement ex))
+    AST.StatementPrepare (L _ pr) -> case AST.prepareSource pr of
+        AST.PrepareStatement st -> collectAliasStmt rules env (locValue st)
+        AST.PrepareExpression ex -> collectAliasExpr rules env (locValue ex)
+    AST.StatementCursor (L _ (AST.DeclareCursor _ _ _ q)) -> collectAliasQuery rules env (locValue q)
     _ -> pure ()
 
 collectDirectFromAliasDefs :: IdentifierRules -> Map Text Text -> AST.FromClause -> Map Text Text
@@ -1589,11 +1950,30 @@ collectAliasExpr rules env = walkExpr (scopedNameHooks rules env (collectAliasQu
 -- Phase 4: Unambiguously owned user-table columns (c0, c1, ...)
 -- ---------------------------------------------------------------------------
 
+data ColSource
+    = ColSourceTable ![Text]
+    | ColSourceDerived !(Map Text [Text])
+    | ColSourceExternal
+    | ColSourceAmbiguous
+    deriving (Eq, Show)
+
+data ColScope = ColScope
+    { csBindings :: !(Map [Text] ColSource)
+    , csSources :: ![ColSource]
+    , csCtes :: !(Map Text (Map Text [Text]))
+    , csOuter :: !(Maybe ColScope)
+    }
+
+emptyColScope :: ColScope
+emptyColScope = ColScope Map.empty [] Map.empty Nothing
+
 data ColCollect = ColCollect
-    { ccDefs :: !(Map Text (Set Text))
+    { ccDefs :: !(Map Text (Set [Text]))
+    , ccTableCols :: !(Map [Text] (Set Text))
     , ccOrder :: ![Text]
     , ccBlocked :: !(Set Text)
-    , ccRefs :: !(Map Text [Located AST.NamePart])
+    , ccViews :: !(Map [Text] (Map Text [Text]))
+    , ccRefs :: !(Map ([Text], Text) [Located AST.NamePart])
     }
 
 planColumns ::
@@ -1601,22 +1981,25 @@ planColumns ::
 planColumns dialect profile rules usedNames stmts =
     buildIdBundles AnonColumn "c" usedNames eligible
     where
-        initState = ColCollect Map.empty [] Set.empty Map.empty
+        initState = ColCollect Map.empty Map.empty [] Set.empty Map.empty Map.empty
         collected = execState (traverse_ (collectColDef dialect rules) stmts) initState
-        uniqueCols =
-            Set.fromList
-                [ colKey
+        uniqueColOwners =
+            Map.fromList
+                [ (colKey, owner)
                 | (colKey, owners) <- Map.toList (ccDefs collected)
-                , Set.size owners == 1
                 , not (Set.member colKey (ccBlocked collected))
                 , not (isDialectNiladicBuiltin (dialectGrammar profile) (TE.encodeUtf8 (T.toUpper colKey)))
+                , [owner] <- [Set.toList owners]
                 ]
-        finalState = execState (traverse_ (collectColRefs rules uniqueCols) stmts) collected
+        finalState =
+            execState
+                (traverse_ (collectColRefs dialect rules (ccTableCols collected) uniqueColOwners emptyColScope) stmts)
+                collected
         eligible =
-            [ (colKey, sites)
+            [ (colKey, colKey, sites)
             | colKey <- reverse (ccOrder collected)
-            , Set.member colKey uniqueCols
-            , Just sites <- [Map.lookup colKey (ccRefs finalState)]
+            , Just owner <- [Map.lookup colKey uniqueColOwners]
+            , Just sites <- [Map.lookup (owner, colKey) (ccRefs finalState)]
             , not (null sites)
             ]
 
@@ -1624,16 +2007,16 @@ collectColDef :: SQLDialect -> IdentifierRules -> AST.Statement -> State ColColl
 collectColDef dialect rules = \case
     AST.StatementCreate (L _ cs) -> case locValue (AST.createObject cs) of
         AST.CreateTableObject ct -> do
-            let skip =
+            let mRel = foldedRelKey dialect rules (locValue (AST.createTableName ct))
+                skip =
                     isJust (AST.createTableAs ct)
                         || isJust (AST.createTablePartitionOf ct)
                         || isJust (AST.createTableStructureSource ct)
                         || any (isLike . locValue) (AST.createTableElements ct)
-                tblKey =
-                    maybe
-                        ""
-                        (\(_, fullKey, _) -> relKeyLabel fullKey)
-                        (foldedRelKey dialect rules (locValue (AST.createTableName ct)))
+                        || case mRel of
+                            Just (_, _, False) -> False
+                            _ -> True
+                tblKey = maybe [] (\(_, fullKey, _) -> fullKey) mRel
             forM_ (AST.createTableElements ct) \(L _ elemNode) -> case elemNode of
                 AST.TableElementColumn (L _ cd) ->
                     let lp@(L _ np) = AST.columnName cd
@@ -1643,10 +2026,12 @@ collectColDef dialect rules = \case
                             else modify' \s ->
                                 let owners = Map.findWithDefault Set.empty ck (ccDefs s)
                                     seen = Map.member ck (ccDefs s)
+                                    cols = Map.findWithDefault Set.empty tblKey (ccTableCols s)
                                  in s
                                         { ccDefs = Map.insert ck (Set.insert tblKey owners) (ccDefs s)
+                                        , ccTableCols = Map.insert tblKey (Set.insert ck cols) (ccTableCols s)
                                         , ccOrder = if seen then ccOrder s else ck : ccOrder s
-                                        , ccRefs = addReplacement ck lp (ccRefs s)
+                                        , ccRefs = addReplacement (tblKey, ck) lp (ccRefs s)
                                         }
                 _ -> pure ()
             traverse_ (blockAliasesQuery rules . locValue) (AST.createTableAs ct)
@@ -1664,10 +2049,20 @@ collectColDef dialect rules = \case
             _ -> pure ()
     AST.StatementUpdate (L _ upd) -> do
         traverse_ (blockAliasesWith rules . locValue) (AST.updateWith upd)
+        blockAliasesFrom rules (AST.updateTargets upd)
         traverse_ (blockAliasesFrom rules) (AST.updateFrom upd)
     AST.StatementDelete (L _ del) -> do
         traverse_ (blockAliasesWith rules . locValue) (AST.deleteWith del)
+        traverse_ (blockAliasesFrom rules) (AST.deleteFromTables del)
         traverse_ (blockAliasesFrom rules) (AST.deleteUsing del)
+    AST.StatementMerge (L _ mg) -> do
+        traverse_ (blockAliasesWith rules . locValue) (AST.mergeWith mg)
+        blockAliasesFrom rules (AST.FromClause [AST.mergeSource mg])
+    AST.StatementExplain (L _ ex) -> collectColDef dialect rules (locValue (AST.explainStatement ex))
+    AST.StatementPrepare (L _ pr) -> case AST.prepareSource pr of
+        AST.PrepareStatement st -> collectColDef dialect rules (locValue st)
+        AST.PrepareExpression _ -> pure ()
+    AST.StatementCursor (L _ (AST.DeclareCursor _ _ _ q)) -> blockAliasesQuery rules (locValue q)
     _ -> pure ()
     where
         isLike (AST.TableElementConstraint (L _ AST.TableConstraintLike {})) = True
@@ -1717,189 +2112,818 @@ blockAliasesQuery rules q = do
                     let k = foldPart rules IdentColumn (locValue (AST.aliasName al))
                      in modify' \s -> s {ccBlocked = Set.insert k (ccBlocked s)}
 
-recordColRef :: IdentifierRules -> Set Text -> Located AST.NamePart -> State ColCollect ()
-recordColRef rules allowed lp@(L _ np) =
+recordOwnedCol ::
+    IdentifierRules -> Map Text [Text] -> [Text] -> Located AST.NamePart -> State ColCollect ()
+recordOwnedCol rules owners targetTbl lp@(L _ np) =
     let ck = foldPart rules IdentColumn np
-     in when (Set.member ck allowed) $
-            modify' \s -> s {ccRefs = addReplacement ck lp (ccRefs s)}
+     in when (Map.lookup ck owners == Just targetTbl) $
+            modify' \s -> s {ccRefs = addReplacement (targetTbl, ck) lp (ccRefs s)}
 
-collectColRefs :: IdentifierRules -> Set Text -> AST.Statement -> State ColCollect ()
-collectColRefs rules allowed = \case
-    AST.StatementQuery q -> colQuery rules allowed (locValue q)
+mergeColBinding :: ColSource -> ColSource -> ColSource
+mergeColBinding a b
+    | a == b = a
+    | otherwise = ColSourceAmbiguous
+
+insertColBinding :: [Text] -> ColSource -> Map [Text] ColSource -> Map [Text] ColSource
+insertColBinding = Map.insertWith mergeColBinding
+
+mergeColBindings :: Map [Text] ColSource -> Map [Text] ColSource -> Map [Text] ColSource
+mergeColBindings = Map.unionWith mergeColBinding
+
+singleTableScope ::
+    IdentifierRules -> Maybe [Text] -> Maybe (Located AST.Alias) -> [Text] -> ColScope -> ColScope
+singleTableScope rules mTbl mAlias extraAliases outer = case mTbl of
+    Nothing -> outer
+    Just tblKey ->
+        let src = ColSourceTable tblKey
+            baseBindings = case mAlias of
+                Just (L _ al) ->
+                    let effSrc = if null (AST.aliasColumns al) then src else ColSourceExternal
+                     in Map.singleton [foldPart rules IdentRelation (locValue (AST.aliasName al))] effSrc
+                Nothing ->
+                    let b1 = Map.singleton tblKey src
+                     in if length tblKey > 1
+                            then insertColBinding [relKeyBase tblKey] src b1
+                            else b1
+            withExtras =
+                foldl'
+                    (\acc a -> insertColBinding [foldText rules IdentRelation False a] src acc)
+                    baseBindings
+                    extraAliases
+         in ColScope
+                { csBindings = withExtras
+                , csSources = [src]
+                , csCtes = csCtes outer
+                , csOuter = Just outer
+                }
+
+knownUserTableKey ::
+    SQLDialect -> IdentifierRules -> Map [Text] (Set Text) -> AST.Name -> Maybe [Text]
+knownUserTableKey dialect rules tableCols name = case foldedRelKey dialect rules name of
+    Just (_, relKey, False) | Map.member relKey tableCols -> Just relKey
+    _ -> Nothing
+
+stripDefaultSchema :: SQLDialect -> [Text] -> Maybe [Text]
+stripDefaultSchema dialect = \case
+    [schema, tbl]
+        | dialect `elem` [SQLite, DuckDB] && schema == "main" -> Just [tbl]
+        | dialect == PostgreSQL && schema == "public" -> Just [tbl]
+    _ -> Nothing
+
+lookupColQualifier :: SQLDialect -> [Text] -> ColScope -> Maybe ColSource
+lookupColQualifier dialect qk sc =
+    case Map.lookup qk (csBindings sc) of
+        Just src -> Just src
+        Nothing ->
+            case stripDefaultSchema dialect qk >>= (`Map.lookup` csBindings sc) of
+                Just src@(ColSourceTable tbl) | length tbl == 1 -> Just src
+                _ -> csOuter sc >>= lookupColQualifier dialect qk
+
+sourceOwnsCol :: Map Text [Text] -> Text -> ColSource -> Maybe [Text]
+sourceOwnsCol owners ck = \case
+    ColSourceTable tbl
+        | Map.lookup ck owners == Just tbl -> Just tbl
+        | otherwise -> Nothing
+    ColSourceDerived derived -> Map.lookup ck derived
+    ColSourceExternal -> Nothing
+    ColSourceAmbiguous -> Nothing
+
+sourceColMap :: Map [Text] (Set Text) -> Map Text [Text] -> ColSource -> Map Text [Text]
+sourceColMap tableCols owners = \case
+    ColSourceTable tbl ->
+        Map.fromList
+            [ (ck, tbl)
+            | ck <- Set.toList (Map.findWithDefault Set.empty tbl tableCols)
+            , Map.lookup ck owners == Just tbl
+            ]
+    ColSourceDerived derived -> derived
+    ColSourceExternal -> Map.empty
+    ColSourceAmbiguous -> Map.empty
+
+resolveUnqualifiedCol :: Map Text [Text] -> Text -> ColScope -> Maybe [Text]
+resolveUnqualifiedCol owners ck sc =
+    case ownersHere of
+        [tbl] -> Just tbl
+        _ : _ -> Nothing
+        [] -> csOuter sc >>= resolveUnqualifiedCol owners ck
+    where
+        ownersHere =
+            Set.toList $
+                Set.fromList
+                    [ tbl
+                    | src <- csSources sc
+                    , Just tbl <- [sourceOwnsCol owners ck src]
+                    ]
+
+resolveColTarget ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.Name ->
+    Maybe ([Text], Text, Located AST.NamePart)
+resolveColTarget dialect rules owners scope (AST.Name parts) = case reverse parts of
+    [] -> Nothing
+    [lp@(L _ np)] ->
+        let ck = foldPart rules IdentColumn np
+         in (,ck,lp) <$> resolveUnqualifiedCol owners ck scope
+    (lp@(L _ np) : revQual) ->
+        let ck = foldPart rules IdentColumn np
+            qk = map (foldPart rules IdentRelation . locValue) (reverse revQual)
+         in case lookupColQualifier dialect qk scope of
+                Just src -> (,ck,lp) <$> sourceOwnsCol owners ck src
+                Nothing -> Nothing
+
+recordResolvedCol ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.Name ->
+    State ColCollect ()
+recordResolvedCol dialect rules owners scope name =
+    forM_ (resolveColTarget dialect rules owners scope name) \(tbl, _, lp) ->
+        recordOwnedCol rules owners tbl lp
+
+collectColRefs ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.Statement ->
+    State ColCollect ()
+collectColRefs dialect rules tableCols owners outerScope = \case
+    AST.StatementQuery q -> do
+        _ <- colQuery dialect rules tableCols owners outerScope (locValue q)
+        pure ()
     AST.StatementInsert (L _ ins) -> do
-        traverse_ (recordColRef rules allowed) (AST.insertColumns ins)
+        withScope <-
+            maybe
+                (pure outerScope)
+                (colWith dialect rules tableCols owners outerScope . locValue)
+                (AST.insertWith ins)
+        let mTbl = knownUserTableKey dialect rules tableCols (locValue (AST.insertTable ins))
+            targetScope = singleTableScope rules mTbl (AST.insertAlias ins) [] withScope
+        forM_ mTbl \tbl -> traverse_ (recordOwnedCol rules owners tbl) (AST.insertColumns ins)
         case AST.insertSource ins of
-            AST.InsertValues _ rows -> traverse_ (traverse_ (colExpr rules allowed . locValue)) rows
-            AST.InsertSet assigns -> traverse_ (colAssign rules allowed . locValue) assigns
-            AST.InsertQuery q -> colQuery rules allowed (locValue q)
+            AST.InsertValues _ rows ->
+                traverse_ (traverse_ (colExpr dialect rules tableCols owners withScope . locValue)) rows
+            AST.InsertSet assigns ->
+                traverse_ (colAssign dialect rules tableCols owners targetScope targetScope . locValue) assigns
+            AST.InsertQuery q -> do
+                _ <- colQuery dialect rules tableCols owners withScope (locValue q)
+                pure ()
             _ -> pure ()
-        traverse_ (colOnConflict rules allowed . locValue) (AST.insertOnConflict ins)
-        traverse_ (traverse_ (colAssign rules allowed . locValue)) (AST.insertOnDuplicate ins)
         traverse_
-            (colExpr rules allowed . locValue . AST.selectItemExpr . locValue)
+            (colOnConflict dialect rules tableCols owners mTbl targetScope . locValue)
+            (AST.insertOnConflict ins)
+        traverse_
+            (traverse_ (colAssign dialect rules tableCols owners targetScope targetScope . locValue))
+            (AST.insertOnDuplicate ins)
+        traverse_
+            (colExpr dialect rules tableCols owners targetScope . locValue . AST.selectItemExpr . locValue)
             (AST.insertReturning ins)
     AST.StatementUpdate (L _ upd) -> do
-        traverse_ (colFrom rules allowed) (AST.updateFrom upd)
-        traverse_ (colAssign rules allowed . locValue) (AST.updateAssignments upd)
-        traverse_ (colExpr rules allowed . locValue) (AST.dmlFilterExpressions (AST.updateFilter upd))
-        traverse_ (colExpr rules allowed . locValue . AST.orderExpr . locValue) (AST.updateOrderBy upd)
+        withScope <-
+            maybe
+                (pure outerScope)
+                (colWith dialect rules tableCols owners outerScope . locValue)
+                (AST.updateWith upd)
+        targetScope <- colFrom dialect rules tableCols owners withScope (AST.updateTargets upd)
+        fullScope <-
+            maybe
+                (pure targetScope)
+                (colFromExtend dialect rules tableCols owners targetScope)
+                (AST.updateFrom upd)
         traverse_
-            (colExpr rules allowed . locValue . AST.selectItemExpr . locValue)
+            (colAssign dialect rules tableCols owners targetScope fullScope . locValue)
+            (AST.updateAssignments upd)
+        traverse_
+            (colExpr dialect rules tableCols owners fullScope . locValue)
+            (AST.dmlFilterExpressions (AST.updateFilter upd))
+        traverse_
+            (colExpr dialect rules tableCols owners fullScope . locValue . AST.orderExpr . locValue)
+            (AST.updateOrderBy upd)
+        traverse_
+            (colExpr dialect rules tableCols owners fullScope . locValue . AST.selectItemExpr . locValue)
             (AST.updateReturning upd)
     AST.StatementDelete (L _ del) -> do
-        traverse_ (colFrom rules allowed) (AST.deleteFromTables del)
-        traverse_ (colFrom rules allowed) (AST.deleteUsing del)
-        traverse_ (colExpr rules allowed . locValue) (AST.dmlFilterExpressions (AST.deleteFilter del))
-        traverse_ (colExpr rules allowed . locValue . AST.orderExpr . locValue) (AST.deleteOrderBy del)
+        withScope <-
+            maybe
+                (pure outerScope)
+                (colWith dialect rules tableCols owners outerScope . locValue)
+                (AST.deleteWith del)
+        let mTbl = knownUserTableKey dialect rules tableCols (locValue (AST.deleteTable del))
+            delScope = singleTableScope rules mTbl (AST.deleteAlias del) [] withScope
+        scope1 <-
+            maybe
+                (pure delScope)
+                (colFromExtend dialect rules tableCols owners delScope)
+                (AST.deleteFromTables del)
+        fullScope <-
+            maybe
+                (pure scope1)
+                (colFromExtend dialect rules tableCols owners scope1)
+                (AST.deleteUsing del)
         traverse_
-            (colExpr rules allowed . locValue . AST.selectItemExpr . locValue)
+            (colExpr dialect rules tableCols owners fullScope . locValue)
+            (AST.dmlFilterExpressions (AST.deleteFilter del))
+        traverse_
+            (colExpr dialect rules tableCols owners fullScope . locValue . AST.orderExpr . locValue)
+            (AST.deleteOrderBy del)
+        traverse_
+            (colExpr dialect rules tableCols owners fullScope . locValue . AST.selectItemExpr . locValue)
             (AST.deleteReturning del)
+    AST.StatementMerge (L _ mg) -> do
+        withScope <-
+            maybe
+                (pure outerScope)
+                (colWith dialect rules tableCols owners outerScope . locValue)
+                (AST.mergeWith mg)
+        let mTbl = knownUserTableKey dialect rules tableCols (locValue (AST.mergeTarget mg))
+            targetScope = singleTableScope rules mTbl (AST.mergeTargetAlias mg) [] withScope
+        fullScope <-
+            colFromExtend dialect rules tableCols owners targetScope (AST.FromClause [AST.mergeSource mg])
+        traverse_
+            (colExpr dialect rules tableCols owners fullScope . locValue)
+            (AST.mergeMatchExpression (AST.mergeMatch mg))
+        forM_ (AST.mergeClauses mg) \(L _ cl) -> do
+            traverse_
+                (colExpr dialect rules tableCols owners fullScope . locValue)
+                (AST.mergeClauseCondition cl)
+            case AST.mergeClauseAction cl of
+                AST.MergeUpdate assigns ->
+                    traverse_ (colAssign dialect rules tableCols owners targetScope fullScope . locValue) assigns
+                AST.MergeInsert cols exprs -> do
+                    forM_ mTbl \tbl -> traverse_ (recordOwnedCol rules owners tbl) cols
+                    traverse_ (colExpr dialect rules tableCols owners fullScope . locValue) exprs
+                _ -> pure ()
+        traverse_
+            (colExpr dialect rules tableCols owners fullScope . locValue . AST.selectItemExpr . locValue)
+            (AST.mergeReturning mg)
     AST.StatementCreate (L _ cs) -> case locValue (AST.createObject cs) of
-        AST.CreateTableObject ct -> forM_ (AST.createTableElements ct) \(L _ el) -> case el of
-            AST.TableElementColumn (L _ cd) ->
-                forM_ (AST.columnConstraints cd) \(L _ cc) -> colConstraint rules allowed cc
-            AST.TableElementConstraint (L _ tc) -> colTableConstraint rules allowed tc
-            _ -> pure ()
+        AST.CreateTableObject ct -> do
+            let mTbl = knownUserTableKey dialect rules tableCols (locValue (AST.createTableName ct))
+                tblScope = singleTableScope rules mTbl Nothing [] outerScope
+            forM_ (AST.createTableElements ct) \(L _ el) -> case el of
+                AST.TableElementColumn (L _ cd) ->
+                    forM_ (AST.columnConstraints cd) \(L _ cc) ->
+                        colConstraint dialect rules tableCols owners tblScope cc
+                AST.TableElementConstraint (L _ tc) ->
+                    colTableConstraint dialect rules tableCols owners mTbl tblScope tc
+                AST.TableElementProjection (L _ pr) -> do
+                    _ <- colQuery dialect rules tableCols owners tblScope (locValue (AST.projectionQuery pr))
+                    pure ()
+                AST.TableElementSkippingIndex (L _ si) ->
+                    colExpr dialect rules tableCols owners tblScope (locValue (AST.skippingIndexExpr si))
+                _ -> pure ()
+            forM_ (AST.createTableAs ct) \(L _ q) -> do
+                _ <- colQuery dialect rules tableCols owners outerScope q
+                pure ()
         AST.CreateIndexObject ci -> do
-            traverse_ (colExpr rules allowed . locValue . AST.indexKeyExpr . locValue) (AST.createIndexKeys ci)
-            traverse_ (recordColRef rules allowed) (AST.createIndexIncludes ci)
-            traverse_ (colExpr rules allowed . locValue) (AST.createIndexWhere ci)
+            let mTbl = knownUserTableKey dialect rules tableCols (locValue (AST.createIndexTable ci))
+                idxScope = singleTableScope rules mTbl Nothing [] outerScope
+            traverse_
+                (colExpr dialect rules tableCols owners idxScope . locValue . AST.indexKeyExpr . locValue)
+                (AST.createIndexKeys ci)
+            forM_ mTbl \tbl -> traverse_ (recordOwnedCol rules owners tbl) (AST.createIndexIncludes ci)
+            traverse_ (colExpr dialect rules tableCols owners idxScope . locValue) (AST.createIndexWhere ci)
         AST.CreateViewObject cv -> case AST.createViewBody cv of
-            AST.ViewBodyQuery q -> colQuery rules allowed (locValue q)
+            AST.ViewBodyQuery q -> do
+                derived <- colQuery dialect rules tableCols owners outerScope (locValue q)
+                when (null (AST.createViewColumns cv)) $
+                    case foldedRelKey dialect rules (locValue (AST.createViewName cv)) of
+                        Just (_, vk, False) -> modify' \s -> s {ccViews = Map.insert vk derived (ccViews s)}
+                        _ -> pure ()
             AST.ViewBodyOpaque _ -> pure ()
         AST.CreateTriggerObject tr -> do
+            let mTbl = knownUserTableKey dialect rules tableCols (locValue (AST.createTriggerTable tr))
+                trScope = singleTableScope rules mTbl Nothing ["new", "old"] outerScope
             forM_ (AST.createTriggerEvents tr) \(L _ ev) -> case ev of
-                AST.CreateTriggerUpdateOf cols -> traverse_ (recordColRef rules allowed) cols
+                AST.CreateTriggerUpdateOf cols ->
+                    forM_ mTbl \tbl -> traverse_ (recordOwnedCol rules owners tbl) cols
                 _ -> pure ()
-            traverse_ (colExpr rules allowed . locValue) (AST.createTriggerWhen tr)
+            traverse_ (colExpr dialect rules tableCols owners trScope . locValue) (AST.createTriggerWhen tr)
+        AST.CreatePolicyObject pol -> do
+            let mTbl = knownUserTableKey dialect rules tableCols (locValue (AST.createPolicyTable pol))
+                polScope = singleTableScope rules mTbl Nothing [] outerScope
+            traverse_ (colExpr dialect rules tableCols owners polScope . locValue) (AST.createPolicyUsing pol)
+            traverse_
+                (colExpr dialect rules tableCols owners polScope . locValue)
+                (AST.createPolicyWithCheck pol)
+        AST.CreateRuleObject rl -> do
+            let mTbl = knownUserTableKey dialect rules tableCols (locValue (AST.createRuleTable rl))
+                rlScope = singleTableScope rules mTbl Nothing ["new", "old"] outerScope
+            traverse_ (colExpr dialect rules tableCols owners rlScope . locValue) (AST.createRuleWhere rl)
+            traverse_
+                (collectColRefs dialect rules tableCols owners rlScope . locValue)
+                (AST.createRuleAction rl)
         _ -> pure ()
-    AST.StatementAlter (L _ al) -> forM_ (AST.alterActions al) \(L _ act) -> case act of
-        AST.AlterDropColumn _ col _ -> recordColRef rules allowed col
-        AST.AlterRenameColumn oldCol _ -> recordColRef rules allowed oldCol
-        AST.AlterAlterColumn col _ -> recordColRef rules allowed col
-        AST.AlterAddConstraint _ (L _ tc) -> colTableConstraint rules allowed tc
-        _ -> pure ()
+    AST.StatementAlter (L _ al) -> do
+        let mTbl =
+                if AST.alterObject al == AST.AlterObjectTable
+                    then knownUserTableKey dialect rules tableCols (locValue (AST.alterTable al))
+                    else Nothing
+            alScope = singleTableScope rules mTbl Nothing [] outerScope
+        forM_ (AST.alterActions al) \(L _ act) -> case act of
+            AST.AlterDropColumn _ col _ -> forM_ mTbl \tbl -> recordOwnedCol rules owners tbl col
+            AST.AlterRenameColumn oldCol _ -> forM_ mTbl \tbl -> recordOwnedCol rules owners tbl oldCol
+            AST.AlterAlterColumn col _ -> forM_ mTbl \tbl -> recordOwnedCol rules owners tbl col
+            AST.AlterAddConstraint _ (L _ tc) ->
+                colTableConstraint dialect rules tableCols owners mTbl alScope tc
+            AST.AlterAddNotValid (L _ tc) ->
+                colTableConstraint dialect rules tableCols owners mTbl alScope tc
+            AST.AlterViewAsQuery q -> do
+                _ <- colQuery dialect rules tableCols owners outerScope (locValue q)
+                pure ()
+            _ -> pure ()
+    AST.StatementExplain (L _ ex) ->
+        collectColRefs dialect rules tableCols owners outerScope (locValue (AST.explainStatement ex))
+    AST.StatementPrepare (L _ pr) -> case AST.prepareSource pr of
+        AST.PrepareStatement st -> collectColRefs dialect rules tableCols owners outerScope (locValue st)
+        AST.PrepareExpression ex -> colExpr dialect rules tableCols owners outerScope (locValue ex)
+    AST.StatementCursor (L _ (AST.DeclareCursor _ _ _ q)) -> do
+        _ <- colQuery dialect rules tableCols owners outerScope (locValue q)
+        pure ()
     _ -> pure ()
 
-colConstraint :: IdentifierRules -> Set Text -> AST.ColumnConstraint -> State ColCollect ()
-colConstraint rules allowed = \case
-    AST.ColumnConstraintNamed _ inner -> colConstraint rules allowed inner
-    AST.ColumnConstraintDefault e -> colExpr rules allowed (locValue e)
-    AST.ColumnConstraintCheck e -> colExpr rules allowed (locValue e)
-    AST.ColumnConstraintReferences (L _ fk) -> traverse_ (recordColRef rules allowed) (AST.foreignKeyColumns fk)
-    AST.ColumnConstraintGenerated _ e -> colExpr rules allowed (locValue e)
-    AST.ColumnConstraintOnConflict inner _ -> colConstraint rules allowed inner
+colConstraint ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.ColumnConstraint ->
+    State ColCollect ()
+colConstraint dialect rules tableCols owners scope = \case
+    AST.ColumnConstraintNamed _ inner -> colConstraint dialect rules tableCols owners scope inner
+    AST.ColumnConstraintDefault e -> colExpr dialect rules tableCols owners scope (locValue e)
+    AST.ColumnConstraintCheck e -> colExpr dialect rules tableCols owners scope (locValue e)
+    AST.ColumnConstraintReferences (L _ fk) ->
+        forM_ (knownUserTableKey dialect rules tableCols (locValue (AST.foreignKeyTable fk))) \refTbl ->
+            traverse_ (recordOwnedCol rules owners refTbl) (AST.foreignKeyColumns fk)
+    AST.ColumnConstraintGenerated _ e -> colExpr dialect rules tableCols owners scope (locValue e)
+    AST.ColumnConstraintOnConflict inner _ -> colConstraint dialect rules tableCols owners scope inner
     _ -> pure ()
 
-colTableConstraint :: IdentifierRules -> Set Text -> AST.TableConstraint -> State ColCollect ()
-colTableConstraint rules allowed = \case
+colTableConstraint ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    Maybe [Text] ->
+    ColScope ->
+    AST.TableConstraint ->
+    State ColCollect ()
+colTableConstraint dialect rules tableCols owners mTbl scope = \case
     AST.TableConstraintPrimaryKey _ keys ->
-        traverse_ (colExpr rules allowed . locValue . AST.indexKeyExpr . locValue) keys
+        traverse_
+            (colExpr dialect rules tableCols owners scope . locValue . AST.indexKeyExpr . locValue)
+            keys
     AST.TableConstraintUnique _ keys ->
-        traverse_ (colExpr rules allowed . locValue . AST.indexKeyExpr . locValue) keys
+        traverse_
+            (colExpr dialect rules tableCols owners scope . locValue . AST.indexKeyExpr . locValue)
+            keys
     AST.TableConstraintIndex _ keys ->
-        traverse_ (colExpr rules allowed . locValue . AST.indexKeyExpr . locValue) keys
+        traverse_
+            (colExpr dialect rules tableCols owners scope . locValue . AST.indexKeyExpr . locValue)
+            keys
     AST.TableConstraintForeignKey _ cols (L _ fk) -> do
-        traverse_ (recordColRef rules allowed) cols
-        traverse_ (recordColRef rules allowed) (AST.foreignKeyColumns fk)
-    AST.TableConstraintCheck _ e -> colExpr rules allowed (locValue e)
+        forM_ mTbl \tbl -> traverse_ (recordOwnedCol rules owners tbl) cols
+        forM_ (knownUserTableKey dialect rules tableCols (locValue (AST.foreignKeyTable fk))) \refTbl ->
+            traverse_ (recordOwnedCol rules owners refTbl) (AST.foreignKeyColumns fk)
+    AST.TableConstraintCheck _ e -> colExpr dialect rules tableCols owners scope (locValue e)
     _ -> pure ()
 
-colOnConflict :: IdentifierRules -> Set Text -> AST.OnConflictClause -> State ColCollect ()
-colOnConflict rules allowed oc = do
-    traverse_ (colExpr rules allowed . locValue . AST.indexKeyExpr . locValue) (AST.onConflictKeys oc)
-    traverse_ (colExpr rules allowed . locValue) (AST.onConflictWhere oc)
+colOnConflict ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    Maybe [Text] ->
+    ColScope ->
+    AST.OnConflictClause ->
+    State ColCollect ()
+colOnConflict dialect rules tableCols owners mTbl targetScope oc = do
+    traverse_
+        (colExpr dialect rules tableCols owners targetScope . locValue . AST.indexKeyExpr . locValue)
+        (AST.onConflictKeys oc)
+    traverse_ (colExpr dialect rules tableCols owners targetScope . locValue) (AST.onConflictWhere oc)
     case AST.onConflictAction oc of
         AST.OnConflictDoNothing -> pure ()
         AST.OnConflictDoUpdate assigns mWhere -> do
-            traverse_ (colAssign rules allowed . locValue) assigns
-            traverse_ (colExpr rules allowed . locValue) mWhere
+            let conflictScope = case mTbl of
+                    Just tbl ->
+                        targetScope
+                            { csBindings =
+                                insertColBinding
+                                    [foldText rules IdentRelation False "excluded"]
+                                    (ColSourceTable tbl)
+                                    (csBindings targetScope)
+                            }
+                    Nothing -> targetScope
+            traverse_ (colAssign dialect rules tableCols owners targetScope conflictScope . locValue) assigns
+            traverse_ (colExpr dialect rules tableCols owners conflictScope . locValue) mWhere
 
-colAssign :: IdentifierRules -> Set Text -> AST.Assignment -> State ColCollect ()
-colAssign rules allowed a = do
-    forM_ (AST.assignmentTargetNames a) \(L _ (AST.Name parts)) ->
-        case reverse parts of
-            lp : _ -> recordColRef rules allowed lp
-            [] -> pure ()
-    traverse_ (colExpr rules allowed . locValue) (AST.assignmentTargetExpressions a)
-    colExpr rules allowed (locValue (AST.assignValue a))
+colAssign ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    ColScope ->
+    AST.Assignment ->
+    State ColCollect ()
+colAssign dialect rules tableCols owners targetScope exprScope a = do
+    forM_ (AST.assignmentTargetNames a) \(L _ name) ->
+        recordResolvedCol dialect rules owners targetScope name
+    traverse_
+        (colExpr dialect rules tableCols owners exprScope . locValue)
+        (AST.assignmentTargetExpressions a)
+    colExpr dialect rules tableCols owners exprScope (locValue (AST.assignValue a))
 
-colQuery :: IdentifierRules -> Set Text -> AST.Query -> State ColCollect ()
-colQuery rules allowed q = do
-    forM_ (AST.queryWith q) \(L _ wc) ->
-        forM_ (AST.withCtes wc) \(L _ c) -> case locValue (AST.cteBody c) of
-            AST.CteQuery cq -> colQuery rules allowed (locValue cq)
-            AST.CteStatement st -> collectColRefs rules allowed (locValue st)
-    colBody rules allowed (locValue (AST.queryBody q))
-    traverse_ (colExpr rules allowed . locValue) (AST.queryOrderExpressions q)
+colWith ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.WithClause ->
+    State ColCollect ColScope
+colWith dialect rules tableCols owners outerScope wc =
+    foldlM step outerScope (AST.withCtes wc)
+    where
+        foldlM _ z [] = pure z
+        foldlM f z (x : xs) = f z x >>= \z' -> foldlM f z' xs
+        step accScope (L _ c) = do
+            let cteKey = foldPart rules IdentRelation (locValue (AST.cteName c))
+                hasExplicitCols = not (null (AST.cteColumns c))
+            derived <- case locValue (AST.cteBody c) of
+                AST.CteQuery (L _ cq)
+                    | AST.withRecursive wc
+                    , AST.QueryBodySet _ _ l r <- locValue (AST.queryBody cq) -> do
+                        withScope <-
+                            maybe
+                                (pure accScope)
+                                (colWith dialect rules tableCols owners accScope . locValue)
+                                (AST.queryWith cq)
+                        (derivedL, _) <- colBody dialect rules tableCols owners withScope (locValue l)
+                        let exposedBase = if hasExplicitCols then Map.empty else derivedL
+                            recScope = withScope {csCtes = Map.insert cteKey exposedBase (csCtes withScope)}
+                        _ <- colBody dialect rules tableCols owners recScope (locValue r)
+                        traverse_
+                            (colExpr dialect rules tableCols owners recScope . locValue)
+                            (AST.queryOrderExpressions cq)
+                        traverse_
+                            (colExpr dialect rules tableCols owners recScope . locValue)
+                            (AST.queryLimitExpressions cq)
+                        pure derivedL
+                AST.CteQuery cq -> colQuery dialect rules tableCols owners accScope (locValue cq)
+                AST.CteStatement st -> do
+                    collectColRefs dialect rules tableCols owners accScope (locValue st)
+                    pure Map.empty
+            let exposed = if hasExplicitCols then Map.empty else derived
+            pure accScope {csCtes = Map.insert cteKey exposed (csCtes accScope)}
 
-colBody :: IdentifierRules -> Set Text -> AST.QueryBody -> State ColCollect ()
-colBody rules allowed = \case
-    AST.QueryBodySelect sc -> colSelect rules allowed sc
-    AST.QueryBodyFrom sc -> colSelect rules allowed sc
-    AST.QueryBodySet _ _ l r -> colBody rules allowed (locValue l) >> colBody rules allowed (locValue r)
-    AST.QueryBodyValues rows -> traverse_ (traverse_ (colExpr rules allowed . locValue)) rows
-    AST.QueryBodyParen q -> colQuery rules allowed (locValue q)
-    _ -> pure ()
+colQuery ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.Query ->
+    State ColCollect (Map Text [Text])
+colQuery dialect rules tableCols owners outerScope q = do
+    withScope <-
+        maybe
+            (pure outerScope)
+            (colWith dialect rules tableCols owners outerScope . locValue)
+            (AST.queryWith q)
+    (derived, orderScope) <-
+        colBody dialect rules tableCols owners withScope (locValue (AST.queryBody q))
+    traverse_
+        (colExpr dialect rules tableCols owners orderScope . locValue)
+        (AST.queryOrderExpressions q)
+    traverse_
+        (colExpr dialect rules tableCols owners withScope . locValue)
+        (AST.queryLimitExpressions q)
+    pure derived
 
-colSelect :: IdentifierRules -> Set Text -> AST.SelectCore -> State ColCollect ()
-colSelect rules allowed sc = do
-    traverse_ (colFrom rules allowed) (AST.selectFrom sc)
+colBody ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.QueryBody ->
+    State ColCollect (Map Text [Text], ColScope)
+colBody dialect rules tableCols owners scope = \case
+    AST.QueryBodySelect sc -> colSelect dialect rules tableCols owners scope sc
+    AST.QueryBodyFrom sc -> colSelect dialect rules tableCols owners scope sc
+    AST.QueryBodySet _ _ l r -> do
+        (derivedL, _) <- colBody dialect rules tableCols owners scope (locValue l)
+        _ <- colBody dialect rules tableCols owners scope (locValue r)
+        pure (derivedL, scope)
+    AST.QueryBodyValues rows -> do
+        traverse_ (traverse_ (colExpr dialect rules tableCols owners scope . locValue)) rows
+        pure (Map.empty, scope)
+    AST.QueryBodyTable (L _ name) _ -> do
+        src <- resolveTableNameSource dialect rules tableCols scope name
+        pure (sourceColMap tableCols owners src, scope)
+    AST.QueryBodyParen q -> do
+        derived <- colQuery dialect rules tableCols owners scope (locValue q)
+        pure (derived, scope)
+
+colSelect ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.SelectCore ->
+    State ColCollect (Map Text [Text], ColScope)
+colSelect dialect rules tableCols owners outerScope sc = do
+    localScope <-
+        maybe
+            (pure outerScope)
+            (colFrom dialect rules tableCols owners outerScope)
+            (AST.selectFrom sc)
     case AST.selectQuantifier sc of
         AST.SelectDistinctOn exprs ->
-            traverse_ (colExpr rules allowed . locValue) exprs
+            traverse_ (colExpr dialect rules tableCols owners localScope . locValue) exprs
         _ -> pure ()
-    traverse_ (colExpr rules allowed . locValue . AST.selectItemExpr . locValue) (AST.selectItems sc)
-    traverse_ (colExpr rules allowed . locValue) (AST.selectWhere sc)
-    traverse_ (colExpr rules allowed . locValue . locValue) (AST.selectPrewhere sc)
-    traverse_ (colGroup rules allowed . locValue) (AST.selectGroupBy sc)
-    traverse_ (colExpr rules allowed . locValue) (AST.selectHaving sc)
-    traverse_ (colExpr rules allowed . locValue . locValue) (AST.selectQualify sc)
-    forM_ (AST.selectWindows sc) \(L _ wd) -> colWindowSpec rules allowed (AST.windowDefSpec wd)
+    traverse_
+        (colExpr dialect rules tableCols owners localScope . locValue . AST.selectItemExpr . locValue)
+        (AST.selectItems sc)
+    traverse_ (colExpr dialect rules tableCols owners localScope . locValue) (AST.selectWhere sc)
+    traverse_
+        (colExpr dialect rules tableCols owners localScope . locValue . locValue)
+        (AST.selectPrewhere sc)
+    traverse_ (colGroup dialect rules tableCols owners localScope . locValue) (AST.selectGroupBy sc)
+    traverse_ (colExpr dialect rules tableCols owners localScope . locValue) (AST.selectHaving sc)
+    traverse_
+        (colExpr dialect rules tableCols owners localScope . locValue . locValue)
+        (AST.selectQualify sc)
+    forM_ (AST.selectWindows sc) \(L _ wd) ->
+        colWindowSpec dialect rules tableCols owners localScope (AST.windowDefSpec wd)
+    let derived =
+            foldl' (collectProjected localScope) Map.empty (AST.selectItems sc)
+    pure (derived, localScope)
+    where
+        collectProjected localScope acc (L _ item)
+            | isJust (AST.selectItemAlias item) = acc
+            | otherwise = case locValue (AST.selectItemExpr item) of
+                AST.ExprStar ->
+                    foldl'
+                        (\m src -> Map.union m (sourceColMap tableCols owners src))
+                        acc
+                        (csSources localScope)
+                AST.ExprQualifiedStar (L _ qName) ->
+                    let qk = map (foldPart rules IdentRelation . locValue) (AST.nameParts qName)
+                     in case lookupColQualifier dialect qk localScope of
+                            Just src -> Map.union acc (sourceColMap tableCols owners src)
+                            Nothing -> acc
+                AST.ExprColumn (L _ name) ->
+                    case resolveColTarget dialect rules owners localScope name of
+                        Just (tbl, ck, _) -> Map.insert ck tbl acc
+                        Nothing -> acc
+                _ -> acc
 
-colHooks :: IdentifierRules -> Set Text -> ExprHooks (State ColCollect)
-colHooks rules allowed =
+colHooks ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    ExprHooks (State ColCollect)
+colHooks dialect rules tableCols owners scope =
     ExprHooks
         { ehOnExpr = \(L _ node) -> case node of
-            AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
-                [lp] -> recordColRef rules allowed lp
-                [_, lp] -> recordColRef rules allowed lp
-                _ -> pure ()
+            AST.ExprColumn (L _ name) -> recordResolvedCol dialect rules owners scope name
             _ -> pure ()
-        , ehOnQuery = colQuery rules allowed
+        , ehOnQuery = \q -> do
+            _ <- colQuery dialect rules tableCols owners scope q
+            pure ()
         , ehSkipPositional = False
         }
 
-colWindowSpec :: IdentifierRules -> Set Text -> AST.WindowSpec -> State ColCollect ()
-colWindowSpec rules allowed = walkWindowSpec (colHooks rules allowed)
+colWindowSpec ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.WindowSpec ->
+    State ColCollect ()
+colWindowSpec dialect rules tableCols owners scope =
+    walkWindowSpec (colHooks dialect rules tableCols owners scope)
 
-colFrom :: IdentifierRules -> Set Text -> AST.FromClause -> State ColCollect ()
-colFrom rules allowed (AST.FromClause refs) = traverse_ (colRef rules allowed . locValue) refs
+resolveTableNameSource ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    ColScope ->
+    AST.Name ->
+    State ColCollect ColSource
+resolveTableNameSource dialect rules tableCols scope name@(AST.Name parts) =
+    case parts of
+        [L _ np]
+            | Just cteCols <- Map.lookup (foldPart rules IdentRelation np) (csCtes scope) ->
+                pure (ColSourceDerived cteCols)
+        _ -> case foldedRelKey dialect rules name of
+            Just (_, relKey, False)
+                | Map.member relKey tableCols -> pure (ColSourceTable relKey)
+                | otherwise -> do
+                    views <- gets ccViews
+                    pure $ maybe ColSourceExternal ColSourceDerived (Map.lookup relKey views)
+            _ -> pure ColSourceExternal
 
-colRef :: IdentifierRules -> Set Text -> AST.TableRef -> State ColCollect ()
-colRef rules allowed tr = do
-    case locValue (AST.tableRefSource tr) of
-        AST.TableSourceSubquery q -> colQuery rules allowed (locValue q)
-        AST.TableSourceParens fc -> colFrom rules allowed fc
-        AST.TableSourceFunction fc -> colFunc rules allowed (locValue fc)
-        _ -> pure ()
-    forM_ (AST.tableRefJoins tr) \(L _ jc) -> do
-        case AST.joinTarget jc of
-            AST.JoinTargetTable rhs -> colRef rules allowed (locValue rhs)
-            AST.JoinTargetArray _ -> pure ()
-        case AST.joinConstraint jc of
-            Just (AST.JoinOn e) -> colExpr rules allowed (locValue e)
-            Just (AST.JoinUsing cols) -> traverse_ (recordColRef rules allowed) cols
-            Nothing -> pure ()
+colFrom ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.FromClause ->
+    State ColCollect ColScope
+colFrom dialect rules tableCols owners outerScope (AST.FromClause refs) = do
+    (bindings, sources) <- foldRefs outerScope (Map.empty, []) refs
+    pure
+        ColScope
+            { csBindings = bindings
+            , csSources = sources
+            , csCtes = csCtes outerScope
+            , csOuter = Just outerScope
+            }
+    where
+        foldRefs _ acc [] = pure acc
+        foldRefs base (bAcc, sAcc) (L _ tr : more) = do
+            let curScope =
+                    ColScope
+                        { csBindings = bAcc
+                        , csSources = sAcc
+                        , csCtes = csCtes base
+                        , csOuter = Just base
+                        }
+            (bNew, sNew) <- colRef dialect rules tableCols owners base curScope tr
+            foldRefs base (mergeColBindings bAcc bNew, sAcc ++ sNew) more
 
-colGroup :: IdentifierRules -> Set Text -> AST.GroupByItem -> State ColCollect ()
-colGroup rules allowed = walkGroupItem (colHooks rules allowed)
+colFromExtend ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.FromClause ->
+    State ColCollect ColScope
+colFromExtend dialect rules tableCols owners baseScope (AST.FromClause refs) = do
+    (bindings, sources) <- foldRefs (csBindings baseScope, csSources baseScope) refs
+    pure baseScope {csBindings = bindings, csSources = sources}
+    where
+        foldRefs acc [] = pure acc
+        foldRefs (bAcc, sAcc) (L _ tr : more) = do
+            let curScope = baseScope {csBindings = bAcc, csSources = sAcc}
+            (bNew, sNew) <- colRef dialect rules tableCols owners baseScope curScope tr
+            foldRefs (mergeColBindings bAcc bNew, sAcc ++ sNew) more
 
-colFunc :: IdentifierRules -> Set Text -> AST.FunctionCall -> State ColCollect ()
-colFunc rules allowed = walkFuncCall (colHooks rules allowed)
+colRef ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    ColScope ->
+    AST.TableRef ->
+    State ColCollect (Map [Text] ColSource, [ColSource])
+colRef dialect rules tableCols owners outerScope lateralScope tr = do
+    (lhsBindings, lhsSources) <-
+        bindSource outerScope (AST.tableRefAlias tr) (locValue (AST.tableRefSource tr))
+    foldJoins (lhsBindings, lhsSources) (AST.tableRefJoins tr)
+    where
+        bindSource srcScope mAlias = \case
+            AST.TableSourceName (L _ name) -> do
+                src <- resolveTableNameSource dialect rules tableCols srcScope name
+                pure (bindingsForName name mAlias src)
+            AST.TableSourceSubquery q -> do
+                derived <- colQuery dialect rules tableCols owners srcScope (locValue q)
+                pure (bindingsForAnon mAlias (ColSourceDerived derived))
+            AST.TableSourceParens fc -> do
+                sc <- colFrom dialect rules tableCols owners srcScope fc
+                pure (csBindings sc, csSources sc)
+            AST.TableSourceLateral (L _ inner) ->
+                bindSource lateralScope mAlias inner
+            AST.TableSourceValues rows -> do
+                traverse_ (traverse_ (colExpr dialect rules tableCols owners srcScope . locValue)) rows
+                pure (bindingsForAnon mAlias ColSourceExternal)
+            AST.TableSourceFunction fc -> do
+                colFunc dialect rules tableCols owners lateralScope (locValue fc)
+                pure (bindingsForAnon mAlias ColSourceExternal)
+            AST.TableSourceSpecialFunc _ args -> do
+                traverse_ (colExpr dialect rules tableCols owners lateralScope . locValue) args
+                pure (bindingsForAnon mAlias ColSourceExternal)
+            AST.TableSourceRowsFrom items -> do
+                traverse_
+                    (colFunc dialect rules tableCols owners lateralScope . locValue . AST.rowsFromCall . locValue)
+                    items
+                pure (bindingsForAnon mAlias ColSourceExternal)
+            AST.TableSourceFixedPivot inner _ _ -> bindSource srcScope mAlias (locValue inner)
+            AST.TableSourceUnpivot inner _ _ -> bindSource srcScope mAlias (locValue inner)
+            AST.TableSourceSimplifiedPivot (L _ ps) -> do
+                (b, s) <-
+                    colRef dialect rules tableCols owners srcScope lateralScope (locValue (AST.pivotSource ps))
+                let pivotScope = outerScope {csBindings = b, csSources = s, csOuter = Just outerScope}
+                traverse_ (colExpr dialect rules tableCols owners pivotScope . locValue) (AST.pivotExpressions ps)
+                pure (bindingsForAnon mAlias ColSourceExternal)
 
-colExpr :: IdentifierRules -> Set Text -> AST.Expr -> State ColCollect ()
-colExpr rules allowed = walkExpr (colHooks rules allowed)
+        bindingsForName name mAlias src = case mAlias of
+            Just (L _ al) ->
+                let effSrc = if null (AST.aliasColumns al) then src else ColSourceExternal
+                    ak = [foldPart rules IdentRelation (locValue (AST.aliasName al))]
+                 in (Map.singleton ak effSrc, [effSrc])
+            Nothing -> case foldedRelKey dialect rules name of
+                Just (_, relKey, _) ->
+                    let b1 = Map.singleton relKey src
+                        b2 =
+                            if length relKey > 1
+                                then insertColBinding [relKeyBase relKey] src b1
+                                else b1
+                     in (b2, [src])
+                Nothing -> (Map.empty, [src])
+
+        bindingsForAnon mAlias src = case mAlias of
+            Just (L _ al) ->
+                let effSrc = if null (AST.aliasColumns al) then src else ColSourceExternal
+                    ak = [foldPart rules IdentRelation (locValue (AST.aliasName al))]
+                 in (Map.singleton ak effSrc, [effSrc])
+            Nothing -> (Map.empty, [src])
+
+        foldJoins acc [] = pure acc
+        foldJoins (bAcc, sAcc) (L _ jc : more) = do
+            let curScope =
+                    ColScope
+                        { csBindings = mergeColBindings (csBindings lateralScope) bAcc
+                        , csSources = csSources lateralScope ++ sAcc
+                        , csCtes = csCtes outerScope
+                        , csOuter = Just outerScope
+                        }
+            (bNext, sNext) <- case AST.joinTarget jc of
+                AST.JoinTargetTable rhs -> do
+                    (rb, rs) <- colRef dialect rules tableCols owners outerScope curScope (locValue rhs)
+                    pure (mergeColBindings bAcc rb, sAcc ++ rs)
+                AST.JoinTargetArray items -> do
+                    traverse_
+                        (colExpr dialect rules tableCols owners curScope . locValue . AST.arrayJoinExpr . locValue)
+                        items
+                    pure (bAcc, sAcc)
+            let joinScope =
+                    ColScope
+                        { csBindings = mergeColBindings (csBindings lateralScope) bNext
+                        , csSources = csSources lateralScope ++ sNext
+                        , csCtes = csCtes outerScope
+                        , csOuter = Just outerScope
+                        }
+            case AST.joinConstraint jc of
+                Just (AST.JoinOn e) -> colExpr dialect rules tableCols owners joinScope (locValue e)
+                Just (AST.JoinUsing cols) ->
+                    forM_ cols \lp ->
+                        unless (ColSourceExternal `elem` sNext) $
+                            recordResolvedCol dialect rules owners joinScope (AST.Name [lp])
+                Nothing -> pure ()
+            foldJoins (bNext, sNext) more
+
+colGroup ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.GroupByItem ->
+    State ColCollect ()
+colGroup dialect rules tableCols owners scope =
+    walkGroupItem (colHooks dialect rules tableCols owners scope)
+
+colFunc ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.FunctionCall ->
+    State ColCollect ()
+colFunc dialect rules tableCols owners scope =
+    walkFuncCall (colHooks dialect rules tableCols owners scope)
+
+colExpr ::
+    SQLDialect ->
+    IdentifierRules ->
+    Map [Text] (Set Text) ->
+    Map Text [Text] ->
+    ColScope ->
+    AST.Expr ->
+    State ColCollect ()
+colExpr dialect rules tableCols owners scope =
+    walkExpr (colHooks dialect rules tableCols owners scope)
 
 -- ---------------------------------------------------------------------------
 -- Phases 5 & 6: Plain string and multi-digit integer literals
@@ -1920,14 +2944,7 @@ planStrings usedStrs stmts =
             | raw <- reverse (lcOrder collected)
             , Just spans <- [Map.lookup raw (lcSpans collected)]
             ]
-        isAnonString lit =
-            let raw = AST.literalRaw lit
-             in AST.literalKind lit == LitString
-                    && BS.length raw > 2
-                    && (case (BS.uncons raw, BS.unsnoc raw) of (Just (39, _), Just (_, 39)) -> True; _ -> False)
-                    && raw /= "'0'"
-                    && raw /= "'1'"
-                    && not (isCanonicalString raw)
+        isAnonString lit = AST.literalKind lit == LitString && isAnonStringRaw (AST.literalRaw lit)
 
         buildLitBundles used entries = reverse (third (foldl' step (used, 0 :: Int, []) entries))
             where
@@ -1944,8 +2961,10 @@ planStrings usedStrs stmts =
 
 planNumbers :: Set ByteString -> [AST.Statement] -> [AnonymizeBundle]
 planNumbers usedNums stmts =
-    reverse (snd (foldl' step (usedNums, []) ordered))
+    reverse (third (foldl' step (usedNums, 10 :: Int, []) ordered))
     where
+        third (_, _, c) = c
+        !canonicalUpper = 10 + Set.size usedNums - 1
         collected = execState (traverse_ (collectLitStmt True isAnonNum) stmts) (LitCollect [] Map.empty)
         ordered =
             [ (raw, spans)
@@ -1953,11 +2972,19 @@ planNumbers usedNums stmts =
             , Just spans <- [Map.lookup raw (lcSpans collected)]
             ]
         isAnonNum lit =
-            AST.literalKind lit == LitNumber && isMultiDigitUnsigned (AST.literalRaw lit)
-        step (!used, !acc) (raw, spans) =
-            let (fresh, used') = allocFreshInt used
+            let raw = AST.literalRaw lit
+             in AST.literalKind lit == LitNumber
+                    && isMultiDigitUnsigned raw
+                    && not (isCanonicalInt canonicalUpper raw)
+        step (!used, !cursor, !acc) (raw, spans) =
+            let (fresh, used', cursor') = nextInt used cursor
                 reps = [SpanReplacement sp fresh | sp <- Set.toList (Set.fromList spans)]
-             in (used', AnonymizeBundle AnonNumber (TE.decodeUtf8With lenientDecode raw) fresh reps : acc)
+             in (used', cursor', AnonymizeBundle AnonNumber (TE.decodeUtf8With lenientDecode raw) fresh reps : acc)
+        nextInt used !n =
+            let candidate = BSC.pack (show n)
+             in if Set.member candidate used
+                    then nextInt used (n + 1)
+                    else (candidate, Set.insert candidate used, n + 1)
 
 recordLit :: (AST.Literal -> Bool) -> Located AST.Literal -> State LitCollect ()
 recordLit predLit (L sp lit) =
@@ -1973,43 +3000,77 @@ isBareLiteralExpr :: Located AST.Expr -> Bool
 isBareLiteralExpr (L _ (AST.ExprLiteral _)) = True
 isBareLiteralExpr _ = False
 
+litWith :: Bool -> (AST.Literal -> Bool) -> AST.WithClause -> State LitCollect ()
+litWith skipPositions p wc =
+    forM_ (AST.withCtes wc) \(L _ c) -> do
+        case locValue (AST.cteBody c) of
+            AST.CteQuery q -> litQuery skipPositions p (locValue q)
+            AST.CteStatement st -> collectLitStmt skipPositions p (locValue st)
+        forM_ (AST.cteCycle c) \(L _ cyc) -> case cyc of
+            AST.PostgreSQLCteCycle _ _ (Just (mVal, dVal)) _ ->
+                litExpr skipPositions p mVal >> litExpr skipPositions p dVal
+            _ -> pure ()
+
+litAssign :: Bool -> (AST.Literal -> Bool) -> AST.Assignment -> State LitCollect ()
+litAssign skipPositions p a = do
+    traverse_ (litExpr skipPositions p) (AST.assignmentTargetExpressions a)
+    litExpr skipPositions p (AST.assignValue a)
+
 collectLitStmt :: Bool -> (AST.Literal -> Bool) -> AST.Statement -> State LitCollect ()
 collectLitStmt skipPositions p = \case
     AST.StatementQuery q -> litQuery skipPositions p (locValue q)
     AST.StatementInsert (L _ ins) -> do
-        forM_ (AST.insertWith ins) \(L _ wc) ->
-            forM_ (AST.withCtes wc) \(L _ c) -> case locValue (AST.cteBody c) of
-                AST.CteQuery q -> litQuery skipPositions p (locValue q)
-                AST.CteStatement st -> collectLitStmt skipPositions p (locValue st)
+        traverse_ (litWith skipPositions p . locValue) (AST.insertWith ins)
         case AST.insertSource ins of
             AST.InsertValues _ rows -> traverse_ (traverse_ (litExpr skipPositions p)) rows
-            AST.InsertSet assigns -> traverse_ (litExpr skipPositions p . AST.assignValue . locValue) assigns
+            AST.InsertSet assigns -> traverse_ (litAssign skipPositions p . locValue) assigns
             AST.InsertQuery q -> litQuery skipPositions p (locValue q)
             _ -> pure ()
         forM_ (AST.insertOnConflict ins) \(L _ oc) -> do
+            traverse_ (litExpr skipPositions p . AST.indexKeyExpr . locValue) (AST.onConflictKeys oc)
             traverse_ (litExpr skipPositions p) (AST.onConflictWhere oc)
             case AST.onConflictAction oc of
                 AST.OnConflictDoNothing -> pure ()
                 AST.OnConflictDoUpdate assigns mw -> do
-                    traverse_ (litExpr skipPositions p . AST.assignValue . locValue) assigns
+                    traverse_ (litAssign skipPositions p . locValue) assigns
                     traverse_ (litExpr skipPositions p) mw
         traverse_
-            (traverse_ (litExpr skipPositions p . AST.assignValue . locValue))
+            (traverse_ (litAssign skipPositions p . locValue))
             (AST.insertOnDuplicate ins)
         traverse_ (litExpr skipPositions p . AST.selectItemExpr . locValue) (AST.insertReturning ins)
     AST.StatementUpdate (L _ upd) -> do
-        traverse_ (litExpr skipPositions p . AST.assignValue . locValue) (AST.updateAssignments upd)
+        traverse_ (litWith skipPositions p . locValue) (AST.updateWith upd)
+        litFrom skipPositions p (AST.updateTargets upd)
+        traverse_ (litFrom skipPositions p) (AST.updateFrom upd)
+        traverse_ (litAssign skipPositions p . locValue) (AST.updateAssignments upd)
         traverse_ (litExpr skipPositions p) (AST.dmlFilterExpressions (AST.updateFilter upd))
         forM_ (AST.updateOrderBy upd) \(L _ oi) ->
             unless (skipPositions && isBareLiteralExpr (AST.orderExpr oi)) $
                 litExpr skipPositions p (AST.orderExpr oi)
         traverse_ (litExpr skipPositions p . AST.selectItemExpr . locValue) (AST.updateReturning upd)
     AST.StatementDelete (L _ del) -> do
+        traverse_ (litWith skipPositions p . locValue) (AST.deleteWith del)
+        traverse_ (litFrom skipPositions p) (AST.deleteFromTables del)
+        traverse_ (litFrom skipPositions p) (AST.deleteUsing del)
         traverse_ (litExpr skipPositions p) (AST.dmlFilterExpressions (AST.deleteFilter del))
         forM_ (AST.deleteOrderBy del) \(L _ oi) ->
             unless (skipPositions && isBareLiteralExpr (AST.orderExpr oi)) $
                 litExpr skipPositions p (AST.orderExpr oi)
         traverse_ (litExpr skipPositions p . AST.selectItemExpr . locValue) (AST.deleteReturning del)
+    AST.StatementDeleteHistory (L _ dh) -> do
+        traverse_ (litWith skipPositions p . locValue) (AST.deleteHistoryWith dh)
+        traverse_ (litExpr skipPositions p) (AST.deleteHistoryCutoffExpr dh)
+    AST.StatementMerge (L _ mg) -> do
+        traverse_ (litWith skipPositions p . locValue) (AST.mergeWith mg)
+        litRef skipPositions p (locValue (AST.mergeSource mg))
+        traverse_ (litExpr skipPositions p) (AST.mergeMatchExpression (AST.mergeMatch mg))
+        forM_ (AST.mergeClauses mg) \(L _ cl) -> do
+            traverse_ (litExpr skipPositions p) (AST.mergeClauseCondition cl)
+            case AST.mergeClauseAction cl of
+                AST.MergeUpdate assigns -> traverse_ (litAssign skipPositions p . locValue) assigns
+                AST.MergeInsert _ exprs -> traverse_ (litExpr skipPositions p) exprs
+                _ -> pure ()
+        traverse_ (litExpr skipPositions p . AST.selectItemExpr . locValue) (AST.mergeReturning mg)
     AST.StatementCreate (L _ cs) -> case locValue (AST.createObject cs) of
         AST.CreateTableObject ct -> do
             forM_ (AST.createTableElements ct) \(L _ el) -> case el of
@@ -2018,13 +3079,43 @@ collectLitStmt skipPositions p = \case
                 AST.TableElementConstraint (L _ tc) -> case tc of
                     AST.TableConstraintCheck _ e -> litExpr skipPositions p e
                     _ -> pure ()
+                AST.TableElementProjection (L _ pr) -> litQuery skipPositions p (locValue (AST.projectionQuery pr))
+                AST.TableElementSkippingIndex (L _ si) -> litExpr skipPositions p (AST.skippingIndexExpr si)
                 _ -> pure ()
             traverse_ (litQuery skipPositions p . locValue) (AST.createTableAs ct)
         AST.CreateViewObject cv -> case AST.createViewBody cv of
             AST.ViewBodyQuery q -> litQuery skipPositions p (locValue q)
             AST.ViewBodyOpaque _ -> pure ()
-        AST.CreateIndexObject ci -> traverse_ (litExpr skipPositions p) (AST.createIndexWhere ci)
+        AST.CreateIndexObject ci -> do
+            traverse_ (litExpr skipPositions p . AST.indexKeyExpr . locValue) (AST.createIndexKeys ci)
+            traverse_ (litExpr skipPositions p) (AST.createIndexWhere ci)
+        AST.CreatePolicyObject pol -> do
+            traverse_ (litExpr skipPositions p) (AST.createPolicyUsing pol)
+            traverse_ (litExpr skipPositions p) (AST.createPolicyWithCheck pol)
+        AST.CreateTriggerObject tr -> traverse_ (litExpr skipPositions p) (AST.createTriggerWhen tr)
+        AST.CreateRuleObject rl -> do
+            traverse_ (litExpr skipPositions p) (AST.createRuleWhere rl)
+            traverse_ (collectLitStmt skipPositions p . locValue) (AST.createRuleAction rl)
         _ -> pure ()
+    AST.StatementAlter (L _ al) ->
+        forM_ (AST.alterActions al) \(L _ act) -> case act of
+            AST.AlterViewAsQuery q -> litQuery skipPositions p (locValue q)
+            AST.AlterAddConstraint _ (L _ (AST.TableConstraintCheck _ e)) -> litExpr skipPositions p e
+            AST.AlterAddNotValid (L _ (AST.TableConstraintCheck _ e)) -> litExpr skipPositions p e
+            AST.AlterAddColumn _ cds _ ->
+                forM_ cds \(L _ cd) ->
+                    forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
+            AST.AlterModifyColumn cds _ ->
+                forM_ cds \(L _ cd) ->
+                    forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
+            AST.AlterChangeColumn _ (L _ cd) _ ->
+                forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
+            _ -> pure ()
+    AST.StatementExplain (L _ ex) -> collectLitStmt skipPositions p (locValue (AST.explainStatement ex))
+    AST.StatementPrepare (L _ pr) -> case AST.prepareSource pr of
+        AST.PrepareStatement st -> collectLitStmt skipPositions p (locValue st)
+        AST.PrepareExpression ex -> litExpr skipPositions p ex
+    AST.StatementCursor (L _ (AST.DeclareCursor _ _ _ q)) -> litQuery skipPositions p (locValue q)
     _ -> pure ()
 
 litColConstraint :: Bool -> (AST.Literal -> Bool) -> AST.ColumnConstraint -> State LitCollect ()
@@ -2038,10 +3129,7 @@ litColConstraint sp p = \case
 
 litQuery :: Bool -> (AST.Literal -> Bool) -> AST.Query -> State LitCollect ()
 litQuery sp p q = do
-    forM_ (AST.queryWith q) \(L _ wc) ->
-        forM_ (AST.withCtes wc) \(L _ c) -> case locValue (AST.cteBody c) of
-            AST.CteQuery cq -> litQuery sp p (locValue cq)
-            AST.CteStatement st -> collectLitStmt sp p (locValue st)
+    traverse_ (litWith sp p . locValue) (AST.queryWith q)
     litBody sp p (locValue (AST.queryBody q))
     forM_ (AST.queryOrderExpressions q) \e ->
         unless (sp && isBareLiteralExpr e) $ litExpr sp p e
@@ -2059,28 +3147,45 @@ litBody sp p = \case
 litSelect :: Bool -> (AST.Literal -> Bool) -> AST.SelectCore -> State LitCollect ()
 litSelect sp p sc = do
     traverse_ (litFrom sp p) (AST.selectFrom sc)
+    case AST.selectQuantifier sc of
+        AST.SelectDistinctOn exprs -> traverse_ (litExpr sp p) exprs
+        _ -> pure ()
     traverse_ (litExpr sp p . AST.selectItemExpr . locValue) (AST.selectItems sc)
     traverse_ (litExpr sp p) (AST.selectWhere sc)
     traverse_ (litExpr sp p . locValue) (AST.selectPrewhere sc)
     traverse_ (litGroup sp p . locValue) (AST.selectGroupBy sc)
     traverse_ (litExpr sp p) (AST.selectHaving sc)
     traverse_ (litExpr sp p . locValue) (AST.selectQualify sc)
+    forM_ (AST.selectWindows sc) \(L _ wd) -> litWindowSpec sp p (AST.windowDefSpec wd)
 
 litFrom :: Bool -> (AST.Literal -> Bool) -> AST.FromClause -> State LitCollect ()
 litFrom sp p (AST.FromClause refs) = traverse_ (litRef sp p . locValue) refs
 
+litTableSource :: Bool -> (AST.Literal -> Bool) -> AST.TableSource -> State LitCollect ()
+litTableSource sp p = \case
+    AST.TableSourceSubquery q -> litQuery sp p (locValue q)
+    AST.TableSourceParens fc -> litFrom sp p fc
+    AST.TableSourceValues rows -> traverse_ (traverse_ (litExpr sp p)) rows
+    AST.TableSourceFunction fc -> litFunc sp p (locValue fc)
+    AST.TableSourceSpecialFunc _ args -> traverse_ (litExpr sp p) args
+    AST.TableSourceRowsFrom items ->
+        traverse_ (litFunc sp p . locValue . AST.rowsFromCall . locValue) items
+    AST.TableSourceFixedPivot inner _ _ -> litTableSource sp p (locValue inner)
+    AST.TableSourceUnpivot inner _ _ -> litTableSource sp p (locValue inner)
+    AST.TableSourceSimplifiedPivot (L _ ps) -> do
+        litRef sp p (locValue (AST.pivotSource ps))
+        traverse_ (litExpr sp p) (AST.pivotExpressions ps)
+    AST.TableSourceLateral inner -> litTableSource sp p (locValue inner)
+    _ -> pure ()
+
 litRef :: Bool -> (AST.Literal -> Bool) -> AST.TableRef -> State LitCollect ()
 litRef sp p tr = do
-    case locValue (AST.tableRefSource tr) of
-        AST.TableSourceSubquery q -> litQuery sp p (locValue q)
-        AST.TableSourceParens fc -> litFrom sp p fc
-        AST.TableSourceValues rows -> traverse_ (traverse_ (litExpr sp p)) rows
-        AST.TableSourceFunction fc -> litFunc sp p (locValue fc)
-        _ -> pure ()
+    litTableSource sp p (locValue (AST.tableRefSource tr))
     forM_ (AST.tableRefJoins tr) \(L _ jc) -> do
         case AST.joinTarget jc of
             AST.JoinTargetTable rhs -> litRef sp p (locValue rhs)
-            AST.JoinTargetArray _ -> pure ()
+            AST.JoinTargetArray items ->
+                traverse_ (litExpr sp p . AST.arrayJoinExpr . locValue) items
         case AST.joinConstraint jc of
             Just (AST.JoinOn e) -> litExpr sp p e
             _ -> pure ()
@@ -2097,6 +3202,9 @@ litHooks sp p =
 
 litGroup :: Bool -> (AST.Literal -> Bool) -> AST.GroupByItem -> State LitCollect ()
 litGroup sp p = walkGroupItem (litHooks sp p)
+
+litWindowSpec :: Bool -> (AST.Literal -> Bool) -> AST.WindowSpec -> State LitCollect ()
+litWindowSpec sp p = walkWindowSpec (litHooks sp p)
 
 litFunc :: Bool -> (AST.Literal -> Bool) -> AST.FunctionCall -> State LitCollect ()
 litFunc sp p = walkFuncCall (litHooks sp p)

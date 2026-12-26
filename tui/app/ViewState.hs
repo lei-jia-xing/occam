@@ -4,6 +4,7 @@ module ViewState (
     Focus (..),
     Filter (..),
     InputMode (..),
+    IncumbentChange (..),
     StageSummary (..),
     TraceSummary (..),
     CandidateState (..),
@@ -49,6 +50,9 @@ module ViewState (
     statementBytes,
     sliceSummary,
     buildTraceSummary,
+    formatSummarySizeLine,
+    formatStageDelta,
+    formatStageMicros,
     renderSparkline,
 ) where
 
@@ -136,10 +140,17 @@ data World = World
     , finalResult :: !(Maybe TraceRunResult)
     }
 
+data IncumbentChange
+    = IncumbentShrunk !Int
+    | IncumbentReplaced
+    | IncumbentGrew !Int
+    deriving (Eq, Show)
+
 data Frame = Frame
     { record :: !TraceRecord
     , world :: !World
     , acceptedShrink :: !Bool
+    , frameChange :: !(Maybe IncumbentChange)
     }
 
 data ViewState = ViewState
@@ -344,10 +355,20 @@ appendUpdate (TraceBatch batch) state
         append current entry =
             let previous = tailWorld current
                 next = applyEvent index previous (traceEvent entry)
-                shrink = isJust (incumbent previous) && incumbent next /= incumbent previous
+                change = case (incumbent previous >>= lookupSnapshot previous, incumbent next >>= lookupSnapshot next) of
+                    (Just prevSnap, Just nextSnap)
+                        | incumbent previous /= incumbent next ->
+                            let prevBytes = BS.length (unTraceBytes (snapshotSQL prevSnap))
+                                nextBytes = BS.length (unTraceBytes (snapshotSQL nextSnap))
+                             in Just $ case compare nextBytes prevBytes of
+                                    LT -> IncumbentShrunk (prevBytes - nextBytes)
+                                    EQ -> IncumbentReplaced
+                                    GT -> IncumbentGrew (nextBytes - prevBytes)
+                    _ -> Nothing
+                shrink = isJust change
                 firstIncumbent = isNothing (incumbent previous) && isJust (incumbent next)
                 index = Seq.length (frames current)
-                history = frames current Seq.|> Frame entry next shrink
+                history = frames current Seq.|> Frame entry next shrink change
                 parked = if firstIncumbent && parkOnInitial current then index else cursor current
              in current
                     { frames = history
@@ -821,7 +842,17 @@ timelineLabel _ frame = eventLabel frame
 changeReason :: Frame -> Text
 changeReason frame = case candidateFamily . proposal <$> candidateFor frame of
     Just family | family /= TagUnknown -> compactFamilyLabel family
-    _ -> if stageName frame == "setup" then "Accepted shrink" else compactStage (stageName frame)
+    _ ->
+        if stageName frame == "setup"
+            then defaultChangeLabel (frameChange frame)
+            else compactStage (stageName frame)
+
+defaultChangeLabel :: Maybe IncumbentChange -> Text
+defaultChangeLabel = \case
+    Just (IncumbentShrunk _) -> "Accepted shrink"
+    Just IncumbentReplaced -> "Accepted replacement"
+    Just (IncumbentGrew _) -> "Accepted replacement"
+    Nothing -> "Accepted shrink"
 
 eventLabel :: Frame -> Text
 eventLabel frame = case traceEvent (record frame) of
@@ -829,7 +860,8 @@ eventLabel frame = case traceEvent (record frame) of
     TraceAnalysisSnapshot snapshot -> "Analysis #" <> showText (snapshotId snapshot)
     TraceIncumbentChanged _
         | acceptedShrink frame ->
-            maybe "Accepted shrink" (("Accepted shrink  " <>) . renderCandidate) (candidateFor frame)
+            let label = defaultChangeLabel (frameChange frame)
+             in maybe label (((label <> "  ") <>) . renderCandidate) (candidateFor frame)
         | otherwise -> "Initial incumbent"
     TraceStageStarted name -> "Enter " <> name
     TraceStageFinished name us before after ->
@@ -910,7 +942,9 @@ data StageSummary = StageSummary
     { ssName :: !Text
     , ssEvents :: !Int
     , ssShrinks :: !Int
+    , ssReplacements :: !Int
     , ssBytesSaved :: !Int
+    , ssBytesAdded :: !Int
     , ssMicros :: !Int
     }
     deriving (Eq, Show)
@@ -918,6 +952,7 @@ data StageSummary = StageSummary
 data TraceSummary = TraceSummary
     { tsInitialBytes :: !Int
     , tsCurrentBytes :: !Int
+    , tsChanged :: !Bool
     , tsCurrentStmts :: !(Maybe Int)
     , tsTotalEvents :: !Int
     , tsAccepted :: !Int
@@ -930,12 +965,13 @@ data TraceSummary = TraceSummary
     }
     deriving (Eq, Show)
 
--- | Compute aggregate shrink curve, outcome counts, and per-stage breakdown for a trace.
+-- | Compute aggregate size curve, outcome counts, and per-stage breakdown for a trace.
 buildTraceSummary :: ViewState -> TraceSummary
 buildTraceSummary state =
     TraceSummary
         { tsInitialBytes = initialBytes
         , tsCurrentBytes = currentBytes
+        , tsChanged = changed
         , tsCurrentStmts = currentStmts
         , tsTotalEvents = Seq.length allFrames
         , tsAccepted = accAccepted
@@ -953,22 +989,22 @@ buildTraceSummary state =
         currentBytes = maybe initialBytes (BS.length . unTraceBytes . snapshotSQL) incumbentSnap
         currentStmts = length . snapshotStatements <$> incumbentSnap
         initialBytes = maybe 0 runInitialBytes (run endWorld)
+        changed = case (firstIncumbentSQL, snapshotSQL <$> incumbentSnap) of
+            (Just initialSQL, Just finalSQL) -> initialSQL /= finalSQL
+            _ -> currentBytes /= initialBytes
 
-        frameIncumbentBytes frame =
+        frameIncumbentSnap frame =
             let w = world frame
-             in BS.length . unTraceBytes . snapshotSQL <$> (incumbent w >>= lookupSnapshot w)
+             in incumbent w >>= lookupSnapshot w
 
-        (accAccepted, accRejected, accCertSkips, accCacheHits, _, revStages, revSeries) =
-            foldl' step (0, 0, 0, 0, initialBytes, [], [initialBytes | initialBytes > 0]) allFrames
+        (accAccepted, accRejected, accCertSkips, accCacheHits, firstIncumbentSQL, revStages, revSeries) =
+            foldl' step (0, 0, 0, 0, Nothing, [], [initialBytes | initialBytes > 0]) allFrames
 
-        step (!accepted, !rejected, !skips, !hits, !prevBytes, !stagesAcc, !seriesAcc) frame =
-            let w = world frame
-                sName = case stages w of
-                    (s : _) -> s
-                    [] -> "setup"
-                mCurBytes = frameIncumbentBytes frame
-                curBytes = fromMaybe prevBytes mCurBytes
-                saved = if acceptedShrink frame then max 0 (prevBytes - curBytes) else 0
+        step (!accepted, !rejected, !skips, !hits, !firstSQL, !stagesAcc, !seriesAcc) frame =
+            let sName = stageName frame
+                mCurSnap = frameIncumbentSnap frame
+                mCurBytes = BS.length . unTraceBytes . snapshotSQL <$> mCurSnap
+                firstSQL' = firstSQL <|> (snapshotSQL <$> mCurSnap)
                 ev = traceEvent (record frame)
                 (accepted', rejected', skips', hits') = case ev of
                     TraceCandidateEarlyRejected {} -> (accepted, rejected, skips + 1, hits)
@@ -978,23 +1014,26 @@ buildTraceSummary state =
                             h' = if executionCache exec == TraceCacheHit then hits + 1 else hits
                          in (a', r', skips, h')
                     _ -> (accepted, rejected, skips, hits)
-                stages' = updateStage sName (acceptedShrink frame) saved ev stagesAcc
+                stages' = case ev of
+                    TraceRunFinished {} -> stagesAcc
+                    _ -> updateStage sName (frameChange frame) ev stagesAcc
                 series' = case mCurBytes of
                     Just b -> b : seriesAcc
                     Nothing -> seriesAcc
-                nextPrev = if curBytes > 0 then curBytes else prevBytes
-             in (accepted', rejected', skips', hits', nextPrev, stages', series')
+             in (accepted', rejected', skips', hits', firstSQL', stages', series')
 
-        updateStage name isShrink saved ev = \case
+        updateStage name change ev = \case
             (cur : rest)
                 | ssName cur == name ->
                     let elapsed = case ev of
-                            TraceStageFinished _ us _ _ -> us
+                            TraceStageFinished _ us _ _ -> ssMicros cur + us
                             _ -> ssMicros cur
                      in cur
                             { ssEvents = ssEvents cur + 1
-                            , ssShrinks = ssShrinks cur + if isShrink then 1 else 0
-                            , ssBytesSaved = ssBytesSaved cur + saved
+                            , ssShrinks = ssShrinks cur + shrinkDelta
+                            , ssReplacements = ssReplacements cur + replaceDelta
+                            , ssBytesSaved = ssBytesSaved cur + savedDelta
+                            , ssBytesAdded = ssBytesAdded cur + addedDelta
                             , ssMicros = elapsed
                             }
                             : rest
@@ -1002,7 +1041,63 @@ buildTraceSummary state =
                 let elapsed = case ev of
                         TraceStageFinished _ us _ _ -> us
                         _ -> 0
-                 in StageSummary name 1 (if isShrink then 1 else 0) saved elapsed : acc
+                 in StageSummary name 1 shrinkDelta replaceDelta savedDelta addedDelta elapsed : acc
+            where
+                (shrinkDelta, replaceDelta, savedDelta, addedDelta) = case change of
+                    Just (IncumbentShrunk saved) -> (1, 0, saved, 0)
+                    Just IncumbentReplaced -> (0, 1, 0, 0)
+                    Just (IncumbentGrew added) -> (0, 1, 0, added)
+                    Nothing -> (0, 0, 0, 0)
+
+-- | Format the top-level run summary size change without mislabeling growth or equal-size renames.
+formatSummarySizeLine :: TraceSummary -> Text
+formatSummarySizeLine summary =
+    bytesPart <> maybe "" (\n -> " · " <> showText n <> " stmts") (tsCurrentStmts summary)
+    where
+        initial = tsInitialBytes summary
+        current = tsCurrentBytes summary
+        delta = current - initial
+        pct amount
+            | initial <= 0 = "0.0%"
+            | otherwise =
+                let tenths = (amount * 1000) `div` initial
+                 in showText (tenths `div` 10) <> "." <> showText (tenths `mod` 10) <> "%"
+        bytesPart
+            | delta < 0 =
+                showText initial
+                    <> " B → "
+                    <> showText current
+                    <> " B (-"
+                    <> pct (negate delta)
+                    <> ")"
+            | delta > 0 =
+                showText initial
+                    <> " B → "
+                    <> showText current
+                    <> " B (+"
+                    <> showText delta
+                    <> " B, +"
+                    <> pct delta
+                    <> ")"
+            | tsChanged summary =
+                showText initial <> " B → " <> showText current <> " B (replaced)"
+            | otherwise =
+                showText initial <> " B (unchanged)"
+
+-- | Format a stage's net byte delta, distinguishing reductions from growth.
+formatStageDelta :: StageSummary -> Text
+formatStageDelta StageSummary {..} =
+    case compare ssBytesAdded ssBytesSaved of
+        LT -> "-" <> showText (ssBytesSaved - ssBytesAdded) <> " B"
+        GT -> "+" <> showText (ssBytesAdded - ssBytesSaved) <> " B"
+        EQ -> "0 B"
+
+-- | Format a stage's elapsed time in ms or µs.
+formatStageMicros :: Int -> Text
+formatStageMicros us
+    | us >= 1000 = showText (us `div` 1000) <> " ms"
+    | us > 0 = showText us <> " µs"
+    | otherwise = "—"
 
 -- | Render a compact Unicode sparkline (@▁▂▃▄▅▆▇█@) resampled to at most @maxWidth@ columns.
 renderSparkline :: Int -> [Int] -> Text
