@@ -1238,6 +1238,39 @@ staticSliceAndLintTests =
                     runOccamCLIWithStdin ["-", "-", "-d", "postgresql", "--lint", "text"] "SELECT 1;"
                 assertEqual err5 (ExitFailure 2) bad5
                 assertContains "rejects duplicate stdin" "at most once" err5
+        , testCase "explicit migration file paths never fall back to a basename elsewhere" $ do
+            tempBase <- getTemporaryDirectory
+            (sentinel, h) <- openTempFile tempBase "occam-explicit-path-"
+            hClose h
+            removeFile sentinel
+            createDirectory sentinel
+            flip finally (removeDirectoryRecursive sentinel) $ do
+                let target = sentinel </> "target.sql"
+                    dashed = sentinel </> "-"
+                    inputs = [target, dashed, "-d", "postgresql"]
+                    check selector marker = do
+                        (lintCode, lintOut, lintErr) <-
+                            runOccamCLI (inputs ++ ["--lint", "text", "--only", selector])
+                        assertEqual lintErr ExitSuccess lintCode
+                        assertContains "lint selected intended file" marker lintOut
+                        (sliceCode, sliceOut, sliceErr) <-
+                            runOccamCLI (inputs ++ ["--slice", "backward", "--line", selector ++ ":1"])
+                        assertEqual sliceErr ExitSuccess sliceCode
+                        assertContains "slice selected intended file" marker sliceOut
+                BSC.writeFile target "DROP TABLE named_target;\n"
+                BSC.writeFile dashed "DROP TABLE dashed_target;\n"
+                check "target.sql" "named_target"
+                check (sentinel </> "." </> "target.sql") "named_target"
+                check dashed "dashed_target"
+                forM_ ["." </> "target.sql", "." </> "-"] $ \selector -> do
+                    (lintCode, _, lintErr) <-
+                        runOccamCLI (inputs ++ ["--lint", "text", "--only", selector])
+                    assertEqual lintErr (ExitFailure 2) lintCode
+                    assertContains "lint rejects unknown explicit file" "not found in inputs" lintErr
+                    (sliceCode, _, sliceErr) <-
+                        runOccamCLI (inputs ++ ["--slice", "backward", "--line", selector ++ ":1"])
+                    assertEqual sliceErr (ExitFailure 2) sliceCode
+                    assertContains "slice rejects unknown explicit file" "not found in inputs" sliceErr
         , testCase "POSIX migration paths keep literal backslashes distinct in lint, slice, and SARIF" $
             unless (isPathSeparator '\\') $ do
                 tempBase <- getTemporaryDirectory
