@@ -31,6 +31,7 @@ module Occam.Frontend.Parser.Expr (
     parseFunctionApplication,
     parseFunctionArg,
     parseIndexKeyList,
+    parseConstraintKeyList,
     parseIndexKeyPart,
     parseOptionalConstraintName,
     exprCallbacks,
@@ -74,6 +75,7 @@ import Occam.Parser.Grammar (
     ExprGrammar (..),
     GrammarProfile (..),
     InRhsStyle (..),
+    IndexCollationStyle (..),
     IndexGrammar (..),
     IntervalStyle (..),
     NamedArgStyle (..),
@@ -2070,9 +2072,18 @@ parseOptionalConstraintName =
 parseIndexKeyList :: P [Located IndexKeyPart]
 parseIndexKeyList = parseParenList parseIndexKeyPart
 
--- | Parse one index key with optional prefix length, direction, and null order.
+-- | Table constraints do not accept PostgreSQL's index-inference collation suffix.
+parseConstraintKeyList :: P [Located IndexKeyPart]
+parseConstraintKeyList = parseParenList (parseIndexKeyPartWith ConstraintIndexKey)
+
+data IndexKeyContext = StandaloneIndexKey | ConstraintIndexKey
+
+-- | Parse one standalone index or inference key.
 parseIndexKeyPart :: P (Located IndexKeyPart)
-parseIndexKeyPart = withLocated do
+parseIndexKeyPart = parseIndexKeyPartWith StandaloneIndexKey
+
+parseIndexKeyPartWith :: IndexKeyContext -> P (Located IndexKeyPart)
+parseIndexKeyPartWith context = withLocated do
     mt <- peekTok
     (expr, prefix) <- case mt of
         Just (L lpSp TokLParen) -> do
@@ -2106,15 +2117,20 @@ parseIndexKeyPart = withLocated do
         _ -> (,Nothing) <$> parseExpr
     -- The direct name/call paths above do not go through the Pratt loop.
     -- Keep COLLATE inside the indexed expression, before ASC/DESC.
-    allowCollation <- allowSupport (idxKeyCollation . gramIndex)
-    key <- if allowCollation then collated expr else pure expr
+    collationStyle <- asksGrammar (idxKeyCollation . gramIndex)
+    key <- case (context, collationStyle) of
+        (StandaloneIndexKey, IndexCollationQualifiedName) ->
+            maybe expr (applyCollation expr) <$> whenWord "COLLATE" parseName
+        (_, IndexCollationSQLite) -> sqliteCollated expr
+        _ -> pure expr
     IndexKeyPart key prefix <$> parseSortDirection <*> parseNullsOrder
     where
-        collated lhs =
-            whenWord "COLLATE" collationName >>= \case
+        applyCollation lhs name = L (mergeSpan (locSpan lhs) (locSpan name)) (ExprCollate lhs name)
+        sqliteCollated lhs =
+            whenWord "COLLATE" sqliteCollationName >>= \case
                 Nothing -> pure lhs
-                Just name -> collated (L (mergeSpan (locSpan lhs) (locSpan name)) (ExprCollate lhs name))
-        collationName = withLocated do
+                Just name -> sqliteCollated (applyCollation lhs name)
+        sqliteCollationName = withLocated do
             part <-
                 peekTok >>= \case
                     Just (L sp (TokLiteral LitString raw)) -> advanceTok $> L sp (NamePart raw True)

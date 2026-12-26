@@ -20,6 +20,7 @@ module Occam.Parser.Grammar (
     TableOptionGrammar (..),
     TableGrammar (..),
     IndexGrammar (..),
+    IndexCollationStyle (..),
     TriggerBodyStyle (..),
     mysqlFamilyTriggerHeader,
     RoutineSyntaxStyle (..),
@@ -283,9 +284,16 @@ data IndexGrammar = IndexGrammar
     , idxWherePredicate :: !Support
     , idxPrefixLength :: !Support
     , idxExpressionKeys :: !Support
-    , idxKeyCollation :: !Support
+    , idxKeyCollation :: !IndexCollationStyle
     , idxClickHouseTypeGranularity :: !Support
     }
+    deriving (Eq, Ord, Show)
+
+-- | Syntax of an index-key collation suffix.
+data IndexCollationStyle
+    = IndexCollationNone
+    | IndexCollationQualifiedName
+    | IndexCollationSQLite
     deriving (Eq, Ord, Show)
 
 -- | Body form of @CREATE TRIGGER@.
@@ -1128,7 +1136,7 @@ defaultBaseGrammar =
                 , idxWherePredicate = Unsupported
                 , idxPrefixLength = Unsupported
                 , idxExpressionKeys = Native
-                , idxKeyCollation = Unsupported
+                , idxKeyCollation = IndexCollationNone
                 , idxClickHouseTypeGranularity = Unsupported
                 }
         , gramObjects =

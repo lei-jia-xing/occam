@@ -317,6 +317,33 @@ round2AuditParserTests =
                 (expectSyntax DuckDB False)
             expectSyntax PostgreSQL False "SET VARIABLE mode = 31;"
             expectSyntax PostgreSQL False "RESET VARIABLE mode;"
+        , testCase "PostgreSQL index collation suffix is scoped to indexes and inference" $ do
+            let accept d sql =
+                    case parseScript (dialectProfile d) sql of
+                        Left err -> assertFailure (show d <> " unexpectedly rejected: " <> BSC.unpack sql <> " -> " <> show err)
+                        Right script -> for_ (parsedScriptStatements script) (validateStatementInvariants sql)
+                reject d sql =
+                    assertBool
+                        (show d <> " unexpectedly accepted: " <> BSC.unpack sql)
+                        (isLeft (parseScript (dialectProfile d) sql))
+            for_
+                [ "CREATE UNIQUE INDEX i ON t (id COLLATE \"C\");"
+                , "CREATE UNIQUE INDEX i ON t (id COLLATE pg_catalog.\"C\" DESC NULLS FIRST);"
+                , "CREATE UNIQUE INDEX i ON t ((id COLLATE \"C\"));"
+                , "CREATE INDEX i ON t ((lower(id)) COLLATE \"C\" ASC NULLS LAST);"
+                , "INSERT INTO t VALUES ('a') ON CONFLICT (id COLLATE pg_catalog.\"C\") DO NOTHING;"
+                ]
+                (accept PostgreSQL)
+            for_
+                [ "CREATE INDEX i ON t (id COLLATE 'C');"
+                , "CREATE INDEX i ON t (id COLLATE \"C\" COLLATE \"C\");"
+                , "CREATE TABLE t (id TEXT, UNIQUE (id COLLATE \"C\"));"
+                , "ALTER TABLE t ADD CONSTRAINT u UNIQUE (id COLLATE \"C\");"
+                ]
+                (reject PostgreSQL)
+            accept SQLite "CREATE INDEX i ON t (id COLLATE 'NOCASE' DESC);"
+            accept SQLite "CREATE TABLE t (id TEXT, UNIQUE (id COLLATE NOCASE));"
+            for_ [MySQL, MariaDB, DuckDB, ClickHouse] (`reject` "CREATE INDEX i ON t (id COLLATE c);")
         , testCase "rejects newly hardened invalid built-in, modifier, SQL/JSON, XMLTABLE, and tx forms" $ do
             let rejectInvalid d sql =
                     assertBool

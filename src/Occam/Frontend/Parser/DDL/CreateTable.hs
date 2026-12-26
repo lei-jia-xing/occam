@@ -481,7 +481,7 @@ parseTableConstraintBody cName = do
         parseKey ctor = do
             indexName <- parseIndexName
             method <- parseMethod
-            keys <- parseIndexKeyList
+            keys <- parseConstraintKeyList
             trailingMethod <- parseMethod
             when (isJust method && isJust trailingMethod) (unexpectedHere "duplicate index method")
             pure (ctor (ConstraintIndexOptions cName indexName (method <|> trailingMethod)) keys)
