@@ -1048,6 +1048,7 @@ data GrammarProfile = GrammarProfile
     , gramTx :: !TransactionGrammar
     , gramBuiltins :: !BuiltinGrammar
     , gramSplitter :: !SplitterGrammar
+    , gramDelimitedListTrailingComma :: !Support
     }
     deriving (Eq, Ord, Show)
 
@@ -1065,7 +1066,8 @@ dropSpecOf gram kind =
 defaultBaseGrammar :: GrammarProfile
 defaultBaseGrammar =
     GrammarProfile
-        { gramStats =
+        { gramDelimitedListTrailingComma = Unsupported
+        , gramStats =
             StatisticsGrammar
                 { statsParamKind = StatsParamNone
                 , statsSupportedKinds = Set.empty

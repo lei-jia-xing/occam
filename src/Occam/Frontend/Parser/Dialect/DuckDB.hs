@@ -16,7 +16,8 @@ import Occam.Parser.Grammar
 duckdbGrammar :: GrammarProfile
 duckdbGrammar =
     defaultBaseGrammar
-        { gramTable =
+        { gramDelimitedListTrailingComma = Native
+        , gramTable =
             (gramTable defaultBaseGrammar)
                 { tblCtasWithData = Native
                 , tblForeignKeyDeferrable = Native
@@ -120,6 +121,7 @@ duckdbGrammar =
                 { exprSubscriptStep = True
                 , exprColonCast = Native
                 , exprInRhsStyle = InDuckExpression
+                , exprEmptyInList = Native
                 , exprBraceStyle = BraceExprDuckStruct
                 , exprTryCast = Native
                 , exprPositionIn = Native

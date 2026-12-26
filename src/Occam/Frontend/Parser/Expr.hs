@@ -338,7 +338,7 @@ parseInfix endsHere desc lhs = case infixDescKind desc of
                             Just TokRParen -> do
                                 _ <- requireSupport (exprEmptyInList . gramExpr) (locSpan lhs) "empty IN () list"
                                 pure []
-                            _ -> parseCommaSeparated parseExpr
+                            _ -> parseDelimitedCommaList TokRParen parseExpr
                         case items of
                             [item] | style == InClickHouseNamed, Just named <- namedOperand item -> pure named
                             _ | global -> unexpectedHere "expected a subquery or named operand for GLOBAL IN"
@@ -1198,18 +1198,7 @@ parseParenExpr endsHere trailingComma = do
             pure (L (mergeSpan (locSpan parenExpr) (locSpan body)) (ExprLambda params body))
         _ -> pure parenExpr
     where
-        parseTupleRest
-            | trailingComma = go []
-            | otherwise = parseCommaSeparated parseExpr
-            where
-                go acc =
-                    peekToken >>= \case
-                        Just TokRParen -> pure (reverse acc)
-                        _ -> do
-                            item <- parseExpr
-                            matchTok TokComma >>= \case
-                                Just _ -> go (item : acc)
-                                Nothing -> pure (reverse (item : acc))
+        parseTupleRest = parseDelimitedCommaRest trailingComma TokRParen parseExpr
 
         extractLambdaParams = \case
             ExprTuple [] -> Just []
@@ -1240,7 +1229,7 @@ parseBracketExpr = withLocated do
                     _ <- expectTok TokRBracket
                     pure (ExprListComprehension first varName listExpr cond)
                 else do
-                    rest <- fromMaybe [] <$> whenTok TokComma (parseCommaSeparated parseExpr)
+                    rest <- parseDelimitedCommaTail TokRBracket parseExpr
                     _ <- expectTok TokRBracket
                     pure (ExprArray (first : rest))
 
@@ -1250,7 +1239,7 @@ parseBracketArrayItems = do
     mClose <- peekToken
     items <- case mClose of
         Just TokRBracket -> pure []
-        _ -> parseCommaSeparated parseExpr
+        _ -> parseDelimitedCommaList TokRBracket parseExpr
     _ <- expectTok TokRBracket
     pure items
 
@@ -1262,7 +1251,7 @@ parseKeyValues kind = withLocated do
     mClose <- peekToken
     fields <- case mClose of
         Just TokRBrace -> pure []
-        _ -> parseCommaSeparated parseKeyValue
+        _ -> parseDelimitedCommaList TokRBrace parseKeyValue
     _ <- expectTok TokRBrace
     pure (ExprKeyValues kind fields)
     where
