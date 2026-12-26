@@ -61,6 +61,7 @@ import Occam.Core.Schema (
     RelationKind (MaterializedViewRelation, TableRelation, ViewRelation),
     RenameOp (..),
     RenameSourceRequirement (RenameSourceIfExists),
+    SourceColumn (sourceColumnName, sourceColumnRelation),
     SqliteErrorPolicy (SqliteRollback),
     SqliteRowLayout (SqliteRowidTable),
     SqliteTableStorage (sqliteStorageRowLayout),
@@ -1310,7 +1311,8 @@ collectDroppedObjectRefs session catalog facts
     | Map.null (catalogRemovedRelations catalog) && Map.null (catalogRemovedColumns catalog) = []
     | otherwise =
         Set.toAscList
-            ( Set.unions [checkExactCol ref col mQual | (ref, col, mQual) <- factExactColumnRefs facts]
+            ( Set.unions
+                [checkExactCol ref col fieldCandidates | (ref, col, fieldCandidates) <- factExactColumnRefs facts]
                 `Set.union` fst (foldl' checkOp (Set.empty, Set.empty) ops)
             )
     where
@@ -1386,15 +1388,14 @@ collectDroppedObjectRefs session catalog facts
                                         ]
                         _ -> Set.empty
 
-        checkExactCol ref col mQual =
-            let skipStruct = case mQual of
-                    Just q
-                        | sessDefaultRelationSchema session == Just DuckDBMain ->
-                            case resolveRelationKeys session catalog ref of
-                                [key] -> maybe False (`hasDeclaredColumn` q) (lookupRelation catalog key)
-                                _ -> False
-                    _ -> False
-             in if skipStruct then Set.empty else checkRelCols ref [col]
+        checkExactCol ref col fieldCandidates
+            | any possibleField fieldCandidates = Set.empty
+            | otherwise = checkRelCols ref [col]
+
+        possibleField candidate =
+            any
+                (maybe False (`hasDeclaredColumn` sourceColumnName candidate) . lookupRelation catalog)
+                (resolveRelationKeys session catalog (sourceColumnRelation candidate))
 
         checkForeignKey fk = checkRelCols (foreignKeyParent fk) (foreignKeyParentColumns fk)
 

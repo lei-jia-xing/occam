@@ -359,27 +359,33 @@ query visitor. Qualified references (@t.c@ or @alias.c@) match a unique
 physical source; unqualified references are emitted only when a single
 physical source is visible in scope with no CTE, opaque subquery/group, or
 matching @SELECT@ output alias. Explicit @JOIN ... USING (c)@ keys are also
-included for each participating physical source.
+included for each participating physical source. A DuckDB qualifier can also
+be a field root in another visible input; retain those candidates and omit
+exact assertions when visible opaque inputs can supply such a root.
 -}
 visitorExactColumnRefs ::
     VisitorState ->
     [ByteSpan] ->
     Set.Set (Int, Core.Ident) ->
-    [(Core.NameRef, Core.Ident, Maybe Core.Ident)]
+    [(Core.NameRef, Core.Ident, [Core.SourceColumn])]
 visitorExactColumnRefs st excluded selectAliases
     | null (vsExactColumns st) && null (vsExactUsingCols st) = []
     | otherwise =
         dedupPreserve
-            ( [ (ref, Core.Ident col, mQual)
+            ( [ (ref, Core.Ident col, fieldCandidates)
               | (parts, colScope, allowSelectAliases) <- vsExactColumns st
               , col : revQual <- [reverse parts]
               , let qualifier = reverse revQual
-                    mQual = case qualifier of
-                        [single] -> Just (Core.Ident single)
-                        _ -> Nothing
+                    canBindField = ctxDialect (vsContext st) == DuckDB && not (null qualifier)
+                    fieldCandidates =
+                        [ candidate
+                        | canBindField
+                        , candidate <- duckFieldCandidates st allPhysRelations colScope qualifier
+                        ]
+              , not (canBindField && (hasOpaqueInScope colScope || hasOpaqueSourceInScope colScope))
               , ref <- matchExact colScope allowSelectAliases qualifier (Core.Ident col)
               ]
-                ++ [ (ref, col, Nothing)
+                ++ [ (ref, col, [])
                    | (sp, ref, col) <- reverse (vsExactUsingCols st)
                    , sp `notElem` excluded
                    ]
@@ -420,9 +426,11 @@ visitorExactColumnRefs st excluded selectAliases
         isOpaqueTarget (AliasGroup _) = True
         isOpaqueTarget _ = False
 
+        hasOpaqueSourceInScope scopeIdx =
+            any (\u -> relationVisible (relScope u) (relFactor u) scopeIdx aliases) opaqueUses
+
         hasCteOrUnmodeledInScope scopeIdx =
-            vsUnmodeledTableSource st
-                || any (\u -> relationVisible (relScope u) (relFactor u) scopeIdx aliases) opaqueUses
+            vsUnmodeledTableSource st || hasOpaqueSourceInScope scopeIdx
 
         cteShadowsName single colScope mAliasScope =
             any
