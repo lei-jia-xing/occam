@@ -46,6 +46,7 @@ postgresqlGrammar =
                 , idxInclude = Native
                 , idxNullsNotDistinct = Native
                 , idxWherePredicate = Native
+                , idxKeyCollation = IndexCollationQualifiedName
                 }
         , gramObjects =
             (gramObjects defaultBaseGrammar)

@@ -39,7 +39,7 @@ sqliteGrammar =
                 , idxIfNotExists = Native
                 , idxOwnerAllowSchemaQual = Unsupported
                 , idxKeyNullsOrder = Unsupported
-                , idxKeyCollation = Native
+                , idxKeyCollation = IndexCollationSQLite
                 }
         , gramObjects =
             (gramObjects defaultBaseGrammar)

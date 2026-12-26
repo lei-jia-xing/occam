@@ -121,6 +121,12 @@ span-annotated AST; it does not execute SQL or model catalog state.
   `GROUP`, `TIES`, and `NO OTHERS`. The AST retains the explicit rule and
   its source span, including explicit `NO OTHERS` versus omission.
   MySQL, MariaDB and ClickHouse reject the clause at `EXCLUDE`.
+- PostgreSQL 18 allows a name or schema-qualified collation suffix on a
+  standalone index key or ON CONFLICT inference key, before sorting/null
+  modifiers. A table-level PRIMARY KEY or UNIQUE key does not accept
+  that suffix. SQLite retains its identifier or single-quoted collation
+  names. The AST records the written collation expression; actual index
+  eligibility and collation semantics remain engine behavior.
 - PostgreSQL permits an empty target list after `SELECT` and `SELECT ALL`.
   A zero-column result can still have rows; its `FROM`, filters and ordering
   retain their dependencies. `DISTINCT` and `DISTINCT ON` still require a

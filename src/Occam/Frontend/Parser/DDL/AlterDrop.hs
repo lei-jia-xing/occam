@@ -785,7 +785,7 @@ parseAlterAddIndexBody :: P (Maybe (Located NamePart), [Located IndexKeyPart])
 parseAlterAddIndexBody = do
     _ <- matchAnyWordCI ["INDEX", "KEY"] >>= maybe (unexpectedHere "expected INDEX or KEY") pure
     name <- parseOptionalConstraintName
-    keys <- parseIndexKeyList
+    keys <- parseConstraintKeyList
     pure (name, keys)
 
 parseStoragePartition :: P StoragePartitionAction -> P AlterAction
