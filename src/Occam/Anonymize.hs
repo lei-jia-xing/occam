@@ -459,6 +459,10 @@ alterStoredValueExpressions = \case
     AST.AlterDomainAddConstraint _ me -> maybe [] pure me
     _ -> []
 
+-- | Expressions in the standard fixed PIVOT specification.
+fixedPivotExpressions :: AST.FixedPivotSpec -> [Located AST.Expr]
+fixedPivotExpressions spec = AST.fixedPivotAggregate spec : map fst (AST.fixedPivotEntries spec)
+
 collectTypeNameSpans :: [AST.Statement] -> [ByteSpan]
 collectTypeNameSpans stmts = execState (traverse_ walkStmt stmts) []
     where
@@ -612,7 +616,8 @@ collectTypeNameSpans stmts = execState (traverse_ walkStmt stmts) []
             AST.TableSourceFunction fc -> walkFuncCall hooks (locValue fc)
             AST.TableSourceSpecialFunc _ args -> traverse_ walkExprT args
             AST.TableSourceRowsFrom items -> traverse_ (walkFuncCall hooks . locValue . AST.rowsFromCall . locValue) items
-            AST.TableSourceFixedPivot inner _ _ -> walkSource (locValue inner)
+            AST.TableSourceFixedPivot inner _ spec ->
+                walkSource (locValue inner) >> traverse_ walkExprT (fixedPivotExpressions spec)
             AST.TableSourceUnpivot inner _ _ -> walkSource (locValue inner)
             AST.TableSourceSimplifiedPivot (L _ ps) ->
                 walkRef (locValue (AST.pivotSource ps)) >> traverse_ walkExprT (AST.pivotExpressions ps)
@@ -1273,8 +1278,9 @@ visitTableSourceRel dialect profile rules defs shadowed = \case
         traverse_
             (visitFuncCallRel dialect profile rules defs shadowed . locValue . AST.rowsFromCall . locValue)
             items
-    AST.TableSourceFixedPivot inner _ _ ->
+    AST.TableSourceFixedPivot inner _ spec -> do
         visitTableSourceRel dialect profile rules defs shadowed (locValue inner)
+        traverse_ (visitExprRel dialect profile rules defs shadowed . locValue) (fixedPivotExpressions spec)
     AST.TableSourceUnpivot inner _ _ ->
         visitTableSourceRel dialect profile rules defs shadowed (locValue inner)
     AST.TableSourceSimplifiedPivot (L _ ps) -> do
@@ -3191,7 +3197,9 @@ litTableSource sp p = \case
     AST.TableSourceSpecialFunc _ args -> traverse_ (litExpr sp p) args
     AST.TableSourceRowsFrom items ->
         traverse_ (litFunc sp p . locValue . AST.rowsFromCall . locValue) items
-    AST.TableSourceFixedPivot inner _ _ -> litTableSource sp p (locValue inner)
+    AST.TableSourceFixedPivot inner _ spec -> do
+        litTableSource sp p (locValue inner)
+        traverse_ (litExpr sp p) (fixedPivotExpressions spec)
     AST.TableSourceUnpivot inner _ _ -> litTableSource sp p (locValue inner)
     AST.TableSourceSimplifiedPivot (L _ ps) -> do
         litRef sp p (locValue (AST.pivotSource ps))

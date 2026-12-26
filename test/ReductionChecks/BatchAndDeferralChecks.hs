@@ -918,6 +918,39 @@ checks =
                 "SQLite main.secret anonymized cleanly"
                 (Just "CREATE TABLE main.t0 (x INT); SELECT main.t0.x FROM main.t0;")
                 (applySpanReplacements sqliteMainSql (concatMap abReplacements sqliteMainBundles))
+    , testCase "Anonymize shares fixed PIVOT keys with input literals" $ do
+        let cases =
+                [
+                    ( "SELECT count(*) FROM (SELECT * FROM (VALUES (1,'private_cat')) t(v,k) PIVOT(sum(v) FOR k IN ('private_cat' AS pvt))) p WHERE pvt IS NOT NULL;"
+                    , "VALUES (1,'s0')"
+                    , "IN ('s0' AS pvt)"
+                    )
+                ,
+                    ( "SELECT count(*) FROM (SELECT * FROM (VALUES (1,123456)) t(v,k) PIVOT(sum(v) FOR k IN (123456 AS pvt))) p WHERE pvt IS NOT NULL;"
+                    , "VALUES (1,10)"
+                    , "IN (10 AS pvt)"
+                    )
+                ]
+        pool <- outcomePool (const (pure OracleAccepted))
+        hasDuck <- isDuckDBAvailable
+        forM_ cases $ \(sql, input, pivot) -> do
+            let checkAnon (anon, stats) = do
+                    assertBool
+                        "input and PIVOT key renamed together"
+                        (BSC.isInfixOf input anon && BSC.isInfixOf pivot anon)
+                    assertEqual "no skipped strings" 0 (anonSkippedStrings stats)
+                    assertEqual "no skipped numbers" 0 (anonSkippedNumbers stats)
+            checkAnon =<< anonymizeSQL DuckDB pool sql
+            when hasDuck $ do
+                let timeoutMicros = 2000000
+                (contract, _) <-
+                    either (assertFailure . show) pure
+                        =<< generateDuckDBContractWithTrace timeoutMicros sql
+                nativePool <- outcomePool (duckdbContractOracleTimeout timeoutMicros contract)
+                result@(anon, _) <- anonymizeSQL DuckDB nativePool sql
+                checkAnon result
+                assertEqual "native result contract is preserved" OracleAccepted
+                    =<< duckdbContractOracleTimeout timeoutMicros contract anon
     , testCase
         "Anonymize covers named windows, UPDATE/DELETE CTEs, column ownership, fixed points, and bulk ints"
         $ do
