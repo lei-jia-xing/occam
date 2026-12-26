@@ -1421,6 +1421,45 @@ staticSliceAndLintTests =
                         assertEqual badErr (ExitFailure 2) badCode
                         assertEqual "no stdout on flag conflict" "" badOut
                         assertContains "reports --anonymize conflict" "cannot be combined with --anonymize" badErr
+        , testCase "--anonymize warns once when replacements are rejected or coverage is skipped" $ do
+            let args = ["-", "-d", "sqlite", "--result-oracle", "--anonymize", "--strategy", "audit-only"]
+                warning = "Anonymization may be incomplete; review output before sharing"
+                rejectedSql = "SELECT 'private_value' AS sensitive;"
+                skippedSql =
+                    "CREATE TABLE t(x TEXT); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t VALUES ('private_body'); END; INSERT INTO t VALUES ('public_seed'); SELECT count(*) FROM t;"
+                acceptedSql = "SELECT count(*) FROM (SELECT 'private_value' AS v) WHERE v='private_value';"
+                checkWarning marker out err = do
+                    assertContains "unmodified value remains" marker out
+                    assertEqual "one warning summary" 1 (length (filter (isInfixOf warning) (lines err)))
+                    assertBool "warning does not expose the value" (not (marker `isInfixOf` err))
+            (rejectedCode, rejectedOut, rejectedErr) <- runOccamCLIWithStdin args rejectedSql
+            assertEqual rejectedErr ExitSuccess rejectedCode
+            checkWarning "private_value" rejectedOut rejectedErr
+            (jsonCode, jsonOut, jsonErr) <- runOccamCLIWithStdin (args ++ ["--log-format", "json"]) rejectedSql
+            assertEqual jsonErr ExitSuccess jsonCode
+            checkWarning "private_value" jsonOut jsonErr
+            case filter (isInfixOf warning) (lines jsonErr) of
+                [warningLine] -> do
+                    assertContains "structured warning severity" "\"level\":\"warn\"" warningLine
+                    assertContains "rejected bundle count" "\"rejected_bundles\":1" warningLine
+                _ -> assertFailure "expected exactly one structured anonymization warning"
+            (skippedCode, skippedOut, skippedErr) <-
+                runOccamCLIWithStdin (args ++ ["--log-format", "json"]) skippedSql
+            assertEqual skippedErr ExitSuccess skippedCode
+            checkWarning "private_body" skippedOut skippedErr
+            assertContains "skipped string count" "\"skipped_string_literals\":1" skippedErr
+            assertContains "skipped identifier phases" "\"skipped_identifier_phases\":true" skippedErr
+            assertContains "no rejected bundles" "\"rejected_bundles\":0" skippedErr
+            (acceptedCode, acceptedOut, acceptedErr) <- runOccamCLIWithStdin args acceptedSql
+            assertEqual acceptedErr ExitSuccess acceptedCode
+            assertBool
+                "accepted string replaced"
+                ("'s0'" `isInfixOf` acceptedOut && not ("private_value" `isInfixOf` acceptedOut))
+            assertBool "no incomplete warning for accepted coverage" (not (warning `isInfixOf` acceptedErr))
+            (quietCode, quietOut, quietErr) <- runOccamCLIWithStdin (args ++ ["--quiet"]) rejectedSql
+            assertEqual quietErr ExitSuccess quietCode
+            assertContains "quiet still returns verified SQL" "private_value" quietOut
+            assertBool "quiet suppresses warning" (not (warning `isInfixOf` quietErr))
         , testCase "--anonymize commits oracle-verified output even when longer than reduced SQL" $ do
             let shortSql = "CREATE TABLE u(i INT); SELECT i FROM u;\n"
             (code, out, err) <-

@@ -120,7 +120,7 @@ Neither operation runs an oracle.
 | Use only statement search or only its singleton audit | `--strategy ddmin-only` or `--strategy audit-only` |
 | Look for a global byte minimum in a defined search domain | `--strategy exact`; see [what exact proves](docs/ARCHITECTURE.md#exact-search-and-its-claims) |
 | Choose what can change | `--scope statements` (default) deletes statements; `--scope syntax` also simplifies them; `--scope syntax+columns` also removes linked columns and values |
-| Anonymize identifiers & literals for bug reports | `--anonymize` (runs an oracle-verified SSA-style renaming pass after reduction; reduction modes only) |
+| Anonymize identifiers & literals for bug reports | `--anonymize` (best-effort, oracle-verified renaming after reduction; values may remain, so review before sharing) |
 | Change the statement search order | `--statement-order ranked` also tries subset candidates; `full` defaults to `bisect` |
 | Bound work and record what happened | `--timeout` per check (default 10 s), `--budget` total wall time, `--max-oracle-executions` physical calls, `--stats FILE` JSON |
 | Use a checked-in configuration | `--config FILE` (JSON; e.g. `config/generated/profiles/`); CLI overrides it; use `"scope": "syntax+columns"` for syntax and column reduction |
