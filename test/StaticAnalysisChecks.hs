@@ -2427,6 +2427,53 @@ tests =
                 )
                 [10]
                 "BEGIN;\nDROP INDEX CONCURRENTLY idx;\nCOMMIT;"
+        , testCase
+            "conditional materialized-view recreation keeps population certainty only for proven vacancy"
+            $ do
+                let setup =
+                        "CREATE MATERIALIZED VIEW public.mv AS SELECT 1 AS id;\n"
+                            <> "DROP MATERIALIZED VIEW public.mv;\n"
+                    target =
+                        "CREATE MATERIALIZED VIEW IF NOT EXISTS public.mv AS SELECT 1 AS id WITH NO DATA;\n"
+                            <> "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv;\n"
+                context <- parseOrFail PostgreSQL setup
+                current <- parseOrFail PostgreSQL target
+                let report =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession context)
+                            [ MigrationFile "001.sql" setup (parsedUnits context) False
+                            , MigrationFile "002.sql" target (parsedUnits current) True
+                            ]
+                case filter ((== "invalid-concurrent-refresh") . findingCode) (lintFindings report) of
+                    [finding] -> do
+                        assertEqual "target refresh line" 2 (locStatement (findingLocation finding))
+                        assertEqual "related recreation" [1] (findingRelatedStatements finding)
+                        assertBool
+                            "population diagnosis"
+                            ("requires a populated materialized view" `T.isInfixOf` findingMessage finding)
+                    other -> assertFailure (show other)
+                let uncertainCases =
+                        [ target
+                        , setup
+                            <> "DO $$ BEGIN EXECUTE 'CREATE MATERIALIZED VIEW public.mv AS SELECT 1 AS id'; EXECUTE 'CREATE UNIQUE INDEX idx ON public.mv(id)'; END $$;\n"
+                            <> target
+                        , "CREATE MATERIALIZED VIEW public.mv AS SELECT 1 AS id;\n"
+                            <> "CREATE UNIQUE INDEX idx ON public.mv(id);\n"
+                            <> "BEGIN;\nDROP MATERIALIZED VIEW public.mv;\nROLLBACK;\n"
+                            <> target
+                        ]
+                forM_ uncertainCases $ \sql -> do
+                    parsed <- parseOrFail PostgreSQL sql
+                    let uncertainReport =
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession parsed)
+                                [MigrationFile "uncertain.sql" sql (parsedUnits parsed) True]
+                    assertEqual
+                        "uncertain or skipped conditional CREATE does not prove unpopulated view"
+                        []
+                        (filter ((== "invalid-concurrent-refresh") . findingCode) (lintFindings uncertainReport))
         , testCase "lint flags invalid concurrent materialized view refresh across files" $ do
             let mvInit =
                     "CREATE TABLE items (id INT);\n"
