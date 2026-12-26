@@ -959,6 +959,47 @@ checks =
             assertEqual "DELETE CTE has zero skipped strings" 0 (anonSkippedStrings delStats)
             assertEqual "DELETE CTE has zero skipped numbers" 0 (anonSkippedNumbers delStats)
 
+            -- Stored defaults and explicit conversion expressions are typed DDL nodes.
+            let ddlSql =
+                    "CREATE TABLE t (x VARCHAR); ALTER TABLE t ALTER COLUMN x SET DEFAULT 'private_default'; ALTER TABLE t ALTER COLUMN x TYPE VARCHAR(255) USING concat(x, 'private_suffix');"
+            forM_ [PostgreSQL, DuckDB] \dialect -> do
+                (ddlAnon, ddlStats) <- anonymizeSQL dialect pool ddlSql
+                assertBool
+                    (show dialect ++ " ALTER column values anonymized; type precision retained")
+                    ( BSC.isInfixOf "DEFAULT 's0'" ddlAnon
+                        && BSC.isInfixOf "concat(c0, 's1')" ddlAnon
+                        && BSC.isInfixOf "VARCHAR(255)" ddlAnon
+                    )
+                assertEqual "ALTER values have no skipped strings" 0 (anonSkippedStrings ddlStats)
+                assertEqual "ALTER type precision is not a skipped number" 0 (anonSkippedNumbers ddlStats)
+
+            hasDuck <- isDuckDBAvailable
+            when hasDuck $ do
+                let nativeSql =
+                        "CREATE TABLE t (x VARCHAR); ALTER TABLE t ALTER COLUMN x SET DEFAULT 'private_default'; INSERT INTO t DEFAULT VALUES; ALTER TABLE t ALTER COLUMN x TYPE VARCHAR(255) USING concat(x, 'private_suffix'); SELECT count(*) FROM t;"
+                    duckTimeoutMicros = 2000000
+                (contract, _) <-
+                    either (assertFailure . show) pure
+                        =<< generateDuckDBContractWithTrace duckTimeoutMicros nativeSql
+                nativePool <- outcomePool (duckdbContractOracleTimeout duckTimeoutMicros contract)
+                (nativeAnon, _) <- anonymizeSQL DuckDB nativePool nativeSql
+                assertBool
+                    "verified default and conversion literals were replaced"
+                    (not (BSC.isInfixOf "private_" nativeAnon))
+                assertBool
+                    "conversion references follow the renamed column"
+                    (BSC.isInfixOf "concat(c0, 's1')" nativeAnon)
+                assertEqual "native result contract is preserved" OracleAccepted
+                    =<< duckdbContractOracleTimeout duckTimeoutMicros contract nativeAnon
+
+            let domainSql =
+                    "CREATE DOMAIN d AS TEXT DEFAULT 'private_default' CHECK (VALUE <> 'private_check'); ALTER DOMAIN d SET DEFAULT 'private_new'; ALTER DOMAIN d ADD CONSTRAINT c CHECK (VALUE <> 'private_other');"
+            (domainAnon, domainStats) <- anonymizeSQL PostgreSQL pool domainSql
+            assertEqual "all four DOMAIN literals anonymized" 0 (anonSkippedStrings domainStats)
+            assertBool
+                "DOMAIN defaults and checks are actually replaced"
+                (not (BSC.isInfixOf "private_" domainAnon) && BSC.isInfixOf "'s3'" domainAnon)
+
             -- Opaque trigger body reports skipped literal counts and skipped identifier phases without exposing values.
             let opaqueLitSql =
                     "CREATE TABLE t (x TEXT, n INT); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t VALUES ('secret_pii', 987654); END;"

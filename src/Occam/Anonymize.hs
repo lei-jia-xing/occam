@@ -450,6 +450,15 @@ computeSkippedCoverage dialect sql =
     where
         profile = dialectProfile dialect
 
+-- | Explicit stored values and conversion expressions in typed ALTER actions.
+alterStoredValueExpressions :: AST.AlterAction -> [Located AST.Expr]
+alterStoredValueExpressions = \case
+    AST.AlterAlterColumn _ (AST.AlterSetDefault e) -> [e]
+    AST.AlterAlterColumn _ (AST.AlterType _ mUsing) -> maybe [] pure mUsing
+    AST.AlterDomainSetDefault e -> [e]
+    AST.AlterDomainAddConstraint _ me -> maybe [] pure me
+    _ -> []
+
 collectTypeNameSpans :: [AST.Statement] -> [ByteSpan]
 collectTypeNameSpans stmts = execState (traverse_ walkStmt stmts) []
     where
@@ -531,15 +540,18 @@ collectTypeNameSpans stmts = execState (traverse_ walkStmt stmts) []
                     _ -> pure ()
                 _ -> pure ()
             AST.StatementAlter (L _ al) ->
-                forM_ (AST.alterActions al) \(L _ act) -> case act of
-                    AST.AlterAddColumn _ cds _ ->
-                        forM_ cds \(L _ cd) -> forM_ (AST.columnType cd) (record . locSpan)
-                    AST.AlterModifyColumn cds _ ->
-                        forM_ cds \(L _ cd) -> forM_ (AST.columnType cd) (record . locSpan)
-                    AST.AlterChangeColumn _ (L _ cd) _ ->
-                        forM_ (AST.columnType cd) (record . locSpan)
-                    AST.AlterViewAsQuery q -> walkQuery (locValue q)
-                    _ -> pure ()
+                forM_ (AST.alterActions al) \(L _ act) -> do
+                    traverse_ walkExprT (alterStoredValueExpressions act)
+                    case act of
+                        AST.AlterAddColumn _ cds _ ->
+                            forM_ cds \(L _ cd) -> forM_ (AST.columnType cd) (record . locSpan)
+                        AST.AlterModifyColumn cds _ ->
+                            forM_ cds \(L _ cd) -> forM_ (AST.columnType cd) (record . locSpan)
+                        AST.AlterChangeColumn _ (L _ cd) _ ->
+                            forM_ (AST.columnType cd) (record . locSpan)
+                        AST.AlterAlterColumn _ (AST.AlterType tn _) -> record (locSpan tn)
+                        AST.AlterViewAsQuery q -> walkQuery (locValue q)
+                        _ -> pure ()
             AST.StatementExplain (L _ ex) -> walkStmt (locValue (AST.explainStatement ex))
             AST.StatementPrepare (L _ pr) -> case AST.prepareSource pr of
                 AST.PrepareStatement st -> walkStmt (locValue st)
@@ -2429,7 +2441,11 @@ collectColRefs dialect rules tableCols owners outerScope = \case
         forM_ (AST.alterActions al) \(L _ act) -> case act of
             AST.AlterDropColumn _ col _ -> forM_ mTbl \tbl -> recordOwnedCol rules owners tbl col
             AST.AlterRenameColumn oldCol _ -> forM_ mTbl \tbl -> recordOwnedCol rules owners tbl oldCol
-            AST.AlterAlterColumn col _ -> forM_ mTbl \tbl -> recordOwnedCol rules owners tbl col
+            AST.AlterAlterColumn col _ -> do
+                forM_ mTbl \tbl -> recordOwnedCol rules owners tbl col
+                traverse_
+                    (colExpr dialect rules tableCols owners alScope . locValue)
+                    (alterStoredValueExpressions act)
             AST.AlterAddConstraint _ (L _ tc) ->
                 colTableConstraint dialect rules tableCols owners mTbl alScope tc
             AST.AlterAddNotValid (L _ tc) ->
@@ -3093,24 +3109,29 @@ collectLitStmt skipPositions p = \case
             traverse_ (litExpr skipPositions p) (AST.createPolicyUsing pol)
             traverse_ (litExpr skipPositions p) (AST.createPolicyWithCheck pol)
         AST.CreateTriggerObject tr -> traverse_ (litExpr skipPositions p) (AST.createTriggerWhen tr)
+        AST.CreateDomainObject dm -> do
+            traverse_ (litExpr skipPositions p) (AST.createDomainDefault dm)
+            traverse_ (litExpr skipPositions p) (AST.createDomainChecks dm)
         AST.CreateRuleObject rl -> do
             traverse_ (litExpr skipPositions p) (AST.createRuleWhere rl)
             traverse_ (collectLitStmt skipPositions p . locValue) (AST.createRuleAction rl)
         _ -> pure ()
     AST.StatementAlter (L _ al) ->
-        forM_ (AST.alterActions al) \(L _ act) -> case act of
-            AST.AlterViewAsQuery q -> litQuery skipPositions p (locValue q)
-            AST.AlterAddConstraint _ (L _ (AST.TableConstraintCheck _ e)) -> litExpr skipPositions p e
-            AST.AlterAddNotValid (L _ (AST.TableConstraintCheck _ e)) -> litExpr skipPositions p e
-            AST.AlterAddColumn _ cds _ ->
-                forM_ cds \(L _ cd) ->
+        forM_ (AST.alterActions al) \(L _ act) -> do
+            traverse_ (litExpr skipPositions p) (alterStoredValueExpressions act)
+            case act of
+                AST.AlterViewAsQuery q -> litQuery skipPositions p (locValue q)
+                AST.AlterAddConstraint _ (L _ (AST.TableConstraintCheck _ e)) -> litExpr skipPositions p e
+                AST.AlterAddNotValid (L _ (AST.TableConstraintCheck _ e)) -> litExpr skipPositions p e
+                AST.AlterAddColumn _ cds _ ->
+                    forM_ cds \(L _ cd) ->
+                        forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
+                AST.AlterModifyColumn cds _ ->
+                    forM_ cds \(L _ cd) ->
+                        forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
+                AST.AlterChangeColumn _ (L _ cd) _ ->
                     forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
-            AST.AlterModifyColumn cds _ ->
-                forM_ cds \(L _ cd) ->
-                    forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
-            AST.AlterChangeColumn _ (L _ cd) _ ->
-                forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
-            _ -> pure ()
+                _ -> pure ()
     AST.StatementExplain (L _ ex) -> collectLitStmt skipPositions p (locValue (AST.explainStatement ex))
     AST.StatementPrepare (L _ pr) -> case AST.prepareSource pr of
         AST.PrepareStatement st -> collectLitStmt skipPositions p (locValue st)
