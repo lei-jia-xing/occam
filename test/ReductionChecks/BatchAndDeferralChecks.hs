@@ -951,6 +951,43 @@ checks =
                 checkAnon result
                 assertEqual "native result contract is preserved" OracleAccepted
                     =<< duckdbContractOracleTimeout timeoutMicros contract anon
+    , testCase "Anonymize traverses parsed macro defaults and bodies without renaming identifiers" $ do
+        let cases =
+                [
+                    ( "CREATE MACRO m(x) AS x = 'private_value'; SELECT m('private_value') AS ok;"
+                    , ["x = 's0'", "m('s0')"]
+                    )
+                ,
+                    ( "CREATE MACRO m(x := 123456) AS CAST(x AS DECIMAL(12,2)) = CAST(123456 AS DECIMAL(12,2)); SELECT m() AS ok;"
+                    , ["x := 10", "CAST(10 AS DECIMAL(12,2))", "CAST(x AS DECIMAL(12,2))"]
+                    )
+                ,
+                    ( "CREATE MACRO m() AS TABLE SELECT 'private_value' AS v; SELECT count(*) FROM m() WHERE v='private_value';"
+                    , ["SELECT 's0' AS v", "v='s0'"]
+                    )
+                ]
+        pool <- outcomePool (const (pure OracleAccepted))
+        hasDuck <- isDuckDBAvailable
+        forM_ cases $ \(sql, expected) -> do
+            let checkAnon (anon, stats) = do
+                    assertBool
+                        "macro defaults/body and caller literals share replacements"
+                        (all (`BSC.isInfixOf` anon) expected)
+                    assertBool "macro name remains unchanged" (BSC.isInfixOf "CREATE MACRO m(" anon)
+                    assertEqual "identifier phases remain conservative" True (anonSkippedIdentifierPhases stats)
+                    assertEqual "no skipped strings" 0 (anonSkippedStrings stats)
+                    assertEqual "no skipped numbers" 0 (anonSkippedNumbers stats)
+            checkAnon =<< anonymizeSQL DuckDB pool sql
+            when hasDuck $ do
+                let timeoutMicros = 2000000
+                (contract, _) <-
+                    either (assertFailure . show) pure
+                        =<< generateDuckDBContractWithTrace timeoutMicros sql
+                nativePool <- outcomePool (duckdbContractOracleTimeout timeoutMicros contract)
+                result@(anon, _) <- anonymizeSQL DuckDB nativePool sql
+                checkAnon result
+                assertEqual "native result contract is preserved" OracleAccepted
+                    =<< duckdbContractOracleTimeout timeoutMicros contract anon
     , testCase
         "Anonymize covers named windows, UPDATE/DELETE CTEs, column ownership, fixed points, and bulk ints"
         $ do
