@@ -409,6 +409,8 @@ data RelationState = RelationState
     , relViewPopulation :: !(Maybe MaterializedViewPopulation)
     , relViewPopulationUncertain :: !Bool
     -- ^ True when created with @IF NOT EXISTS@ against an unknown prior catalog.
+    , relViewIndexInventoryKnown :: !Bool
+    -- ^ A fresh materialized view starts with no indexes; opaque DDL expires this evidence.
     , relDeferredSequenceEffects :: !Bool
     , relViewTypeNames :: ![Name]
     , relViewBindDeps :: !(Set StatementId)
@@ -757,6 +759,7 @@ newRelation kind =
         , relCreationFallbacks = Set.empty
         , relViewPopulation = Nothing
         , relViewPopulationUncertain = False
+        , relViewIndexInventoryKnown = False
         , relDeferredSequenceEffects = False
         , relViewTypeNames = []
         , relViewBindDeps = Set.empty
