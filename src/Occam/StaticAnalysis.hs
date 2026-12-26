@@ -600,16 +600,17 @@ matchIndexedFile flagName query entries =
         [hit] -> Right hit
         _ : _ : _ -> Left (flagName <> " file is ambiguous across inputs: " <> query)
         []
-            | hasPathSep -> Left (flagName <> " file not found in inputs: " <> query)
+            | pathQualified -> Left (flagName <> " file not found in inputs: " <> query)
             | otherwise -> case basenameMatches of
                 [hit] -> Right hit
                 [] -> Left (flagName <> " file not found in inputs: " <> query)
                 _ : _ : _ ->
                     Left (flagName <> " file is ambiguous across inputs: " <> query <> " (use full path)")
     where
-        normQuery = normalise (T.unpack query)
-        baseQuery = takeFileName normQuery
-        hasPathSep = normQuery /= baseQuery
+        -- Preserve the caller's explicit path qualification before normalization.
+        rawQuery = T.unpack query
+        baseQuery = takeFileName rawQuery
+        pathQualified = rawQuery /= baseQuery
         exactMatches = filter (\(_, mf, _) -> sameFileKey query (mfPath mf)) entries
         basenameMatches = filter (\(_, mf, _) -> basenameMatchesQuery (mfPath mf)) entries
         basenameMatchesQuery path
