@@ -25,7 +25,7 @@ import Control.Monad (when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -124,6 +124,7 @@ import Occam.Dependency.Query (
     sqliteDropColumnDanglingViewDeps,
     sqliteExactRelationSlotHasIndex,
     sqliteTriggerColumnValidationDeps,
+    sqliteTriggerValidationSources,
     sqliteValidationDepsAfterReleases,
     statsStateDeps,
     typeNameDeps,
@@ -155,15 +156,19 @@ import Occam.Dependency.State (
     OwnedKey (..),
     RelationKey (..),
     RelationState (..),
+    RemovalInfo (..),
+    RemovalKind (..),
     ScanState,
-    SessionState (sessDefaultRelationSchema),
+    SessionState (sessDefaultRelationSchema, sessSettingsSurviveRollback),
     StatisticsState (..),
+    TriggerState (triggerStateOwnerColumnRefs, triggerStateTable),
     TypeState (..),
     addBarrier,
     addDeps,
     addTouches,
     ambiguousMutation,
     appendShapeColumn,
+    clearRemovedColumn,
     definedRelationKind,
     deleteConstraint,
     deleteIndex,
@@ -179,6 +184,9 @@ import Occam.Dependency.State (
     nameLast,
     newRelation,
     recordExternalInputs,
+    recordRemovedColumn,
+    recordRemovedRelation,
+    relColumns,
     removeShapeColumns,
     setColumnStorageFeatures,
     sqliteDeclaredColumns,
@@ -1099,7 +1107,7 @@ applyAlterChange session sid key current change =
         AddColumn addition ->
             applyAddColumn session sid key current addition
         DropColumn (ColumnDrop column mode _) ->
-            applyDropColumn session key current column (mode == DropCascade)
+            applyDropColumn session sid key current column (mode == DropCascade)
         AddConstraint constraint ->
             applyAddConstraint session sid key current constraint
         DropConstraint name mode _ ->
@@ -1159,7 +1167,7 @@ applyAddColumn session sid key (catalog, relation) addition =
             storageProofCurrent catalog relation
                 && Set.null (relDataWrites relation)
                 && not (relFromQuery relation)
-     in ( catalog1
+     in ( clearRemovedColumn key (columnName column) catalog1
         , withOldParts
             { relColumnShape = appendShapeColumn (columnName column) (relColumnShape relation)
             , relConstraints = Set.union keys (relConstraints relation)
@@ -1234,12 +1242,13 @@ dropColumnEffects session catalog key relation column =
 
 applyDropColumn ::
     SessionState ->
+    StatementId ->
     RelationKey ->
     (Catalog, RelationState) ->
     Ident ->
     Bool ->
     (Catalog, RelationState)
-applyDropColumn session key (catalog, relation) column cascade =
+applyDropColumn session sid key (catalog, relation) column cascade =
     let effects = dropColumnEffects session catalog key relation column
         removedConstraints =
             dceSameTableConstraints effects
@@ -1253,10 +1262,16 @@ applyDropColumn session key (catalog, relation) column cascade =
         catalog1 =
             if cascade && viewSourcesBound session ViewRelation
                 then
-                    Foldable.foldl'
-                        (flip (removeRelationCascade session DropCascade))
-                        catalog
-                        (dceDependentViews effects)
+                    let afterCascade =
+                            Foldable.foldl'
+                                (flip (removeRelationCascade session DropCascade))
+                                catalog
+                                (dceDependentViews effects)
+                        removedViews = Map.keys (Map.difference (catalogRelations catalog) (catalogRelations afterCascade))
+                     in Foldable.foldl'
+                            (\cat vk -> recordRemovedRelation vk (RemovalInfo RemovedByDrop sid Nothing) cat)
+                            afterCascade
+                            removedViews
                 else catalog
         catalog2 =
             Foldable.foldl'
@@ -1295,9 +1310,83 @@ applyDropColumn session key (catalog, relation) column cascade =
         usedByCheck =
             isJust (relCheckAlterPolicy relation)
                 && tableOwnedConstraintUsesColumn isCheckConstraint catalog key relation column
+        isOnlyDeclaredCol =
+            Set.size (relColumns relation) == 1 && hasDeclaredColumn relation column
+        hasBlockingConstraint kinds =
+            any
+                (maybe False (kinds . constraintValue) . (`Map.lookup` catalogConstraints catalog))
+                (dceSameTableConstraints effects)
+        -- MySQL/MariaDB reject DROP COLUMN for same-table FK, CHECK, or the last remaining column.
+        mysqlDropBlocked =
+            isNothing (sessDefaultRelationSchema session)
+                && sessSettingsSurviveRollback session
+                && ( isOnlyDeclaredCol
+                        || hasBlockingConstraint \case
+                            ForeignKeyConstraint {} -> True
+                            CheckConstraint {} -> True
+                            _ -> False
+                   )
+        -- ClickHouse rejects DROP COLUMN for ORDER BY / PRIMARY KEY / PARTITION BY / SAMPLE BY or the last column.
+        clickHouseDropBlocked =
+            isNothing (sessDefaultRelationSchema session)
+                && not (sessSettingsSurviveRollback session)
+                && (isOnlyDeclaredCol || Set.member column (relKeyColumns relation))
+        -- DuckDB rejects DROP COLUMN when a table-level CHECK constraint depends on it.
+        duckCheckBlocked =
+            sessDefaultRelationSchema session == Just DuckDBMain
+                && hasBlockingConstraint \case
+                    CheckConstraint {} -> True
+                    _ -> False
+        -- PostgreSQL rejects DROP COLUMN on a child table for inherited/partition columns.
+        pgInheritedColBlocked =
+            sessDefaultRelationSchema session == Just PostgreSQLPublic
+                && any
+                    (maybe False (`hasDeclaredColumn` column) . lookupRelation catalog)
+                    ( Set.delete
+                        key
+                        ( relationAndAncestors
+                            session
+                            catalog
+                            (\r -> Set.union (relInheritParents r) (relPartitionParents r))
+                            key
+                        )
+                    )
+        -- SQLite rejects DROP COLUMN on PRIMARY KEY, UNIQUE, indexed,
+        -- table-level FOREIGN KEY, CHECK, or trigger-referenced columns.
+        sqliteDropBlocked =
+            sessDefaultRelationSchema session == Just SQLiteMain
+                && ( not (null (dceSameTableIndexes effects))
+                        || hasBlockingConstraint \case
+                            PrimaryKeyConstraint {} -> True
+                            UniqueConstraint {} -> True
+                            ForeignKeyConstraint {} -> True
+                            CheckConstraint {} -> True
+                            _ -> False
+                        || any
+                            ( \tr ->
+                                triggerStateTable tr == Just key
+                                    && maybe True (Set.member column) (triggerStateOwnerColumnRefs tr)
+                            )
+                            (Map.elems (catalogTriggers catalog))
+                        || any
+                            ( maybe False (Set.member column)
+                                . Map.lookup key
+                                . sqliteTriggerValidationSources session catalog
+                            )
+                            (Map.elems (catalogTriggers catalog))
+                   )
      in if usedByExpression || usedByCheck || (not cascade && dceHasExternalDependents effects)
             then (catalog, relation)
-            else (catalog2, relation1)
+            else
+                ( if sqliteDropBlocked
+                    || duckCheckBlocked
+                    || pgInheritedColBlocked
+                    || mysqlDropBlocked
+                    || clickHouseDropBlocked
+                    then catalog2
+                    else recordRemovedColumn key column (RemovalInfo RemovedByDrop sid Nothing) catalog2
+                , relation1
+                )
 
 applyAddConstraint ::
     SessionState ->

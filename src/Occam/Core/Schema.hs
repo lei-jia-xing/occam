@@ -416,6 +416,8 @@ data TableDef = TableDef
     , tableSqliteVirtualModule :: !(Maybe SqliteVirtualModule)
     , tableStorageReadOrigin :: !(Maybe StorageReadOrigin)
     , tableCheckAlterPolicy :: !(Maybe CheckAlterPolicy)
+    , tableKeyColumns :: !(Set Ident)
+    -- ^ ClickHouse @ORDER BY@ / @PRIMARY KEY@ / @PARTITION BY@ / @SAMPLE BY@ columns.
     }
     deriving (Eq, Show)
 
@@ -962,6 +964,7 @@ data AlterTable = AlterTable
 data PartitionLink = PartitionLink
     { linkParent :: !NameRef
     , linkChild :: !NameRef
+    , linkIfExists :: !Bool
     }
     deriving (Eq, Show)
 
@@ -979,6 +982,7 @@ data DropObject
     | DropDomain !Name
     | DropStatistics !Name
     | DropSchema !Name
+    | DropDatabase !Name
     deriving (Eq, Ord, Show)
 
 -- | Batch @DROP@ catalog operation pairing dropped targets with cascade\/temporary flags.

@@ -26,6 +26,7 @@ import Occam.Dependency (
     DependencyGraph (graphEdgeCount, graphEdges),
     DependentKind (..),
     analyzeStatementsForLint,
+    analyzeStatementsForLintDetailed,
  )
 import Occam.Facts (
     StatementFacts (factSemantics),
@@ -50,6 +51,7 @@ import Occam.StaticAnalysis (
     StallStatus (..),
     StaticFinding (..),
     analyzeStaticRisks,
+    analyzeStaticRisksDetailed,
     analyzeStaticRisksMulti,
     buildStallDiagnostics,
     collectGlobalBarriers,
@@ -1888,10 +1890,10 @@ tests =
 
                 -- 2. Inheritance child dependents respect ALTER TABLE ONLY and flag NO INHERIT.
                 let inhSQL =
-                        "CREATE TABLE base (id INT, note TEXT);\n"
+                        "CREATE TABLE base (id INT, note1 TEXT, note2 TEXT);\n"
                             <> "CREATE TABLE sub () INHERITS (base);\n"
-                            <> "ALTER TABLE ONLY base DROP COLUMN note;\n"
-                            <> "ALTER TABLE base DROP COLUMN note;\n"
+                            <> "ALTER TABLE ONLY base DROP COLUMN note1;\n"
+                            <> "ALTER TABLE base DROP COLUMN note2;\n"
                             <> "ALTER TABLE sub NO INHERIT base;\n"
                 pInh <- parseOrFail PostgreSQL inhSQL
                 let inhReport =
@@ -1958,7 +1960,7 @@ tests =
                             (parsedInitialSession pTruncPart)
                             [MigrationFile "trunc_part.sql" truncPartSQL (parsedUnits pTruncPart) True]
                 case lintFindings truncPartReport of
-                    parentTrunc : jointTruncs@(_ : _) -> do
+                    [parentTrunc, jointTrunc] -> do
                         assertEqual "TRUNCATE parent elevated to warning" SeverityWarning (findingSeverity parentTrunc)
                         assertEqual
                             "TRUNCATE parent lists partition and sub-partition dependents"
@@ -1967,14 +1969,12 @@ tests =
                             ]
                             (findingDependents parentTrunc)
                         assertEqual
-                            "joint TRUNCATE omits co-truncated partitions"
-                            (replicate (length jointTruncs) [])
-                            (map findingDependents jointTruncs)
-                        assertEqual
-                            "joint TRUNCATE stays info"
-                            (replicate (length jointTruncs) SeverityInfo)
-                            (map findingSeverity jointTruncs)
-                    other -> assertFailure ("expected parent + joint TRUNCATE findings, got " ++ show other)
+                            "joint TRUNCATE merges multi-target list into one finding"
+                            ["events", "events_p1", "events_p1_sub"]
+                            (findingTargets jointTrunc)
+                        assertEqual "joint TRUNCATE omits co-truncated partitions" [] (findingDependents jointTrunc)
+                        assertEqual "joint TRUNCATE stays info" SeverityInfo (findingSeverity jointTrunc)
+                    other -> assertFailure ("expected 2 deduplicated TRUNCATE findings, got " ++ show other)
 
                 let truncInhSQL =
                         "CREATE TABLE base (id INT);\n"
@@ -2123,4 +2123,1458 @@ tests =
                             "joined MySQL DELIMITER slice reparses into 3 valid statements"
                             [Nothing, Nothing, Nothing]
                             (map unitParseError (parsedUnits reparsed))
+        , testCase "lint flags transaction-forbidden statements in PG and SQLite without false positives" $ do
+            let pgTxSQL =
+                    "CREATE TABLE p (id INT) PARTITION BY RANGE (id);\n"
+                        <> "CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n"
+                        <> "BEGIN;\n"
+                        <> "CREATE INDEX CONCURRENTLY idx_p ON p (id);\n"
+                        <> "DROP INDEX CONCURRENTLY idx_p;\n"
+                        <> "REINDEX INDEX CONCURRENTLY idx_p;\n"
+                        <> "REINDEX DATABASE mydb;\n"
+                        <> "ALTER TABLE p DETACH PARTITION c CONCURRENTLY;\n"
+                        <> "VACUUM p;\n"
+                        <> "CREATE DATABASE other_db;\n"
+                        <> "DROP DATABASE other_db;\n"
+                        <> "COMMIT;\n"
+            pPg <- parseOrFail PostgreSQL pgTxSQL
+            let (pgGraph, _, pgDetails) = analyzeStatementsForLintDetailed (parsedInitialSession pPg) (parsedUnits pPg)
+                pgReport =
+                    analyzeStaticRisksDetailed
+                        PostgreSQL
+                        (parsedInitialSession pPg)
+                        pgTxSQL
+                        (parsedUnits pPg)
+                        pgGraph
+                        pgDetails
+                txFindings = filter ((== "transaction-forbidden") . findingCode) (lintFindings pgReport)
+            assertEqual "all 8 PG forbidden statements flagged inside BEGIN" 8 (length txFindings)
+            assertEqual
+                "all transaction-forbidden findings point to BEGIN #3"
+                (replicate 8 [3])
+                (map findingRelatedStatements txFindings)
+            assertBool
+                "mentions CREATE INDEX CONCURRENTLY"
+                (any (("CREATE INDEX CONCURRENTLY" `T.isInfixOf`) . findingMessage) txFindings)
+            assertBool
+                "mentions DROP INDEX CONCURRENTLY"
+                (any (("DROP INDEX CONCURRENTLY" `T.isInfixOf`) . findingMessage) txFindings)
+            assertBool
+                "mentions DETACH PARTITION CONCURRENTLY"
+                (any (("DETACH PARTITION CONCURRENTLY" `T.isInfixOf`) . findingMessage) txFindings)
+
+            -- Cross-file PG transaction opener + SARIF rule registration.
+            let fTx = "CREATE TABLE t (id INT);\nBEGIN;\n"
+                fIdx = "CREATE INDEX CONCURRENTLY idx_t ON t (id);\n"
+            pFTx <- parseOrFail PostgreSQL fTx
+            pFIdx <- parseOrFail PostgreSQL fIdx
+            let crossReport =
+                    analyzeStaticRisksMulti
+                        PostgreSQL
+                        (parsedInitialSession pFTx)
+                        [ MigrationFile "001_tx.sql" fTx (parsedUnits pFTx) False
+                        , MigrationFile "002_idx.sql" fIdx (parsedUnits pFIdx) True
+                        ]
+            case lintFindings crossReport of
+                [f] -> do
+                    assertEqual "cross-file code" "transaction-forbidden" (findingCode f)
+                    assertEqual "cross-file warning severity" SeverityWarning (findingSeverity f)
+                    assertBool "cross-file opener ref" ("001_tx.sql:#2" `T.isInfixOf` findingMessage f)
+                other -> assertFailure ("expected 1 cross-file tx-forbidden finding, got " ++ show other)
+            let sarifVal = renderLintSarif "002_idx.sql" crossReport
+                extractRuleIds = parseEither $ withObject "sarif" $ \o -> do
+                    runs <- o .: "runs"
+                    case runs of
+                        (run : _) -> do
+                            tool <- run .: "tool"
+                            driver <- tool .: "driver"
+                            rules <- driver .: "rules"
+                            traverse (withObject "rule" (.: "id")) rules
+                        [] -> fail "empty runs"
+            case extractRuleIds sarifVal of
+                Left err -> assertFailure ("invalid SARIF: " ++ err)
+                Right ruleIds -> do
+                    assertBool
+                        "SARIF registers transaction-forbidden"
+                        ("transaction-forbidden" `elem` (ruleIds :: [T.Text]))
+                    assertBool
+                        "SARIF registers invalid-concurrent-refresh"
+                        ("invalid-concurrent-refresh" `elem` ruleIds)
+                    assertBool "SARIF registers dropped-object-reference" ("dropped-object-reference" `elem` ruleIds)
+
+            -- PG clean cases: allowed inside tx or executed outside tx after COMMIT/ROLLBACK.
+            let pgCleanSQL =
+                    "CREATE TABLE p (id INT) PARTITION BY RANGE (id);\n"
+                        <> "CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (10);\n"
+                        <> "CREATE TYPE mood AS ENUM ('ok');\n"
+                        <> "CREATE MATERIALIZED VIEW mv AS SELECT id FROM p WITH DATA;\n"
+                        <> "CREATE INDEX CONCURRENTLY idx_outside ON p (id);\n"
+                        <> "BEGIN;\n"
+                        <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;\n"
+                        <> "ALTER TYPE mood ADD VALUE 'calm';\n"
+                        <> "ALTER TABLE p DETACH PARTITION c FINALIZE;\n"
+                        <> "COMMIT;\n"
+                        <> "VACUUM p;\n"
+                        <> "BEGIN;\n"
+                        <> "ROLLBACK;\n"
+                        <> "DROP INDEX CONCURRENTLY idx_outside;\n"
+            pPgClean <- parseOrFail PostgreSQL pgCleanSQL
+            let pgCleanReport =
+                    analyzeStaticRisksMulti
+                        PostgreSQL
+                        (parsedInitialSession pPgClean)
+                        [MigrationFile "clean.sql" pgCleanSQL (parsedUnits pPgClean) True]
+            assertEqual
+                "no PG false positives for transaction-forbidden"
+                []
+                (filter ((== "transaction-forbidden") . findingCode) (lintFindings pgCleanReport))
+
+            -- SQLite: VACUUM inside BEGIN or SAVEPOINT warns; outside transaction or in DuckDB is clean.
+            let sqliteTxSQL = "BEGIN;\nVACUUM;\nCOMMIT;\nVACUUM;\nSAVEPOINT sp;\nVACUUM;\nRELEASE sp;\n"
+            pSq <- parseOrFail SQLite sqliteTxSQL
+            let sqReport =
+                    analyzeStaticRisksMulti
+                        SQLite
+                        (parsedInitialSession pSq)
+                        [MigrationFile "sq.sql" sqliteTxSQL (parsedUnits pSq) True]
+                sqTx = filter ((== "transaction-forbidden") . findingCode) (lintFindings sqReport)
+            assertEqual "SQLite flags both in-tx VACUUMs" [2, 6] (map (locStatement . findingLocation) sqTx)
+            assertEqual
+                "SQLite cites both BEGIN #1 and SAVEPOINT #5 openers"
+                [[1], [5]]
+                (map findingRelatedStatements sqTx)
+
+            -- PG parenthesized REINDEX (CONCURRENTLY) inside BEGIN warns; CONCURRENTLY false does not.
+            let pgReindexOptsSQL =
+                    "BEGIN;\nREINDEX (CONCURRENTLY) TABLE t;\nREINDEX (CONCURRENTLY false) TABLE t;\nCOMMIT;\n"
+            pPgRdx <- parseOrFail PostgreSQL pgReindexOptsSQL
+            let pgRdxReport =
+                    analyzeStaticRisksMulti
+                        PostgreSQL
+                        (parsedInitialSession pPgRdx)
+                        [MigrationFile "rdx.sql" pgReindexOptsSQL (parsedUnits pPgRdx) True]
+                pgRdxTx = filter ((== "transaction-forbidden") . findingCode) (lintFindings pgRdxReport)
+            assertEqual
+                "REINDEX (CONCURRENTLY) flagged, CONCURRENTLY false clean"
+                [2]
+                (map (locStatement . findingLocation) pgRdxTx)
+
+            let duckVacSQL = "BEGIN;\nVACUUM;\nCOMMIT;\n"
+            pDk <- parseOrFail DuckDB duckVacSQL
+            let dkReport =
+                    analyzeStaticRisksMulti
+                        DuckDB
+                        (parsedInitialSession pDk)
+                        [MigrationFile "dk.sql" duckVacSQL (parsedUnits pDk) True]
+            assertEqual "DuckDB VACUUM inside BEGIN is clean" [] (lintFindings dkReport)
+        , testCase "lint flags invalid concurrent materialized view refresh across files" $ do
+            let mvInit =
+                    "CREATE TABLE items (id INT);\n"
+                        <> "CREATE MATERIALIZED VIEW mv_empty AS SELECT id FROM items WITH NO DATA;\n"
+                        <> "CREATE MATERIALIZED VIEW mv_full AS SELECT id FROM items WITH DATA;\n"
+                mvOps =
+                    "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_empty;\n"
+                        <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_full WITH NO DATA;\n"
+                        <> "REFRESH MATERIALIZED VIEW mv_empty;\n"
+                        <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_empty;\n"
+                        <> "REFRESH MATERIALIZED VIEW mv_full WITH NO DATA;\n"
+                        <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_full;\n"
+                        <> "REFRESH MATERIALIZED VIEW CONCURRENTLY ext_mv;\n"
+            pInit <- parseOrFail PostgreSQL mvInit
+            pOps <- parseOrFail PostgreSQL mvOps
+            let mvReport =
+                    analyzeStaticRisksMulti
+                        PostgreSQL
+                        (parsedInitialSession pInit)
+                        [ MigrationFile "001_mv.sql" mvInit (parsedUnits pInit) False
+                        , MigrationFile "002_refresh.sql" mvOps (parsedUnits pOps) True
+                        ]
+            case lintFindings mvReport of
+                [f1, f2, f3] -> do
+                    assertEqual
+                        "all 3 invalid-concurrent-refresh"
+                        (replicate 3 "invalid-concurrent-refresh")
+                        (map findingCode [f1, f2, f3])
+                    assertEqual
+                        "flagged statements are #1, #2, #6"
+                        [1, 2, 6]
+                        (map (locStatement . findingLocation) [f1, f2, f3])
+                    assertBool
+                        "f1 cites cross-file CREATE WITH NO DATA"
+                        ("001_mv.sql:#2" `T.isInfixOf` findingMessage f1)
+                    assertBool
+                        "f2 cites WITH NO DATA conflict"
+                        ("cannot be used with WITH NO DATA" `T.isInfixOf` findingMessage f2)
+                    assertBool "f3 cites local REFRESH WITH NO DATA #5" ("#5" `T.isInfixOf` findingMessage f3)
+                    assertEqual "f3 related local statement" [5] (findingRelatedStatements f3)
+                other -> assertFailure ("expected 3 invalid-concurrent-refresh findings, got " ++ show other)
+        , testCase
+            "lint reports live dependents for TRUNCATE FK, DROP SCHEMA, DROP SEQUENCE, DROP TYPE, and DROP DOMAIN"
+            $ do
+                -- 1. TRUNCATE FK restrict, co-truncated pair, and transitive CASCADE.
+                let truncFkSQL =
+                        "CREATE TABLE gp (id INT PRIMARY KEY);\n"
+                            <> "CREATE TABLE parent (id INT PRIMARY KEY, gp_id INT REFERENCES gp(id));\n"
+                            <> "CREATE TABLE child (id INT PRIMARY KEY, p_id INT CONSTRAINT fk_cp REFERENCES parent(id));\n"
+                            <> "TRUNCATE parent;\n"
+                            <> "TRUNCATE parent, child;\n"
+                            <> "TRUNCATE gp CASCADE;\n"
+                pTruncFk <- parseOrFail PostgreSQL truncFkSQL
+                let truncFkReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pTruncFk)
+                            [MigrationFile "trunc_fk.sql" truncFkSQL (parsedUnits pTruncFk) True]
+                case lintFindings truncFkReport of
+                    [restrictF, jointF, cascadeF] -> do
+                        assertEqual "restrict TRUNCATE warns" SeverityWarning (findingSeverity restrictF)
+                        assertEqual
+                            "restrict TRUNCATE lists child FK"
+                            [DependentObject DepForeignKey "public.child.fk_cp"]
+                            (findingDependents restrictF)
+                        assertEqual "co-truncated TRUNCATE stays info" SeverityInfo (findingSeverity jointF)
+                        assertEqual "co-truncated TRUNCATE targets merged" ["parent", "child"] (findingTargets jointF)
+                        assertEqual "co-truncated TRUNCATE has no unmentioned FK dependents" [] (findingDependents jointF)
+                        assertEqual "CASCADE TRUNCATE warns" SeverityWarning (findingSeverity cascadeF)
+                        assertEqual
+                            "CASCADE TRUNCATE transitively lists cascaded tables"
+                            [DependentObject DepTable "public.child", DependentObject DepTable "public.parent"]
+                            (findingDependents cascadeF)
+                    other -> assertFailure ("expected 3 TRUNCATE FK findings, got " ++ show other)
+
+                -- MySQL SET FOREIGN_KEY_CHECKS = 0 suppresses TRUNCATE FK conflict.
+                let myFkOff =
+                        "CREATE TABLE p (id INT PRIMARY KEY);\n"
+                            <> "CREATE TABLE c (id INT, p_id INT, FOREIGN KEY (p_id) REFERENCES p(id));\n"
+                            <> "SET FOREIGN_KEY_CHECKS = 0;\n"
+                            <> "TRUNCATE TABLE p;\n"
+                pMyFkOff <- parseOrFail MySQL myFkOff
+                let myFkOffReport =
+                        analyzeStaticRisksMulti
+                            MySQL
+                            (parsedInitialSession pMyFkOff)
+                            [MigrationFile "my_fk.sql" myFkOff (parsedUnits pMyFkOff) True]
+                case lintFindings myFkOffReport of
+                    [f] -> assertEqual "FOREIGN_KEY_CHECKS=0 omits FK dependents" [] (findingDependents f)
+                    other -> assertFailure ("expected 1 MySQL TRUNCATE finding, got " ++ show other)
+
+                -- 2. DROP SCHEMA live contents + external dependents vs empty schema.
+                let schemaSQL =
+                        "CREATE SCHEMA app;\n"
+                            <> "CREATE SCHEMA empty_s;\n"
+                            <> "CREATE TYPE app.mood AS ENUM ('ok');\n"
+                            <> "CREATE DOMAIN app.email AS TEXT;\n"
+                            <> "CREATE SEQUENCE app.s_id;\n"
+                            <> "CREATE TABLE app.users (id INT PRIMARY KEY, m app.mood, e app.email);\n"
+                            <> "CREATE VIEW app.v_users AS SELECT id FROM app.users;\n"
+                            <> "CREATE TABLE public.orders (id INT, user_id INT CONSTRAINT fk_u REFERENCES app.users(id));\n"
+                            <> "DROP SCHEMA app;\n"
+                            <> "DROP SCHEMA empty_s;\n"
+                pSch <- parseOrFail PostgreSQL schemaSQL
+                let schReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pSch)
+                            [MigrationFile "sch.sql" schemaSQL (parsedUnits pSch) True]
+                case lintFindings schReport of
+                    [appDrop, emptyDrop] -> do
+                        assertEqual "nonempty DROP SCHEMA warns" SeverityWarning (findingSeverity appDrop)
+                        let deps = Set.fromList (findingDependents appDrop)
+                        assertBool "lists schema table" (Set.member (DependentObject DepTable "app.users") deps)
+                        assertBool "lists schema view" (Set.member (DependentObject DepView "app.v_users") deps)
+                        assertBool "lists schema sequence" (Set.member (DependentObject DepSequence "app.s_id") deps)
+                        assertBool "lists schema type" (Set.member (DependentObject DepType "app.mood") deps)
+                        assertBool "lists schema domain" (Set.member (DependentObject DepDomain "app.email") deps)
+                        assertBool
+                            "lists external FK"
+                            (Set.member (DependentObject DepForeignKey "public.orders.fk_u") deps)
+                        assertEqual "empty DROP SCHEMA stays info" SeverityInfo (findingSeverity emptyDrop)
+                        assertEqual "empty DROP SCHEMA has no dependents" [] (findingDependents emptyDrop)
+                    other -> assertFailure ("expected 2 DROP SCHEMA findings, got " ++ show other)
+
+                -- 3. DROP SEQUENCE bound default owners (PostgreSQL + DuckDB).
+                let pgSeqSQL =
+                        "CREATE SEQUENCE s1;\n"
+                            <> "CREATE SEQUENCE s2;\n"
+                            <> "CREATE SEQUENCE s_unused;\n"
+                            <> "CREATE TABLE t1 (id INT DEFAULT nextval('s1'));\n"
+                            <> "CREATE TABLE t2 (id INT DEFAULT nextval('s2'::regclass));\n"
+                            <> "DROP SEQUENCE s1;\n"
+                            <> "DROP SEQUENCE s2;\n"
+                            <> "DROP SEQUENCE s_unused;\n"
+                pPgSeq <- parseOrFail PostgreSQL pgSeqSQL
+                let pgSeqReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pPgSeq)
+                            [MigrationFile "pg_seq.sql" pgSeqSQL (parsedUnits pPgSeq) True]
+                case lintFindings pgSeqReport of
+                    [d1, d2, dUnused] -> do
+                        assertEqual "s1 lists t1" [DependentObject DepTable "public.t1"] (findingDependents d1)
+                        assertEqual "s2 lists t2" [DependentObject DepTable "public.t2"] (findingDependents d2)
+                        assertEqual "s_unused stays info" SeverityInfo (findingSeverity dUnused)
+                        assertEqual "s_unused has no dependents" [] (findingDependents dUnused)
+                    other -> assertFailure ("expected 3 PG DROP SEQUENCE findings, got " ++ show other)
+
+                let duckSeqSQL =
+                        "CREATE SEQUENCE s_duck;\n"
+                            <> "CREATE TABLE t_duck (id INT DEFAULT nextval('s_duck'));\n"
+                            <> "DROP SEQUENCE s_duck;\n"
+                pDuckSeq <- parseOrFail DuckDB duckSeqSQL
+                let duckSeqReport =
+                        analyzeStaticRisksMulti
+                            DuckDB
+                            (parsedInitialSession pDuckSeq)
+                            [MigrationFile "duck_seq.sql" duckSeqSQL (parsedUnits pDuckSeq) True]
+                case lintFindings duckSeqReport of
+                    [dDuck] ->
+                        assertEqual
+                            "DuckDB DROP SEQUENCE lists bound table"
+                            [DependentObject DepTable "main.t_duck"]
+                            (findingDependents dDuck)
+                    other -> assertFailure ("expected 1 DuckDB DROP SEQUENCE finding, got " ++ show other)
+
+                -- 4. DROP TYPE and DROP DOMAIN dependents (including PG DROP TYPE on domain).
+                let pgTypeSQL =
+                        "CREATE TYPE mood AS ENUM ('ok', 'sad');\n"
+                            <> "CREATE DOMAIN d_mood AS mood;\n"
+                            <> "CREATE TABLE t_m (m mood, dm d_mood);\n"
+                            <> "DROP TYPE mood;\n"
+                            <> "DROP DOMAIN d_mood;\n"
+                            <> "DROP TYPE d_mood;\n"
+                pPgType <- parseOrFail PostgreSQL pgTypeSQL
+                let pgTypeReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pPgType)
+                            [MigrationFile "pg_type.sql" pgTypeSQL (parsedUnits pPgType) True]
+                case lintFindings pgTypeReport of
+                    [dropMood, dropDom, dropDomViaType] -> do
+                        assertEqual
+                            "DROP TYPE mood lists dependent domain and table"
+                            [DependentObject DepTable "public.t_m", DependentObject DepDomain "public.d_mood"]
+                            (findingDependents dropMood)
+                        assertEqual
+                            "DROP DOMAIN d_mood lists dependent table"
+                            [DependentObject DepTable "public.t_m"]
+                            (findingDependents dropDom)
+                        assertEqual
+                            "PG DROP TYPE on domain lists dependent table"
+                            [DependentObject DepTable "public.t_m"]
+                            (findingDependents dropDomViaType)
+                    other -> assertFailure ("expected 3 PG type/domain findings, got " ++ show other)
+        , testCase "lint detects same-sequence use-after-drop and use-after-rename with zero false positives" $ do
+            -- 1. Cross-file DROP TABLE followed by SELECT / INSERT / ALTER.
+            let m1 = "CREATE TABLE users (id INT PRIMARY KEY, email TEXT);\n"
+                m2 = "DROP TABLE users;\n"
+                m3 =
+                    "SELECT id FROM users;\n"
+                        <> "INSERT INTO users (id) VALUES (1);\n"
+                        <> "ALTER TABLE users ADD COLUMN age INT;\n"
+            pm1 <- parseOrFail PostgreSQL m1
+            pm2 <- parseOrFail PostgreSQL m2
+            pm3 <- parseOrFail PostgreSQL m3
+            let dropRefReport =
+                    analyzeStaticRisksMulti
+                        PostgreSQL
+                        (parsedInitialSession pm1)
+                        [ MigrationFile "001_schema.sql" m1 (parsedUnits pm1) False
+                        , MigrationFile "002_drop.sql" m2 (parsedUnits pm2) False
+                        , MigrationFile "003_use.sql" m3 (parsedUnits pm3) True
+                        ]
+                dropRefs = filter ((== "dropped-object-reference") . findingCode) (lintFindings dropRefReport)
+            assertEqual
+                "all 3 post-drop statements flagged"
+                [1, 2, 3]
+                (map (locStatement . findingLocation) dropRefs)
+            assertBool
+                "cross-file drop ref cites 002_drop.sql:#1"
+                (all (("002_drop.sql:#1" `T.isInfixOf`) . findingMessage) dropRefs)
+
+            -- 2. RENAME TABLE and RENAME COLUMN + external DROP/RENAME + DROP COLUMN across DML/DDL.
+            let renameAndColSQL =
+                    "CREATE TABLE legacy (id INT);\n"
+                        <> "ALTER TABLE legacy RENAME TO accounts;\n"
+                        <> "SELECT * FROM legacy;\n"
+                        <> "CREATE TABLE orders (id INT, user_id INT, email TEXT, old_note TEXT);\n"
+                        <> "ALTER TABLE orders DROP COLUMN email;\n"
+                        <> "ALTER TABLE orders RENAME COLUMN old_note TO note;\n"
+                        <> "SELECT email FROM orders;\n"
+                        <> "SELECT o.email FROM orders o JOIN accounts a ON o.user_id = a.id;\n"
+                        <> "UPDATE orders SET email = 'x';\n"
+                        <> "UPDATE orders SET id = 1 WHERE email = 'x';\n"
+                        <> "DELETE FROM orders WHERE email = 'x';\n"
+                        <> "INSERT INTO orders (email) VALUES ('x');\n"
+                        <> "CREATE INDEX idx_e ON orders (email);\n"
+                        <> "ALTER TABLE orders ALTER COLUMN email SET NOT NULL;\n"
+                        <> "SELECT old_note FROM orders;\n"
+                        <> "DROP TABLE ext_legacy;\n"
+                        <> "SELECT * FROM ext_legacy;\n"
+                        <> "ALTER TABLE ext_a RENAME TO ext_b;\n"
+                        <> "SELECT * FROM ext_a;\n"
+                        <> "CREATE TYPE mood AS ENUM ('ok');\n"
+                        <> "CREATE TABLE moods (id INT, m mood);\n"
+                        <> "DROP TYPE mood CASCADE;\n"
+                        <> "SELECT m FROM moods;\n"
+            pRC <- parseOrFail PostgreSQL renameAndColSQL
+            let rcReport =
+                    analyzeStaticRisksMulti
+                        PostgreSQL
+                        (parsedInitialSession pRC)
+                        [MigrationFile "rc.sql" renameAndColSQL (parsedUnits pRC) True]
+                rcRefs = filter ((== "dropped-object-reference") . findingCode) (lintFindings rcReport)
+            assertEqual
+                "every dropped/renamed relation and column use is flagged"
+                [3, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 23]
+                (map (locStatement . findingLocation) rcRefs)
+            assertBool
+                "relation rename message includes destination"
+                (any (("renamed to public.accounts at #2" `T.isInfixOf`) . findingMessage) rcRefs)
+            assertBool
+                "column rename message includes destination"
+                (any (("renamed to note at #6" `T.isInfixOf`) . findingMessage) rcRefs)
+
+            -- 3. Zero false positives matrix.
+            let cleanMatrixSQL =
+                    "CREATE TABLE users (id INT, email TEXT);\n"
+                        <> "DROP TABLE users;\n"
+                        <> "DROP TABLE IF EXISTS users;\n"
+                        <> "ALTER TABLE IF EXISTS users ADD COLUMN x INT;\n"
+                        <> "CREATE TABLE users (id INT, email TEXT);\n"
+                        <> "SELECT id, email FROM users;\n"
+                        <> "ALTER TABLE users DROP COLUMN email;\n"
+                        <> "ALTER TABLE users DROP COLUMN IF EXISTS email;\n"
+                        <> "ALTER TABLE users ADD COLUMN email TEXT;\n"
+                        <> "SELECT email FROM users;\n"
+                        <> "BEGIN;\n"
+                        <> "DROP TABLE users;\n"
+                        <> "ROLLBACK;\n"
+                        <> "SELECT id FROM users;\n"
+                        <> "BEGIN;\n"
+                        <> "ALTER TABLE users DROP COLUMN email;\n"
+                        <> "ROLLBACK;\n"
+                        <> "SELECT email FROM users;\n"
+                        <> "CREATE TEMP TABLE ext_t (id INT);\n"
+                        <> "DROP TABLE ext_t;\n"
+                        <> "SELECT id FROM ext_t;\n"
+                        <> "SELECT a, b FROM never_defined_tbl;\n"
+                        <> "CREATE TABLE t1 (id INT, x INT);\n"
+                        <> "CREATE TABLE t2 (id INT, x INT);\n"
+                        <> "ALTER TABLE t1 DROP COLUMN x;\n"
+                        <> "SELECT x FROM t1 JOIN t2 ON t1.id = t2.id;\n"
+                        <> "SELECT id AS x FROM t1 ORDER BY x;\n"
+                        <> "DROP TABLE t2;\n"
+                        <> "WITH t2 AS (SELECT 1 AS x) SELECT x FROM t2;\n"
+                        <> "ALTER TABLE t1 ADD COLUMN x INT, ALTER COLUMN x SET NOT NULL;\n"
+                        <> "SELECT x FROM t1;\n"
+            pCleanM <- parseOrFail PostgreSQL cleanMatrixSQL
+            let cleanMReport =
+                    analyzeStaticRisksMulti
+                        PostgreSQL
+                        (parsedInitialSession pCleanM)
+                        [MigrationFile "clean_matrix.sql" cleanMatrixSQL (parsedUnits pCleanM) True]
+            assertEqual
+                "zero dropped-object-reference false positives across all clean patterns"
+                []
+                (filter ((== "dropped-object-reference") . findingCode) (lintFindings cleanMReport))
+
+            -- MySQL atomic RENAME TABLE swap reusing a previously dropped temp table name.
+            let mysqlSwapSQL =
+                    "CREATE TABLE a (id INT);\n"
+                        <> "CREATE TABLE b (id INT);\n"
+                        <> "CREATE TABLE t_swap (id INT);\n"
+                        <> "DROP TABLE t_swap;\n"
+                        <> "RENAME TABLE a TO t_swap, b TO a, t_swap TO b;\n"
+            pSwap <- parseOrFail MySQL mysqlSwapSQL
+            let swapReport =
+                    analyzeStaticRisksMulti
+                        MySQL
+                        (parsedInitialSession pSwap)
+                        [MigrationFile "swap.sql" mysqlSwapSQL (parsedUnits pSwap) True]
+            assertEqual
+                "MySQL RENAME TABLE swap has zero dropped-object-reference false positives"
+                []
+                (filter ((== "dropped-object-reference") . findingCode) (lintFindings swapReport))
+        , testCase
+            "lint handles multi-schema resolution, aliases, opaque DDL, PG DROP DATABASE, altered defaults, and cascades"
+            $ do
+                -- 1. Multi-schema search_path, SQLite ATTACH, and DuckDB USE fallback do not false-positive.
+                let pgSearchPathSQL =
+                        "CREATE SCHEMA app;\n"
+                            <> "SET search_path = app, public;\n"
+                            <> "CREATE TABLE app.users (id INT);\n"
+                            <> "DROP TABLE app.users;\n"
+                            <> "SELECT * FROM users;\n"
+                            <> "SELECT * FROM app.users;\n"
+                pPgSp <- parseOrFail PostgreSQL pgSearchPathSQL
+                let pgSpRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    PostgreSQL
+                                    (parsedInitialSession pPgSp)
+                                    [MigrationFile "sp.sql" pgSearchPathSQL (parsedUnits pPgSp) True]
+                assertEqual
+                    "PG search_path skips unqualified fallback, flags explicit app.users"
+                    [6]
+                    (map (locStatement . findingLocation) pgSpRefs)
+
+                let sqliteAttachSQL =
+                        "ATTACH DATABASE ':memory:' AS aux;\n"
+                            <> "CREATE TABLE main.t (id INT);\n"
+                            <> "DROP TABLE main.t;\n"
+                            <> "SELECT * FROM t;\n"
+                pSqAtt <- parseOrFail SQLite sqliteAttachSQL
+                let sqAttRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    SQLite
+                                    (parsedInitialSession pSqAtt)
+                                    [MigrationFile "sq_att.sql" sqliteAttachSQL (parsedUnits pSqAtt) True]
+                assertEqual "SQLite ATTACH suppresses unqualified fallback" [] sqAttRefs
+
+                let duckUseSQL =
+                        "CREATE SCHEMA s1;\n"
+                            <> "USE s1;\n"
+                            <> "CREATE TABLE s1.t (id INT);\n"
+                            <> "DROP TABLE s1.t;\n"
+                            <> "SELECT * FROM t;\n"
+                pDuckUse <- parseOrFail DuckDB duckUseSQL
+                let duckUseRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    DuckDB
+                                    (parsedInitialSession pDuckUse)
+                                    [MigrationFile "duck_use.sql" duckUseSQL (parsedUnits pDuckUse) True]
+                assertEqual "DuckDB USE s1 suppresses unqualified fallback to main" [] duckUseRefs
+
+                -- 2. Alias column lists, 3-way JOIN USING, unaliased subquery/SRF, AliasGroup, and CTE shadowing.
+                let scopeCleanPgSQL =
+                        "CREATE TABLE t (id INT, old_col TEXT, unnest INT);\n"
+                            <> "CREATE TABLE a (id INT, k INT, x INT);\n"
+                            <> "CREATE TABLE b (id INT, k INT, x INT);\n"
+                            <> "CREATE TABLE c (id INT, k INT);\n"
+                            <> "ALTER TABLE t DROP COLUMN old_col;\n"
+                            <> "ALTER TABLE t DROP COLUMN unnest;\n"
+                            <> "ALTER TABLE a DROP COLUMN k;\n"
+                            <> "ALTER TABLE a DROP COLUMN x;\n"
+                            <> "SELECT u.old_col FROM t AS u(old_col);\n"
+                            <> "SELECT old_col FROM t AS u(old_col);\n"
+                            <> "SELECT u.old_col FROM t AS u(old_col), t;\n"
+                            <> "SELECT * FROM a JOIN b ON a.id = b.id JOIN c USING (k);\n"
+                            <> "SELECT unnest FROM t, unnest(ARRAY[1, 2]);\n"
+                            <> "WITH cte AS (SELECT id, x FROM b) SELECT g.x FROM (a JOIN cte ON a.id = cte.id) AS g;\n"
+                            <> "SELECT (WITH a AS (SELECT 1 AS x) SELECT a.x FROM a) FROM a;\n"
+                pScPg <- parseOrFail PostgreSQL scopeCleanPgSQL
+                let scPgRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    PostgreSQL
+                                    (parsedInitialSession pScPg)
+                                    [MigrationFile "scope_clean.sql" scopeCleanPgSQL (parsedUnits pScPg) True]
+                assertEqual
+                    "zero false positives on alias lists, 3-way USING, SRF, AliasGroup, CTE shadow"
+                    []
+                    scPgRefs
+
+                -- 2-way bare JOIN USING still catches dropped join key, and EXPLAIN INSERT catches dropped source col.
+                let scopeCatchPgSQL =
+                        "CREATE TABLE a (id INT, k INT);\n"
+                            <> "CREATE TABLE c (id INT, k INT);\n"
+                            <> "CREATE TABLE dst (id INT);\n"
+                            <> "ALTER TABLE a DROP COLUMN k;\n"
+                            <> "SELECT * FROM a JOIN c USING (k);\n"
+                            <> "EXPLAIN INSERT INTO dst SELECT k FROM a;\n"
+                pScCatch <- parseOrFail PostgreSQL scopeCatchPgSQL
+                let scCatchRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    PostgreSQL
+                                    (parsedInitialSession pScCatch)
+                                    [MigrationFile "scope_catch.sql" scopeCatchPgSQL (parsedUnits pScCatch) True]
+                assertEqual
+                    "2-way USING and EXPLAIN INSERT catch dropped column"
+                    [5, 6]
+                    (map (locStatement . findingLocation) scCatchRefs)
+
+                -- SQLite unaliased subquery and rowid/oid unmasking.
+                let sqliteCleanSQL =
+                        "CREATE TABLE t (id INT, x INT, oid TEXT);\n"
+                            <> "CREATE TABLE s (x INT);\n"
+                            <> "ALTER TABLE t DROP COLUMN x;\n"
+                            <> "ALTER TABLE t DROP COLUMN oid;\n"
+                            <> "SELECT x FROM t, (SELECT x FROM s);\n"
+                            <> "SELECT oid FROM t;\n"
+                pSqCl <- parseOrFail SQLite sqliteCleanSQL
+                let sqClRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    SQLite
+                                    (parsedInitialSession pSqCl)
+                                    [MigrationFile "sq_clean.sql" sqliteCleanSQL (parsedUnits pSqCl) True]
+                assertEqual "SQLite unaliased subquery and implicit oid unmasking are clean" [] sqClRefs
+
+                -- 3. ALTER TABLE IF EXISTS RENAME / ATTACH PARTITION, PG DROP DATABASE, altered PG sequence default.
+                let pgEdgeSQL =
+                        "CREATE TABLE users (id INT, legacy TEXT);\n"
+                            <> "CREATE TABLE p (id INT) PARTITION BY RANGE (id);\n"
+                            <> "CREATE TABLE c (id INT);\n"
+                            <> "DROP TABLE users;\n"
+                            <> "DROP TABLE p;\n"
+                            <> "ALTER TABLE IF EXISTS users RENAME TO accounts;\n"
+                            <> "ALTER TABLE IF EXISTS users RENAME COLUMN legacy TO note;\n"
+                            <> "ALTER TABLE IF EXISTS p ATTACH PARTITION c FOR VALUES FROM (1) TO (10);\n"
+                            <> "CREATE TABLE public.live_tbl (id INT);\n"
+                            <> "DROP DATABASE public;\n"
+                            <> "CREATE SEQUENCE s1;\n"
+                            <> "CREATE TABLE t_seq (id INT DEFAULT nextval('s1'));\n"
+                            <> "ALTER TABLE t_seq ALTER COLUMN id SET DEFAULT 0;\n"
+                            <> "DROP SEQUENCE s1;\n"
+                pPgEdge <- parseOrFail PostgreSQL pgEdgeSQL
+                let pgEdgeReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pPgEdge)
+                            [MigrationFile "pg_edge.sql" pgEdgeSQL (parsedUnits pPgEdge) True]
+                assertEqual
+                    "IF EXISTS RENAME and ATTACH PARTITION do not trigger dropped-object-reference"
+                    []
+                    (filter ((== "dropped-object-reference") . findingCode) (lintFindings pgEdgeReport))
+                let dropDbFindings = filter ((== 10) . locStatement . findingLocation) (lintFindings pgEdgeReport)
+                    dropSeqFindings = filter ((== 14) . locStatement . findingLocation) (lintFindings pgEdgeReport)
+                assertEqual
+                    "PG DROP DATABASE public has no schema dependents"
+                    [[]]
+                    (map findingDependents dropDbFindings)
+                assertEqual
+                    "PG DROP SEQUENCE after SET DEFAULT 0 has no dependents"
+                    [[]]
+                    (map findingDependents dropSeqFindings)
+
+                -- 4. Opaque DDL invalidation: PG DO block (dropped table + MV population), SET SCHEMA, ClickHouse ATTACH/EXCHANGE.
+                let pgOpaqueSQL =
+                        "CREATE TABLE t (id INT);\n"
+                            <> "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WITH NO DATA;\n"
+                            <> "DROP TABLE t;\n"
+                            <> "DO $$ BEGIN EXECUTE 'CREATE TABLE t (id INT)'; END $$;\n"
+                            <> "SELECT id FROM t;\n"
+                            <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;\n"
+                            <> "CREATE SCHEMA s2;\n"
+                            <> "CREATE TABLE s2.m (id INT);\n"
+                            <> "DROP TABLE s2.m;\n"
+                            <> "CREATE TABLE public.m (id INT);\n"
+                            <> "ALTER TABLE public.m SET SCHEMA s2;\n"
+                            <> "SELECT id FROM s2.m;\n"
+                pPgOp <- parseOrFail PostgreSQL pgOpaqueSQL
+                let pgOpFindings =
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pPgOp)
+                                [MigrationFile "pg_opaque.sql" pgOpaqueSQL (parsedUnits pPgOp) True]
+                assertEqual
+                    "DO and SET SCHEMA clear dropped-object-reference and unpopulated-MV certainty"
+                    []
+                    ( filter
+                        (\f -> findingCode f `elem` ["dropped-object-reference", "invalid-concurrent-refresh"])
+                        pgOpFindings
+                    )
+
+                let chOpaqueSQL =
+                        "CREATE TABLE t (id Int32) ENGINE = MergeTree ORDER BY id;\n"
+                            <> "DROP TABLE t;\n"
+                            <> "ATTACH TABLE t (id Int32) ENGINE = MergeTree ORDER BY id;\n"
+                            <> "SELECT id FROM t;\n"
+                            <> "CREATE TABLE a (id Int32, x Int32) ENGINE = MergeTree ORDER BY id;\n"
+                            <> "CREATE TABLE b (id Int32, x Int32) ENGINE = MergeTree ORDER BY id;\n"
+                            <> "ALTER TABLE a DROP COLUMN x;\n"
+                            <> "EXCHANGE TABLES a AND b;\n"
+                            <> "SELECT x FROM a;\n"
+                pChOp <- parseOrFail ClickHouse chOpaqueSQL
+                let chOpRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    ClickHouse
+                                    (parsedInitialSession pChOp)
+                                    [MigrationFile "ch_opaque.sql" chOpaqueSQL (parsedUnits pChOp) True]
+                assertEqual "ClickHouse ATTACH TABLE and EXCHANGE TABLES have zero false positives" [] chOpRefs
+
+                -- 5. MySQL multi-action ALTER TABLE and mixed-qualification RENAME TABLE swap.
+                let myMultiSQL =
+                        "USE app;\n"
+                            <> "CREATE TABLE t (id INT, a INT, b INT);\n"
+                            <> "ALTER TABLE t DROP COLUMN a;\n"
+                            <> "ALTER TABLE t ADD COLUMN a INT, RENAME COLUMN a TO a2;\n"
+                            <> "ALTER TABLE t RENAME COLUMN b TO a, MODIFY COLUMN a BIGINT;\n"
+                            <> "CREATE TABLE x (id INT);\n"
+                            <> "CREATE TABLE y (id INT);\n"
+                            <> "CREATE TABLE t_swap (id INT);\n"
+                            <> "DROP TABLE t_swap;\n"
+                            <> "RENAME TABLE x TO app.t_swap, y TO x, t_swap TO y;\n"
+                pMyMulti <- parseOrFail MySQL myMultiSQL
+                let myMultiRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    MySQL
+                                    (parsedInitialSession pMyMulti)
+                                    [MigrationFile "my_multi.sql" myMultiSQL (parsedUnits pMyMulti) True]
+                assertEqual "MySQL multi-action ALTER and qualified RENAME swap are clean" [] myMultiRefs
+
+                let mariaIfExistsMultiSQL =
+                        "CREATE TABLE t (id INT, a INT);\n"
+                            <> "ALTER TABLE t DROP COLUMN a;\n"
+                            <> "ALTER TABLE IF EXISTS t ADD COLUMN a INT, RENAME COLUMN a TO a2;\n"
+                pMariaMulti <- parseOrFail MariaDB mariaIfExistsMultiSQL
+                let mariaMultiRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    MariaDB
+                                    (parsedInitialSession pMariaMulti)
+                                    [MigrationFile "maria_multi.sql" mariaIfExistsMultiSQL (parsedUnits pMariaMulti) True]
+                assertEqual "MariaDB ALTER TABLE IF EXISTS ADD+RENAME on live table is clean" [] mariaMultiRefs
+
+                -- 6. CREATE TABLE LIKE dropped_t, DROP COLUMN CASCADE views, multi-target DROP SCHEMA, MV ROLLBACK.
+                let mediumChecksSQL =
+                        "CREATE TABLE tpl (id INT);\n"
+                            <> "DROP TABLE tpl;\n"
+                            <> "CREATE TABLE copy_t (LIKE tpl);\n"
+                            <> "CREATE TABLE base (id INT, x INT);\n"
+                            <> "CREATE VIEW v_base AS SELECT id, x FROM base;\n"
+                            <> "ALTER TABLE base DROP COLUMN x CASCADE;\n"
+                            <> "SELECT * FROM v_base;\n"
+                            <> "CREATE SCHEMA s1;\n"
+                            <> "CREATE SCHEMA s2;\n"
+                            <> "CREATE TABLE s1.p (id INT PRIMARY KEY);\n"
+                            <> "CREATE TABLE s2.c (id INT, p_id INT CONSTRAINT fk_p REFERENCES s1.p(id));\n"
+                            <> "DROP SCHEMA s1, s2 CASCADE;\n"
+                            <> "CREATE TABLE mv_src (id INT);\n"
+                            <> "CREATE MATERIALIZED VIEW mv_rb AS SELECT id FROM mv_src WITH DATA;\n"
+                            <> "BEGIN;\n"
+                            <> "REFRESH MATERIALIZED VIEW mv_rb WITH NO DATA;\n"
+                            <> "ROLLBACK;\n"
+                            <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_rb;\n"
+                            <> "CREATE MATERIALIZED VIEW mv_sp AS SELECT id FROM mv_src WITH NO DATA;\n"
+                            <> "BEGIN;\n"
+                            <> "SAVEPOINT sp1;\n"
+                            <> "REFRESH MATERIALIZED VIEW mv_sp;\n"
+                            <> "ROLLBACK TO SAVEPOINT sp1;\n"
+                            <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_sp;\n"
+                            <> "COMMIT;\n"
+                pMed <- parseOrFail PostgreSQL mediumChecksSQL
+                let medReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pMed)
+                            [MigrationFile "med.sql" mediumChecksSQL (parsedUnits pMed) True]
+                    medDropped = filter ((== "dropped-object-reference") . findingCode) (lintFindings medReport)
+                    medRefresh = filter ((== "invalid-concurrent-refresh") . findingCode) (lintFindings medReport)
+                    medSchema = filter ((== 12) . locStatement . findingLocation) (lintFindings medReport)
+                assertEqual
+                    "LIKE dropped_t (#3) and CASCADE-dropped view (#7) flagged"
+                    [3, 7]
+                    (map (locStatement . findingLocation) medDropped)
+                assertEqual
+                    "ROLLBACK keeps mv_rb populated; ROLLBACK TO SAVEPOINT keeps mv_sp unpopulated (#24)"
+                    [24]
+                    (map (locStatement . findingLocation) medRefresh)
+                assertEqual
+                    "multi-target DROP SCHEMA s1, s2 omits redundant cross-schema FK"
+                    [[DependentObject DepTable "s1.p", DependentObject DepTable "s2.c"]]
+                    (map findingDependents medSchema)
+        , testCase
+            "lint handles set-op ORDER BY, lambdas, list comprehensions, struct keys, REINDEX options, and SQLite UNIQUE drops"
+            $ do
+                -- 1. Set-op ORDER BY resolves to left branch output, not right branch table; nested subquery still checked.
+                let unionSQL =
+                        "CREATE TABLE t (a INT, b INT);\n"
+                            <> "CREATE TABLE s (a INT, b INT);\n"
+                            <> "ALTER TABLE t DROP COLUMN b;\n"
+                            <> "SELECT b FROM s UNION SELECT a FROM t ORDER BY b;\n"
+                            <> "SELECT a FROM s UNION SELECT a FROM s ORDER BY (SELECT t.b FROM t);\n"
+                pUnion <- parseOrFail PostgreSQL unionSQL
+                let unionRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    PostgreSQL
+                                    (parsedInitialSession pUnion)
+                                    [MigrationFile "union.sql" unionSQL (parsedUnits pUnion) True]
+                assertEqual
+                    "set-op ORDER BY b is clean; ORDER BY subquery still catches t.b"
+                    [5]
+                    (map (locStatement . findingLocation) unionRefs)
+
+                -- 2. DuckDB lambda params, list comprehension var, and struct literal keys are shadowed/ignored.
+                let duckExprSQL =
+                        "CREATE TABLE t (arr INT[], a INT, b INT);\n"
+                            <> "ALTER TABLE t DROP COLUMN b;\n"
+                            <> "SELECT list_transform(arr, lambda b: b + 1) FROM t;\n"
+                            <> "SELECT list_transform(arr, b -> b + 1) FROM t;\n"
+                            <> "SELECT [b + 1 FOR b IN arr IF b > 0] FROM t;\n"
+                            <> "SELECT {b: a} FROM t;\n"
+                            <> "SELECT list_transform(arr, lambda x: x + b) FROM t;\n"
+                pDuckE <- parseOrFail DuckDB duckExprSQL
+                let duckERefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    DuckDB
+                                    (parsedInitialSession pDuckE)
+                                    [MigrationFile "duck_expr.sql" duckExprSQL (parsedUnits pDuckE) True]
+                assertEqual
+                    "DuckDB lambda/arrow/comprehension/struct keys are clean; unshadowed b (#7) caught"
+                    [7]
+                    (map (locStatement . findingLocation) duckERefs)
+
+                -- 3. ClickHouse lambda parameter shadowing.
+                let chLambdaSQL =
+                        "CREATE TABLE t (arr Array(Int32), b Int32) ENGINE = Memory;\n"
+                            <> "ALTER TABLE t DROP COLUMN b;\n"
+                            <> "SELECT arrayMap(b -> b + 1, arr) FROM t;\n"
+                pChL <- parseOrFail ClickHouse chLambdaSQL
+                let chLRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    ClickHouse
+                                    (parsedInitialSession pChL)
+                                    [MigrationFile "ch_lambda.sql" chLambdaSQL (parsedUnits pChL) True]
+                assertEqual "ClickHouse lambda param is shadowed" [] chLRefs
+
+                -- 4. PG REINDEX SCHEMA flagged inside BEGIN; REINDEX (CONCURRENTLY 'no') clean.
+                let pgRdxSQL =
+                        "BEGIN;\n"
+                            <> "REINDEX (CONCURRENTLY 'no') INDEX idx;\n"
+                            <> "REINDEX (CONCURRENTLY 'f') TABLE t;\n"
+                            <> "REINDEX SCHEMA app;\n"
+                            <> "COMMIT;\n"
+                pRdx <- parseOrFail PostgreSQL pgRdxSQL
+                let rdxTx =
+                        filter ((== "transaction-forbidden") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    PostgreSQL
+                                    (parsedInitialSession pRdx)
+                                    [MigrationFile "rdx2.sql" pgRdxSQL (parsedUnits pRdx) True]
+                assertEqual
+                    "REINDEX SCHEMA (#4) flagged; 'no'/'f' false options clean"
+                    [4]
+                    (map (locStatement . findingLocation) rdxTx)
+
+                -- 5. SQLite DROP COLUMN blocked by UNIQUE/PK/index does not mark column dropped.
+                let sqBlkSQL =
+                        "CREATE TABLE t (a INT PRIMARY KEY, b INT UNIQUE, c INT);\n"
+                            <> "CREATE INDEX idx_c ON t (c);\n"
+                            <> "ALTER TABLE t DROP COLUMN b;\n"
+                            <> "ALTER TABLE t DROP COLUMN c;\n"
+                            <> "SELECT b, c FROM t;\n"
+                pSqBlk <- parseOrFail SQLite sqBlkSQL
+                let sqBlkRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    SQLite
+                                    (parsedInitialSession pSqBlk)
+                                    [MigrationFile "sq_blk.sql" sqBlkSQL (parsedUnits pSqBlk) True]
+                assertEqual "SQLite blocked DROP COLUMN on UNIQUE/indexed columns stays clean" [] sqBlkRefs
+        , testCase
+            "lint handles DuckDB arrow lambdas and struct shadows, SQLite trigger/FK drops, MV IF NOT EXISTS, and TRUNCATE ONLY CASCADE"
+            $ do
+                -- 1. DuckDB arrow lambdas (constant body, parenthesized param, tuple params) and STRUCT column sharing table name.
+                let duckR3SQL =
+                        "CREATE TABLE t (a INT, x INT, y INT, t STRUCT(x INT));\n"
+                            <> "ALTER TABLE t DROP COLUMN x;\n"
+                            <> "ALTER TABLE t DROP COLUMN y;\n"
+                            <> "SELECT list_transform([1, 2, 3], x -> 1) FROM t;\n"
+                            <> "SELECT list_transform([1, 2, 3], x -> 'const') FROM t;\n"
+                            <> "SELECT list_transform([1, 2, 3], (x) -> x + 1) FROM t;\n"
+                            <> "SELECT list_reduce([1, 2, 3], (x, y) -> x + y) FROM t;\n"
+                            <> "SELECT t.x FROM t;\n"
+                            <> "SELECT x FROM t;\n"
+                pDuckR3 <- parseOrFail DuckDB duckR3SQL
+                let duckR3Refs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    DuckDB
+                                    (parsedInitialSession pDuckR3)
+                                    [MigrationFile "duck_r3.sql" duckR3SQL (parsedUnits pDuckR3) True]
+                assertEqual
+                    "DuckDB arrow lambdas & STRUCT shadow clean; unqualified x (#9) caught"
+                    [9]
+                    (map (locStatement . findingLocation) duckR3Refs)
+
+                -- 2. SQLite DROP COLUMN blocked by trigger or table-level FOREIGN KEY.
+                let sqR3SQL =
+                        "CREATE TABLE t (a INT, b INT);\n"
+                            <> "CREATE TABLE log (x INT);\n"
+                            <> "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (NEW.b); END;\n"
+                            <> "ALTER TABLE t DROP COLUMN b;\n"
+                            <> "SELECT b FROM t;\n"
+                            <> "CREATE TABLE p (id INT PRIMARY KEY);\n"
+                            <> "CREATE TABLE c (id INT, pid INT, FOREIGN KEY(pid) REFERENCES p(id));\n"
+                            <> "ALTER TABLE c DROP COLUMN pid;\n"
+                            <> "SELECT pid FROM c;\n"
+                pSqR3 <- parseOrFail SQLite sqR3SQL
+                let sqR3Refs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    SQLite
+                                    (parsedInitialSession pSqR3)
+                                    [MigrationFile "sq_r3.sql" sqR3SQL (parsedUnits pSqR3) True]
+                assertEqual "SQLite DROP COLUMN blocked by trigger/FK stays clean" [] sqR3Refs
+
+                -- 3. PG REINDEX double-quoted/whitespace false, MV IF NOT EXISTS WITH NO DATA, and TRUNCATE ONLY p CASCADE.
+                let pgR3SQL =
+                        "BEGIN;\n"
+                            <> "REINDEX (CONCURRENTLY \"false\") INDEX idx;\n"
+                            <> "REINDEX (CONCURRENTLY ' false ') INDEX idx;\n"
+                            <> "COMMIT;\n"
+                            <> "CREATE TABLE t (id INT);\n"
+                            <> "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM t WITH NO DATA;\n"
+                            <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;\n"
+                            <> "REFRESH MATERIALIZED VIEW mv WITH NO DATA;\n"
+                            <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;\n"
+                            <> "CREATE TABLE p (id INT PRIMARY KEY);\n"
+                            <> "CREATE TABLE ch () INHERITS (p);\n"
+                            <> "CREATE TABLE ref (id INT PRIMARY KEY, p_id INT REFERENCES p(id));\n"
+                            <> "TRUNCATE ONLY p CASCADE;\n"
+                pPgR3 <- parseOrFail PostgreSQL pgR3SQL
+                let pgR3Report =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pPgR3)
+                            [MigrationFile "pg_r3.sql" pgR3SQL (parsedUnits pPgR3) True]
+                    pgR3Tx = filter ((== "transaction-forbidden") . findingCode) (lintFindings pgR3Report)
+                    pgR3Mv = filter ((== "invalid-concurrent-refresh") . findingCode) (lintFindings pgR3Report)
+                    pgR3Trunc = filter ((== 13) . locStatement . findingLocation) (lintFindings pgR3Report)
+                assertEqual "REINDEX \"false\" / ' false ' are clean" [] pgR3Tx
+                assertEqual
+                    "MV IF NOT EXISTS clean (#7); explicit REFRESH WITH NO DATA (#9) caught"
+                    [9]
+                    (map (locStatement . findingLocation) pgR3Mv)
+                assertEqual
+                    "TRUNCATE ONLY p CASCADE omits inheritance child ch, keeps FK table ref"
+                    [[DependentObject DepTable "public.ref"]]
+                    (map findingDependents pgR3Trunc)
+        , testCase
+            "lint handles CTE shadowing of outer aliases, ClickHouse ARRAY JOIN aliases, and PG/DuckDB whole-row references"
+            $ do
+                -- 1. Inner unaliased CTE shadowing an outer aliased table across PG/SQLite/DuckDB/MySQL.
+                let cteAliasShadowSQL =
+                        "CREATE TABLE t (id INT, old_col INT);\n"
+                            <> "ALTER TABLE t DROP COLUMN old_col;\n"
+                            <> "SELECT (WITH s AS (SELECT 1 AS old_col) SELECT s.old_col FROM s) FROM t AS s;\n"
+                forM_ [PostgreSQL, SQLite, DuckDB, MySQL] $ \dialect -> do
+                    p <- parseOrFail dialect cteAliasShadowSQL
+                    let refs =
+                            filter ((== "dropped-object-reference") . findingCode) $
+                                lintFindings $
+                                    analyzeStaticRisksMulti
+                                        dialect
+                                        (parsedInitialSession p)
+                                        [MigrationFile "cte_shadow.sql" cteAliasShadowSQL (parsedUnits p) True]
+                    assertEqual ("CTE shadows outer alias in " ++ show dialect) [] refs
+
+                -- 2. ClickHouse ARRAY JOIN / LEFT ARRAY JOIN alias suppresses unqualified, keeps qualified t.old_col.
+                let chArrayJoinSQL =
+                        "CREATE TABLE t (id Int32, arr Array(Int32), old_col Int32) ENGINE = MergeTree ORDER BY id;\n"
+                            <> "ALTER TABLE t DROP COLUMN old_col;\n"
+                            <> "SELECT old_col FROM t ARRAY JOIN [1, 2, 3] AS old_col;\n"
+                            <> "SELECT old_col FROM t LEFT ARRAY JOIN t.arr AS old_col;\n"
+                            <> "SELECT id FROM t ARRAY JOIN [1, 2] AS old_col WHERE old_col > 0;\n"
+                            <> "SELECT t.old_col FROM t ARRAY JOIN [1, 2] AS old_col;\n"
+                pChAj <- parseOrFail ClickHouse chArrayJoinSQL
+                let chAjRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    ClickHouse
+                                    (parsedInitialSession pChAj)
+                                    [MigrationFile "ch_aj.sql" chArrayJoinSQL (parsedUnits pChAj) True]
+                assertEqual
+                    "ClickHouse ARRAY JOIN alias clean; qualified t.old_col (#6) caught"
+                    [6]
+                    (map (locStatement . findingLocation) chAjRefs)
+
+                -- 3. PG and DuckDB whole-row table/alias references stay clean; qualified x.x still caught.
+                let wholeRowSQL =
+                        "CREATE TABLE t (id INT, old_col INT, t INT);\n"
+                            <> "ALTER TABLE t DROP COLUMN old_col;\n"
+                            <> "ALTER TABLE t DROP COLUMN t;\n"
+                            <> "SELECT old_col FROM t AS old_col;\n"
+                            <> "SELECT t FROM t;\n"
+                            <> "SELECT old_col.old_col FROM t AS old_col;\n"
+                forM_ [PostgreSQL, DuckDB] $ \dialect -> do
+                    p <- parseOrFail dialect wholeRowSQL
+                    let refs =
+                            filter ((== "dropped-object-reference") . findingCode) $
+                                lintFindings $
+                                    analyzeStaticRisksMulti
+                                        dialect
+                                        (parsedInitialSession p)
+                                        [MigrationFile "whole_row.sql" wholeRowSQL (parsedUnits p) True]
+                    assertEqual
+                        ("whole-row refs clean, qualified x.x (#6) caught in " ++ show dialect)
+                        [6]
+                        (map (locStatement . findingLocation) refs)
+        , testCase
+            "lint handles SQLite file-backed ATTACH, table-level CHECK drop, PG bare SAVEPOINT, and colliding renames"
+            $ do
+                -- 1. SQLite file-backed ATTACH prevents unqualified dropped-object-reference false positives.
+                let sqFileAttachSQL =
+                        "CREATE TABLE t (x INT);\n"
+                            <> "ATTACH DATABASE 'aux.db' AS aux;\n"
+                            <> "DROP TABLE t;\n"
+                            <> "SELECT * FROM t;\n"
+                            <> "SELECT * FROM main.t;\n"
+                pSqFile <- parseOrFail SQLite sqFileAttachSQL
+                let sqFileRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    SQLite
+                                    (parsedInitialSession pSqFile)
+                                    [MigrationFile "sq_file_att.sql" sqFileAttachSQL (parsedUnits pSqFile) True]
+                assertEqual
+                    "SQLite file-backed ATTACH suppresses unqualified t, flags explicit main.t (#5)"
+                    [5]
+                    (map (locStatement . findingLocation) sqFileRefs)
+
+                -- 2. SQLite table-level CHECK prevents DROP COLUMN from marking column dropped.
+                let sqCheckSQL =
+                        "CREATE TABLE t (a INT, b INT, CHECK (a > 0));\n"
+                            <> "ALTER TABLE t DROP COLUMN a;\n"
+                            <> "SELECT a FROM t;\n"
+                pSqChk <- parseOrFail SQLite sqCheckSQL
+                let sqChkRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    SQLite
+                                    (parsedInitialSession pSqChk)
+                                    [MigrationFile "sq_chk.sql" sqCheckSQL (parsedUnits pSqChk) True]
+                assertEqual "SQLite DROP COLUMN blocked by CHECK stays clean" [] sqChkRefs
+
+                -- 3. PostgreSQL bare SAVEPOINT outside BEGIN does not trigger transaction-forbidden.
+                let pgBareSpSQL =
+                        "SAVEPOINT sp;\n"
+                            <> "CREATE INDEX CONCURRENTLY idx ON t (a);\n"
+                            <> "VACUUM;\n"
+                            <> "RELEASE sp;\n"
+                pPgSp <- parseOrFail PostgreSQL pgBareSpSQL
+                let pgSpTx =
+                        filter ((== "transaction-forbidden") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    PostgreSQL
+                                    (parsedInitialSession pPgSp)
+                                    [MigrationFile "pg_bare_sp.sql" pgBareSpSQL (parsedUnits pPgSp) True]
+                assertEqual "PG bare SAVEPOINT outside BEGIN does not flag transaction-forbidden" [] pgSpTx
+
+                -- 4. Colliding RENAME COLUMN / PG RENAME TABLE do not emit secondary dropped-object-reference.
+                let collideColSQL =
+                        "CREATE TABLE t (a INT, b INT);\n"
+                            <> "ALTER TABLE t RENAME COLUMN a TO b;\n"
+                            <> "SELECT a FROM t;\n"
+                forM_ [PostgreSQL, MySQL] $ \dialect -> do
+                    p <- parseOrFail dialect collideColSQL
+                    let refs =
+                            filter ((== "dropped-object-reference") . findingCode) $
+                                lintFindings $
+                                    analyzeStaticRisksMulti
+                                        dialect
+                                        (parsedInitialSession p)
+                                        [MigrationFile "collide_col.sql" collideColSQL (parsedUnits p) True]
+                    assertEqual ("colliding RENAME COLUMN stays clean in " ++ show dialect) [] refs
+
+                let collideTblSQL =
+                        "CREATE TABLE t (a INT);\n"
+                            <> "CREATE TABLE u (x INT);\n"
+                            <> "ALTER TABLE t RENAME TO u;\n"
+                            <> "SELECT * FROM t;\n"
+                pCT <- parseOrFail PostgreSQL collideTblSQL
+                let ctRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    PostgreSQL
+                                    (parsedInitialSession pCT)
+                                    [MigrationFile "collide_tbl.sql" collideTblSQL (parsedUnits pCT) True]
+                assertEqual "PG colliding RENAME TABLE stays clean" [] ctRefs
+        , testCase
+            "lint skips invalid DROP kind mismatches, occupied renames, DuckDB CHECK drops, and PG inherited column drops"
+            $ do
+                -- 1. MySQL/MariaDB DROP TABLE on view / DROP VIEW on table, and ClickHouse DROP VIEW on table.
+                let mysqlWrongDropSQL =
+                        "CREATE VIEW v AS SELECT 1 AS a;\n"
+                            <> "DROP TABLE IF EXISTS v;\n"
+                            <> "SELECT * FROM v;\n"
+                            <> "CREATE TABLE t (a INT);\n"
+                            <> "DROP VIEW IF EXISTS t;\n"
+                            <> "SELECT * FROM t;\n"
+                forM_ [MySQL, MariaDB] $ \dialect -> do
+                    p <- parseOrFail dialect mysqlWrongDropSQL
+                    let refs =
+                            filter ((== "dropped-object-reference") . findingCode) $
+                                lintFindings $
+                                    analyzeStaticRisksMulti
+                                        dialect
+                                        (parsedInitialSession p)
+                                        [MigrationFile "wrong_drop.sql" mysqlWrongDropSQL (parsedUnits p) True]
+                    assertEqual ("wrong DROP kind stays clean in " ++ show dialect) [] refs
+
+                let chWrongDropSQL =
+                        "CREATE TABLE t (a Int32) ENGINE = MergeTree ORDER BY a;\n"
+                            <> "DROP VIEW t;\n"
+                            <> "SELECT * FROM t;\n"
+                pChW <- parseOrFail ClickHouse chWrongDropSQL
+                let chWRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    ClickHouse
+                                    (parsedInitialSession pChW)
+                                    [MigrationFile "ch_wrong_drop.sql" chWrongDropSQL (parsedUnits pChW) True]
+                assertEqual "ClickHouse DROP VIEW on table stays clean" [] chWRefs
+
+                -- 2. MySQL/MariaDB/ClickHouse RENAME TABLE onto occupied target stays clean.
+                let myOccupiedRenameSQL =
+                        "CREATE TABLE a (x INT);\n"
+                            <> "CREATE TABLE b (y INT);\n"
+                            <> "RENAME TABLE a TO b;\n"
+                            <> "SELECT x FROM a;\n"
+                forM_ [MySQL, MariaDB] $ \dialect -> do
+                    p <- parseOrFail dialect myOccupiedRenameSQL
+                    let refs =
+                            filter ((== "dropped-object-reference") . findingCode) $
+                                lintFindings $
+                                    analyzeStaticRisksMulti
+                                        dialect
+                                        (parsedInitialSession p)
+                                        [MigrationFile "occ_ren.sql" myOccupiedRenameSQL (parsedUnits p) True]
+                    assertEqual ("occupied RENAME TABLE stays clean in " ++ show dialect) [] refs
+
+                let chOccupiedRenameSQL =
+                        "CREATE TABLE a (x Int32) ENGINE = MergeTree ORDER BY x;\n"
+                            <> "CREATE TABLE b (y Int32) ENGINE = MergeTree ORDER BY y;\n"
+                            <> "RENAME TABLE a TO b;\n"
+                            <> "SELECT x FROM a;\n"
+                pChR <- parseOrFail ClickHouse chOccupiedRenameSQL
+                let chRRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    ClickHouse
+                                    (parsedInitialSession pChR)
+                                    [MigrationFile "ch_occ_ren.sql" chOccupiedRenameSQL (parsedUnits pChR) True]
+                assertEqual "ClickHouse occupied RENAME TABLE stays clean" [] chRRefs
+
+                -- 3. DuckDB DROP COLUMN blocked by table-level CHECK stays clean.
+                let duckChkDropSQL =
+                        "CREATE TABLE t (a INT, b INT, CHECK (a > b));\n"
+                            <> "ALTER TABLE t DROP COLUMN a;\n"
+                            <> "SELECT a FROM t;\n"
+                pDkC <- parseOrFail DuckDB duckChkDropSQL
+                let dkCRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    DuckDB
+                                    (parsedInitialSession pDkC)
+                                    [MigrationFile "dk_chk.sql" duckChkDropSQL (parsedUnits pDkC) True]
+                assertEqual "DuckDB DROP COLUMN blocked by CHECK stays clean" [] dkCRefs
+
+                -- 4. PG ALTER TABLE child DROP COLUMN on inherited or partition column stays clean.
+                let pgInhDropSQL =
+                        "CREATE TABLE p (a INT, b INT);\n"
+                            <> "CREATE TABLE c () INHERITS (p);\n"
+                            <> "ALTER TABLE c DROP COLUMN a;\n"
+                            <> "SELECT a FROM c;\n"
+                            <> "CREATE TABLE part_p (a INT, b INT) PARTITION BY RANGE (a);\n"
+                            <> "CREATE TABLE part_c PARTITION OF part_p FOR VALUES FROM (1) TO (10);\n"
+                            <> "ALTER TABLE part_c DROP COLUMN b;\n"
+                            <> "SELECT b FROM part_c;\n"
+                pPgI <- parseOrFail PostgreSQL pgInhDropSQL
+                let pgIRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    PostgreSQL
+                                    (parsedInitialSession pPgI)
+                                    [MigrationFile "pg_inh_drop.sql" pgInhDropSQL (parsedUnits pPgI) True]
+                assertEqual "PG DROP COLUMN on inherited/partition child stays clean" [] pgIRefs
+        , testCase
+            "lint skips MySQL/CH blocked DROP COLUMN, external SQLite rowid aliases, and PG/DuckDB niladic USER"
+            $ do
+                -- 1. MySQL/MariaDB DROP COLUMN blocked by same-table FK, CHECK, or last column.
+                let mysqlBlkSQL =
+                        "CREATE TABLE p (id INT PRIMARY KEY);\n"
+                            <> "CREATE TABLE c (id INT, pid INT, FOREIGN KEY (pid) REFERENCES p(id));\n"
+                            <> "ALTER TABLE c DROP COLUMN pid;\n"
+                            <> "SELECT pid FROM c;\n"
+                            <> "CREATE TABLE t_chk (id INT, v INT, CHECK (v > 0));\n"
+                            <> "ALTER TABLE t_chk DROP COLUMN v;\n"
+                            <> "SELECT v FROM t_chk;\n"
+                            <> "CREATE TABLE t_one (id INT);\n"
+                            <> "ALTER TABLE t_one DROP COLUMN id;\n"
+                            <> "SELECT id FROM t_one;\n"
+                forM_ [MySQL, MariaDB] $ \dialect -> do
+                    p <- parseOrFail dialect mysqlBlkSQL
+                    let refs =
+                            filter ((== "dropped-object-reference") . findingCode) $
+                                lintFindings $
+                                    analyzeStaticRisksMulti
+                                        dialect
+                                        (parsedInitialSession p)
+                                        [MigrationFile "my_blk.sql" mysqlBlkSQL (parsedUnits p) True]
+                    assertEqual ("MySQL-family blocked DROP COLUMN stays clean in " ++ show dialect) [] refs
+
+                -- 2. ClickHouse DROP/RENAME COLUMN blocked by key expressions, TTL, skip index, engine args, or last column.
+                let chBlkSQL =
+                        "CREATE TABLE t (id Int32, p Int32, s Int32, c Int32) ENGINE = MergeTree "
+                            <> "PRIMARY KEY id PARTITION BY p ORDER BY (id, s, c) SAMPLE BY s;\n"
+                            <> "ALTER TABLE t DROP COLUMN id;\n"
+                            <> "ALTER TABLE t DROP COLUMN p;\n"
+                            <> "ALTER TABLE t DROP COLUMN s;\n"
+                            <> "ALTER TABLE t DROP COLUMN c;\n"
+                            <> "SELECT id, p, s, c FROM t;\n"
+                            <> "CREATE TABLE t_one (id Int32) ENGINE = Memory;\n"
+                            <> "ALTER TABLE t_one DROP COLUMN id;\n"
+                            <> "SELECT id FROM t_one;\n"
+                            <> "CREATE TABLE t_expr (a Int32, b Int32, c Int32) ENGINE = MergeTree() ORDER BY (a + b) * c;\n"
+                            <> "ALTER TABLE t_expr DROP COLUMN c;\n"
+                            <> "SELECT c FROM t_expr;\n"
+                            <> "CREATE TABLE t_kw (a Int32, comment String, to Int32, ttl Int32, d Date, "
+                            <> "x Int32, ver Int32, INDEX idx_x x TYPE minmax) ENGINE = ReplacingMergeTree(ver) "
+                            <> "ORDER BY a + comment TTL d;\n"
+                            <> "ALTER TABLE t_kw DROP COLUMN comment;\n"
+                            <> "ALTER TABLE t_kw DROP COLUMN d;\n"
+                            <> "ALTER TABLE t_kw DROP COLUMN x;\n"
+                            <> "ALTER TABLE t_kw DROP COLUMN ver;\n"
+                            <> "ALTER TABLE t_kw RENAME COLUMN a TO a2;\n"
+                            <> "SELECT a, comment, d, x, ver FROM t_kw;\n"
+                pChB <- parseOrFail ClickHouse chBlkSQL
+                let chBRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    ClickHouse
+                                    (parsedInitialSession pChB)
+                                    [MigrationFile "ch_blk.sql" chBlkSQL (parsedUnits pChB) True]
+                assertEqual "ClickHouse key/last DROP and RENAME COLUMN stay clean" [] chBRefs
+
+                -- 3. SQLite external table rowid aliases (oid, _rowid_, rowid) stay clean.
+                let sqExtRowidSQL =
+                        "ALTER TABLE ext DROP COLUMN oid;\n"
+                            <> "ALTER TABLE ext DROP COLUMN _rowid_;\n"
+                            <> "ALTER TABLE ext DROP COLUMN rowid;\n"
+                            <> "SELECT oid, _rowid_, rowid FROM ext;\n"
+                pSqExt <- parseOrFail SQLite sqExtRowidSQL
+                let sqExtRefs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    SQLite
+                                    (parsedInitialSession pSqExt)
+                                    [MigrationFile "sq_ext_rowid.sql" sqExtRowidSQL (parsedUnits pSqExt) True]
+                assertEqual "SQLite external rowid aliases stay clean" [] sqExtRefs
+
+                -- 4. PG & DuckDB bare USER niladic builtin stays clean while quoted "user" is caught.
+                let userNiladicSQL =
+                        "CREATE TABLE t (id INT, \"user\" INT);\n"
+                            <> "ALTER TABLE t DROP COLUMN \"user\";\n"
+                            <> "SELECT user FROM t;\n"
+                            <> "SELECT \"user\" FROM t;\n"
+                forM_ [PostgreSQL, DuckDB] $ \dialect -> do
+                    p <- parseOrFail dialect userNiladicSQL
+                    let refs =
+                            filter ((== "dropped-object-reference") . findingCode) $
+                                lintFindings $
+                                    analyzeStaticRisksMulti
+                                        dialect
+                                        (parsedInitialSession p)
+                                        [MigrationFile "user_niladic.sql" userNiladicSQL (parsedUnits p) True]
+                    assertEqual
+                        ("unquoted USER clean, quoted \"user\" (#4) caught in " ++ show dialect)
+                        [4]
+                        (map (locStatement . findingLocation) refs)
+        , testCase "self-ref FK, scoped SELECT alias, SQLite trigger cols, and boolean fallback" $ do
+            -- 1. Recreating a dropped PG table with a self-referential FK must not warn.
+            let selfFkSQL =
+                    "CREATE TABLE public.t (id int PRIMARY KEY);\n"
+                        <> "DROP TABLE public.t;\n"
+                        <> "CREATE TABLE public.t (id int PRIMARY KEY, parent_id int REFERENCES public.t(id));\n"
+            pSelfFk <- parseOrFail PostgreSQL selfFkSQL
+            let selfFkRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pSelfFk)
+                                [MigrationFile "self_fk.sql" selfFkSQL (parsedUnits pSelfFk) True]
+            assertEqual "recreated table self-ref FK stays clean" [] selfFkRefs
+
+            -- 2. Nested SELECT alias must not suppress outer dropped-column reference.
+            let scopedAliasSQL =
+                    "CREATE TABLE t (a int, b int);\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "SELECT b FROM t WHERE EXISTS (SELECT 1 AS b);\n"
+            pScopedAlias <- parseOrFail PostgreSQL scopedAliasSQL
+            let scopedAliasRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pScopedAlias)
+                                [MigrationFile "scoped_alias.sql" scopedAliasSQL (parsedUnits pScopedAlias) True]
+            assertEqual
+                "nested SELECT alias does not hide outer dropped column (#3)"
+                [3]
+                (map (locStatement . findingLocation) scopedAliasRefs)
+
+            -- 3. SQLite trigger blocks only referenced columns, not unrelated dropped columns.
+            let sqTrigSQL =
+                    "CREATE TABLE t (a INT, b INT, c INT);\n"
+                        <> "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT NEW.a; END;\n"
+                        <> "ALTER TABLE t DROP COLUMN a;\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "SELECT a FROM t;\n"
+                        <> "SELECT b FROM t;\n"
+            pSqTrig <- parseOrFail SQLite sqTrigSQL
+            let sqTrigRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                SQLite
+                                (parsedInitialSession pSqTrig)
+                                [MigrationFile "sq_trig.sql" sqTrigSQL (parsedUnits pSqTrig) True]
+            assertEqual
+                "SQLite trigger blocks NEW.a (#5 clean) but allows dropping b (#6 caught)"
+                [6]
+                (map (locStatement . findingLocation) sqTrigRefs)
+
+            -- 4. SQLite unqualified TRUE/FALSE falls back to boolean literal after dropping same-named column.
+            let sqBoolSQL =
+                    "CREATE TABLE t (id INT, true INT, false INT);\n"
+                        <> "ALTER TABLE t DROP COLUMN true;\n"
+                        <> "ALTER TABLE t DROP COLUMN false;\n"
+                        <> "SELECT true, false FROM t;\n"
+            pSqBool <- parseOrFail SQLite sqBoolSQL
+            let sqBoolRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                SQLite
+                                (parsedInitialSession pSqBool)
+                                [MigrationFile "sq_bool.sql" sqBoolSQL (parsedUnits pSqBool) True]
+            assertEqual "SQLite TRUE/FALSE boolean fallback stays clean" [] sqBoolRefs
+        , testCase "alias clause visibility, SQLite UPDATE OF/DQS, conditional rename, and ALTER IF EXISTS" $ do
+            -- 1. PG SELECT b AS b and WHERE b = 1 still catch dropped b, while ORDER BY b stays suppressed.
+            let pgAliasVisSQL =
+                    "CREATE TABLE t (a INT, b INT);\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "SELECT b AS b FROM t;\n"
+                        <> "SELECT 1 AS b FROM t WHERE b = 1;\n"
+                        <> "SELECT 1 AS b FROM t ORDER BY b;\n"
+            pPgAliasVis <- parseOrFail PostgreSQL pgAliasVisSQL
+            let pgAliasVisRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pPgAliasVis)
+                                [MigrationFile "pg_alias_vis.sql" pgAliasVisSQL (parsedUnits pPgAliasVis) True]
+            assertEqual
+                "PG alias does not hide SELECT b AS b (#3) or WHERE b (#4), hides ORDER BY b (#5)"
+                [3, 4]
+                (map (locStatement . findingLocation) pgAliasVisRefs)
+
+            -- 2. SQLite UPDATE OF header does not block DROP COLUMN tracking.
+            let sqUofSQL =
+                    "CREATE TABLE t (a INT, b INT);\n"
+                        <> "CREATE TRIGGER tr AFTER UPDATE OF b ON t BEGIN SELECT NEW.a; END;\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "SELECT b FROM t;\n"
+            pSqUof <- parseOrFail SQLite sqUofSQL
+            let sqUofRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                SQLite
+                                (parsedInitialSession pSqUof)
+                                [MigrationFile "sq_uof.sql" sqUofSQL (parsedUnits pSqUof) True]
+            assertEqual
+                "SQLite UPDATE OF header does not hide dropped column (#4)"
+                [4]
+                (map (locStatement . findingLocation) sqUofRefs)
+
+            -- 3. Conditional RENAME of a known-dropped source preserves destination removal history.
+            let condRenSQL =
+                    "CREATE TABLE public.a (id INT);\n"
+                        <> "CREATE TABLE public.b (id INT);\n"
+                        <> "DROP TABLE public.a;\n"
+                        <> "DROP TABLE public.b;\n"
+                        <> "ALTER TABLE IF EXISTS public.a RENAME TO b;\n"
+                        <> "SELECT * FROM public.b;\n"
+            pCondRen <- parseOrFail PostgreSQL condRenSQL
+            let condRenRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pCondRen)
+                                [MigrationFile "cond_ren.sql" condRenSQL (parsedUnits pCondRen) True]
+            assertEqual
+                "conditional RENAME of dropped source preserves dropped target (#6)"
+                [6]
+                (map (locStatement . findingLocation) condRenRefs)
+
+            -- 4. SQLite unqualified double-quoted name stays clean (DQS fallback), while qualified/bracket/backtick warn.
+            let sqDqsSQL =
+                    "CREATE TABLE t (a INT, b INT);\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "SELECT \"b\" FROM t;\n"
+                        <> "SELECT t.\"b\" FROM t;\n"
+                        <> "SELECT [b] FROM t;\n"
+                        <> "SELECT `b` FROM t;\n"
+            pSqDqs <- parseOrFail SQLite sqDqsSQL
+            let sqDqsRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                SQLite
+                                (parsedInitialSession pSqDqs)
+                                [MigrationFile "sq_dqs.sql" sqDqsSQL (parsedUnits pSqDqs) True]
+            assertEqual
+                "SQLite unqualified \"b\" clean, qualified/bracket/backtick caught (#4, #5, #6)"
+                [4, 5, 6]
+                (map (locStatement . findingLocation) sqDqsRefs)
+
+            -- 5. PG ALTER TABLE IF EXISTS still checks dropped columns when the table exists.
+            let altIfExistsSQL =
+                    "CREATE TABLE t (a INT, b INT);\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "ALTER TABLE IF EXISTS t ALTER COLUMN b SET NOT NULL;\n"
+            pAltIfE <- parseOrFail PostgreSQL altIfExistsSQL
+            let altIfERefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pAltIfE)
+                                [MigrationFile "alt_ife.sql" altIfExistsSQL (parsedUnits pAltIfE) True]
+            assertEqual
+                "ALTER TABLE IF EXISTS catches dropped column on existing table (#3)"
+                [3]
+                (map (locStatement . findingLocation) altIfERefs)
         ]

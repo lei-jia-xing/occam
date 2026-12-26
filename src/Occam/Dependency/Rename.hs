@@ -1,6 +1,7 @@
 -- | RENAME: relations and columns plus view, trigger, and key fixups.
 module Occam.Dependency.Rename (
     renameConstraintChildColumns,
+    relationRenameDestination,
     processRename,
     processPgSequenceRename,
     moveRelationObjects,
@@ -17,7 +18,7 @@ module Occam.Dependency.Rename (
 import Data.Bifunctor (first, second)
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
@@ -92,6 +93,7 @@ import Occam.Dependency.Resolve (
     resolveSequenceKeys,
     sequenceFallbackKey,
     tableSequenceOwner,
+    unambiguousExternalRelation,
  )
 import Occam.Dependency.State (
     Catalog (..),
@@ -104,12 +106,14 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
+    RemovalInfo (..),
+    RemovalKind (..),
     RuleRead (..),
     RuleRoute (..),
     ScanState,
     SequenceKey (..),
     SequenceState (sequenceDefinition, sequenceRestoredBy),
-    SessionState (sessDefaultRelationSchema, sessViewSourceBinding),
+    SessionState (sessDefaultRelationSchema, sessSettingsSurviveRollback, sessViewSourceBinding),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
@@ -117,6 +121,8 @@ import Occam.Dependency.State (
     addDeps,
     addTouches,
     ambiguousMutation,
+    clearRemovedColumn,
+    clearRemovedRelationTarget,
     definedRelationKind,
     deleteRelation,
     duckDBDeclaredColumns,
@@ -124,12 +130,16 @@ import Occam.Dependency.State (
     hasDeclaredColumn,
     insertRelation,
     lookupRelation,
+    moveRemovedColumns,
     mutateResolved,
     nameLast,
     newRelation,
     rebuildForeignKeys,
     recordRelationNameEvent,
+    recordRemovedColumn,
+    recordRemovedRelation,
     relColumns,
+    relKeyColumns,
     renameShapeColumns,
     sqliteDeclaredColumns,
  )
@@ -231,25 +241,53 @@ processRename scan sid eval RequireRenameSource operation
             RenamePermanentRelation from _ _ -> from
             RenameColumnOp from _ _ _ -> from
 processRename _ sid eval (RequireProvenRenameSource kind) (RenameRelation from to placement) =
-    renameRelationWith sid resolveRelationKeys (Just kind) eval from to placement
-processRename _ sid eval _ (RenameRelation from to placement)
+    renameRelationWith sid resolveRelationKeys (Just kind) False eval from to placement
+processRename _ sid eval req (RenameRelation from to placement)
     | Just old <- tableSequenceOwner session catalog from
     , Just state <- Map.lookup old (catalogSequences catalog) =
         let name = relationRenameDestination session placement (sequenceKeyTemp old) (sequenceKeyName old) to
             new = SequenceKey (sequenceKeyTemp old) name
          in moveSequenceSlot sid from old new state eval
-    | otherwise = renameRelationWith sid resolveRelationKeys Nothing eval from to placement
+    | otherwise =
+        renameRelationWith
+            sid
+            resolveRelationKeys
+            Nothing
+            (req == RenameSourceIfExists)
+            eval
+            from
+            to
+            placement
     where
         session = evalSession eval
         catalog = evalCatalog eval
-processRename _ sid eval _ (RenamePermanentRelation from to placement) =
-    renameRelationWith sid resolvePermanentRelationKeys Nothing eval from to placement
+processRename _ sid eval req (RenamePermanentRelation from to placement) =
+    renameRelationWith
+        sid
+        resolvePermanentRelationKeys
+        Nothing
+        (req == RenameSourceIfExists)
+        eval
+        from
+        to
+        placement
 processRename _ sid eval _ (RenameColumnOp table from to only) =
-    mutateResolved stepKey eval keys
+    case keys of
+        []
+            | from /= to
+            , [key] <- resolved
+            , unambiguousExternalRelation session table ->
+                eval
+                    { evalCatalog =
+                        recordRemovedColumn key from (RemovalInfo RemovedByRename sid (Just (Name [to]))) $
+                            clearRemovedColumn key to catalog
+                    }
+        _ -> mutateResolved stepKey eval keys
     where
         session = evalSession eval
         catalog = evalCatalog eval
-        keys = filter (`Map.member` catalogRelations catalog) (resolveRelationKeys session catalog table)
+        resolved = resolveRelationKeys session catalog table
+        keys = filter (`Map.member` catalogRelations catalog) resolved
         renameColumn column
             | column == from = to
             | otherwise = column
@@ -277,9 +315,32 @@ processRename _ sid eval _ (RenameColumnOp table from to only) =
                         cat
                         (\rel -> insertRelation member (renameRelationColumns from to sid rel) cat)
                         (lookupRelation cat member)
-                renamed =
+                renamed0 =
                     Set.foldl' renameOwn (renameCatalogColumns sid session currentCatalog group renameColumn) group
                         & markSqliteForeignKeyRewrites sid session currentCatalog group (Just from)
+                isClickHouse =
+                    isNothing (sessDefaultRelationSchema session)
+                        && not (sessSettingsSurviveRollback session)
+                clickHouseKeyBlocked member =
+                    isClickHouse
+                        && maybe False (Set.member from . relKeyColumns) (lookupRelation currentCatalog member)
+                renamed
+                    | from == to || hasDeclaredColumn relation to = renamed0
+                    | otherwise =
+                        Set.foldl'
+                            ( \cat member ->
+                                let cat' = clearRemovedColumn member to cat
+                                 in if clickHouseKeyBlocked member
+                                        then cat'
+                                        else
+                                            recordRemovedColumn
+                                                member
+                                                from
+                                                (RemovalInfo RemovedByRename sid (Just (Name [to])))
+                                                cat'
+                            )
+                            renamed0
+                            group
                 problem
                     | Just SQLiteMain <- sessDefaultRelationSchema session =
                         sqliteColumnRenameFailure relation from to
@@ -361,19 +422,38 @@ renameRelationWith ::
     StatementId ->
     (SessionState -> Catalog -> NameRef -> [RelationKey]) ->
     Maybe RelationKind ->
+    Bool ->
     Eval ->
     NameRef ->
     Name ->
     RenamePlacement ->
     Eval
-renameRelationWith sid resolveFn requiredKind eval from to placement =
+renameRelationWith sid resolveFn requiredKind ignoreMissing eval from to placement =
     case requiredKind of
         Just kind
             | not (provenSourceKind kind) ->
                 addBarrier
                     (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "rename source kind is not proven"))
                     eval
-        _ -> mutateResolved stepKey eval keys
+        _ -> case keys of
+            []
+                | [oldKey] <- resolved
+                , unambiguousExternalRelation session from ->
+                    if ignoreMissing && Map.member oldKey (catalogRemovedRelations catalog)
+                        then eval
+                        else
+                            let target = relationRenameDestination session placement (relationKeyTemp oldKey) (relationKeyName oldKey) to
+                                newKey = RelationKey (relationKeyTemp oldKey) target
+                             in if oldKey == newKey
+                                    then eval
+                                    else
+                                        eval
+                                            { evalCatalog =
+                                                recordRemovedRelation oldKey (RemovalInfo RemovedByRename sid (Just target)) $
+                                                    clearRemovedRelationTarget newKey $
+                                                        moveRemovedColumns oldKey newKey catalog
+                                            }
+            _ -> mutateResolved stepKey eval keys
     where
         session = evalSession eval
         catalog = evalCatalog eval
@@ -423,6 +503,13 @@ renameRelationWith sid resolveFn requiredKind eval from to placement =
                     _ -> id
                 catalog2 =
                     insertRelation newKey relation2 (deleteRelation oldKey catalog1)
+                        & ( if oldKey == newKey || isJust (definedRelationKind currentCatalog newKey)
+                                then id
+                                else
+                                    recordRemovedRelation oldKey (RemovalInfo RemovedByRename sid (Just target))
+                                        . clearRemovedRelationTarget newKey
+                                        . moveRemovedColumns oldKey newKey
+                          )
                         & updateTriggerRelations sid session currentCatalog oldKey newKey
                         & updateViewSources sid session currentCatalog oldKey newKey
                         & updateForeignKeyParents session currentCatalog oldKey newKey
@@ -881,7 +968,11 @@ renameTriggerColumns session catalog group rename state =
     where
         stateWithEvents
             | maybe False (`Set.member` group) (triggerStateTable state) =
-                state {triggerStateEvents = map renameHeader (triggerStateEvents state)}
+                state
+                    { triggerStateEvents = map renameHeader (triggerStateEvents state)
+                    , triggerStateOwnerColumnRefs =
+                        fmap (Set.map rename) (triggerStateOwnerColumnRefs state)
+                    }
             | otherwise = state
         renameHeader (TriggerUpdate columns) = TriggerUpdate (map rename columns)
         renameHeader other = other

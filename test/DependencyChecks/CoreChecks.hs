@@ -5028,6 +5028,7 @@ checks =
                     , tableSqliteVirtualModule = Nothing
                     , tableStorageReadOrigin = Nothing
                     , tableCheckAlterPolicy = Nothing
+                    , tableKeyColumns = Set.empty
                     }
             index =
                 IndexDef
@@ -5052,6 +5053,7 @@ checks =
                     Nothing
                     False
                     NewTrigger
+                    Nothing
             graph =
                 buildGraph
                     defaultSessionInit

@@ -3,16 +3,26 @@ module Occam.Dependency (
     DependencyGraph (..),
     DependentKind (..),
     LiveDependent (..),
+    RemovalKind (..),
+    RemovalInfo (..),
+    TxForbiddenHit (..),
+    InvalidConcurrentRefreshReason (..),
+    InvalidConcurrentRefresh (..),
+    DroppedObjectRef (..),
+    LintDetails (..),
+    emptyLintDetails,
     emptyGraph,
     buildGraph,
     analyzeStatements,
     analyzeStatementsWithBarriers,
     analyzeStatementsForLint,
+    analyzeStatementsForLintDetailed,
     BreakingAlter (..),
     breakingAlterChange,
     cascadeWrites,
 ) where
 
+import Control.Applicative ((<|>))
 import Control.Monad (unless, (>=>))
 import Control.Monad.Trans.State.Strict (State, execState, modify', state)
 import Data.IntMap.Lazy (IntMap)
@@ -21,38 +31,61 @@ import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Occam.Core.Schema (
     AlterChange (..),
     AlterTable (..),
+    ColumnAddition (..),
     ColumnAlteration (..),
+    ColumnDef (columnName, columnReferences, columnValueInputs),
     ColumnDrop (..),
     ColumnNullabilityChange (SetColumnNotNull),
     ConflictAction (ConflictExplicitRollback),
+    Constraint (ForeignKeyConstraint),
     DataWrite (dataWriteColumns, dataWriteKind, dataWriteOnly, dataWriteReads, dataWriteTarget),
-    DropObject (DropRelation),
-    DropOp (dropObjects),
+    DropObject (DropDomain, DropRelation, DropSchema, DropSequence, DropType),
+    DropOp (dropIfExists, dropObjects),
     ForeignKey (..),
     Ident (..),
+    IndexDef (indexColumns, indexTable),
+    MaterializedViewPopulation (ViewUnpopulated),
     Name (..),
     NameRef (..),
+    PartitionLink (linkChild, linkIfExists, linkParent),
     ReadFact (ReadFact, readColumns, readSource),
     ReadMode (ReadData, ReadSchema),
+    RefreshOp (refreshConcurrently, refreshPopulation, refreshTarget),
     RelationKind (MaterializedViewRelation, TableRelation, ViewRelation),
     RenameOp (..),
+    RenameSourceRequirement (RenameSourceIfExists),
     SqliteErrorPolicy (SqliteRollback),
     SqliteRowLayout (SqliteRowidTable),
     SqliteTableStorage (sqliteStorageRowLayout),
+    StatisticsDef (statsColumns, statsTable),
+    TableDef (
+        tableColumns,
+        tableConstraints,
+        tableInheritParents,
+        tableLike,
+        tableName,
+        tablePartitionParent,
+        tableSources,
+        tableTemporary
+    ),
+    TableLike (likeSource),
+    TruncateBehavior (TruncateCascade, TruncateRestrict),
     UpdateScope (UpdateSqliteErrorRows, UpdateSqliteIgnoreRows, UpdateSqliteReplaceRows),
+    ViewDef (viewSources),
     WriteKind (DeleteWrite, InsertWrite, TruncateWrite, UpdateWrite),
  )
 import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
     CatalogOp (..),
-    DefaultRelationSchema (PostgreSQLPublic, SQLiteMain),
+    DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     RuleAction (..),
     RuleMutation (..),
     ScopedBarrier (..),
@@ -61,6 +94,7 @@ import Occam.Core.Semantics (
     SqliteHeaderDatabase (..),
     SqliteHeaderField,
     StatementResult (..),
+    TriggerDef (triggerTable),
     TxEffect (TxCommit),
     emptySemanticFacts,
     possibleSqliteRollbackBarrier,
@@ -104,7 +138,9 @@ import Occam.Dependency.DuckMacro (defineMacro, dropMacro)
 import Occam.Dependency.Enforcement (foreignKeyParentKeys, referencedParentColumns)
 import Occam.Dependency.Query (
     childrenOf,
+    constraintColumnsOf,
     duckCatalogAliasDeps,
+    duckDBSequenceDefaultOwners,
     fieldReadDeps,
     partitionChildrenOf,
     reachableRelations,
@@ -115,33 +151,55 @@ import Occam.Dependency.Query (
     sqliteTriggerValidationSources,
     storedViewSourceKeys,
  )
-import Occam.Dependency.Rename (processPgSequenceRename, processRename)
-import Occam.Dependency.Resolve (resolvePostgresRelationAtDefinition, resolveRelationKeys)
+import Occam.Dependency.Rename (processPgSequenceRename, processRename, relationRenameDestination)
+import Occam.Dependency.Resolve (
+    canonicalSchemaName,
+    postgresDomainTarget,
+    qualifyRelationDefinitionName,
+    resolveDomainKeys,
+    resolvePermanentRelationKeys,
+    resolvePostgresRelationAtDefinition,
+    resolveRelationKeys,
+    resolveSequenceKeys,
+    resolveTypeKeys,
+    unambiguousExternalRelation,
+ )
+import Occam.Dependency.Schema (SchemaContents (..), schemaContents)
 import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (..),
     ConstraintIdentity (..),
     ConstraintKey (..),
+    DefaultSequenceBinding (EarlyPgSequenceOrigin),
     DefinitionState (..),
+    DomainState (..),
     Eval (..),
     IndexKey (..),
     IndexState (..),
     RelationKey (..),
     RelationNameEvent (DropOnly),
     RelationState (..),
+    RemovalInfo (..),
+    RemovalKind (..),
     RuleEffect (..),
     RuleRead (..),
     RuleRoute (..),
     ScanState (..),
+    SequenceKey (sequenceKeyName),
+    SequenceState (sequenceDefinition, sequenceOrigin),
     SessionState (..),
     TriggerKey (..),
-    TxFrame (frameBegin),
+    TxFrame (frameExplicit),
+    TypeState (..),
     addBarrier,
     addDeps,
     addTouch,
+    clearAllRemovedObjects,
     clearRelationObjects,
+    clearRemovedForKeys,
     evalToState,
+    hasDeclaredColumn,
     initialEval,
     initialScanState,
     isTableCounter,
@@ -155,6 +213,7 @@ import Occam.Dependency.State (
     rememberInputs,
     ruleBindings,
     transactionActive,
+    transactionOpener,
  )
 import Occam.Dependency.State.Catalog (expireStorageProofs)
 import Occam.Dependency.State.DuckStoredHistory (advanceDuckStoredHistory)
@@ -245,23 +304,70 @@ analyzeStatementsWithBarriers initialSession units =
     let (graph, details) = buildGraphWithDetails CaptureBarriers initialSession (statementFacts units)
      in (graph, detailedBarriers details)
 
--- | Kind of live catalog object referencing a target of @DROP@, @ALTER@, or @RENAME@.
+-- | Kind of live catalog object referencing a target of @DROP@, @ALTER@, @RENAME@, or @TRUNCATE@.
 data DependentKind
-    = DepView
+    = DepTable
+    | DepView
     | DepMaterializedView
     | DepForeignKey
     | DepIndex
     | DepTrigger
     | DepPartition
     | DepInheritance
+    | DepSequence
+    | DepType
+    | DepDomain
+    | DepMacro
     deriving (Eq, Ord, Show)
 
--- | Live catalog object that references a relation or column before a destructive DDL runs.
+-- | Live catalog object that references a relation, column, schema, sequence, type, or domain.
 data LiveDependent = LiveDependent
     { depKind :: !DependentKind
     , depName :: !Name
     }
     deriving (Eq, Ord, Show)
+
+-- | Statement that cannot execute inside an active transaction block.
+data TxForbiddenHit = TxForbiddenHit
+    { txForbiddenCommand :: !Text
+    , txForbiddenOpener :: !(Maybe StatementId)
+    }
+    deriving (Eq, Show)
+
+-- | Reason why a @REFRESH MATERIALIZED VIEW CONCURRENTLY@ statement fails at runtime.
+data InvalidConcurrentRefreshReason
+    = RefreshConcurrentlyWithNoData
+    | RefreshConcurrentlyUnpopulated !(Maybe StatementId)
+    deriving (Eq, Ord, Show)
+
+-- | Invalid concurrent materialized view refresh detected during catalog replay.
+data InvalidConcurrentRefresh = InvalidConcurrentRefresh
+    { icrTarget :: !Name
+    , icrReason :: !InvalidConcurrentRefreshReason
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Reference to a relation or column already dropped or renamed earlier in the replayed sequence.
+data DroppedObjectRef = DroppedObjectRef
+    { dorTarget :: !Name
+    , dorColumn :: !(Maybe Ident)
+    , dorRemoval :: !RemovalInfo
+    }
+    deriving (Eq, Ord, Show)
+
+-- | Complete static lint diagnostics collected during a single dependency replay.
+data LintDetails = LintDetails
+    { lintImplicitCommits :: !(Map StatementId (Maybe StatementId))
+    , lintLiveDependents :: !(Map StatementId [LiveDependent])
+    , lintTxForbidden :: !(Map StatementId TxForbiddenHit)
+    , lintInvalidConcurrentRefreshes :: !(Map StatementId [InvalidConcurrentRefresh])
+    , lintDroppedObjectRefs :: !(Map StatementId [DroppedObjectRef])
+    }
+    deriving (Eq, Show)
+
+-- | Empty 'LintDetails' with no recorded findings.
+emptyLintDetails :: LintDetails
+emptyLintDetails = LintDetails Map.empty Map.empty Map.empty Map.empty Map.empty
 
 {- | Analyze the graph together with emitted barrier actions, DDL implicit
 commits executed while a transaction or autocommit-off session is active, and
@@ -276,11 +382,23 @@ analyzeStatementsForLint ::
     , Map StatementId [LiveDependent]
     )
 analyzeStatementsForLint initialSession units =
+    let (graph, barriers, details) = analyzeStatementsForLintDetailed initialSession units
+     in ( graph
+        , barriers
+        , lintImplicitCommits details
+        , lintLiveDependents details
+        )
+
+-- | Analyze the graph together with all static lint diagnostics collected in one replay.
+analyzeStatementsForLintDetailed ::
+    SessionInit ->
+    [StatementUnit] ->
+    (DependencyGraph, Map StatementId [ScopedBarrier], LintDetails)
+analyzeStatementsForLintDetailed initialSession units =
     let (graph, details) = buildGraphWithDetails CaptureLint initialSession (statementFacts units)
      in ( graph
         , detailedBarriers details
-        , detailedImplicitCommits details
-        , detailedLiveDependents details
+        , detailedLint details
         )
 
 statementFacts :: [StatementUnit] -> [(StatementId, SemanticFacts)]
@@ -313,12 +431,11 @@ data GraphDetail = CaptureNothing | CaptureCascades | CaptureBarriers | CaptureL
 data CapturedDetails = CapturedDetails
     { detailedCascades :: !(Map StatementId [DataWrite])
     , detailedBarriers :: !(Map StatementId [ScopedBarrier])
-    , detailedImplicitCommits :: !(Map StatementId (Maybe StatementId))
-    , detailedLiveDependents :: !(Map StatementId [LiveDependent])
+    , detailedLint :: !LintDetails
     }
 
 emptyDetails :: CapturedDetails
-emptyDetails = CapturedDetails Map.empty Map.empty Map.empty Map.empty
+emptyDetails = CapturedDetails Map.empty Map.empty emptyLintDetails
 
 buildGraphWithDetails ::
     GraphDetail ->
@@ -406,15 +523,32 @@ scanStatement capture priorState details (sid, facts) =
         state4 = evalToState (expireStorageEvidence eval2) state3
         -- A scoped EXCHANGE is currently an unknown DDL effect. So are
         -- opaque table alterations. Do not retain affirmative engine
-        -- evidence across a possible rebind, even when a name still exists.
-        expireStorageEvidence current
-            | any
-                ( (`elem` [UnknownDDLBarrier, UnknownAlterBarrier, UnknownDropBarrier, UnknownStatementBarrier])
-                    . barrierReason
-                )
-                (evalBarriers current) =
-                current {evalCatalog = expireStorageProofs sid (evalCatalog current)}
-            | otherwise = current
+        -- evidence or removed-object certainty across a possible rebind.
+        opaqueRelationBarriers =
+            [UnknownDDLBarrier, UnknownAlterBarrier, UnknownDropBarrier, UnknownStatementBarrier]
+        opaqueGlobalBarriers =
+            opaqueRelationBarriers
+                ++ [SyntaxErrorBarrier, ExecutableCommentBarrier, MariaDBAnonymousBlockBarrier]
+        expireStorageEvidence current =
+            let barriers = evalBarriers current
+                cat0 =
+                    if any ((`elem` opaqueRelationBarriers) . barrierReason) barriers
+                        then expireStorageProofs sid (evalCatalog current)
+                        else evalCatalog current
+                hasGlobalOpaque =
+                    any (\b -> barrierScope b == GlobalScope && barrierReason b `elem` opaqueGlobalBarriers) barriers
+                scopedTargets =
+                    [ key
+                    | b <- barriers
+                    , barrierReason b `elem` opaqueRelationBarriers
+                    , RelationScope ref <- [barrierScope b]
+                    , key <- resolveRelationKeys (evalSession current) cat0 ref
+                    ]
+                cat1
+                    | hasGlobalOpaque = clearAllRemovedObjects sid cat0
+                    | not (null scopedTargets) = clearRemovedForKeys scopedTargets cat0
+                    | otherwise = cat0
+             in current {evalCatalog = cat1}
         state5 = settleAutocommit sid state3 state4
         (state6, postTxDeps) = applyTxEffects sid (factPostTx facts) state5
         eval3 =
@@ -531,10 +665,27 @@ scanStatement capture priorState details (sid, facts) =
             capture == CaptureLint
                 && transactionActive priorState
                 && any isPreTxCommit (factPreTx facts)
-        implicitOpener = listToMaybe (scanTransactions priorState) >>= frameBegin
+        implicitOpener = transactionOpener priorState
+        txActiveForForbidden
+            | sessDefaultRelationSchema (scanSession priorState) == Just PostgreSQLPublic =
+                any frameExplicit (scanTransactions priorState)
+                    || not (sessAutocommit (scanSession priorState))
+            | otherwise = transactionActive priorState
+        txForbiddenHere =
+            if capture == CaptureLint && txActiveForForbidden
+                then (`TxForbiddenHit` implicitOpener) <$> factTxForbidden facts
+                else Nothing
         liveDepsHere =
             if capture == CaptureLint
                 then collectLiveDependents (scanSession state3) (scanCatalog state3) (factOps facts)
+                else []
+        invalidRefreshesHere =
+            if capture == CaptureLint
+                then collectInvalidConcurrentRefreshes (scanSession state3) (scanCatalog state3) (factOps facts)
+                else []
+        droppedRefsHere =
+            if capture == CaptureLint
+                then collectDroppedObjectRefs (scanSession state3) (scanCatalog state3) facts
                 else []
         !details'
             | capture == CaptureBarriers || capture == CaptureLint =
@@ -542,21 +693,31 @@ scanStatement capture priorState details (sid, facts) =
                         barriers@(_ : _) ->
                             details {detailedBarriers = Map.insert sid (reverse barriers) (detailedBarriers details)}
                         [] -> details
-                    withCommits =
+                    lint0 = detailedLint withBarriers
+                    lint1 =
                         if implicitCommitHere
-                            then
-                                withBarriers
-                                    { detailedImplicitCommits =
-                                        Map.insert sid implicitOpener (detailedImplicitCommits withBarriers)
+                            then lint0 {lintImplicitCommits = Map.insert sid implicitOpener (lintImplicitCommits lint0)}
+                            else lint0
+                    lint2 =
+                        if null liveDepsHere
+                            then lint1
+                            else lint1 {lintLiveDependents = Map.insert sid liveDepsHere (lintLiveDependents lint1)}
+                    lint3 = case txForbiddenHere of
+                        Just hit -> lint2 {lintTxForbidden = Map.insert sid hit (lintTxForbidden lint2)}
+                        Nothing -> lint2
+                    lint4 =
+                        if null invalidRefreshesHere
+                            then lint3
+                            else
+                                lint3
+                                    { lintInvalidConcurrentRefreshes =
+                                        Map.insert sid invalidRefreshesHere (lintInvalidConcurrentRefreshes lint3)
                                     }
-                            else withBarriers
-                 in if null liveDepsHere
-                        then withCommits
-                        else
-                            withCommits
-                                { detailedLiveDependents =
-                                    Map.insert sid liveDepsHere (detailedLiveDependents withCommits)
-                                }
+                    lint5 =
+                        if null droppedRefsHere
+                            then lint4
+                            else lint4 {lintDroppedObjectRefs = Map.insert sid droppedRefsHere (lintDroppedObjectRefs lint4)}
+                 in withBarriers {detailedLint = lint5}
             | Just writes@(_ : _) <- evalCapturedCascades eval3 =
                 details {detailedCascades = Map.insert sid (reverse writes) (detailedCascades details)}
             | otherwise = details
@@ -1116,6 +1277,266 @@ breakingAlterColumn = \case
     DropConstraintRisk _ -> Nothing
     DropIndexRisk _ -> Nothing
 
+collectInvalidConcurrentRefreshes ::
+    SessionState -> Catalog -> [CatalogOp] -> [InvalidConcurrentRefresh]
+collectInvalidConcurrentRefreshes session catalog ops =
+    Set.toAscList (Set.fromList (concatMap checkOp ops))
+    where
+        checkOp (RefreshCatalogOp refresh)
+            | refreshConcurrently refresh =
+                if refreshPopulation refresh == ViewUnpopulated
+                    then [InvalidConcurrentRefresh (nameRefName (refreshTarget refresh)) RefreshConcurrentlyWithNoData]
+                    else case [ (key, rel)
+                              | key <- resolveRelationKeys session catalog (refreshTarget refresh)
+                              , Just rel <- [lookupRelation catalog key]
+                              ] of
+                        [(key, rel)]
+                            | relKind rel == MaterializedViewRelation
+                            , relViewPopulation rel == Just ViewUnpopulated
+                            , not (relViewPopulationUncertain rel) ->
+                                let origin = Set.lookupMax (relDataWrites rel) <|> relDefinition rel
+                                    invalidated = case catalogOpaqueDdlHorizon catalog of
+                                        Just horizon -> maybe True (<= horizon) origin
+                                        Nothing -> False
+                                 in [ InvalidConcurrentRefresh (relationKeyName key) (RefreshConcurrentlyUnpopulated origin)
+                                    | not invalidated
+                                    ]
+                        _ -> []
+        checkOp _ = []
+
+collectDroppedObjectRefs ::
+    SessionState -> Catalog -> SemanticFacts -> [DroppedObjectRef]
+collectDroppedObjectRefs session catalog facts
+    | Map.null (catalogRemovedRelations catalog) && Map.null (catalogRemovedColumns catalog) = []
+    | otherwise =
+        Set.toAscList
+            ( Set.unions [checkExactCol ref col mQual | (ref, col, mQual) <- factExactColumnRefs facts]
+                `Set.union` fst (foldl' checkOp (Set.empty, Set.empty) ops)
+            )
+    where
+        ops = factOps facts
+        attachTableTargets =
+            Set.fromList
+                [ ref
+                | ScopedBarrier (RelationScope ref) UnknownStatementBarrier (Just "ClickHouse ATTACH TABLE") <-
+                    factBarriers facts
+                ]
+        stmtAddedCols =
+            Map.fromListWith
+                Set.union
+                [ (key, Set.singleton (columnName (columnAdditionDefinition add)))
+                | AlterTableOp at <- ops
+                , key <- resolveRelationKeys session catalog (alterTableTarget at)
+                , AddColumn add <- alterTableChanges at
+                ]
+        selfForeignKeyReads =
+            Set.fromList
+                [ ReadFact (foreignKeyParent fk) ReadSchema (foreignKeyParentColumns fk) False
+                | DefineTableOp td <- ops
+                , let selfKey =
+                        RelationKey
+                            (tableTemporary td)
+                            (qualifyRelationDefinitionName session (tableName td) (tableTemporary td))
+                , fk <-
+                    [fk' | ForeignKeyConstraint fk' <- tableConstraints td]
+                        ++ concatMap columnReferences (tableColumns td)
+                , resolveRelationKeys session catalog (foreignKeyParent fk) == [selfKey]
+                ]
+        stmtRenamedCols =
+            Map.fromListWith
+                Set.union
+                [ (key, Set.singleton dst)
+                | RenameOp _ (RenameColumnOp src _ dst _) <- ops
+                , key <- resolveRelationKeys session catalog src
+                ]
+
+        sqliteRowidAliases = Set.fromList [Ident "rowid", Ident "_rowid_", Ident "oid"]
+        isSqliteRowidAlias key col =
+            sessDefaultRelationSchema session == Just SQLiteMain
+                && Set.member col sqliteRowidAliases
+                && maybe
+                    True
+                    ((== SqliteRowidTable) . sqliteStorageRowLayout)
+                    (lookupRelation catalog key >>= relSqliteStorage)
+
+        checkRel ref
+            | not (unambiguousExternalRelation session ref) = Set.empty
+            | otherwise = case resolveRelationKeys session catalog ref of
+                [key]
+                    | Just info <- Map.lookup key (catalogRemovedRelations catalog)
+                    , isNothing (lookupRelation catalog key >>= relDefinition) ->
+                        Set.singleton (DroppedObjectRef (nameRefName ref) Nothing info)
+                _ -> Set.empty
+
+        checkRelCols ref cols =
+            let relHits = checkRel ref
+             in if not (Set.null relHits)
+                    then relHits
+                    else case resolveRelationKeys session catalog ref of
+                        [key]
+                            | isJust (lookupRelation catalog key) || unambiguousExternalRelation session ref
+                            , Just removedCols <- Map.lookup key (catalogRemovedColumns catalog) ->
+                                let liveCols = maybe Set.empty relColumns (lookupRelation catalog key)
+                                 in Set.fromList
+                                        [ DroppedObjectRef (nameRefName ref) (Just col) info
+                                        | col <- cols
+                                        , Set.notMember col liveCols
+                                        , not (isSqliteRowidAlias key col)
+                                        , Just info <- [Map.lookup col removedCols]
+                                        ]
+                        _ -> Set.empty
+
+        checkExactCol ref col mQual =
+            let skipStruct = case mQual of
+                    Just q
+                        | sessDefaultRelationSchema session == Just DuckDBMain ->
+                            case resolveRelationKeys session catalog ref of
+                                [key] -> maybe False (`hasDeclaredColumn` q) (lookupRelation catalog key)
+                                _ -> False
+                    _ -> False
+             in if skipStruct then Set.empty else checkRelCols ref [col]
+
+        checkForeignKey fk = checkRelCols (foreignKeyParent fk) (foreignKeyParentColumns fk)
+
+        resolveRenameStep resolveFn renamedTargets req src dst placement
+            | req == RenameSourceIfExists = (Set.empty, renamedTargets)
+            | otherwise = case resolveFn session catalog src of
+                [oldKey] ->
+                    let target =
+                            relationRenameDestination session placement (relationKeyTemp oldKey) (relationKeyName oldKey) dst
+                        newKey = RelationKey (relationKeyTemp oldKey) target
+                        hits = if Set.member oldKey renamedTargets then Set.empty else checkRel src
+                     in (hits, Set.insert newKey renamedTargets)
+                _ -> (checkRel src, renamedTargets)
+
+        checkOp (acc, renamedTargets) op = case op of
+            ReadOp rf
+                | Set.member (readSource rf) attachTableTargets -> (acc, renamedTargets)
+                | Set.member rf selfForeignKeyReads -> (acc, renamedTargets)
+                | otherwise -> (acc `Set.union` checkRel (readSource rf), renamedTargets)
+            WriteDataOp dw ->
+                let hits =
+                        checkRelCols (dataWriteTarget dw) (dataWriteColumns dw)
+                            `Set.union` foldMap (checkRel . readSource) (dataWriteReads dw)
+                 in (acc `Set.union` hits, renamedTargets)
+            DefineTableOp td ->
+                let selfKey =
+                        RelationKey
+                            (tableTemporary td)
+                            (qualifyRelationDefinitionName session (tableName td) (tableTemporary td))
+                    isSelfForeignKey fk =
+                        resolveRelationKeys session catalog (foreignKeyParent fk) == [selfKey]
+                    fks =
+                        [fk | ForeignKeyConstraint fk <- tableConstraints td, not (isSelfForeignKey fk)]
+                            ++ concatMap (filter (not . isSelfForeignKey) . columnReferences) (tableColumns td)
+                    hits =
+                        foldMap (checkRel . readSource) (tableSources td)
+                            `Set.union` maybe Set.empty checkRel (tablePartitionParent td)
+                            `Set.union` foldMap checkRel (tableInheritParents td)
+                            `Set.union` foldMap (checkRel . likeSource) (tableLike td)
+                            `Set.union` foldMap checkForeignKey fks
+                 in (acc `Set.union` hits, renamedTargets)
+            DefineViewOp vd ->
+                (acc `Set.union` foldMap (checkRel . readSource) (viewSources vd), renamedTargets)
+            DefineIndexOp idx ->
+                (acc `Set.union` checkRelCols (indexTable idx) (indexColumns idx), renamedTargets)
+            DefineTriggerOp tr ->
+                (acc `Set.union` checkRel (triggerTable tr), renamedTargets)
+            DefineStatisticsOp st ->
+                (acc `Set.union` checkRelCols (statsTable st) (statsColumns st), renamedTargets)
+            ChangeRuleOp owner _ _ ->
+                (acc `Set.union` checkRel owner, renamedTargets)
+            AlterTableOp at ->
+                let target = alterTableTarget at
+                    relHits = checkRel target
+                    renamedHere =
+                        Set.unions
+                            [ Map.findWithDefault Set.empty key stmtRenamedCols
+                            | key <- resolveRelationKeys session catalog target
+                            ]
+                    hits
+                        | alterTableIfExists at && not (Set.null relHits) = Set.empty
+                        | not (Set.null relHits) = relHits
+                        | otherwise = fst (foldl' (checkAlterChange target) (Set.empty, renamedHere) (alterTableChanges at))
+                 in (acc `Set.union` hits, renamedTargets)
+            RenameOp req renameOp -> case renameOp of
+                RenameRelation src dst placement ->
+                    let (hits, renamedTargets') = resolveRenameStep resolveRelationKeys renamedTargets req src dst placement
+                     in (acc `Set.union` hits, renamedTargets')
+                RenamePermanentRelation src dst placement ->
+                    let (hits, renamedTargets') = resolveRenameStep resolvePermanentRelationKeys renamedTargets req src dst placement
+                     in (acc `Set.union` hits, renamedTargets')
+                RenameColumnOp src oldCol _ _
+                    | req == RenameSourceIfExists && not (Set.null (checkRel src)) -> (acc, renamedTargets)
+                    | otherwise ->
+                        let addedHere =
+                                Set.unions
+                                    [ Map.findWithDefault Set.empty key stmtAddedCols
+                                    | key <- resolveRelationKeys session catalog src
+                                    ]
+                            hits =
+                                if Set.member oldCol addedHere
+                                    then checkRel src
+                                    else checkRelCols src [oldCol]
+                         in (acc `Set.union` hits, renamedTargets)
+            AttachPartitionOp link
+                | linkIfExists link && not (Set.null (checkRel (linkParent link))) -> (acc, renamedTargets)
+                | otherwise ->
+                    (acc `Set.union` checkRel (linkParent link) `Set.union` checkRel (linkChild link), renamedTargets)
+            DetachPartitionOp link
+                | linkIfExists link && not (Set.null (checkRel (linkParent link))) -> (acc, renamedTargets)
+                | otherwise ->
+                    (acc `Set.union` checkRel (linkParent link) `Set.union` checkRel (linkChild link), renamedTargets)
+            AttachInheritOp link
+                | linkIfExists link && not (Set.null (checkRel (linkChild link))) -> (acc, renamedTargets)
+                | otherwise ->
+                    (acc `Set.union` checkRel (linkParent link) `Set.union` checkRel (linkChild link), renamedTargets)
+            DetachInheritOp link
+                | linkIfExists link && not (Set.null (checkRel (linkChild link))) -> (acc, renamedTargets)
+                | otherwise ->
+                    (acc `Set.union` checkRel (linkParent link) `Set.union` checkRel (linkChild link), renamedTargets)
+            DropCatalogOp dropOp
+                | dropIfExists dropOp -> (acc, renamedTargets)
+                | otherwise ->
+                    let hits =
+                            foldMap
+                                (\case DropRelation nr _ -> checkRel nr; _ -> Set.empty)
+                                (dropObjects dropOp)
+                     in (acc `Set.union` hits, renamedTargets)
+            RefreshCatalogOp rf ->
+                (acc `Set.union` checkRel (refreshTarget rf), renamedTargets)
+            PurgeMariaDBHistoryOp target cutoffReads ->
+                ( acc `Set.union` checkRel target `Set.union` foldMap (checkRel . readSource) cutoffReads
+                , renamedTargets
+                )
+            ReadTableCounterOp target ->
+                (acc `Set.union` checkRel target, renamedTargets)
+            _ -> (acc, renamedTargets)
+
+        checkAlterChange target (hitsAcc, addedCols) = \case
+            AddColumn addition ->
+                let colDef = columnAdditionDefinition addition
+                    inputs = filter (`Set.notMember` addedCols) (columnValueInputs colDef)
+                    fks =
+                        columnReferences colDef
+                            ++ [fk | ForeignKeyConstraint fk <- columnAdditionConstraints addition]
+                    hits = checkRelCols target inputs `Set.union` foldMap checkForeignKey fks
+                 in (hitsAcc `Set.union` hits, Set.insert (columnName colDef) addedCols)
+            DropColumn cd
+                | columnDropIfExists cd -> (hitsAcc, addedCols)
+                | Set.member (columnDropName cd) addedCols -> (hitsAcc, addedCols)
+                | otherwise -> (hitsAcc `Set.union` checkRelCols target [columnDropName cd], addedCols)
+            AlterColumn col _ _ _ _
+                | Set.member col addedCols -> (hitsAcc, addedCols)
+                | otherwise -> (hitsAcc `Set.union` checkRelCols target [col], addedCols)
+            AddConstraint con ->
+                let ownCols = filter (`Set.notMember` addedCols) (constraintColumnsOf con)
+                    fkHits = case con of
+                        ForeignKeyConstraint fk -> checkForeignKey fk
+                        _ -> Set.empty
+                 in (hitsAcc `Set.union` checkRelCols target ownCols `Set.union` fkHits, addedCols)
+            _ -> (hitsAcc, addedCols)
+
 collectLiveDependents :: SessionState -> Catalog -> [CatalogOp] -> [LiveDependent]
 collectLiveDependents session catalog ops =
     Set.toAscList (Set.unions (map forOp ops))
@@ -1127,19 +1548,140 @@ collectLiveDependents session catalog ops =
                 , TruncateWrite {} <- [dataWriteKind write]
                 ]
 
+        expandTruncateTargets onlyFlag targets
+            | onlyFlag = targets
+            | otherwise =
+                targets
+                    `Set.union` reachableRelations (partitionChildrenOf session catalog) (Set.toList targets)
+                    `Set.union` reachableRelations (childrenOf session catalog) (Set.toList targets)
+
+        allTruncatedWithChildren =
+            Set.unions
+                [ expandTruncateTargets
+                    (dataWriteOnly write)
+                    (Set.fromList (resolveRelationKeys session catalog (dataWriteTarget write)))
+                | WriteDataOp write <- ops
+                , TruncateWrite {} <- [dataWriteKind write]
+                ]
+
+        relationDepKind key = case relKind <$> lookupRelation catalog key of
+            Just ViewRelation -> DepView
+            Just MaterializedViewRelation -> DepMaterializedView
+            _ -> DepTable
+
+        fkChildTables key =
+            [ constraintKeyTable ck
+            | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
+            , let owner = constraintKeyTable ck
+            , owner /= key
+            , key `elem` foreignKeyParentKeys session catalog owner fk
+            ]
+
+        nonOnlyTruncTargets =
+            Set.unions
+                [ Set.fromList (resolveRelationKeys session catalog (dataWriteTarget write))
+                | WriteDataOp write <- ops
+                , not (dataWriteOnly write)
+                , TruncateWrite {} <- [dataWriteKind write]
+                ]
+
+        onlyTruncRoots =
+            Set.unions
+                [ Set.fromList (resolveRelationKeys session catalog (dataWriteTarget write))
+                | WriteDataOp write <- ops
+                , dataWriteOnly write
+                , TruncateWrite TruncateCascade _ <- [dataWriteKind write]
+                ]
+                `Set.difference` nonOnlyTruncTargets
+
+        cascadeNeighbors k
+            | Set.member k onlyTruncRoots = fkChildTables k
+            | otherwise =
+                fkChildTables k
+                    ++ partitionChildrenOf session catalog k
+                    ++ childrenOf session catalog k
+
         forOp = \case
             WriteDataOp write
-                | TruncateWrite {} <- dataWriteKind write
-                , not (dataWriteOnly write) ->
+                | TruncateWrite behavior _ <- dataWriteKind write ->
                     let targets = Set.fromList (resolveRelationKeys session catalog (dataWriteTarget write))
-                     in childDepsExcluding True targets truncatedTargets True
+                        directChildren
+                            | dataWriteOnly write = Set.empty
+                            | otherwise = childDepsExcluding True targets truncatedTargets True
+                        effectiveTargets = expandTruncateTargets (dataWriteOnly write) targets
+                        fkImpact
+                            | not (sessForeignKeyChecks session) = Set.empty
+                            | behavior == TruncateRestrict =
+                                Set.fromList
+                                    [ LiveDependent DepForeignKey (fkDisplayName ck fk)
+                                    | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
+                                    , let owner = constraintKeyTable ck
+                                    , Set.notMember owner allTruncatedWithChildren
+                                    , let parentKeys = Set.fromList (foreignKeyParentKeys session catalog owner fk)
+                                    , not (Set.disjoint parentKeys effectiveTargets)
+                                    ]
+                            | behavior == TruncateCascade =
+                                let cascaded =
+                                        reachableRelations
+                                            cascadeNeighbors
+                                            (Set.toList effectiveTargets)
+                                            `Set.difference` allTruncatedWithChildren
+                                 in Set.map (\k -> LiveDependent (relationDepKind k) (relationKeyName k)) cascaded
+                            | otherwise = Set.empty
+                     in directChildren `Set.union` fkImpact
             DropCatalogOp dropOp ->
-                let droppedKeys =
-                        Set.unions
-                            [ Set.fromList (resolveRelationKeys session catalog nr)
-                            | DropRelation nr _ <- dropObjects dropOp
+                let objs = dropObjects dropOp
+                    schemaSnapshots = [schemaContents catalog (canonicalSchemaName session n) | DropSchema n <- objs]
+                    allSchemaRels =
+                        Set.fromList
+                            [ k
+                            | sc <- schemaSnapshots
+                            , k <- contentsRelations sc
+                            , Just rel <- [lookupRelation catalog k]
+                            , isJust (relDefinition rel)
                             ]
-                 in depsForTargetKeys True droppedKeys Nothing Set.empty
+                    allSchemaTypes =
+                        Set.fromList
+                            [ t
+                            | sc <- schemaSnapshots
+                            , t <- contentsTypes sc
+                            , Just st <- [Map.lookup t (catalogTypes catalog)]
+                            , isJust (typeStateDef st)
+                            ]
+                    allSchemaDomains =
+                        Set.fromList
+                            [ d
+                            | sc <- schemaSnapshots
+                            , d <- contentsDomains sc
+                            , Just st <- [Map.lookup d (catalogDomains catalog)]
+                            , isJust (domainStateDef st)
+                            ]
+                    droppedRelKeys =
+                        allSchemaRels
+                            `Set.union` Set.unions
+                                [ Set.fromList (resolveRelationKeys session catalog nr)
+                                | DropRelation nr _ <- objs
+                                ]
+                    droppedTypeKeys =
+                        allSchemaTypes
+                            `Set.union` Set.unions
+                                [ Set.fromList (resolveTypeKeys session catalog n)
+                                | DropType n <- objs
+                                , not (postgresDomainTarget session catalog n)
+                                ]
+                    droppedDomainKeys =
+                        allSchemaDomains
+                            `Set.union` Set.unions
+                                [ Set.fromList (resolveDomainKeys session catalog n)
+                                | obj <- objs
+                                , n <- case obj of
+                                    DropDomain nm -> [nm]
+                                    DropType nm | postgresDomainTarget session catalog nm -> [nm]
+                                    _ -> []
+                                ]
+                    relDeps = depsForTargetKeys True (droppedRelKeys `Set.difference` allSchemaRels) Nothing Set.empty
+                    extraDropDeps = Set.unions (map (dropObjectExtraDeps droppedRelKeys droppedTypeKeys droppedDomainKeys) objs)
+                 in relDeps `Set.union` extraDropDeps
             RenameOp _ (RenameRelation src _ _) ->
                 depsForTarget True src Nothing
             RenameOp _ (RenamePermanentRelation src _ _) ->
@@ -1234,11 +1776,13 @@ collectLiveDependents session catalog ops =
              in Set.map (LiveDependent DepPartition . relationKeyName) partKeys
                     `Set.union` Set.map (LiveDependent DepInheritance . relationKeyName) inheritKeys
 
-        viewDeps targetKeys mCols =
+        viewDeps targetKeys = viewDepsExcluding targetKeys targetKeys
+
+        viewDepsExcluding targetKeys excluded mCols =
             Set.fromList
                 [ LiveDependent kind (relationKeyName relKey)
                 | (relKey, rel) <- Map.toAscList (catalogRelations catalog)
-                , not (Set.member relKey targetKeys)
+                , not (Set.member relKey excluded)
                 , viewUsesTarget relKey rel targetKeys mCols
                 , Just kind <- [viewKind (relKind rel)]
                 ]
@@ -1271,13 +1815,15 @@ collectLiveDependents session catalog ops =
              in not (Set.disjoint readTargets targetKeys)
                     && (null rCols || any (`Set.member` cols) rCols)
 
-        fkDeps targetKeys mCols =
+        fkDeps targetKeys = fkDepsExcluding targetKeys targetKeys
+
+        fkDepsExcluding targetKeys excluded mCols =
             Set.fromList
                 [ LiveDependent DepForeignKey (fkDisplayName ck fk)
                 | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
                 , let owner = constraintKeyTable ck
                 , let parentKeys = Set.fromList (foreignKeyParentKeys session catalog owner fk)
-                , let ownerAffected = Set.member owner targetKeys
+                , let ownerAffected = Set.member owner excluded
                       affectedParents = Set.intersection parentKeys targetKeys
                 , case mCols of
                     Nothing -> not (Set.null affectedParents) && not ownerAffected
@@ -1336,3 +1882,163 @@ collectLiveDependents session catalog ops =
         triggerDisplayName = \case
             NamedTriggerKey n -> n
             TableTriggerKey rk ident -> Name (nameParts (relationKeyName rk) ++ [ident])
+
+        dropObjectExtraDeps droppedRels droppedTypes droppedDomains = \case
+            DropSchema name -> schemaDependents droppedRels droppedTypes droppedDomains name
+            DropSequence nr ->
+                Set.unions
+                    [ sequenceDependents seqKey droppedRels
+                    | seqKey <- resolveSequenceKeys session catalog nr
+                    ]
+            DropType name
+                | postgresDomainTarget session catalog name ->
+                    Set.unions
+                        [ domainDependents dKey droppedRels droppedTypes droppedDomains
+                        | dKey <- resolveDomainKeys session catalog name
+                        , Map.member dKey (catalogDomains catalog)
+                        ]
+                | otherwise ->
+                    Set.unions
+                        [ typeDependents tKey droppedRels droppedTypes droppedDomains
+                        | tKey <- resolveTypeKeys session catalog name
+                        , Map.member tKey (catalogTypes catalog)
+                        ]
+            DropDomain name ->
+                Set.unions
+                    [ domainDependents dKey droppedRels droppedTypes droppedDomains
+                    | dKey <- resolveDomainKeys session catalog name
+                    , Map.member dKey (catalogDomains catalog)
+                    ]
+            _ -> Set.empty
+
+        schemaDependents droppedRels droppedTypes droppedDomains name =
+            let sKey = canonicalSchemaName session name
+                contents = schemaContents catalog sKey
+                liveRels =
+                    [ k
+                    | k <- contentsRelations contents
+                    , Just rel <- [lookupRelation catalog k]
+                    , isJust (relDefinition rel)
+                    ]
+                liveRelSet = Set.fromList liveRels
+                liveSeqs =
+                    [ k
+                    | k <- contentsSequences contents
+                    , Just st <- [Map.lookup k (catalogSequences catalog)]
+                    , isJust (sequenceDefinition st)
+                    ]
+                liveTypes =
+                    [ t
+                    | t <- contentsTypes contents
+                    , Just st <- [Map.lookup t (catalogTypes catalog)]
+                    , isJust (typeStateDef st)
+                    ]
+                liveDomains =
+                    [ d
+                    | d <- contentsDomains contents
+                    , Just st <- [Map.lookup d (catalogDomains catalog)]
+                    , isJust (domainStateDef st)
+                    ]
+                memberDeps =
+                    Set.fromList
+                        ( [LiveDependent (relationDepKind k) (relationKeyName k) | k <- liveRels]
+                            ++ [LiveDependent DepSequence (sequenceKeyName k) | k <- liveSeqs]
+                            ++ [LiveDependent DepType t | t <- liveTypes]
+                            ++ [LiveDependent DepDomain d | d <- liveDomains]
+                            ++ [LiveDependent DepMacro (relationKeyName k) | (_, k) <- contentsMacros contents]
+                        )
+                excludedRels = liveRelSet `Set.union` droppedRels
+                excludedTypes = Set.fromList liveTypes `Set.union` droppedTypes
+                excludedDomains = Set.fromList liveDomains `Set.union` droppedDomains
+                externalRelDeps =
+                    Set.unions
+                        [ viewDepsExcluding liveRelSet excludedRels Nothing
+                        , fkDepsExcluding liveRelSet excludedRels Nothing
+                        , childDepsExcluding True liveRelSet excludedRels True
+                        ]
+                externalTypeDeps =
+                    Set.unions
+                        [ typeDependents t excludedRels excludedTypes excludedDomains
+                        | t <- liveTypes
+                        ]
+                externalDomainDeps =
+                    Set.unions
+                        [ domainDependents d excludedRels excludedTypes excludedDomains
+                        | d <- liveDomains
+                        ]
+                externalSeqDeps =
+                    Set.unions
+                        [ sequenceDependents k excludedRels
+                        | k <- liveSeqs
+                        ]
+             in Set.unions [memberDeps, externalRelDeps, externalTypeDeps, externalDomainDeps, externalSeqDeps]
+
+        sequenceDependents seqKey excludedRels =
+            case Map.lookup seqKey (catalogSequences catalog) of
+                Nothing -> Set.empty
+                Just seqState ->
+                    let owners
+                            | sessDefaultRelationSchema session == Just PostgreSQLPublic
+                            , Just origin <- sequenceOrigin seqState =
+                                let matches (EarlyPgSequenceOrigin _ old) = old == origin
+                                    matches _ = False
+                                    usesSeq rel =
+                                        any (any matches) (relBoundDefaultSequences rel)
+                                            || (Set.null (relSchemaWrites rel) && any (any matches) (relPossibleDefaultSequences rel))
+                                 in [ rk
+                                    | (rk, rel) <- Map.toAscList (catalogRelations catalog)
+                                    , Set.notMember rk excludedRels
+                                    , usesSeq rel
+                                    ]
+                            | sessDefaultRelationSchema session == Just DuckDBMain
+                            , Just gen <- sequenceDefinition seqState =
+                                filter (`Set.notMember` excludedRels) (duckDBSequenceDefaultOwners session catalog seqKey gen)
+                            | otherwise = []
+                     in Set.fromList [LiveDependent (relationDepKind rk) (relationKeyName rk) | rk <- owners]
+
+        typeDependents tKey excludedRels excludedTypes excludedDomains =
+            let depTypes =
+                    [ LiveDependent DepType t
+                    | (t, st) <- Map.toAscList (catalogTypes catalog)
+                    , t /= tKey
+                    , Set.notMember t excludedTypes
+                    , Set.member tKey (typeStateDepTypes st)
+                    ]
+                depDomains =
+                    [ LiveDependent DepDomain d
+                    | (d, st) <- Map.toAscList (catalogDomains catalog)
+                    , Set.notMember d excludedDomains
+                    , Set.member tKey (domainStateDepTypes st)
+                    ]
+                depRels =
+                    [ LiveDependent (relationDepKind rk) (relationKeyName rk)
+                    | (rk, rel) <- Map.toAscList (catalogRelations catalog)
+                    , Set.notMember rk excludedRels
+                    , sessDefaultRelationSchema session /= Just DuckDBMain || Set.null (relSchemaWrites rel)
+                    , Set.member tKey (relTableTypes rel)
+                        || any (Set.member tKey) (Map.elems (relColumnTypes rel))
+                    ]
+             in Set.fromList (depTypes ++ depDomains ++ depRels)
+
+        domainDependents dKey excludedRels excludedTypes excludedDomains =
+            let depTypes =
+                    [ LiveDependent DepType t
+                    | (t, st) <- Map.toAscList (catalogTypes catalog)
+                    , Set.notMember t excludedTypes
+                    , Set.member dKey (typeStateDepDomains st)
+                    ]
+                depDomains =
+                    [ LiveDependent DepDomain d
+                    | (d, st) <- Map.toAscList (catalogDomains catalog)
+                    , d /= dKey
+                    , Set.notMember d excludedDomains
+                    , Set.member dKey (domainStateDepDomains st)
+                    ]
+                depRels =
+                    [ LiveDependent (relationDepKind rk) (relationKeyName rk)
+                    | (rk, rel) <- Map.toAscList (catalogRelations catalog)
+                    , Set.notMember rk excludedRels
+                    , Set.member dKey (relTableDomains rel)
+                        || any (Set.member dKey) (Map.elems (relColumnDomains rel))
+                    ]
+             in Set.fromList (depTypes ++ depDomains ++ depRels)

@@ -39,6 +39,8 @@ postgresqlGrammar =
         , gramIndex =
             (gramIndex defaultBaseGrammar)
                 { idxUnnamed = Native
+                , idxConcurrently = Native
+                , idxIfNotExists = Native
                 , idxUsingMethod = Native
                 , idxUsingOutsideOwner = Native
                 , idxInclude = Native
@@ -129,6 +131,7 @@ postgresqlGrammar =
                         , (ObjDomain, DropObjectSpec Native Unsupported OnTableForbidden)
                         , (ObjType, DropObjectSpec Native Unsupported OnTableForbidden)
                         ]
+                , dropIndexConcurrently = Native
                 , dropRoutineArgTypes = ParseOnly
                 }
         , gramQuery =

@@ -24,6 +24,7 @@ module Occam.Frontend.Semantics.Query.Relations (
     tableFactorSource,
     tableWithJoinsSources,
     visitorColumnReads,
+    visitorExactColumnRefs,
     visitorFieldCandidates,
     visitorReads,
     visitorRelations,
@@ -352,6 +353,146 @@ visitorWholeRows st = recorded ++ compositeValueRows st ++ grouped ++ unresolved
             (_, usage) <- relations
             , relationVisible (relScope usage) (relFactor usage) scope aliases
             ]
+
+{- | Unambiguous column references on physical relations extracted from the
+query visitor. Qualified references (@t.c@ or @alias.c@) match a unique
+physical source; unqualified references are emitted only when a single
+physical source is visible in scope with no CTE, opaque subquery/group, or
+matching @SELECT@ output alias. Explicit @JOIN ... USING (c)@ keys are also
+included for each participating physical source.
+-}
+visitorExactColumnRefs ::
+    VisitorState ->
+    [ByteSpan] ->
+    Set.Set (Int, Core.Ident) ->
+    [(Core.NameRef, Core.Ident, Maybe Core.Ident)]
+visitorExactColumnRefs st excluded selectAliases
+    | null (vsExactColumns st) && null (vsExactUsingCols st) = []
+    | otherwise =
+        dedupPreserve
+            ( [ (ref, Core.Ident col, mQual)
+              | (parts, colScope, allowSelectAliases) <- vsExactColumns st
+              , col : revQual <- [reverse parts]
+              , let qualifier = reverse revQual
+                    mQual = case qualifier of
+                        [single] -> Just (Core.Ident single)
+                        _ -> Nothing
+              , ref <- matchExact colScope allowSelectAliases qualifier (Core.Ident col)
+              ]
+                ++ [ (ref, col, Nothing)
+                   | (sp, ref, col) <- reverse (vsExactUsingCols st)
+                   , sp `notElem` excluded
+                   ]
+            )
+    where
+        aliases = vsAliases st
+        opaqueScopes = vsOpaqueScopes st
+        colAliasedSpans = vsColumnAliasedSpans st
+        colAliasedNames = vsColumnAliasedNames st
+        unmodeledSpans = Set.fromList (vsUnmodeledRelationSpans st)
+        allPhysRelations = visitorRelations st excluded
+        exactPhysRelations =
+            filter (\(_, u) -> Set.notMember (relSpan u) colAliasedSpans) allPhysRelations
+        cteUses = filter relIsCte (vsRelations st)
+        opaqueUses =
+            filter
+                ( \u ->
+                    relIsCte u
+                        || isNothing (relName u)
+                        || Set.member (relSpan u) unmodeledSpans
+                        || Set.member (relSpan u) colAliasedSpans
+                )
+                (vsRelations st)
+
+        hasOpaqueInScope scopeIdx = go (Just scopeIdx) Nothing
+            where
+                go Nothing _ = False
+                go (Just sc) aliasLim
+                    | Set.member sc opaqueScopes = True
+                    | otherwise = case Seq.lookup sc aliases of
+                        Nothing -> False
+                        Just entry ->
+                            let visibleAliases = maybe (asAliases entry) (`take` asAliases entry) aliasLim
+                             in any (isOpaqueTarget . snd) visibleAliases
+                                    || go (asParent entry) (asParentAliasLimit entry)
+
+        isOpaqueTarget AliasOpaque = True
+        isOpaqueTarget (AliasGroup _) = True
+        isOpaqueTarget _ = False
+
+        hasCteOrUnmodeledInScope scopeIdx =
+            vsUnmodeledTableSource st
+                || any (\u -> relationVisible (relScope u) (relFactor u) scopeIdx aliases) opaqueUses
+
+        cteShadowsName single colScope mAliasScope =
+            any
+                ( \u ->
+                    isNothing (relAlias u)
+                        && relationVisible (relScope u) (relFactor u) colScope aliases
+                        && maybe True (scopeIsCloser colScope (relScope u)) mAliasScope
+                        && maybe
+                            False
+                            ((== Just single) . fmap Core.identText . listToMaybe . reverse . Core.nameParts . Core.nameRefName)
+                            (relName u)
+                )
+                cteUses
+
+        scopeIsCloser colScope cteScope aliasScope =
+            cteScope == colScope || (cteScope /= aliasScope && go (Just colScope))
+            where
+                go Nothing = False
+                go (Just sc)
+                    | sc == aliasScope = False
+                    | sc == cteScope = True
+                    | otherwise = case Seq.lookup sc aliases of
+                        Nothing -> False
+                        Just entry -> go (asParent entry)
+
+        isWholeRowRef ref usage colScope colIdent =
+            ctxDialect (vsContext st) `elem` [PostgreSQL, DuckDB]
+                && ( isJust (resolveAlias (Core.identText colIdent) colScope aliases)
+                        || ( isNothing (relAlias usage)
+                                && (Core.identText <$> listToMaybe (reverse (Core.nameParts (Core.nameRefName ref))))
+                                    == Just (Core.identText colIdent)
+                           )
+                   )
+
+        matchExact colScope allowSelectAliases qualifier colIdent = case qualifier of
+            []
+                | Set.member (colScope, colIdent) (vsArrayJoinAliases st)
+                    || (allowSelectAliases && Set.member (colScope, colIdent) selectAliases) ->
+                    []
+                | otherwise ->
+                    case [ (ref, usage)
+                         | (ref, usage) <- exactPhysRelations
+                         , relationVisible (relScope usage) (relFactor usage) colScope aliases
+                         ] of
+                        [(ref, usage)]
+                            | not (hasOpaqueInScope colScope)
+                            , not (hasCteOrUnmodeledInScope colScope)
+                            , not (isWholeRowRef ref usage colScope colIdent) ->
+                                [ref]
+                        _ -> []
+            [single] ->
+                case resolveAlias single colScope aliases of
+                    Just (_, AliasOpaque) -> []
+                    Just (_, AliasGroup _) -> []
+                    Just (asc, _)
+                        | Set.member (asc, single) colAliasedNames
+                            || cteShadowsName single colScope (Just asc) ->
+                            []
+                    Nothing | cteShadowsName single colScope Nothing -> []
+                    _ -> matchQualified colScope [single]
+            _ -> matchQualified colScope qualifier
+
+        matchQualified colScope qualifier =
+            case dedupPreserve
+                [ ref
+                | (ref, usage) <- exactPhysRelations
+                , relationQualifierMatches ref usage qualifier colScope aliases
+                ] of
+                [ref] -> [ref]
+                _ -> []
 
 -- | Convert visited physical relations into 'Core.ReadFact's.
 visitorReads :: VisitorState -> [ByteSpan] -> Core.ReadMode -> [Core.ReadFact]

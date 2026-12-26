@@ -270,6 +270,7 @@ Upstream source: REL_18_0 gram.y#L4707; version-3.53.3 parse.y#L211
 -}
 data IndexGrammar = IndexGrammar
     { idxUnnamed :: !Support
+    , idxConcurrently :: !Support
     , idxIfNotExists :: !Support
     , idxNameAllowSchemaQual :: !Support
     , idxOwnerAllowSchemaQual :: !Support
@@ -397,6 +398,7 @@ Upstream source: REL_18_0 gram.y#L6916; mysql-8.4.11 sql_yacc.yy#L12733; mariadb
 -}
 data DropGrammar = DropGrammar
     { dropSpecs :: !(Map ObjectTargetKind DropObjectSpec)
+    , dropIndexConcurrently :: !Support
     , dropBehavior :: !Support
     , dropSync :: !Support
     , dropMultiTarget :: !Support
@@ -1113,6 +1115,7 @@ defaultBaseGrammar =
         , gramIndex =
             IndexGrammar
                 { idxUnnamed = Unsupported
+                , idxConcurrently = Unsupported
                 , idxIfNotExists = Unsupported
                 , idxNameAllowSchemaQual = Native
                 , idxOwnerAllowSchemaQual = Native
@@ -1205,6 +1208,7 @@ defaultBaseGrammar =
                         , (ObjIndex, DropObjectSpec Native Unsupported OnTableForbidden)
                         , (ObjView, DropObjectSpec Native Unsupported OnTableForbidden)
                         ]
+                , dropIndexConcurrently = Unsupported
                 , dropBehavior = ParseOnly
                 , dropSync = Unsupported
                 , dropMultiTarget = Native

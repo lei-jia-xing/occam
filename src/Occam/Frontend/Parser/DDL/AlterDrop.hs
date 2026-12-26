@@ -139,6 +139,11 @@ parseDrop = withLocated do
                 (requireSupport (dosTemporary . flip dropSpecOf ObjSecret) (locSpan tok) "DROP PERSISTENT SECRET")
         )
         persistentTokOpt
+    concSupported <-
+        if dropObj == DropIndex
+            then allowSupport (Grammar.dropIndexConcurrently . gramDrop)
+            else pure False
+    concurrently <- if concSupported then isJust <$> matchWordCI "CONCURRENTLY" else pure False
     ifExists <- parseIfExists
     let parseDropTarget = do
             name <- parseName
@@ -178,7 +183,17 @@ parseDrop = withLocated do
     syncFlag <-
         isJust <$> whenWordTok "SYNC" \tok ->
             requireSupport (Grammar.dropSync . gramDrop) (locSpan tok) "DROP ... SYNC"
-    pure (DropStmt (isJust tempTokOpt) (L objSpan dropObj) ifExists names onTable behavior syncFlag)
+    pure
+        ( DropStmt
+            (isJust tempTokOpt)
+            (L objSpan dropObj)
+            concurrently
+            ifExists
+            names
+            onTable
+            behavior
+            syncFlag
+        )
     where
         parseDropRoutineArgList :: Bool -> P ()
         parseDropRoutineArgList allowStar = do

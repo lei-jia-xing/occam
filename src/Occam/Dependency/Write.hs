@@ -2156,6 +2156,7 @@ processRefresh sid refresh =
                 refreshed =
                     relation
                         { relViewPopulation = population <$ relViewPopulation relation
+                        , relViewPopulationUncertain = False
                         , relDataWrites = Set.singleton sid
                         , relCardinalityWrites = Set.singleton sid
                         , relScanOrderWrites = Set.empty

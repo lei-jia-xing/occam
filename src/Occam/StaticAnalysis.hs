@@ -21,6 +21,7 @@ module Occam.StaticAnalysis (
     staticSliceSQL,
     staticSliceMultiSQL,
     analyzeStaticRisks,
+    analyzeStaticRisksDetailed,
     analyzeStaticRisksMulti,
     renderLintText,
     renderLintSarif,
@@ -99,10 +100,18 @@ import Occam.Dependency (
     BreakingAlter (..),
     DependencyGraph (..),
     DependentKind (..),
+    DroppedObjectRef (..),
+    InvalidConcurrentRefresh (..),
+    InvalidConcurrentRefreshReason (..),
+    LintDetails (..),
     LiveDependent (..),
-    analyzeStatementsForLint,
+    RemovalInfo (..),
+    RemovalKind (..),
+    TxForbiddenHit (..),
+    analyzeStatementsForLintDetailed,
     analyzeStatementsWithBarriers,
     breakingAlterChange,
+    emptyLintDetails,
  )
 import Occam.Facts (StatementUnit (..))
 import Occam.Frontend.Context (
@@ -225,6 +234,7 @@ instance ToJSON DependentObject where
 
 dependentKindText :: DependentKind -> Text
 dependentKindText = \case
+    DepTable -> "table"
     DepView -> "view"
     DepMaterializedView -> "materialized_view"
     DepForeignKey -> "foreign_key"
@@ -232,6 +242,10 @@ dependentKindText = \case
     DepTrigger -> "trigger"
     DepPartition -> "partition"
     DepInheritance -> "inherited_table"
+    DepSequence -> "sequence"
+    DepType -> "type"
+    DepDomain -> "domain"
+    DepMacro -> "macro"
 
 -- | Single diagnostic produced by static migration/SQL analysis.
 data StaticFinding = StaticFinding
@@ -635,6 +649,29 @@ analyzeStaticRisks ::
     Map StatementId [LiveDependent] ->
     LintReport
 analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDependents =
+    analyzeStaticRisksDetailed
+        dialect
+        initialSession
+        sql
+        units
+        graph
+        emptyLintDetails
+            { lintImplicitCommits = implicitCommits
+            , lintLiveDependents = liveDependents
+            }
+
+{- | Compute actionable static migration and DDL risks for a single SQL script
+using the complete 'LintDetails' produced by 'analyzeStatementsForLintDetailed'.
+-}
+analyzeStaticRisksDetailed ::
+    SQLDialect ->
+    SessionInit ->
+    ByteString ->
+    [StatementUnit] ->
+    DependencyGraph ->
+    LintDetails ->
+    LintReport
+analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
     LintReport
         { lintDialect = dialect
         , lintStatements = length units
@@ -670,8 +707,7 @@ analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDe
                             unit
                             graph
                             relaxedGraph
-                            implicitCommits
-                            liveDependents
+                            lintDetails
                 )
                 units
 
@@ -696,7 +732,7 @@ analyzeStaticRisksMulti dialect initialSession files =
     where
         ReplayLayout {rlGlobalUnits = globalUnits, rlOrigins = origins} = buildReplayLayout files
         globalStmts = map unitStatement globalUnits
-        (graph, _, implicitCommits, liveDependents) = analyzeStatementsForLint initialSession globalUnits
+        (graph, _, lintDetails) = analyzeStatementsForLintDetailed initialSession globalUnits
         relaxedGraph = buildRelaxedGraph initialSession globalStmts graph
         targetOrigins = [(gid, origin) | (gid, origin) <- IntMap.toAscList origins, soIsTarget origin]
 
@@ -737,8 +773,7 @@ analyzeStaticRisksMulti dialect initialSession files =
                         (soLocalUnit origin)
                         graph
                         relaxedGraph
-                        implicitCommits
-                        liveDependents
+                        lintDetails
                 )
                 targetOrigins
 
@@ -782,11 +817,15 @@ buildUnitFindings ::
     StatementUnit ->
     DependencyGraph ->
     DependencyGraph ->
-    Map StatementId (Maybe StatementId) ->
-    Map StatementId [LiveDependent] ->
+    LintDetails ->
     [StaticFinding]
-buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRelated unit graph relaxedGraph implicitCommits liveDependents =
-    parseFindings ++ implicitCommitFindings ++ destructiveFindings
+buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRelated unit graph relaxedGraph lintDetails =
+    parseFindings
+        ++ txForbiddenFindings
+        ++ implicitCommitFindings
+        ++ invalidRefreshFindings
+        ++ droppedRefFindings
+        ++ destructiveFindings
     where
         stmt = unitStatement unit
         globalStmtId = StatementId globalSid
@@ -805,7 +844,28 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
                         , findingRelatedStatements = []
                         }
                     ]
-        implicitCommitFindings = case Map.lookup globalStmtId implicitCommits of
+        txForbiddenFindings = case Map.lookup globalStmtId (lintTxForbidden lintDetails) of
+            Nothing -> []
+            Just hit ->
+                let opener = txForbiddenOpener hit
+                    related = mapRelated (maybe [] (pure . unStatementId) opener)
+                    openerText = case opener of
+                        Just (StatementId openId) -> formatOpener openId
+                        Nothing -> " (active transaction or autocommit disabled)"
+                 in [ StaticFinding
+                        { findingSeverity = SeverityWarning
+                        , findingCode = "transaction-forbidden"
+                        , findingMessage =
+                            txForbiddenCommand hit
+                                <> " cannot run inside an active transaction"
+                                <> openerText
+                        , findingLocation = stmtLoc
+                        , findingTargets = []
+                        , findingDependents = []
+                        , findingRelatedStatements = related
+                        }
+                    ]
+        implicitCommitFindings = case Map.lookup globalStmtId (lintImplicitCommits lintDetails) of
             Nothing -> []
             Just opener ->
                 let related = mapRelated (maybe [] (pure . unStatementId) opener)
@@ -824,17 +884,75 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
                         , findingRelatedStatements = related
                         }
                     ]
+        invalidRefreshFindings =
+            [ mkInvalidRefreshFinding hit
+            | hit <- Map.findWithDefault [] globalStmtId (lintInvalidConcurrentRefreshes lintDetails)
+            ]
+        mkInvalidRefreshFinding hit =
+            let targetText = nameText (icrTarget hit)
+                (msg, related) = case icrReason hit of
+                    RefreshConcurrentlyWithNoData ->
+                        ( "REFRESH MATERIALIZED VIEW CONCURRENTLY on "
+                            <> targetText
+                            <> " cannot be used with WITH NO DATA"
+                        , []
+                        )
+                    RefreshConcurrentlyUnpopulated mOrigin ->
+                        let suffix = case mOrigin of
+                                Just (StatementId origId) -> " (unpopulated since " <> formatRef origId <> ")"
+                                Nothing -> ""
+                         in ( "REFRESH MATERIALIZED VIEW CONCURRENTLY on "
+                                <> targetText
+                                <> " requires a populated materialized view"
+                                <> suffix
+                            , mapRelated (maybe [] (pure . unStatementId) mOrigin)
+                            )
+             in StaticFinding
+                    { findingSeverity = SeverityWarning
+                    , findingCode = "invalid-concurrent-refresh"
+                    , findingMessage = msg
+                    , findingLocation = stmtLoc
+                    , findingTargets = [targetText]
+                    , findingDependents = []
+                    , findingRelatedStatements = related
+                    }
+        droppedRefFindings =
+            [ mkDroppedRefFinding hit
+            | hit <- Map.findWithDefault [] globalStmtId (lintDroppedObjectRefs lintDetails)
+            ]
+        mkDroppedRefFinding DroppedObjectRef {..} =
+            let RemovalInfo {..} = dorRemoval
+                StatementId removalSid = removalStatement
+                (kindNoun, targetName) = case dorColumn of
+                    Nothing -> ("relation", nameText dorTarget)
+                    Just col -> ("column", nameText dorTarget <> "." <> identText col)
+                (adj, detail) = case removalKind of
+                    RemovedByDrop ->
+                        ("dropped", "dropped at " <> formatRef removalSid)
+                    RemovedByRename ->
+                        let toPart = maybe "" (\dst -> " to " <> nameText dst) removalRenamedTo
+                         in ("renamed", "renamed" <> toPart <> " at " <> formatRef removalSid)
+             in StaticFinding
+                    { findingSeverity = SeverityWarning
+                    , findingCode = "dropped-object-reference"
+                    , findingMessage =
+                        "Reference to " <> adj <> " " <> kindNoun <> " " <> targetName <> " (" <> detail <> ")"
+                    , findingLocation = stmtLoc
+                    , findingTargets = [targetName]
+                    , findingDependents = []
+                    , findingRelatedStatements = mapRelated [removalSid]
+                    }
         ops = maybe [] factOps (Map.lookup globalStmtId (graphFacts graph))
         dependents =
             IntSet.toAscList $
                 IntSet.delete globalSid (forwardSliceMany (IntSet.singleton globalSid) relaxedGraph)
         liveObjs =
             [ DependentObject (depKind d) (nameText (depName d))
-            | d <- Map.findWithDefault [] globalStmtId liveDependents
+            | d <- Map.findWithDefault [] globalStmtId (lintLiveDependents lintDetails)
             ]
         destructiveFindings =
             [ mkDestructiveFinding stmtLoc formatRef mapRelated kind targets actions liveObjs dependents
-            | (kind, targets, actions) <- concatMap destructiveTargets ops
+            | (kind, targets, actions) <- collectDestructiveTargets ops
             ]
 
 mkDestructiveFinding ::
@@ -1039,7 +1157,25 @@ renderLintSarif rawArtifactUri LintReport {..} =
 builtinSarifRules :: [(Text, (Text, Text))]
 builtinSarifRules =
     [ ("parse-error", ("SQL syntax error under target dialect", "error"))
+    ,
+        ( "transaction-forbidden"
+        , ("Statement cannot execute inside an active transaction block", "warning")
+        )
     , ("implicit-ddl-commit", ("DDL forces an implicit commit inside an active transaction", "warning"))
+    ,
+        ( "invalid-concurrent-refresh"
+        ,
+            ( "Concurrent materialized view refresh is invalid on an unpopulated view or with WITH NO DATA"
+            , "warning"
+            )
+        )
+    ,
+        ( "dropped-object-reference"
+        ,
+            ( "Statement references a relation or column already dropped or renamed earlier in the migration"
+            , "warning"
+            )
+        )
     , ("destructive-ddl", ("Destructive or breaking DDL statement", "warning"))
     ]
 
@@ -1169,15 +1305,23 @@ opTargetNames = \case
     RenameOp _ renameOp -> renameOpNames renameOp
     RefreshCatalogOp rf -> [nameRefName (refreshTarget rf)]
 
-destructiveTargets :: CatalogOp -> [(DestructiveKind, [Name], [BreakingAlter])]
-destructiveTargets = \case
+collectDestructiveTargets :: [CatalogOp] -> [(DestructiveKind, [Name], [BreakingAlter])]
+collectDestructiveTargets ops =
+    let truncTargets =
+            dedupOrd
+                [ nameRefName (dataWriteTarget dw)
+                | WriteDataOp dw <- ops
+                , TruncateWrite _ _ <- [dataWriteKind dw]
+                ]
+        otherTargets = concatMap nonTruncateDestructiveTargets ops
+     in [(DestructiveTruncate, truncTargets, []) | not (null truncTargets)] ++ otherTargets
+
+nonTruncateDestructiveTargets :: CatalogOp -> [(DestructiveKind, [Name], [BreakingAlter])]
+nonTruncateDestructiveTargets = \case
     DropCatalogOp dropOp ->
         [(DestructiveDrop, concatMap dropObjectNames (dropObjects dropOp), [])]
     RenameOp _ renameOp ->
         [(DestructiveRename, renameSourceNames renameOp, [])]
-    WriteDataOp dw
-        | TruncateWrite _ _ <- dataWriteKind dw ->
-            [(DestructiveTruncate, [nameRefName (dataWriteTarget dw)], [])]
     AlterTableOp at
         | actions@(_ : _) <- mapMaybe breakingAlterChange (alterTableChanges at) ->
             [(DestructiveAlter, [nameRefName (alterTableTarget at)], actions)]
@@ -1209,6 +1353,7 @@ dropObjectNames = \case
     DropDomain n -> [n]
     DropStatistics n -> [n]
     DropSchema n -> [n]
+    DropDatabase n -> [n]
 
 indexRefNames :: IndexRef -> [Name]
 indexRefNames = \case

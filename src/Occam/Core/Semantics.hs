@@ -226,6 +226,7 @@ data TriggerDef = TriggerDef
     , triggerReferencedTable :: !(Maybe NameRef)
     , triggerTemporary :: !Bool
     , triggerCreateMode :: !TriggerCreateMode
+    , triggerOwnerColumnRefs :: !(Maybe (Set Ident))
     }
     deriving (Eq, Show)
 
@@ -530,8 +531,10 @@ data SemanticFacts = SemanticFacts
     , factBarriers :: ![ScopedBarrier]
     , factReadsSessionConfig :: !Bool
     , factResult :: !StatementResult
+    , factTxForbidden :: !(Maybe Text)
+    , factExactColumnRefs :: ![(NameRef, Ident, Maybe Ident)]
     }
     deriving (Eq, Show, Generic)
 
 emptySemanticFacts :: SemanticFacts
-emptySemanticFacts = SemanticFacts [] [] [] [] [] False UnknownResult
+emptySemanticFacts = SemanticFacts [] [] [] [] [] False UnknownResult Nothing []

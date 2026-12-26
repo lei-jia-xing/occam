@@ -129,6 +129,7 @@ import Occam.Dependency.Resolve (
     resolveTypeKeys,
     resolveViewSourceKeys,
     tableSequenceOwner,
+    unambiguousExternalRelation,
     uncertainIndexDrop,
     uncertainTypeOwner,
  )
@@ -158,10 +159,12 @@ import Occam.Dependency.State (
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
+    RemovalInfo (..),
+    RemovalKind (..),
     ScanState,
     SequenceKey (..),
     SequenceState (..),
-    SessionState (sessDefaultRelationSchema, sessForeignKeyChecks),
+    SessionState (sessDefaultRelationSchema, sessForeignKeyChecks, sessSettingsSurviveRollback),
     StatisticsState (..),
     TriggerState (..),
     TypeState (..),
@@ -171,6 +174,7 @@ import Occam.Dependency.State (
     addTouches,
     ambiguousMutation,
     clearRelationObjects,
+    clearRemovedRelationTarget,
     definedRelationKind,
     deleteConstraint,
     deleteDomain,
@@ -189,6 +193,8 @@ import Occam.Dependency.State (
     newRelation,
     recordOwnedRelease,
     recordRelationNameEvent,
+    recordRemovedColumn,
+    recordRemovedRelation,
     removeShapeColumns,
     ruleBindings,
  )
@@ -468,7 +474,23 @@ dropOne sid mode object = do
         DropDomain name -> dropDomain sid mode name
         DropStatistics name -> dropStatistics name
         DropSchema name -> dropSchema sid mode name
+        DropDatabase _ -> pure ()
     modify' (finishRemovedRelations sid mode (evalCatalog before))
+    case object of
+        DropRelation ref expected
+            | Nothing <- sessDefaultRelationSchema (evalSession before)
+            , [key] <-
+                filter
+                    (`Map.member` catalogRelations (evalCatalog before))
+                    (resolveRelationKeys (evalSession before) (evalCatalog before) ref)
+            , Just actual <- definedRelationKind (evalCatalog before) key
+            , (expected == ViewRelation && actual == TableRelation)
+                || ( expected == TableRelation
+                        && actual == ViewRelation
+                        && sessSettingsSurviveRollback (evalSession before)
+                   ) ->
+                modify' (modifyCatalog (clearRemovedRelationTarget key))
+        _ -> pure ()
     modify' (recordDroppedViewBindings sid (evalCatalog before))
     case mode of
         DropCascade -> modify' (recordDroppedForeignKeys sid (evalCatalog before))
@@ -676,7 +698,8 @@ finishRemovedRelations sid mode before after
                             (recordRelationNameEvent key (relationReleaseEvent session sid before key) rowReleased)
                             capturedIndexes
                     | otherwise = rowReleased
-                (catalog, prior) = releaseGeneratedObjects session sid key before named
+                (catalog0, prior) = releaseGeneratedObjects session sid key before named
+                catalog = recordRemovedRelation key (RemovalInfo RemovedByDrop sid Nothing) catalog0
                 done = addDeps prior (current {evalCatalog = catalog})
              in case postgresRowTypeName session key of
                     Just name
@@ -703,7 +726,13 @@ dropRelation sid mode reference = do
         keys = resolveRelationKeys session catalog reference
         existing = filter (`Map.member` catalogRelations catalog) keys
     case existing of
-        [] -> modify' (addTouch (RelationBarrierKey (relationFallbackKey session reference)))
+        [] ->
+            let recordExternal = case keys of
+                    [key]
+                        | unambiguousExternalRelation session reference ->
+                            modifyCatalog (recordRemovedRelation key (RemovalInfo RemovedByDrop sid Nothing))
+                    _ -> id
+             in modify' (recordExternal . addTouch (RelationBarrierKey (relationFallbackKey session reference)))
         _
             | possibleDuckRelationOwner session reference ->
                 -- The mutation may be a no-op on a different owner.
@@ -758,9 +787,16 @@ dropSqliteTable sid reference = do
     eval <- get
     let session = evalSession eval
         catalog = evalCatalog eval
-        existing = filter (`Map.member` catalogRelations catalog) (resolveRelationKeys session catalog reference)
+        keys = resolveRelationKeys session catalog reference
+        existing = filter (`Map.member` catalogRelations catalog) keys
     case existing of
-        [] -> modify' (addTouch (RelationBarrierKey (relationFallbackKey session reference)))
+        [] ->
+            let recordExternal = case keys of
+                    [key]
+                        | unambiguousExternalRelation session reference ->
+                            modifyCatalog (recordRemovedRelation key (RemovalInfo RemovedByDrop sid Nothing))
+                    _ -> id
+             in modify' (recordExternal . addTouch (RelationBarrierKey (relationFallbackKey session reference)))
         _ : _ : _ -> modify' ambiguousMutation
         [key]
             | Just relation <- lookupRelation catalog key
@@ -771,7 +807,8 @@ dropSqliteTable sid reference = do
                             `Set.union` relationConstraintDeps catalog relation
                     finishDrop =
                         modifyCatalog
-                            ( recordForeignKeyRemovals session sid key catalog
+                            ( recordRemovedRelation key (RemovalInfo RemovedByDrop sid Nothing)
+                                . recordForeignKeyRemovals session sid key catalog
                                 . clearRelationObjects key
                                 . markResolutionChange session sid key
                             )
@@ -1443,7 +1480,14 @@ removeDroppedColsStats mSid droppedCols hadTableRef relKey rel catalog =
                     | idxKey <- dropIndexes
                     , Just st <- [Map.lookup idxKey (catalogIndexes catalog)]
                     ]
-     in (c2 {catalogRelations = Map.insert relKey rel1 (catalogRelations c2)}, touches, relDeps)
+        c3 = case mSid of
+            Nothing -> c2
+            Just sid ->
+                Set.foldl'
+                    (\acc col -> recordRemovedColumn relKey col (RemovalInfo RemovedByDrop sid Nothing) acc)
+                    c2
+                    droppedCols
+     in (c3 {catalogRelations = Map.insert relKey rel1 (catalogRelations c3)}, touches, relDeps)
 
 -- A possible owner must neither replace a known definition nor prove that
 -- any individual candidate exists. Chain events per candidate and reuse

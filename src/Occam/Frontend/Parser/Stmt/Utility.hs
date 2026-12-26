@@ -37,7 +37,7 @@ module Occam.Frontend.Parser.Stmt.Utility (
     parseExistsObj,
 ) where
 
-import Control.Monad (unless, void, when)
+import Control.Monad (join, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Cont (evalContT)
 import Data.ByteString (ByteString)
@@ -45,7 +45,7 @@ import Data.ByteString qualified as BS
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
 import Data.List.NonEmpty (NonEmpty (..))
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Statement
 import Occam.Frontend.Lexer hiding (LiteralKind)
@@ -404,29 +404,14 @@ parseVacuumOptions = do
                         _ <- advanceTok
                         pure (Just (Right lit))
                     _ -> pure Nothing
-            let isBoolFalse s =
-                    asciiEqCI "FALSE" s
-                        || asciiEqCI "OFF" s
-                        || asciiEqCI "NO" s
-                        || asciiEqCI "F" s
-                        || asciiEqCI "N" s
-                        || s == "0"
-                valEnabled = case mVal of
+            let valEnabled = case mVal of
                     Nothing -> True
-                    Just (Left vw) -> not (isBoolFalse vw)
+                    Just (Left vw) -> not (isPgBoolFalse vw)
                     Just (Right (L _ (TokLiteral LitNumber r))) -> r /= "0"
                     Just (Right (L _ (TokLiteral LitString r))) ->
-                        not (isBoolFalse (unquoteStringLiteral r))
+                        not (isPgBoolFalse (unquoteOptLiteral r))
                     Just (Right _) -> True
             pure (nameU, valEnabled)
-        unquoteStringLiteral :: ByteString -> ByteString
-        unquoteStringLiteral raw =
-            case (BS.uncons raw, BS.unsnoc raw) of
-                (Just (firstB, _), Just (_, lastB))
-                    | BS.length raw >= 2
-                    , (firstB == 39 && lastB == 39) || (firstB == 34 && lastB == 34) ->
-                        BS.take (BS.length raw - 2) (BS.drop 1 raw)
-                _ -> raw
         mergeOpt (full, freeze, verbose, analyzeOpt) (optName, enabled)
             | asciiEqCI "FULL" optName = (enabled, freeze, verbose, analyzeOpt)
             | asciiEqCI "FREEZE" optName = (full, enabled, verbose, analyzeOpt)
@@ -900,7 +885,7 @@ parseReindex = withLocated do
                     _ -> pure Nothing
             pure (ReindexStmt ReindexUnspecified False mTarget)
         ReindexPg -> do
-            void (whenTok TokLParen (consumeBalanced 1))
+            optConc <- join <$> whenTok TokLParen (consumeOptions 1 True Nothing)
             kind <- evalContT do
                 onWord "INDEX" (pure ReindexIndex)
                 onWord "TABLE" (pure ReindexTable)
@@ -908,19 +893,67 @@ parseReindex = withLocated do
                 onWord "DATABASE" (pure ReindexDatabase)
                 onWord "SYSTEM" (pure ReindexSystem)
                 lift (unexpectedHere "expected INDEX, TABLE, SCHEMA, DATABASE, or SYSTEM after REINDEX")
-            conc <- isJust <$> matchWordCI "CONCURRENTLY"
+            inlineConc <- isJust <$> matchWordCI "CONCURRENTLY"
             target <- Just <$> parseName
-            pure (ReindexStmt kind conc target)
+            pure (ReindexStmt kind (fromMaybe inlineConc optConc) target)
     where
-        consumeBalanced :: Int -> P ()
-        consumeBalanced !depth
-            | depth <= 0 = pure ()
+        consumeOptions :: Int -> Bool -> Maybe Bool -> P (Maybe Bool)
+        consumeOptions !depth !expectOptName !conc
+            | depth <= 0 = pure conc
             | otherwise =
                 peekTok >>= \case
                     Nothing -> unexpectedHere "unclosed '(' in REINDEX options"
-                    Just (L _ TokLParen) -> advanceTok *> consumeBalanced (depth + 1)
-                    Just (L _ TokRParen) -> advanceTok *> consumeBalanced (depth - 1)
-                    Just _ -> advanceTok *> consumeBalanced depth
+                    Just (L _ TokLParen) -> advanceTok *> consumeOptions (depth + 1) False conc
+                    Just (L _ TokRParen) -> advanceTok *> consumeOptions (depth - 1) False conc
+                    Just (L _ TokComma) -> advanceTok *> consumeOptions depth (depth == 1) conc
+                    Just (L _ (TokWord w))
+                        | depth == 1
+                        , expectOptName
+                        , isNothing (wordQuote w)
+                        , asciiEqCI "CONCURRENTLY" (wordRaw w) -> do
+                            _ <- advanceTok
+                            val <- parseReindexBoolArg
+                            consumeOptions depth False (Just val)
+                    Just _ -> advanceTok *> consumeOptions depth False conc
+
+        parseReindexBoolArg :: P Bool
+        parseReindexBoolArg =
+            peekTok >>= \case
+                Just (L _ TokComma) -> pure True
+                Just (L _ TokRParen) -> pure True
+                Just (L _ (TokWord w)) ->
+                    advanceTok $> not (isPgBoolFalse (unquoteOptLiteral (wordRaw w)))
+                Just (L _ (TokLiteral LitNumber n)) ->
+                    advanceTok $> not (BS.all (== 48) n)
+                Just (L _ (TokLiteral LitString s)) ->
+                    advanceTok $> not (isPgBoolFalse (unquoteOptLiteral s))
+                _ -> pure True
+
+-- | Match PostgreSQL @defGetBoolean@ false spellings (case-insensitive, whitespace-trimmed).
+isPgBoolFalse :: ByteString -> Bool
+isPgBoolFalse raw =
+    let isAsciiSpace b = b `elem` [32, 9, 10, 11, 12, 13]
+        s = BS.dropWhileEnd isAsciiSpace (BS.dropWhile isAsciiSpace raw)
+     in asciiEqCI "FALSE" s
+            || asciiEqCI "FALS" s
+            || asciiEqCI "FAL" s
+            || asciiEqCI "FA" s
+            || asciiEqCI "OFF" s
+            || asciiEqCI "OF" s
+            || asciiEqCI "NO" s
+            || asciiEqCI "F" s
+            || asciiEqCI "N" s
+            || (not (BS.null s) && BS.all (== 48) s)
+
+-- | Strip one matching pair of single or double quotes from a literal token.
+unquoteOptLiteral :: ByteString -> ByteString
+unquoteOptLiteral raw =
+    case (BS.uncons raw, BS.unsnoc raw) of
+        (Just (firstB, _), Just (_, lastB))
+            | BS.length raw >= 2
+            , (firstB == 39 && lastB == 39) || (firstB == 34 && lastB == 34) ->
+                BS.take (BS.length raw - 2) (BS.drop 1 raw)
+        _ -> raw
 
 -- | Parse DuckDB @[FORCE] INSTALL name [FROM repo]@ or @LOAD name@.
 parseInstallLoad :: Bool -> Bool -> P (Located InstallStmt)

@@ -7,6 +7,15 @@ module Occam.Dependency.State.Catalog (
     RelationKey (..),
     RelationNameEvent (..),
     recordRelationNameEvent,
+    RemovalKind (..),
+    RemovalInfo (..),
+    recordRemovedRelation,
+    clearRemovedRelationTarget,
+    recordRemovedColumn,
+    clearRemovedColumn,
+    moveRemovedColumns,
+    clearAllRemovedObjects,
+    clearRemovedForKeys,
     IndexKey (..),
     TriggerKey (..),
     OwnedKey (..),
@@ -398,6 +407,8 @@ data RelationState = RelationState
     , relCreationFallbacks :: !(Set Name)
     -- ^ Other schemas that could have received an unqualified declaration.
     , relViewPopulation :: !(Maybe MaterializedViewPopulation)
+    , relViewPopulationUncertain :: !Bool
+    -- ^ True when created with @IF NOT EXISTS@ against an unknown prior catalog.
     , relDeferredSequenceEffects :: !Bool
     , relViewTypeNames :: ![Name]
     , relViewBindDeps :: !(Set StatementId)
@@ -406,6 +417,8 @@ data RelationState = RelationState
     -- ^ Releases of actual SQLite view sources, even after the name is reused.
     , relProvenLocalStorage :: !Bool
     , relCheckAlterPolicy :: !(Maybe CheckAlterPolicy)
+    , relKeyColumns :: !(Set Ident)
+    -- ^ ClickHouse key columns that cannot be dropped via @ALTER TABLE DROP COLUMN@.
     , relDeferredReadEffects :: !(Set ViewReadEffect)
     , relColumnShape :: !ColumnShape
     , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
@@ -514,6 +527,7 @@ data TriggerState = TriggerState
     , triggerViewSourceReleases :: !(Set StatementId)
     -- ^ Releases of SQLite views bound by this trigger's stored reads.
     , triggerRestoredBy :: !(Maybe StatementId)
+    , triggerStateOwnerColumnRefs :: !(Maybe (Set Ident))
     }
     deriving (Eq, Show)
 
@@ -613,6 +627,18 @@ in another relation can keep the previous definition alive.
 data RelationNameEvent = DropOnly !StatementId | CoupledName !StatementId
     deriving (Eq, Show)
 
+-- | How a previously tracked relation or column left the active catalog.
+data RemovalKind = RemovedByDrop | RemovedByRename
+    deriving (Eq, Ord, Show, Generic)
+
+-- | Provenance of a dropped or renamed relation/column for static lint checks.
+data RemovalInfo = RemovalInfo
+    { removalKind :: !RemovalKind
+    , removalStatement :: !StatementId
+    , removalRenamedTo :: !(Maybe Name)
+    }
+    deriving (Eq, Ord, Show, Generic)
+
 data StorageProofHorizon = NoTrackedStorage | TrackedStorage | OpaqueStorageChange !StatementId
     deriving (Eq, Show)
 
@@ -627,6 +653,12 @@ data Catalog = Catalog
     -- ^ Source definitions retained by copies, carried forward to replacements in the same slot.
     , catalogNameHistory :: !(Map Ident (Map RelationKey RelationNameEvent))
     -- ^ Latest move or release of either endpoint, indexed by final identifier.
+    , catalogRemovedRelations :: !(Map RelationKey RemovalInfo)
+    -- ^ Relations explicitly dropped or renamed in this replay, cleared on recreation.
+    , catalogRemovedColumns :: !(Map RelationKey (Map Ident RemovalInfo))
+    -- ^ Columns explicitly dropped or renamed per relation, cleared on re-add or recreation.
+    , catalogOpaqueDdlHorizon :: !(Maybe StatementId)
+    -- ^ Latest statement with a global opaque DDL barrier (e.g. DO/CALL/parse error).
     , catalogInsertRoutes :: !(Map RelationKey (Set (RelationKey, RelationKey, StatementId)))
     -- ^ Potential view and destination slots for an INSERT into the indexed source.
     , catalogRoutePrefixThrough :: !(Maybe StatementId)
@@ -674,6 +706,9 @@ emptyCatalog =
         , catalogStorageProofHorizon = NoTrackedStorage
         , catalogCopiedDeps = Set.empty
         , catalogNameHistory = Map.empty
+        , catalogRemovedRelations = Map.empty
+        , catalogRemovedColumns = Map.empty
+        , catalogOpaqueDdlHorizon = Nothing
         , catalogInsertRoutes = Map.empty
         , catalogRoutePrefixThrough = Nothing
         , catalogIndexes = Map.empty
@@ -721,12 +756,14 @@ newRelation kind =
         , relDefinition = Nothing
         , relCreationFallbacks = Set.empty
         , relViewPopulation = Nothing
+        , relViewPopulationUncertain = False
         , relDeferredSequenceEffects = False
         , relViewTypeNames = []
         , relViewBindDeps = Set.empty
         , relViewSourceReleases = Set.empty
         , relProvenLocalStorage = False
         , relCheckAlterPolicy = Nothing
+        , relKeyColumns = Set.empty
         , relDeferredReadEffects = Set.empty
         , relColumnShape = UnorderedColumns Set.empty
         , relColumnStorageFeatures = Map.empty
@@ -796,6 +833,58 @@ recordRelationNameEvent key event catalog
         latest (DropOnly sid) (CoupledName _) = CoupledName sid
         latest new _ = new
 
+recordRemovedRelation :: RelationKey -> RemovalInfo -> Catalog -> Catalog
+recordRemovedRelation key info catalog =
+    catalog
+        { catalogRemovedRelations = Map.insert key info (catalogRemovedRelations catalog)
+        , catalogRemovedColumns = Map.delete key (catalogRemovedColumns catalog)
+        }
+
+clearRemovedRelationTarget :: RelationKey -> Catalog -> Catalog
+clearRemovedRelationTarget key catalog =
+    catalog {catalogRemovedRelations = Map.delete key (catalogRemovedRelations catalog)}
+
+recordRemovedColumn :: RelationKey -> Ident -> RemovalInfo -> Catalog -> Catalog
+recordRemovedColumn key col info catalog =
+    catalog
+        { catalogRemovedColumns =
+            Map.insertWith Map.union key (Map.singleton col info) (catalogRemovedColumns catalog)
+        }
+
+clearRemovedColumn :: RelationKey -> Ident -> Catalog -> Catalog
+clearRemovedColumn key col catalog =
+    catalog {catalogRemovedColumns = Map.update removeOne key (catalogRemovedColumns catalog)}
+    where
+        removeOne cols =
+            let cols' = Map.delete col cols
+             in if Map.null cols' then Nothing else Just cols'
+
+moveRemovedColumns :: RelationKey -> RelationKey -> Catalog -> Catalog
+moveRemovedColumns oldKey newKey catalog
+    | oldKey == newKey = catalog
+    | otherwise = case Map.lookup oldKey (catalogRemovedColumns catalog) of
+        Nothing -> catalog {catalogRemovedColumns = Map.delete newKey (catalogRemovedColumns catalog)}
+        Just cols ->
+            catalog
+                { catalogRemovedColumns =
+                    Map.insert newKey cols (Map.delete oldKey (catalogRemovedColumns catalog))
+                }
+
+clearAllRemovedObjects :: StatementId -> Catalog -> Catalog
+clearAllRemovedObjects sid catalog =
+    catalog
+        { catalogRemovedRelations = Map.empty
+        , catalogRemovedColumns = Map.empty
+        , catalogOpaqueDdlHorizon = Just sid
+        }
+
+clearRemovedForKeys :: [RelationKey] -> Catalog -> Catalog
+clearRemovedForKeys keys catalog =
+    catalog
+        { catalogRemovedRelations = foldl' (flip Map.delete) (catalogRemovedRelations catalog) keys
+        , catalogRemovedColumns = foldl' (flip Map.delete) (catalogRemovedColumns catalog) keys
+        }
+
 lookupRelation :: Catalog -> RelationKey -> Maybe RelationState
 lookupRelation catalog key = Map.lookup key (catalogRelations catalog)
 
@@ -824,11 +913,28 @@ insertRelation key relation catalog =
             , Just ident <- nameLast (relationKeyName key) =
                 Map.insertWith Set.union ident (Set.singleton key) (catalogRelationsByLast catalog)
             | otherwise = catalogRelationsByLast catalog
+        removedRels'
+            | isJust (relDefinition relation) = Map.delete key (catalogRemovedRelations catalog)
+            | otherwise = catalogRemovedRelations catalog
+        removedCols'
+            | Just newDef <- relDefinition relation
+            , (mbExisting >>= relDefinition) /= Just newDef =
+                Map.delete key (catalogRemovedColumns catalog)
+            | otherwise =
+                Map.update
+                    ( \removed ->
+                        let remaining = Map.withoutKeys removed (relColumns relation)
+                         in if Map.null remaining then Nothing else Just remaining
+                    )
+                    key
+                    (catalogRemovedColumns catalog)
      in catalog
             { catalogRelations = rels'
             , catalogMayHaveOnCommit = catalogMayHaveOnCommit catalog || isJust (relOnCommit relation)
             , catalogRelationsByLast = byLast'
             , catalogChildRelations = children'
+            , catalogRemovedRelations = removedRels'
+            , catalogRemovedColumns = removedCols'
             , catalogOwnedSequenceWrites =
                 Map.foldl'
                     (\history owner -> Map.insertWith (\_ old -> old) owner (ownerStatement owner) history)

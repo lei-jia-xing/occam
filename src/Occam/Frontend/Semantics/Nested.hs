@@ -555,6 +555,7 @@ mergeNested = Foldable.foldl' step
         step acc nested =
             acc
                 { Core.factReadsSessionConfig = Core.factReadsSessionConfig acc || Core.factReadsSessionConfig nested
+                , Core.factExactColumnRefs = Core.factExactColumnRefs acc ++ Core.factExactColumnRefs nested
                 }
                 & appendFactOps (Core.factOps nested)
                 & appendFactSession (Core.factSession nested)
