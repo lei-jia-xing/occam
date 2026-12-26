@@ -34,12 +34,11 @@ import Data.Char (
  )
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
-import Data.List (sortOn)
+import Data.List (find, sortOn)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Sequence qualified as Seq
-import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -93,12 +92,13 @@ import Occam.StaticAnalysis (
     MigrationFile (..),
     MultiSliceResult (..),
     SliceDirection,
-    SliceLineRef,
+    SliceLineRef (..),
     analyzeStaticRisksDetailed,
     analyzeStaticRisksMulti,
     displayFileLabel,
     renderLintSarif,
     renderLintText,
+    sameFileKey,
     selectLintTargets,
     staticSliceMultiSQL,
  )
@@ -490,11 +490,14 @@ sliceStaticSQL ::
     Maybe FilePath ->
     IO ()
 sliceStaticSQL logger dialect rawInputs direction lineRefs objects outPath = do
-    inputFiles <- expandMigrationInputs logger rawInputs
+    (inputFiles, aliases) <- expandMigrationInputs logger rawInputs
     (initialSession, files) <- readMigrationFiles logger dialect inputFiles
+    let resolveLine = \case
+            SliceFileLine path lineNo -> SliceFileLine (resolveMigrationAlias aliases path) lineNo
+            lineRef -> lineRef
     result <-
         either (failCliPath logger) pure $
-            staticSliceMultiSQL dialect initialSession files direction lineRefs objects
+            staticSliceMultiSQL dialect initialSession files direction (map resolveLine lineRefs) objects
     when (msrRelaxedGlobalBarriers result > 0) $
         hPutStrLn
             stderr
@@ -521,7 +524,7 @@ lintStaticSQL ::
     Maybe FilePath ->
     IO ()
 lintStaticSQL logger dialect rawInputs onlyFiles fmt outPath = do
-    inputFiles <- expandMigrationInputs logger rawInputs
+    (inputFiles, aliases) <- expandMigrationInputs logger rawInputs
     (defaultArtifact, report) <- case (onlyFiles, inputFiles) of
         ([], [inputFile]) -> do
             (sql, parsed) <- readParsedSnapshot logger dialect inputFile
@@ -536,7 +539,7 @@ lintStaticSQL logger dialect rawInputs onlyFiles fmt outPath = do
             (initialSession, files) <- readMigrationFiles logger dialect inputFiles
             scoped <-
                 either (failCliPath logger) pure $
-                    selectLintTargets (map T.pack onlyFiles) files
+                    selectLintTargets (map (T.pack . resolveMigrationAlias aliases) onlyFiles) files
             let fallbackUri = case inputFiles of
                     f : _ -> T.pack f
                     [] -> "-"
@@ -548,7 +551,10 @@ lintStaticSQL logger dialect rawInputs onlyFiles fmt outPath = do
     writeBytesDestination logger inputFiles outPath rendered
     when (summaryErrors (lintSummary report) > 0) exitFailure
 
-expandMigrationInputs :: Logger -> [FilePath] -> IO [FilePath]
+{- | Replay each canonical input once, preserving the exact supplied aliases
+to its first representative for explicit file selectors.
+-}
+expandMigrationInputs :: Logger -> [FilePath] -> IO ([FilePath], [(FilePath, FilePath)])
 expandMigrationInputs logger inputs = do
     expanded <- concat <$> traverse expandOne inputs
     dedupCanonical expanded
@@ -566,17 +572,20 @@ expandMigrationInputs logger inputs = do
                         failCliPath logger ("directory contains no .sql files: " <> T.pack path)
                     pure files
 
-        dedupCanonical = go Set.empty []
+        dedupCanonical = go Map.empty [] []
             where
-                go _ acc [] = pure (reverse acc)
-                go seen acc ("-" : rest)
-                    | Set.member "-" seen = go seen acc rest
-                    | otherwise = go (Set.insert "-" seen) ("-" : acc) rest
-                go seen acc (p : rest) = do
-                    canon <- canonicalizePath p
-                    if Set.member canon seen
-                        then go seen acc rest
-                        else go (Set.insert canon seen) (p : acc) rest
+                go _ acc aliases [] = pure (reverse acc, reverse aliases)
+                go seen acc aliases (p : rest) = do
+                    canon <- if p == "-" then pure "-" else canonicalizePath p
+                    case Map.lookup canon seen of
+                        Just representative -> go seen acc ((p, representative) : aliases) rest
+                        Nothing -> go (Map.insert canon p seen) (p : acc) aliases rest
+
+-- Only resolve a supplied alias with the same native path identity as
+-- the selector. Bare basename lookup remains the static analyzer's job.
+resolveMigrationAlias :: [(FilePath, FilePath)] -> FilePath -> FilePath
+resolveMigrationAlias aliases query =
+    maybe query snd (find (sameFileKey (T.pack query) . T.pack . fst) aliases)
 
 data NatChunk = NatText !String | NatNum !Integer
     deriving (Eq, Ord)

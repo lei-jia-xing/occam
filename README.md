@@ -93,8 +93,9 @@ occam migrations/ -d postgresql --slice backward --object public.orders
 Lint reports parser errors, modeled implicit DDL commits in MySQL and
 MariaDB, and potentially destructive DDL. Directory arguments expand `*.sql`
 files in natural order so catalog and transaction state carry across
-migrations; `--only FILE` scopes reported findings while still replaying the
-full sequence. Lint reports dependents visible
+migrations. Canonical duplicate paths replay once under the first supplied
+path; explicitly supplied aliases also select that migration.
+`--only FILE` scopes reported findings while still replaying the full sequence. Lint reports dependents visible
 from the supplied script; it does not inspect a live catalog, execute SQL,
 or certify that a migration is safe. Parse errors produce a nonzero exit
 status after writing the report; warnings alone do not fail the command.

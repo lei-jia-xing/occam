@@ -40,6 +40,7 @@ import Occam.Trace
 import OracleChecks qualified
 import System.Directory (
     createDirectory,
+    createFileLink,
     doesFileExist,
     findExecutable,
     getTemporaryDirectory,
@@ -1297,6 +1298,36 @@ staticSliceAndLintTests =
                 assertEqual err (ExitFailure 1) code
                 assertContains "syntax error is a structured finding" "parse-error" out
                 assertContains "syntax finding retains its file" "002_invalid.sql" out
+        , testCase "canonical migration dedup keeps explicit supplied alias selectors" $
+            unless (isPathSeparator '\\') $ do
+                tempBase <- getTemporaryDirectory
+                (sentinel, h) <- openTempFile tempBase "occam-migration-alias-"
+                hClose h
+                removeFile sentinel
+                createDirectory sentinel
+                flip finally (removeDirectoryRecursive sentinel) $ do
+                    let target = sentinel </> "target.sql"
+                        alias = sentinel </> "alias.sql"
+                        missing = sentinel </> "not-supplied.sql"
+                        check inputs representative selector = do
+                            (lintCode, lintOut, lintErr) <-
+                                runOccamCLI (inputs ++ ["-d", "postgresql", "--lint", "text", "--only", selector])
+                            assertEqual lintErr ExitSuccess lintCode
+                            assertContains "one physical migration is replayed" "1 statements:" lintOut
+                            assertContains "keeps first representative" representative lintOut
+                            (sliceCode, sliceOut, sliceErr) <-
+                                runOccamCLI (inputs ++ ["-d", "postgresql", "--slice", "backward", "--line", selector ++ ":1"])
+                            assertEqual sliceErr ExitSuccess sliceCode
+                            assertEqual "slice contains one copy" "DROP TABLE t;\n" sliceOut
+                    BSC.writeFile target "DROP TABLE t;\n"
+                    createFileLink target alias
+                    createFileLink target missing
+                    check [target, alias] target alias
+                    check [alias, target] alias target
+                    (code, _, err) <-
+                        runOccamCLI [target, alias, "-d", "postgresql", "--lint", "text", "--only", missing]
+                    assertEqual err (ExitFailure 2) code
+                    assertContains "unprovided alias remains absent" "not found in inputs" err
         , testCase "POSIX migration paths keep literal backslashes distinct in lint, slice, and SARIF" $
             unless (isPathSeparator '\\') $ do
                 tempBase <- getTemporaryDirectory
