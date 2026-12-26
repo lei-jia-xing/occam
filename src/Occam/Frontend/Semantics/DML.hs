@@ -63,6 +63,7 @@ import Occam.Frontend.Semantics.Query (
     sourceFromName,
     tableFactorSource,
     tableWithJoinsSources,
+    updateTargetItems,
     updateVisitorReads,
     visitorReads,
  )
@@ -524,7 +525,7 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
             _ -> Nothing
         maySkip = sqliteIgnore || mysqlIgnore || isJust errorPolicy
         fromList = maybe [] (fromSources ctx) (AST.updateFrom upd)
-        targetItems = AST.fromItems (AST.updateTargets upd)
+        targetItems = updateTargetItems (AST.updateTargets upd)
         mPrimary = listToMaybe targetItems >>= tableFactorSource ctx . locValue
         initialTargets :: [(TableSource, Maybe ByteSpan)]
         initialTargets = case mPrimary of

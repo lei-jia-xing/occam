@@ -23,6 +23,7 @@ module Occam.Frontend.Semantics.Query.Relations (
     sourceFromName,
     tableFactorSource,
     tableWithJoinsSources,
+    updateTargetItems,
     visitorColumnReads,
     visitorExactColumnRefs,
     visitorFieldCandidates,
@@ -649,6 +650,33 @@ readsWholeHistory mode = mode `elem` [Core.ReadMySQLTableAccess, Core.ReadMariaD
 -- | Deduplicated user type\/domain names collected from casts and special built-in types.
 visitorTypeNames :: VisitorState -> [Core.Name]
 visitorTypeNames = dedupPreserve . vsTypeNames
+
+{- | A singleton parenthesized named UPDATE target has the same physical
+binding as its inner named reference. Leave every joined, aliased-group,
+or modified wrapper unchanged; other query and DML consumers retain their
+existing source-resolution rules.
+-}
+updateTargetItems :: AST.FromClause -> [Located AST.TableRef]
+updateTargetItems (AST.FromClause refs) = case refs of
+    [ref] -> maybe refs pure (singletonNamed ref)
+    _ -> refs
+    where
+        singletonNamed ref@(L _ tr)
+            | not (null (AST.tableRefJoins tr)) = Nothing
+            | AST.TableSourceName _ <- locValue (AST.tableRefSource tr) = Just ref
+            | AST.TableSourceParens (AST.FromClause [inner]) <- locValue (AST.tableRefSource tr)
+            , transparentWrapper tr =
+                singletonNamed inner
+            | otherwise = Nothing
+        transparentWrapper tr =
+            not (AST.tableRefOnly tr || AST.tableRefIncludeDescendants tr || AST.tableRefFinal tr)
+                && isNothing (AST.tableRefOrdinality tr)
+                && isNothing (AST.tableRefRowsFromDefinition tr)
+                && isNothing (AST.tableRefAlias tr)
+                && isNothing (AST.tableRefSample tr)
+                && isNothing (AST.tableRefIndexHint tr)
+                && isNothing (AST.tableRefSystemTime tr)
+                && not (AST.tableRefHasMySQLModifiers tr)
 
 -- | Extract a 'TableSource' from a 'AST.TableRef' when it names a physical table.
 tableFactorSource :: AnalysisContext -> AST.TableRef -> Maybe TableSource

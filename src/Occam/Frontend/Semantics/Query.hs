@@ -37,6 +37,7 @@ module Occam.Frontend.Semantics.Query (
     extractViewLineage,
     tableFactorSource,
     tableWithJoinsSources,
+    updateTargetItems,
     fromSources,
     findSource,
     sourceFromName,
@@ -371,7 +372,7 @@ visitUpdate upd = do
         visitLocatedExpr (AST.limitFirst lim)
         traverse_ visitLocatedExpr (AST.limitSecond lim)
     let target = do
-            L _ table <- listToMaybe (AST.fromItems (AST.updateTargets upd))
+            L _ table <- listToMaybe (updateTargetItems (AST.updateTargets upd))
             case locValue (AST.tableRefSource table) of
                 AST.TableSourceName name -> Just name
                 _ -> Nothing
