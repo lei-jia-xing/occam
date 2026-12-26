@@ -85,7 +85,7 @@ summaryView state =
                     render $
                         vBox
                             ( [ txt " "
-                              , withAttr headingAttr (txt "Shrink curve")
+                              , withAttr headingAttr (txt "Size curve")
                               , withAttr dimAttr (txt sizeLine)
                               ]
                                 ++ [withAttr focusAttr (txt curve) | not (T.null curve)]
@@ -105,20 +105,7 @@ summaryView state =
             ]
     where
         summary = buildTraceSummary state
-        pctText
-            | tsInitialBytes summary <= 0 = "0.0%"
-            | otherwise =
-                let saved = max 0 (tsInitialBytes summary - tsCurrentBytes summary)
-                    tenths = (saved * 1000) `div` tsInitialBytes summary
-                 in showText (tenths `div` 10) <> "." <> showText (tenths `mod` 10) <> "%"
-        sizeLine =
-            showText (tsInitialBytes summary)
-                <> " B → "
-                <> showText (tsCurrentBytes summary)
-                <> " B (-"
-                <> pctText
-                <> ")"
-                <> maybe "" (\n -> " · " <> showText n <> " stmts") (tsCurrentStmts summary)
+        sizeLine = formatSummarySizeLine summary
         totalsLine =
             T.intercalate
                 "  ·  "
@@ -130,22 +117,24 @@ summaryView state =
                 , showText (tsCacheHits summary) <> " cache hits"
                 ]
         stageHeader =
-            T.justifyLeft 26 ' ' "Stage"
+            T.justifyLeft 24 ' ' "Stage"
                 <> T.justifyRight 8 ' ' "Events"
                 <> T.justifyRight 9 ' ' "Shrinks"
-                <> T.justifyRight 10 ' ' "Saved"
+                <> T.justifyRight 10 ' ' "Replaced"
+                <> T.justifyRight 10 ' ' "Delta"
                 <> T.justifyRight 10 ' ' "Time"
-        stageRow StageSummary {..} =
-            let label = safeText (T.take 25 ssName)
-                savedText = if ssBytesSaved > 0 then "-" <> showText ssBytesSaved <> " B" else "0 B"
-                timeText = if ssMicros > 0 then showText (ssMicros `div` 1000) <> " ms" else "—"
+        stageRow ss@StageSummary {..} =
+            let label = safeText (T.take 23 ssName)
+                deltaText = formatStageDelta ss
+                timeText = formatStageMicros ssMicros
                 rowText =
-                    T.justifyLeft 26 ' ' label
+                    T.justifyLeft 24 ' ' label
                         <> T.justifyRight 8 ' ' (showText ssEvents)
                         <> T.justifyRight 9 ' ' (showText ssShrinks)
-                        <> T.justifyRight 10 ' ' savedText
+                        <> T.justifyRight 10 ' ' (showText ssReplacements)
+                        <> T.justifyRight 10 ' ' deltaText
                         <> T.justifyRight 10 ' ' timeText
-             in if ssShrinks > 0 then txt rowText else withAttr dimAttr (txt rowText)
+             in if ssShrinks > 0 || ssReplacements > 0 then txt rowText else withAttr dimAttr (txt rowText)
 
 header :: ViewState -> Widget Panel
 header state = padLeftRight 1 (statusLine <=> notice)

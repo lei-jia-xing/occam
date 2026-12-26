@@ -7,6 +7,8 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (fold)
 import Data.IntSet qualified as IntSet
+import Data.List.NonEmpty (NonEmpty (..))
+import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Set qualified as Set
@@ -29,6 +31,7 @@ import Occam.Facts (
     StatementFacts (factSemantics),
     StatementUnit (unitFacts, unitParseError, unitStatement),
  )
+import Occam.Frontend.Pipeline (parseFrontendFiles)
 import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, parseSQL)
 import Occam.Proposals (buildRelaxedGraph)
 import Occam.StaticAnalysis (
@@ -1468,6 +1471,7 @@ tests =
                             , sdiDialect = "sqlite"
                             , sdiIntraStatement = False
                             , sdiSupportsSyntaxScope = True
+                            , sdiSupportsUnrestricted = True
                             , sdiUnrestricted = True
                             , sdiJobs = 1
                             , sdiGlobalBarriers = []
@@ -1512,6 +1516,23 @@ tests =
                         "inspect retention with --explain-slice 3:2; try --scope syntax to shrink inside remaining statements; remove --no-unrestricted to allow ddmin fallback past conservative fences"
                     )
                     (sdHintNote fenceDiag)
+                -- Strategies that do not support --unrestricted (exact, audit-only, ddmin-only) omit --no-unrestricted hints.
+                let exactFenceDiag =
+                        buildStallDiagnostics
+                            baseInput
+                                { sdiReducedBytes = 200
+                                , sdiReducedStatements = 3
+                                , sdiReductionRatio = 10.0
+                                , sdiSupportsUnrestricted = False
+                                , sdiUnrestricted = False
+                                , sdiGlobalBarriers = [fenceHit]
+                                }
+                assertEqual
+                    "hint note omits --no-unrestricted when strategy does not support --unrestricted"
+                    ( Just
+                        "inspect retention with --explain-slice 3:2; try --scope syntax to shrink inside remaining statements"
+                    )
+                    (sdHintNote exactFenceDiag)
                 -- All-syntax-error script suggests checking --dialect and omits --scope syntax.
                 let synDiag =
                         buildStallDiagnostics
@@ -1922,4 +1943,184 @@ tests =
                         assertEqual "implicit-ddl-commit warning severity" SeverityWarning (findingSeverity cF)
                         assertBool "mentions autocommit disabled" ("autocommit disabled" `T.isInfixOf` findingMessage cF)
                     other -> assertFailure ("expected single cross-file autocommit-off finding, got " ++ show other)
+
+                -- 5. PostgreSQL TRUNCATE flags partition/sub-partition and inheritance children unless ONLY or co-truncated.
+                let truncPartSQL =
+                        "CREATE TABLE events (id INT) PARTITION BY RANGE (id);\n"
+                            <> "CREATE TABLE events_p1 PARTITION OF events FOR VALUES FROM (1) TO (10) PARTITION BY RANGE (id);\n"
+                            <> "CREATE TABLE events_p1_sub PARTITION OF events_p1 FOR VALUES FROM (1) TO (5);\n"
+                            <> "TRUNCATE events;\n"
+                            <> "TRUNCATE events, events_p1, events_p1_sub;\n"
+                pTruncPart <- parseOrFail PostgreSQL truncPartSQL
+                let truncPartReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pTruncPart)
+                            [MigrationFile "trunc_part.sql" truncPartSQL (parsedUnits pTruncPart) True]
+                case lintFindings truncPartReport of
+                    parentTrunc : jointTruncs@(_ : _) -> do
+                        assertEqual "TRUNCATE parent elevated to warning" SeverityWarning (findingSeverity parentTrunc)
+                        assertEqual
+                            "TRUNCATE parent lists partition and sub-partition dependents"
+                            [ DependentObject DepPartition "public.events_p1"
+                            , DependentObject DepPartition "public.events_p1_sub"
+                            ]
+                            (findingDependents parentTrunc)
+                        assertEqual
+                            "joint TRUNCATE omits co-truncated partitions"
+                            (replicate (length jointTruncs) [])
+                            (map findingDependents jointTruncs)
+                        assertEqual
+                            "joint TRUNCATE stays info"
+                            (replicate (length jointTruncs) SeverityInfo)
+                            (map findingSeverity jointTruncs)
+                    other -> assertFailure ("expected parent + joint TRUNCATE findings, got " ++ show other)
+
+                let truncInhSQL =
+                        "CREATE TABLE base (id INT);\n"
+                            <> "CREATE TABLE child () INHERITS (base);\n"
+                            <> "TRUNCATE ONLY base;\n"
+                            <> "TRUNCATE base;\n"
+                pTruncInh <- parseOrFail PostgreSQL truncInhSQL
+                let truncInhReport =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession pTruncInh)
+                            [MigrationFile "trunc_inh.sql" truncInhSQL (parsedUnits pTruncInh) True]
+                case lintFindings truncInhReport of
+                    [onlyTrunc, allTrunc] -> do
+                        assertEqual "TRUNCATE ONLY omits inherited child" [] (findingDependents onlyTrunc)
+                        assertEqual "TRUNCATE ONLY stays info" SeverityInfo (findingSeverity onlyTrunc)
+                        assertEqual
+                            "TRUNCATE flags inherited child"
+                            [DependentObject DepInheritance "public.child"]
+                            (findingDependents allTrunc)
+                        assertEqual "TRUNCATE elevated to warning" SeverityWarning (findingSeverity allTrunc)
+                    other -> assertFailure ("expected 2 TRUNCATE inheritance findings, got " ++ show other)
+        , testCase
+            "parseFrontendFiles + staticSliceMultiSQL preserve DuckDB cross-file macros and file boundaries"
+            $ do
+                -- 1. DuckDB scalar macro shadowing built-in abs across files (backward + forward).
+                let m1 = "CREATE MACRO abs(i) AS i * 2;\n"
+                    m2 = "SELECT abs(21);\n"
+                (pm1, pm2) <- case parseFrontendFiles (defaultParseOptions DuckDB) (m1 :| [m2]) of
+                    Left err -> assertFailure ("parseFrontendFiles failed: " ++ show err)
+                    Right (a :| [b]) -> pure (a, b)
+                    Right _ -> assertFailure "unexpected parseFrontendFiles count"
+                let macroFiles =
+                        [ MigrationFile "macros/1.sql" m1 (parsedUnits pm1) True
+                        , MigrationFile "macros/2.sql" m2 (parsedUnits pm2) True
+                        ]
+                case staticSliceMultiSQL
+                    DuckDB
+                    (parsedInitialSession pm1)
+                    macroFiles
+                    SliceBackward
+                    [SliceFileLine "2.sql" 1]
+                    [] of
+                    Left err -> assertFailure ("DuckDB backward macro slice failed: " ++ T.unpack err)
+                    Right res ->
+                        assertEqual
+                            "backward slice keeps macro definition file"
+                            ["macros/1.sql", "macros/2.sql"]
+                            [p | (p, _, _) <- msrKeptByFile res]
+                case staticSliceMultiSQL
+                    DuckDB
+                    (parsedInitialSession pm1)
+                    macroFiles
+                    SliceForward
+                    [SliceFileLine "1.sql" 1]
+                    [] of
+                    Left err -> assertFailure ("DuckDB forward macro slice failed: " ++ T.unpack err)
+                    Right res ->
+                        assertEqual
+                            "forward slice keeps macro call file"
+                            ["macros/1.sql", "macros/2.sql"]
+                            [p | (p, _, _) <- msrKeptByFile res]
+
+                -- 2. DuckDB table macro reading a table across three files.
+                let t1 = "CREATE TABLE t(x INT);\nINSERT INTO t VALUES (42);\n"
+                    t2 = "CREATE MACRO m() AS TABLE SELECT x FROM t;\n"
+                    t3 = "SELECT * FROM m();\n"
+                tParsed <-
+                    either
+                        (assertFailure . show)
+                        pure
+                        (parseFrontendFiles (defaultParseOptions DuckDB) (t1 :| [t2, t3]))
+                let tblMacroFiles =
+                        zipWith3
+                            (\p bs ps -> MigrationFile p bs (parsedUnits ps) True)
+                            ["1.sql", "2.sql", "3.sql"]
+                            [t1, t2, t3]
+                            (NE.toList tParsed)
+                case staticSliceMultiSQL
+                    DuckDB
+                    (parsedInitialSession (NE.head tParsed))
+                    tblMacroFiles
+                    SliceBackward
+                    [SliceFileLine "3.sql" 1]
+                    [] of
+                    Left err -> assertFailure ("DuckDB table macro backward slice failed: " ++ T.unpack err)
+                    Right res ->
+                        assertEqual
+                            "table macro backward slice keeps table, macro, and query"
+                            ["1.sql", "2.sql", "3.sql"]
+                            [p | (p, _, _) <- msrKeptByFile res]
+
+                -- 3. Joining files missing trailing semicolons (including trailing line comments) stays valid SQL.
+                let s1 = "CREATE TABLE t(x) -- trailing comment"
+                    s2 = "INSERT INTO t VALUES (42)"
+                    s3 = "SELECT * FROM t;"
+                sParsed <-
+                    either
+                        (assertFailure . show)
+                        pure
+                        (parseFrontendFiles (defaultParseOptions SQLite) (s1 :| [s2, s3]))
+                let sqliteFiles =
+                        zipWith3
+                            (\p bs ps -> MigrationFile p bs (parsedUnits ps) True)
+                            ["migrations/1.sql", "migrations/2.sql", "migrations/10.sql"]
+                            [s1, s2, s3]
+                            (NE.toList sParsed)
+                case staticSliceMultiSQL
+                    SQLite
+                    (parsedInitialSession (NE.head sParsed))
+                    sqliteFiles
+                    SliceBackward
+                    [SliceFileLine "10.sql" 1]
+                    [] of
+                    Left err -> assertFailure ("SQLite missing-terminator slice failed: " ++ T.unpack err)
+                    Right res -> do
+                        reparsed <- parseOrFail SQLite (msrCombinedSQL res)
+                        assertEqual
+                            "joined SQLite slice reparses into 3 valid statements"
+                            [Nothing, Nothing, Nothing]
+                            (map unitParseError (parsedUnits reparsed))
+
+                -- 4. MySQL custom DELIMITER resets cleanly at file boundaries.
+                let d1 = "DELIMITER $$\nCREATE TABLE t(x INT)$$\n"
+                    d2 = "INSERT INTO t VALUES (1);\nSELECT * FROM t;\n"
+                dParsed <-
+                    either (assertFailure . show) pure (parseFrontendFiles (defaultParseOptions MySQL) (d1 :| [d2]))
+                let mysqlFiles =
+                        zipWith3
+                            (\p bs ps -> MigrationFile p bs (parsedUnits ps) True)
+                            ["1.sql", "2.sql"]
+                            [d1, d2]
+                            (NE.toList dParsed)
+                case staticSliceMultiSQL
+                    MySQL
+                    (parsedInitialSession (NE.head dParsed))
+                    mysqlFiles
+                    SliceBackward
+                    [SliceFileLine "2.sql" 2]
+                    [] of
+                    Left err -> assertFailure ("MySQL DELIMITER boundary slice failed: " ++ T.unpack err)
+                    Right res -> do
+                        assertBool "emits DELIMITER ; reset" ("DELIMITER ;\n" `BSC.isInfixOf` msrCombinedSQL res)
+                        reparsed <- parseOrFail MySQL (msrCombinedSQL res)
+                        assertEqual
+                            "joined MySQL DELIMITER slice reparses into 3 valid statements"
+                            [Nothing, Nothing, Nothing]
+                            (map unitParseError (parsedUnits reparsed))
         ]

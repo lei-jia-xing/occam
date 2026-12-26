@@ -1,6 +1,7 @@
 -- | Pure-Haskell parsing pipeline producing 'ParsedSQL' from 'ParseOptions' and SQL bytes.
 module Occam.Frontend.Pipeline (
     parseFrontend,
+    parseFrontendFiles,
     sessionInit,
     statementCannotProduceResult,
     isRoutineDDL,
@@ -8,10 +9,13 @@ module Occam.Frontend.Pipeline (
 
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.List.NonEmpty (NonEmpty (..))
+import Data.List.NonEmpty qualified as NE
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Traversable (mapAccumL)
 import Data.Vector (Vector)
 import Occam.Core.Schema qualified as Core
 import Occam.Core.Semantics qualified as Core
@@ -103,29 +107,36 @@ and analysis passes.
 * Validates all unit, edit, and column byte spans against UTF-8 boundaries.
 -}
 parseFrontend :: ParseOptions -> ByteString -> Either ParserError ParsedSQL
-parseFrontend options sql = do
-    splitUnits <- case splitSQL profile sql of
-        Left err -> Left (ParserError ParserInvalidUtf8 (lexErrorMessage err))
-        Right units -> Right (filter (isNothing . splitUnitDelimiterDirective) units)
-    let !hasLexError = any (isJust . splitUnitLexError) splitUnits
-        !sqlLen = BS.length sql
-        pending = parsePending checkBindings sqlLen hasLexError (parseSplitUnits profile splitUnits)
-        !pureTableEnabled =
+parseFrontend options sql = NE.head <$> parseFrontendFiles options (sql :| [])
+
+{- | Split each file with its own byte offsets and client delimiter, but parse
+the resulting statements in one session and discover routines across files.
+-}
+parseFrontendFiles :: ParseOptions -> NonEmpty ByteString -> Either ParserError (NonEmpty ParsedSQL)
+parseFrontendFiles options sources = do
+    files <- traverse splitFile sources
+    let grouped = case files of
+            (sql, units) :| [] -> prepare sql (parseSplitUnits profile units) :| []
+            _ -> snd (mapAccumL takeFile (parseSplitUnits profile (foldMap snd files)) files)
+        hasLexError = any (\(_, lexError, _) -> lexError) grouped
+        pending = foldMap (\(_, _, units) -> units) grouped
+        pureTableEnabled =
             needsSemantics
                 && not hasLexError
                 && all (either (const False) (not . mayChangeRoutineDefinitions) . pendingResult) pending
-    built <- buildUnits options profile sql hasLexError pureTableEnabled pending
-    let units = map fst built
-        rawColumns =
-            if parseColumnBundles options
-                && not (parseSpanOnly options)
-                && not (any (maybe False (hasRowsExamined . factSemantics) . unitFacts) units)
-                then assembleColumnsWith sql (map snd built)
-                else []
-    columns <- validateColumns sql units rawColumns
-    pure (ParsedSQL (sessionInit options) units columns)
+        context = scriptContext options hasLexError pureTableEnabled pending
+    traverse (finish context) grouped
     where
         profile = configureSqlMode (parseServerConfig options) (dialectProfile (parseDialect options))
+        splitFile sql = case splitSQL profile sql of
+            Left err -> Left (ParserError ParserInvalidUtf8 (lexErrorMessage err))
+            Right units -> Right (sql, filter (isNothing . splitUnitDelimiterDirective) units)
+        takeFile remaining (sql, units) =
+            let (local, rest) = splitAt (length units) remaining
+             in (rest, prepare sql local)
+        prepare sql parsed =
+            let lexError = any (isJust . splitUnitLexError . fst) parsed
+             in (sql, lexError, parsePending checkBindings (BS.length sql) lexError parsed)
         checkBindings
             | needsSemantics && parseDialect options == PostgreSQL = checkPostgreSQLCteOwners
             | needsSemantics && parseDialect options == DuckDB = checkDuckDBCteOwners
@@ -133,6 +144,17 @@ parseFrontend options sql = do
         needsSemantics =
             not (parseSpanOnly options)
                 && (not (parseSyntaxOnly options) || parseColumnIR options || parseColumnBundles options)
+        finish context (sql, fileLexError, filePending) = do
+            built <- buildUnits options profile sql fileLexError context filePending
+            let units = map fst built
+                rawColumns =
+                    if parseColumnBundles options
+                        && not (parseSpanOnly options)
+                        && not (any (maybe False (hasRowsExamined . factSemantics) . unitFacts) units)
+                        then assembleColumnsWith sql (map snd built)
+                        else []
+            columns <- validateColumns sql units rawColumns
+            pure (ParsedSQL (sessionInit options) units columns)
 
 -- | Compute initial 'Core.SessionInit' from 'ParseOptions', folding configured identifiers.
 sessionInit :: ParseOptions -> Core.SessionInit
@@ -222,16 +244,23 @@ opaqueRegions (AST.StatementCreate (L _ stmt))
         [body]
 opaqueRegions _ = []
 
-buildUnits ::
-    ParseOptions ->
-    DialectProfile ->
-    ByteString ->
-    Bool ->
-    Bool ->
-    [PendingUnit] ->
-    Either ParserError [(StatementUnit, ColumnInput)]
-buildUnits options profile sql hasLexError pureTableEnabled pending = go 0 1 [] pending
+type UnitContext = ByteString -> PendingUnit -> AST.Statement -> AnalysisContext
+
+scriptContext :: ParseOptions -> Bool -> Bool -> [PendingUnit] -> UnitContext
+scriptContext options hasLexError pureTableEnabled pending = context
     where
+        context sql unit stmt =
+            ( makeAnalysisContext
+                options
+                sql
+                (ByteSpan (pendingStart unit) (pendingEnd unit))
+                (pendingTokens unit)
+                (pureTableEnabled || (parseDialect options == DuckDB && macroDefinition stmt && macroOnly))
+            )
+                { ctxDuckMacroNames = macroNames
+                , ctxClickHouseFunctionNames = clickHouseFunctions
+                , ctxDuckOnlyMacroDDL = parseDialect options == DuckDB && macroOnly
+                }
         macroNames
             | parseDialect options /= DuckDB || pureTableEnabled = Set.empty
             | otherwise =
@@ -265,6 +294,16 @@ buildUnits options profile sql hasLexError pureTableEnabled pending = go 0 1 [] 
             locValue (AST.dropObject dropStmt) `elem` [AST.DropMacro, AST.DropTableMacro]
         dropMacroDefinition _ = False
 
+buildUnits ::
+    ParseOptions ->
+    DialectProfile ->
+    ByteString ->
+    Bool ->
+    UnitContext ->
+    [PendingUnit] ->
+    Either ParserError [(StatementUnit, ColumnInput)]
+buildUnits options profile sql hasLexError context = go 0 1 []
+    where
         !sqlLen = BS.length sql
 
         go _ _ acc [] = Right (reverse acc)
@@ -306,18 +345,7 @@ buildUnits options profile sql hasLexError pureTableEnabled pending = go 0 1 [] 
             | Right rawStmt <- pendingResult unit =
                 let !start = pendingStart unit
                     !end = pendingEnd unit
-                    ctx =
-                        ( makeAnalysisContext
-                            options
-                            sql
-                            (ByteSpan start end)
-                            (pendingTokens unit)
-                            (pureTableEnabled || (parseDialect options == DuckDB && macroDefinition rawStmt && macroOnly))
-                        )
-                            { ctxDuckMacroNames = macroNames
-                            , ctxClickHouseFunctionNames = clickHouseFunctions
-                            , ctxDuckOnlyMacroDDL = parseDialect options == DuckDB && macroOnly
-                            }
+                    ctx = context sql unit rawStmt
                     stmt = unwrapExplainAnalyze rawStmt
                     sem = statementSemantics ctx stmt
                     plan

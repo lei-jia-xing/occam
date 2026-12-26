@@ -35,6 +35,7 @@ import Data.Char (
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
 import Data.List (sortOn)
+import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Sequence qualified as Seq
@@ -67,10 +68,12 @@ import Occam.Evaluation (
     sqlDialectName,
  )
 import Occam.Facts (StatementUnit (unitStatement))
+import Occam.Frontend.Pipeline (parseFrontendFiles)
 import Occam.Logger (LogConfig (logFormat), LogFormat (..), Logger (loggerConfig), logError)
 import Occam.Parser (
     ParseOptions (..),
     ParsedSQL (..),
+    ParserError,
     SQLDialect,
     ServerConfig (..),
     countStatements,
@@ -595,23 +598,16 @@ readMigrationFiles ::
     SQLDialect ->
     [FilePath] ->
     IO (SessionInit, [MigrationFile])
-readMigrationFiles logger dialect inputFiles = do
-    entries <- traverse loadOne inputFiles
-    case entries of
-        (initSess, _) : _ -> pure (initSess, map snd entries)
-        [] -> failCliPath logger "no input SQL files provided"
+readMigrationFiles logger dialect inputFiles = case NE.nonEmpty inputFiles of
+    Nothing -> failCliPath logger "no input SQL files provided"
+    Just paths -> do
+        sources <- traverse (readInputBytes logger) paths
+        parsed <-
+            either (reportParseError logger) pure (parseFrontendFiles (defaultParseOptions dialect) sources)
+        let files = zipWith3 migration inputFiles (NE.toList sources) (NE.toList parsed)
+        pure (parsedInitialSession (NE.head parsed), files)
     where
-        loadOne path = do
-            (sql, parsed) <- readParsedSnapshot logger dialect path
-            pure
-                ( parsedInitialSession parsed
-                , MigrationFile
-                    { mfPath = T.pack path
-                    , mfBytes = sql
-                    , mfUnits = parsedUnits parsed
-                    , mfIsTarget = True
-                    }
-                )
+        migration path sql parsed = MigrationFile (T.pack path) sql (parsedUnits parsed) True
 
 writeBytesDestination :: Logger -> [FilePath] -> Maybe FilePath -> BS.ByteString -> IO ()
 writeBytesDestination _ _ Nothing content = BS.putStr content
@@ -630,11 +626,13 @@ readParsedSnapshot ::
     IO (BS.ByteString, ParsedSQL)
 readParsedSnapshot logger dialect inputFile = do
     sql <- readInputBytes logger inputFile
-    parseSQL (defaultParseOptions dialect) sql >>= \case
-        Left err -> do
-            reportCliError logger "parser" ("failed to parse input: " <> parserErrorMessage err)
-            exitFailure
-        Right parsed -> pure (sql, parsed)
+    parsed <- parseSQL (defaultParseOptions dialect) sql >>= either (reportParseError logger) pure
+    pure (sql, parsed)
+
+reportParseError :: Logger -> ParserError -> IO a
+reportParseError logger err = do
+    reportCliError logger "parser" ("failed to parse input: " <> parserErrorMessage err)
+    exitFailure
 
 readDependencySnapshot ::
     Logger ->

@@ -13,7 +13,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text qualified as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
-import Occam.Anonymize (AnonymizeStats (..), anonymizeSQL)
+import Occam.Anonymize (AnonymizeStats (..), anonymizeSQLWithCommit)
 import Occam.Certificate (FailingPrefixCache, newFailingPrefixCacheFor)
 import Occam.Core (ResultTrace, SessionInit)
 import Occam.Evaluation (
@@ -370,22 +370,26 @@ finalizeReductionSession logger ui opts@ValidatedOptions {..} prepared reduction
         logger
         "cli"
         "Reduction session finished"
-        [ ("status", toJSON evaluation.runStatus)
-        , ("initial_statements", toJSON initialStmts)
-        , ("reduced_statements", toJSON reducedStmts)
-        , ("initial_bytes", toJSON initialBytes)
-        , ("reduced_bytes", toJSON stats.reduced_bytes)
-        , ("database_observations", toJSON stats.oracle_executions)
-        , ("cache_hits", toJSON stats.cache_hits)
-        , ("cache_misses", toJSON stats.cache_misses)
-        , ("elapsed_seconds", toJSON evaluation.totalSeconds)
-        ]
+        ( [ ("status", toJSON evaluation.runStatus)
+          , ("initial_statements", toJSON initialStmts)
+          , ("reduced_statements", toJSON reducedStmts)
+          , ("initial_bytes", toJSON initialBytes)
+          , ("reduced_bytes", toJSON stats.reduced_bytes)
+          , ("database_observations", toJSON stats.oracle_executions)
+          , ("cache_hits", toJSON stats.cache_hits)
+          , ("cache_misses", toJSON stats.cache_misses)
+          , ("elapsed_seconds", toJSON evaluation.totalSeconds)
+          ]
+            ++ [("anonymize_completed", toJSON evaluation.anonymizeCompleted) | valAnonymize]
+        )
 
     notes <- collectFinishNotes opts reductionConfig initialSQL initialFullParsed reducedSQL stats
     uiFinish
         ui
         FinishSummary
             { finishStats = stats
+            , finishChanged = reducedSQL /= initialSQL
+            , finishAnonymizeRequested = valAnonymize
             , finishMinimalPath = writtenPath
             , finishStatsPath = fromMaybe "" (statsDestination outputs)
             , finishNotes = notes
@@ -424,6 +428,7 @@ collectFinishNotes opts@ValidatedOptions {..} reductionConfig initialSQL initial
                             , sdiIntraStatement = reductionIntraStatement reductionConfig
                             , sdiSupportsSyntaxScope =
                                 valStrategy == StrategyFull || valStrategy == StrategyExact
+                            , sdiSupportsUnrestricted = valStrategy == StrategyFull
                             , sdiUnrestricted = reductionUnrestricted reductionConfig
                             , sdiJobs = valJobs
                             , sdiGlobalBarriers = globalBarriers
@@ -607,7 +612,11 @@ buildReductionAction valStrategy anonymize initialParsed failPrefixCache lookupT
         else do
             (anonSQL, anonStats) <-
                 timedCliStage reporter StageAnonymize sql $
-                    anonymizeSQL (reductionDialect reductionConfig) pool sql
+                    anonymizeSQLWithCommit
+                        (reductionDialect reductionConfig)
+                        pool
+                        (reporter . AcceptedReplacement)
+                        sql
             logInfo'
                 reducerLogger
                 "anonymize"
@@ -615,6 +624,9 @@ buildReductionAction valStrategy anonymize initialParsed failPrefixCache lookupT
                 [ ("accepted_bundles", toJSON (anonBundlesAccepted anonStats))
                 , ("rejected_bundles", toJSON (anonBundlesRejected anonStats))
                 , ("oracle_calls", toJSON (anonOracleCalls anonStats))
+                , ("skipped_string_literals", toJSON (anonSkippedStrings anonStats))
+                , ("skipped_number_literals", toJSON (anonSkippedNumbers anonStats))
+                , ("skipped_identifier_phases", toJSON (anonSkippedIdentifierPhases anonStats))
                 ]
             pure
                 ( ReductionActionResult

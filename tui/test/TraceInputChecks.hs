@@ -339,8 +339,105 @@ checkSummaryAndSparkline = do
     unless (tsAccepted summary == 1 && tsCertSkips summary == 1 && tsPhysicalCalls summary == 1) $
         die ("Unexpected summary counts: " <> show summary)
     unless
-        (any (\ss -> ssName ss == "slicing" && ssBytesSaved ss == 20 && ssShrinks ss == 1) (tsStages summary))
+        ( any
+            ( \ss ->
+                ssName ss == "slicing"
+                    && ssBytesSaved ss == 20
+                    && ssBytesAdded ss == 0
+                    && ssShrinks ss == 1
+                    && ssReplacements ss == 0
+                    && ssMicros ss == 12000
+            )
+            (tsStages summary)
+        )
         $ die ("Unexpected stage summary: " <> show (tsStages summary))
+    unless (all (\ss -> ssName ss /= "setup" || ssMicros ss == 0) (tsStages summary)) $
+        die ("Finished stage time leaked into setup: " <> show (tsStages summary))
+    -- Growing anonymization (48 B -> 51 B) attributes elapsed time to anonymize and reports growth, not a shrink.
+    let grow0 =
+            TraceSnapshot
+                0
+                (TraceBytes "CREATE TABLE x(y); SELECT count(*) AS n FROM x;\n")
+                [(StatementId 1, Span 0 17), (StatementId 2, Span 19 46)]
+                []
+                []
+                Nothing
+                False
+        grow1 =
+            TraceSnapshot
+                1
+                (TraceBytes "CREATE TABLE t0(c0); SELECT count(*) AS n FROM t0;\n")
+                [(StatementId 1, Span 0 19), (StatementId 2, Span 21 49)]
+                []
+                []
+                Nothing
+                False
+        growEvents =
+            [ TraceRunStarted (TraceRun "sqlite" "default" "fast" 1 48 2)
+            , TraceAnalysisSnapshot grow0
+            , TraceIncumbentChanged 0
+            , TraceStageStarted "anonymize"
+            , TraceAnalysisSnapshot grow1
+            , TraceIncumbentChanged 1
+            , TraceStageFinished "anonymize" 2354 48 51
+            , TraceRunFinished (TraceRunResult "completed" "not-established" True 51 2 2 0 0 0)
+            ]
+        growSummary =
+            buildTraceSummary
+                (appendUpdate (TraceBatch (zipWith TraceRecord [0 ..] growEvents)) (initialState False))
+        growSizeLine = formatSummarySizeLine growSummary
+    unless
+        ( any
+            ( \ss ->
+                ssName ss == "anonymize"
+                    && ssMicros ss == 2354
+                    && ssShrinks ss == 0
+                    && ssReplacements ss == 1
+                    && ssBytesSaved ss == 0
+                    && ssBytesAdded ss == 3
+                    && formatStageDelta ss == "+3 B"
+            )
+            (tsStages growSummary)
+        )
+        $ die ("Unexpected anonymize growth stage summary: " <> show (tsStages growSummary))
+    unless (all (\ss -> ssName ss /= "setup" || ssMicros ss == 0) (tsStages growSummary)) $
+        die ("Anonymize stage time leaked into setup: " <> show (tsStages growSummary))
+    unless (tsChanged growSummary && growSizeLine == "48 B → 51 B (+3 B, +6.2%) · 2 stmts") $
+        die ("Unexpected growth size line: " <> T.unpack growSizeLine)
+    -- Equal-size replacement (55 B -> 55 B) reports replaced, not unchanged or a shrink.
+    let same0 =
+            TraceSnapshot
+                0
+                (TraceBytes "CREATE TABLE hr(id INT); SELECT count(*) AS n FROM hr;\n")
+                [(StatementId 1, Span 0 23), (StatementId 2, Span 25 53)]
+                []
+                []
+                Nothing
+                False
+        same1 =
+            TraceSnapshot
+                1
+                (TraceBytes "CREATE TABLE t0(c0 INT); SELECT count(*) AS n FROM t0;\n")
+                [(StatementId 1, Span 0 23), (StatementId 2, Span 25 53)]
+                []
+                []
+                Nothing
+                False
+        sameEvents =
+            [ TraceRunStarted (TraceRun "sqlite" "default" "fast" 1 55 2)
+            , TraceAnalysisSnapshot same0
+            , TraceIncumbentChanged 0
+            , TraceStageStarted "anonymize"
+            , TraceAnalysisSnapshot same1
+            , TraceIncumbentChanged 1
+            , TraceStageFinished "anonymize" 1500 55 55
+            ]
+        sameSummary =
+            buildTraceSummary
+                (appendUpdate (TraceBatch (zipWith TraceRecord [0 ..] sameEvents)) (initialState False))
+        sameSizeLine = formatSummarySizeLine sameSummary
+    unless (tsChanged sameSummary && sameSizeLine == "55 B → 55 B (replaced) · 2 stmts") $
+        die ("Unexpected equal-size replacement size line: " <> T.unpack sameSizeLine)
 
 collectRecords :: BChan Update -> IO [TraceRecord]
 collectRecords channel =

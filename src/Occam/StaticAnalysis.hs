@@ -38,7 +38,7 @@ import Data.IntSet qualified as IntSet
 import Data.List (isSuffixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isNothing, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -113,6 +113,7 @@ import Occam.Frontend.Context (
 import Occam.Frontend.Diagnostic (ParseError (..))
 import Occam.Frontend.Parser (parseQualifiedName)
 import Occam.Frontend.Span (ByteSpan (..), locValue, partitionPoint)
+import Occam.Frontend.Splitter (SplitUnit (..), splitSQL)
 import Occam.Parser.Dialect (dialectProfile)
 import Occam.Parser.Types (SQLDialect, defaultServerConfig, dialectName)
 import Occam.Proposals (buildRelaxedGraph, relaxableGlobalBarrier)
@@ -453,17 +454,8 @@ staticSliceMultiSQL dialect initialSession files direction lineRefs objects = do
                  in (keptEntries, sliced)
             _ ->
                 let entries = mapMaybe (sliceEntry keptGlobal) fileEntries
-                    combined =
-                        BS.intercalate
-                            "\n"
-                            [ "-- source: "
-                                <> TE.encodeUtf8 (sanitizeHeaderLabel (displayFileLabel path))
-                                <> "\n"
-                                <> ensureTrailingNewline chunk
-                            | (path, _, chunk) <- entries
-                            , not (BS.null chunk)
-                            ]
-                 in (entries, combined)
+                    nonEmptyEntries = [entry | entry@(_, _, chunk) <- entries, not (BS.null chunk)]
+                 in (entries, BS.concat (renderEntries nonEmptyEntries))
         globalBarrierCount =
             length
                 [ ()
@@ -547,6 +539,26 @@ staticSliceMultiSQL dialect initialSession files direction lineRefs objects = do
                             keptLocalIds = IntSet.fromList [unStatementId (stmtId st) | (_, st) <- keptPairs]
                             chunk = cutRemovedStatementInts (mfBytes mf) localStmts keptLocalIds
                          in Just (mfPath mf, map snd keptPairs, chunk)
+
+        renderEntries [] = []
+        renderEntries ((path, _, chunk) : more) =
+            let header = "-- source: " <> TE.encodeUtf8 (sanitizeHeaderLabel (displayFileLabel path)) <> "\n"
+                rest = case more of
+                    [] -> []
+                    _ -> fileBoundary chunk : "\n" : renderEntries more
+             in header : ensureTrailingNewline chunk : rest
+
+        -- A file ending in a line comment needs a newline before its missing
+        -- terminator. DELIMITER is client-local and starts afresh in each file.
+        fileBoundary chunk = case splitSQL (dialectProfile dialect) chunk of
+            Left _ -> BS.empty
+            Right units ->
+                let (delimiter, open) = foldl' advance (";", False) units
+                    advance (active, _) unit = case splitUnitDelimiterDirective unit of
+                        Just directive -> (locValue directive, False)
+                        Nothing -> (active, isNothing (splitUnitDelimiterSpan unit))
+                 in (if open then delimiter <> "\n" else "")
+                        <> (if delimiter == ";" then "" else "DELIMITER ;\n")
 
         ensureTrailingNewline bs = case BS.unsnoc bs of
             Nothing -> bs
@@ -1247,6 +1259,7 @@ data StallDiagnosticsInput = StallDiagnosticsInput
     , sdiDialect :: !Text
     , sdiIntraStatement :: !Bool
     , sdiSupportsSyntaxScope :: !Bool
+    , sdiSupportsUnrestricted :: !Bool
     , sdiUnrestricted :: !Bool
     , sdiJobs :: !Int
     , sdiGlobalBarriers :: ![GlobalBarrierHit]
@@ -1372,6 +1385,7 @@ buildStallDiagnostics StallDiagnosticsInput {..} =
                 ++ [ "remove --no-unrestricted to allow ddmin fallback past conservative fences"
                    | reportBarriers
                    , sdiReducedStatements >= 2
+                   , sdiSupportsUnrestricted
                    , not sdiUnrestricted
                    ]
                 ++ [budgetHint | isBudgetStop]
