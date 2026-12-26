@@ -3066,6 +3066,32 @@ tests =
                     "TRUNCATE ONLY p CASCADE omits inheritance child ch, keeps FK table ref"
                     [[DependentObject DepTable "public.ref"]]
                     (map findingDependents pgR3Trunc)
+        , testCase "DuckDB dropped-column lint respects scope-visible field roots" $ do
+            let sql =
+                    "CREATE TABLE t (x INT, k INT);\n"
+                        <> "CREATE TABLE u (q STRUCT(x INT));\n"
+                        <> "ALTER TABLE t DROP COLUMN x;\n"
+                        <> "SELECT q.x FROM t AS q CROSS JOIN u;\n"
+                        <> "SELECT q.x FROM t AS q CROSS JOIN (SELECT {'x':43} AS q) s;\n"
+                        <> "SELECT q.x FROM t AS q WHERE EXISTS (SELECT 1 FROM u);\n"
+                        <> "SELECT q.x FROM t AS q WHERE EXISTS (SELECT 1 FROM (SELECT {'x':43} AS q) s);\n"
+                        <> "SELECT q.x FROM t AS q;\n"
+                        <> "CREATE SCHEMA q;\n"
+                        <> "CREATE TABLE q.s (x INT, k INT);\n"
+                        <> "CREATE TABLE nested_u (q STRUCT(s STRUCT(x INT)));\n"
+                        <> "ALTER TABLE q.s DROP COLUMN x;\n"
+                        <> "SELECT q.s.x FROM q.s CROSS JOIN nested_u;\n"
+                        <> "SELECT q.s.x FROM q.s;\n"
+            parsed <- parseOrFail DuckDB sql
+            assertEqual "all controls parse" (replicate 14 Nothing) (map unitParseError (parsedUnits parsed))
+            let refs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                DuckDB
+                                (parsedInitialSession parsed)
+                                [MigrationFile "duck_field_roots.sql" sql (parsedUnits parsed) True]
+            assertEqual "only missing roots warn" [6, 7, 8, 14] (map (locStatement . findingLocation) refs)
         , testCase
             "lint handles CTE shadowing of outer aliases, ClickHouse ARRAY JOIN aliases, and PG/DuckDB whole-row references"
             $ do

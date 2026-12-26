@@ -532,7 +532,8 @@ data SemanticFacts = SemanticFacts
     , factReadsSessionConfig :: !Bool
     , factResult :: !StatementResult
     , factTxForbidden :: !(Maybe Text)
-    , factExactColumnRefs :: ![(NameRef, Ident, Maybe Ident)]
+    , factExactColumnRefs :: ![(NameRef, Ident, [SourceColumn])]
+    -- ^ Exact lint reference and scope-visible possible alternative field roots.
     }
     deriving (Eq, Show, Generic)
 
