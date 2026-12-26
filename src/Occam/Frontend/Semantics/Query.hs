@@ -590,6 +590,7 @@ visitCreate cr = case locValue (AST.createObject cr) of
             visitLocatedExpr (AST.settingValue si)
         forM_ (AST.createTablePartitionBy ct) \(L _ pb) ->
             traverse_ visitLocatedExpr (AST.partitionByExprs pb)
+        traverse_ visitLocatedExpr (AST.createTablePartitionInterval ct)
         forM_ (AST.createTablePartitionOf ct) \(L _ tp) -> do
             let L pSpan pName = AST.tablePartitionParent tp
             recordRelationWith (relationRef ctx pName) pSpan 0 Nothing False

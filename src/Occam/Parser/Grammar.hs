@@ -261,6 +261,7 @@ data TableGrammar = TableGrammar
     , tblGeneratedRowStartEnd :: !Support
     , tblClickHouseColumnClauses :: !Support
     , tblPartitionSpecs :: !Support
+    , tblAutoRangePartitions :: !Support
     , tblOptions :: !TableOptionGrammar
     }
     deriving (Eq, Ord, Show)
@@ -1106,6 +1107,7 @@ defaultBaseGrammar =
                 , tblGeneratedRowStartEnd = Unsupported
                 , tblClickHouseColumnClauses = Unsupported
                 , tblPartitionSpecs = Unsupported
+                , tblAutoRangePartitions = Unsupported
                 , tblOptions =
                     TableOptionGrammar
                         { tblOptAllowComma = True

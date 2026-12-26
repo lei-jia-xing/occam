@@ -5028,6 +5028,7 @@ checks =
                     , tableSqliteVirtualModule = Nothing
                     , tableStorageReadOrigin = Nothing
                     , tableCheckAlterPolicy = Nothing
+                    , tableWritesMayChangeLayout = False
                     , tableKeyColumns = Set.empty
                     }
             index =

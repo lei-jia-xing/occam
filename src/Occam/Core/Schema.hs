@@ -416,6 +416,8 @@ data TableDef = TableDef
     , tableSqliteVirtualModule :: !(Maybe SqliteVirtualModule)
     , tableStorageReadOrigin :: !(Maybe StorageReadOrigin)
     , tableCheckAlterPolicy :: !(Maybe CheckAlterPolicy)
+    , tableWritesMayChangeLayout :: !Bool
+    -- ^ Writes may persist physical schema metadata independently of row rollback.
     , tableKeyColumns :: !(Set Ident)
     -- ^ ClickHouse @ORDER BY@ / @PRIMARY KEY@ / @PARTITION BY@ / @SAMPLE BY@ columns.
     }
