@@ -512,6 +512,17 @@ dialectTests =
                 "ClickHouse GROUPING SETS, ROLLUP, and CUBE"
                 clickhouseProfile
                 "SELECT a FROM t GROUP BY GROUPING SETS ((a), ()), ROLLUP (a), CUBE (a);"
+            , testCase "DuckDB empty IN () and NOT IN () retain an empty operand list" $ do
+                let positive = "SELECT 1 IN ();"
+                    negative = "SELECT 1 NOT IN ();"
+                expr <- singleSelectExpr duckdbProfile positive
+                case locValue expr of
+                    ExprInList False lhs [] -> assertSlice positive (locSpan lhs) "1"
+                    other -> assertFailure ("expected empty IN list, got " <> show other)
+                notExpr <- singleSelectExpr duckdbProfile negative
+                case locValue notExpr of
+                    ExprInList True lhs [] -> assertSlice negative (locSpan lhs) "1"
+                    other -> assertFailure ("expected empty NOT IN list, got " <> show other)
             , acceptCase
                 "SQLite empty IN () and REPLACE INTO"
                 sqliteProfile
@@ -640,8 +651,8 @@ dialectTests =
                 ParseUnsupported
                 Nothing
             , rejectCase
-                "DuckDB rejects empty IN ()"
-                duckdbProfile
+                "PostgreSQL rejects empty IN ()"
+                postgresqlProfile
                 "SELECT 1 IN ();"
                 ParseUnsupported
                 Nothing
