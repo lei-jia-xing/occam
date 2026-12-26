@@ -3596,6 +3596,30 @@ tests =
                         ("unquoted USER clean, quoted \"user\" (#4) caught in " ++ show dialect)
                         [4]
                         (map (locStatement . findingLocation) refs)
+        , testCase "PostgreSQL output aliases are standalone names in ORDER and GROUP BY"
+            $ forM_
+                [ ("SELECT b FROM t WHERE EXISTS (SELECT 1 AS b);", True)
+                , ("SELECT b AS b FROM t;", True)
+                , ("SELECT a AS b FROM t WHERE b=1;", True)
+                , ("SELECT a AS b FROM t ORDER BY b+1;", True)
+                , ("SELECT a AS b FROM t GROUP BY b+1;", True)
+                , ("SELECT a AS b FROM t ORDER BY ABS(b);", True)
+                , ("SELECT a AS b FROM t ORDER BY b;", False)
+                , ("SELECT a AS b FROM t ORDER BY (b);", False)
+                , ("SELECT a AS b FROM t GROUP BY b;", False)
+                ]
+            $ \(query, expected) -> do
+                let sql = "CREATE TABLE t(a INT,b INT); ALTER TABLE t DROP COLUMN b; " <> query
+                parsed <- parseOrFail PostgreSQL sql
+                let report =
+                        analyzeStaticRisksMulti
+                            PostgreSQL
+                            (parsedInitialSession parsed)
+                            [MigrationFile "alias.sql" sql (parsedUnits parsed) True]
+                assertEqual
+                    (BSC.unpack query)
+                    expected
+                    (any ((== "dropped-object-reference") . findingCode) (lintFindings report))
         , testCase "self-ref FK, scoped SELECT alias, SQLite trigger cols, and boolean fallback" $ do
             -- 1. Recreating a dropped PG table with a self-referential FK must not warn.
             let selfFkSQL =
