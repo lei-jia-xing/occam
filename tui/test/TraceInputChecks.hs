@@ -19,7 +19,7 @@ import Occam.Core (
 import Occam.Metrics (FamilyTag (TagUnknown))
 import Occam.Trace (
     TraceBytes (..),
-    TraceCache (TraceCacheMiss),
+    TraceCache (TraceCacheHit, TraceCacheMiss, TraceCacheUnused),
     TraceCandidate (..),
     TraceEdit (..),
     TraceEvent (..),
@@ -29,6 +29,7 @@ import Occam.Trace (
     TraceRecord (..),
     TraceRun (..),
     TraceRunResult (..),
+    TraceSettlement (Canceled, CompletedUnselected),
     TraceSnapshot (..),
     encodeTraceLine,
  )
@@ -319,15 +320,30 @@ checkSummaryAndSparkline = do
         snap1 = TraceSnapshot 1 (TraceBytes "SELECT 1;") [(StatementId 1, Span 0 8)] [] [] Nothing False
         cand = TraceCandidate 1 0 TagUnknown "drop" (PatchStatementDeletions [StatementId 2]) 9 Nothing
         events =
-            [ TraceRunStarted (TraceRun "sqlite" "default" "fast" 1 29 3)
+            [ TraceRunStarted (TraceRun "sqlite" "default" "fast" 4 29 3)
             , TraceAnalysisSnapshot snap0
             , TraceIncumbentChanged 0
             , TraceStageStarted "slicing"
             , TraceCandidateEarlyRejected cand EarlyRejectExactPrefix 100
             , TraceCandidateQueued cand
+            , TraceCandidateQueued (cand {candidateId = 2})
+            , TraceCandidateQueued (cand {candidateId = 3})
+            , TraceCandidateQueued (cand {candidateId = 4})
             , TraceCandidateRetired
                 1
                 (TraceExecution (Just OracleAccepted) TraceCacheMiss True 5000 Nothing Nothing)
+            , TraceSpeculationSettled
+                2
+                CompletedUnselected
+                (TraceExecution (Just OracleRejected) TraceCacheMiss True 3000 Nothing Nothing)
+            , TraceSpeculationSettled
+                3
+                CompletedUnselected
+                (TraceExecution (Just OracleAccepted) TraceCacheHit False 1000 Nothing Nothing)
+            , TraceSpeculationSettled
+                4
+                Canceled
+                (TraceExecution Nothing TraceCacheUnused False 500 Nothing Nothing)
             , TraceAnalysisSnapshot snap1
             , TraceIncumbentChanged 1
             , TraceStageFinished "slicing" 12000 29 9
@@ -336,8 +352,14 @@ checkSummaryAndSparkline = do
         summary = buildTraceSummary st
     unless (tsInitialBytes summary == 29 && tsCurrentBytes summary == 9) $
         die ("Unexpected summary bytes: " <> show summary)
-    unless (tsAccepted summary == 1 && tsCertSkips summary == 1 && tsPhysicalCalls summary == 1) $
-        die ("Unexpected summary counts: " <> show summary)
+    unless
+        ( tsAccepted summary == 2
+            && tsRejected summary == 1
+            && tsCertSkips summary == 1
+            && tsPhysicalCalls summary == 2
+            && tsCacheHits summary == 1
+        )
+        $ die ("Unexpected summary counts: " <> show summary)
     unless
         ( any
             ( \ss ->
