@@ -129,7 +129,7 @@ import Occam.Proposals (buildRelaxedGraph, relaxableGlobalBarrier)
 import Occam.Reducer.Statement (cutRemovedStatementInts)
 import Occam.Slicer (backwardSliceManyFast, forwardSliceMany)
 import Occam.Version (version)
-import System.FilePath (takeFileName)
+import System.FilePath (equalFilePath, isPathSeparator, normalise, takeFileName)
 
 -- | Direction of traversal when slicing the static dependency graph.
 data SliceDirection
@@ -606,32 +606,28 @@ matchIndexedFile flagName query entries =
                 _ : _ : _ ->
                     Left (flagName <> " file is ambiguous across inputs: " <> query <> " (use full path)")
     where
-        normQuery = normalizeFileKey query
-        baseQuery = takeFileName (T.unpack normQuery)
-        hasPathSep = normQuery /= T.pack baseQuery
-        exactMatches = filter (\(_, mf, _) -> normalizeFileKey (mfPath mf) == normQuery) entries
-        basenameMatches =
-            filter (\(_, mf, _) -> takeFileName (T.unpack (normalizeFileKey (mfPath mf))) == baseQuery) entries
+        normQuery = normalise (T.unpack query)
+        baseQuery = takeFileName normQuery
+        hasPathSep = normQuery /= baseQuery
+        exactMatches = filter (\(_, mf, _) -> sameFileKey query (mfPath mf)) entries
+        basenameMatches = filter (\(_, mf, _) -> basenameMatchesQuery (mfPath mf)) entries
+        basenameMatchesQuery path
+            | path == "-" = query == "stdin"
+            | query == "-" = False
+            | otherwise = equalFilePath (takeFileName (normalise (T.unpack path))) baseQuery
 
-normalizeFileKey :: Text -> Text
-normalizeFileKey raw
-    | raw == "stdin" || raw == "-" = "-"
-    | otherwise = collapse (T.replace "\\" "/" raw)
-    where
-        collapse t =
-            let cleaned = stripDotSlash (T.replace "/./" "/" (collapseSlashes t))
-             in if cleaned == t then cleaned else collapse cleaned
-        collapseSlashes t =
-            let t' = T.replace "//" "/" t
-             in if t' == t then t' else collapseSlashes t'
-        stripDotSlash t = maybe t stripDotSlash (T.stripPrefix "./" t)
+-- stdin is a distinct input, not a filesystem path.
+sameFileKey :: Text -> Text -> Bool
+sameFileKey query path
+    | query == "-" || path == "-" = query == path
+    | otherwise = equalFilePath (T.unpack query) (T.unpack path)
 
 sanitizeHeaderLabel :: Text -> Text
 sanitizeHeaderLabel = T.map (\c -> if c == '\n' || c == '\r' then ' ' else c)
 
 displayFileLabel :: Text -> Text
 displayFileLabel path
-    | path == "-" || T.null path = "stdin"
+    | path == "-" || T.null path = "<stdin>"
     | otherwise = path
 
 {- | Compute actionable static migration and DDL risks for a single SQL script:
@@ -1187,15 +1183,20 @@ sarifLevel = \case
 
 normalizeSarifUri :: Text -> Text
 normalizeSarifUri raw
-    | raw == "-" || T.null raw = "stdin"
+    | raw == "-" || T.null raw = "stdin:"
     | otherwise =
-        let norm = normalizeFileKey raw
-            encoded = percentEncodeUriPath norm
-         in if isWindowsDrivePath norm then "file:///" <> encoded else encoded
+        let norm = T.pack (map uriSeparator (normalise (T.unpack raw)))
+         in if isWindowsDrivePath norm
+                then "file:///" <> T.take 2 norm <> percentEncodeUriPath (T.drop 2 norm)
+                else percentEncodeUriPath norm
     where
-        isWindowsDrivePath t = case T.uncons t of
-            Just (c, rest) -> isAlpha c && T.isPrefixOf ":/" rest
-            Nothing -> False
+        uriSeparator c
+            | isPathSeparator c = '/'
+            | otherwise = c
+        isWindowsDrivePath t =
+            isPathSeparator '\\' && case T.uncons t of
+                Just (c, rest) -> isAscii c && isAlpha c && T.isPrefixOf ":/" rest
+                Nothing -> False
         percentEncodeUriPath = T.concatMap encodeChar
         encodeChar c
             | isUriPathSafe c = T.singleton c
