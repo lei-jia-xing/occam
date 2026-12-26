@@ -96,6 +96,7 @@ import Occam.StaticAnalysis (
     SliceLineRef,
     analyzeStaticRisksDetailed,
     analyzeStaticRisksMulti,
+    displayFileLabel,
     renderLintSarif,
     renderLintText,
     selectLintTargets,
@@ -603,7 +604,8 @@ readMigrationFiles logger dialect inputFiles = case NE.nonEmpty inputFiles of
     Just paths -> do
         sources <- traverse (readInputBytes logger) paths
         parsed <-
-            either (reportParseError logger) pure (parseFrontendFiles (defaultParseOptions dialect) sources)
+            either (\(path, err) -> reportParseError logger (Just (displayFileLabel (T.pack path))) err) pure $
+                parseFrontendFiles (defaultParseOptions dialect) (NE.zip paths sources)
         let files = zipWith3 migration inputFiles (NE.toList sources) (NE.toList parsed)
         pure (parsedInitialSession (NE.head parsed), files)
     where
@@ -626,12 +628,20 @@ readParsedSnapshot ::
     IO (BS.ByteString, ParsedSQL)
 readParsedSnapshot logger dialect inputFile = do
     sql <- readInputBytes logger inputFile
-    parsed <- parseSQL (defaultParseOptions dialect) sql >>= either (reportParseError logger) pure
+    parsed <-
+        parseSQL (defaultParseOptions dialect) sql >>= either (reportParseError logger Nothing) pure
     pure (sql, parsed)
 
-reportParseError :: Logger -> ParserError -> IO a
-reportParseError logger err = do
-    reportCliError logger "parser" ("failed to parse input: " <> parserErrorMessage err)
+reportParseError :: Logger -> Maybe T.Text -> ParserError -> IO a
+reportParseError logger source err = do
+    reportCliError
+        logger
+        "parser"
+        ( "failed to parse input"
+            <> maybe "" (\label -> " '" <> label <> "'") source
+            <> ": "
+            <> parserErrorMessage err
+        )
     exitFailure
 
 readDependencySnapshot ::
