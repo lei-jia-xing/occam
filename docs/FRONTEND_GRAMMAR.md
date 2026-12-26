@@ -127,6 +127,13 @@ span-annotated AST; it does not execute SQL or model catalog state.
   that suffix. SQLite retains its identifier or single-quoted collation
   names. The AST records the written collation expression; actual index
   eligibility and collation semantics remain engine behavior.
+- DuckDB 2.0 accepts trailing commas in ordinary explicitly delimited
+  lists (tuples, list and struct literals, function arguments, column
+  declarations, and similar lists). The closing delimiter still belongs
+  to the surrounding grammar; a missing first item or repeated commas
+  is not permitted. Empty `IN ()` is independently supported. Fixed-arity
+  special syntax is unchanged. Open lists ending at a subsequent query
+  clause remain separately modeled.
 - PostgreSQL permits an empty target list after `SELECT` and `SELECT ALL`.
   A zero-column result can still have rows; its `FROM`, filters and ordering
   retain their dependencies. `DISTINCT` and `DISTINCT ON` still require a

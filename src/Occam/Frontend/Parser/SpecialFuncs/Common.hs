@@ -140,7 +140,7 @@ parseSpecialCommaCall cb name allowDistinct allowEmpty = do
                     else unexpectedHere "expected function arguments"
             else do
                 distinct <- parseOptionalDistinct
-                args <- parseCommaSeparated (withLocated (FunctionArgExpr <$> ecExpr cb))
+                args <- parseDelimitedCommaList TokRParen (withLocated (FunctionArgExpr <$> ecExpr cb))
                 pure (distinct, args)
     _ <- expectTok TokRParen
     locatedSpanning

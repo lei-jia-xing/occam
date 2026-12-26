@@ -344,6 +344,56 @@ round2AuditParserTests =
             accept SQLite "CREATE INDEX i ON t (id COLLATE 'NOCASE' DESC);"
             accept SQLite "CREATE TABLE t (id TEXT, UNIQUE (id COLLATE NOCASE));"
             for_ [MySQL, MariaDB, DuckDB, ClickHouse] (`reject` "CREATE INDEX i ON t (id COLLATE c);")
+        , testCase "DuckDB permits trailing separators in explicitly delimited lists" $ do
+            let accept sql =
+                    case parseScript (dialectProfile DuckDB) sql of
+                        Left err -> assertFailure (BSC.unpack sql <> " -> " <> show err)
+                        Right script -> for_ (parsedScriptStatements script) (validateStatementInvariants sql)
+                reject d sql =
+                    assertBool
+                        (show d <> " unexpectedly accepted: " <> BSC.unpack sql)
+                        (isLeft (parseScript (dialectProfile d) sql))
+            for_
+                [ "SELECT 1 IN (1,);"
+                , "SELECT 1 NOT IN (1,2,);"
+                , "SELECT 1 IN ();"
+                , "SELECT (1,2,), (1,);"
+                , "SELECT [1,2,], [1,];"
+                , "SELECT greatest(1,2,), abs(-1,);"
+                , "SELECT substring('abc',1,), trim(' abc ',), overlay('abc','Z',1,);"
+                , "SELECT {'a':1,'b':2,}, MAP {1:2,};"
+                , "CREATE TABLE t(a INT,b INT,); INSERT INTO t(a,b,) VALUES (1,2,); SELECT * FROM t;"
+                , "SELECT * FROM (VALUES (1,2,),(3,4,)) v(a,b,);"
+                , "CREATE TABLE t(a INT PRIMARY KEY,b INT,); CREATE INDEX i ON t(b,); INSERT INTO t VALUES(1,2) ON CONFLICT (a,) DO NOTHING;"
+                , "CREATE TYPE ty AS STRUCT(a INT,b INT,); CREATE TYPE mood AS ENUM ('a','b',); CREATE TABLE t(a ty,b mood,c DECIMAL(10,2,));"
+                , "CREATE MACRO f(a,b,) AS a + b; SELECT f(1,2,);"
+                , "SELECT DISTINCT ON(1,) 1;"
+                , "SELECT * FROM (SELECT 1 AS a) t JOIN (SELECT 1 AS a) u USING(a,);"
+                , "SELECT CAST(1 AS DECIMAL(10,2,));"
+                ]
+                accept
+            for_
+                [ "SELECT 1 IN (,);"
+                , "SELECT 1 IN (1,,);"
+                , "SELECT (,);"
+                , "SELECT (1,,);"
+                , "SELECT [1,,];"
+                , "SELECT greatest(,1);"
+                , "SELECT greatest(1,,);"
+                , "SELECT {'a':1,,};"
+                , "CREATE TABLE t(,a INT);"
+                , "CREATE TABLE t(a INT,,);"
+                , "SELECT CAST(1 AS INT,);"
+                , "SELECT substring('abc' FROM 1,);"
+                ]
+                (reject DuckDB)
+            for_ [PostgreSQL, SQLite, MySQL, MariaDB, ClickHouse] $ \d ->
+                for_
+                    [ "SELECT 1 IN (1,);"
+                    , "SELECT greatest(1,2,);"
+                    , "CREATE TABLE t(a INT,b INT,);"
+                    ]
+                    (reject d)
         , testCase "rejects newly hardened invalid built-in, modifier, SQL/JSON, XMLTABLE, and tx forms" $ do
             let rejectInvalid d sql =
                     assertBool

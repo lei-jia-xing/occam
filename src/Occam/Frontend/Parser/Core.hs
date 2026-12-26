@@ -94,6 +94,9 @@ module Occam.Frontend.Parser.Core (
     tokenStartsBareAliasP,
     clickHouseJoinFollows,
     parseCommaSeparated,
+    parseDelimitedCommaList,
+    parseDelimitedCommaTail,
+    parseDelimitedCommaRest,
     parseOptionalCommaList,
     queryStartsAt,
     isStatementStartWord,
@@ -283,7 +286,7 @@ inParens p = expectTok TokLParen *> p <* expectTok TokRParen
 
 -- | Parse a non-empty comma-separated list inside parentheses.
 parseParenList :: P a -> P [a]
-parseParenList = inParens . parseCommaSeparated
+parseParenList = inParens . parseDelimitedCommaList TokRParen
 
 -- | Parse a parenthesized list that may be empty.
 parseOptionalParenList :: P a -> P [a]
@@ -297,7 +300,7 @@ parseOptParenList item =
 -- | Parse an optional parenthesized non-empty list.
 parseOptParenNonEmptyList :: P a -> P [a]
 parseOptParenNonEmptyList item =
-    fromMaybe [] <$> whenTok TokLParen (parseCommaSeparated item <* expectTok TokRParen)
+    fromMaybe [] <$> whenTok TokLParen (parseDelimitedCommaList TokRParen item <* expectTok TokRParen)
 
 -- | Re-wrap a located value, preserving its span.
 rewrap :: (Located a -> b) -> Located a -> Located b
@@ -936,13 +939,37 @@ reservedAliasWords =
 parseCommaSeparated :: P a -> P [a]
 parseCommaSeparated item = (:) <$> item <*> manyPrefix (matchTok TokComma) item
 
+-- | A non-empty list with an explicit closing token; the caller consumes it.
+parseDelimitedCommaList :: Token -> P a -> P [a]
+parseDelimitedCommaList close item = (:) <$> item <*> parseDelimitedCommaTail close item
+
+-- | Parse the tail of a list whose first item has been parsed.
+parseDelimitedCommaTail :: Token -> P a -> P [a]
+parseDelimitedCommaTail close item =
+    fromMaybe [] <$> whenTok TokComma (parseDelimitedCommaRest False close item)
+
+{- | Parse after a consumed separator. A caller-owned grammar (such as a
+special tuple production) may explicitly allow a trailing separator even
+when the dialect's ordinary delimited lists do not.
+-}
+parseDelimitedCommaRest :: Bool -> Token -> P a -> P [a]
+parseDelimitedCommaRest allowHere close item = do
+    allowTrailing <- (allowHere ||) <$> allowSupport gramDelimitedListTrailingComma
+    if allowTrailing then go else parseCommaSeparated item
+    where
+        go = do
+            atClose <- (== Just close) <$> peekToken
+            if atClose
+                then pure []
+                else (:) <$> item <*> (fromMaybe [] <$> whenTok TokComma go)
+
 -- | Comma-separated list that permits an immediately closing parenthesis.
 parseOptionalCommaList :: P a -> P [a]
 parseOptionalCommaList item = do
     mt <- peekToken
     case mt of
         Just TokRParen -> pure []
-        _ -> parseCommaSeparated item
+        _ -> parseDelimitedCommaList TokRParen item
 
 {- | Look ahead for a query without mistaking a parenthesized scalar operand
 (possibly a subquery itself) for the start of a larger query.
