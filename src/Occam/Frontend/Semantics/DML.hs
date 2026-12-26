@@ -541,6 +541,21 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
         targetsOf = concatMap (mapMaybe (assignmentColumnTarget . locValue) . AST.assignmentTargetNames . locValue)
         assignments = targetsOf (AST.updateAssignments upd)
         defaults = targetsOf (defaultAssignments ctx (AST.updateAssignments upd))
+        -- MySQL-family unqualified write footprints are deferred because
+        -- joined targets can compete for SET. A proven singleton named
+        -- target nevertheless establishes an exact binding for lint,
+        -- even if the assigned column has since been dropped.
+        exactUnqualifiedTargets =
+            [ (ref, col, [])
+            | not singleWritableTarget
+            , [L _ tr] <- [targetItems]
+            , null (AST.tableRefJoins tr)
+            , isNothing (AST.updateFrom upd)
+            , Just src <- [mPrimary]
+            , not (isCteAt visitor (tsSpan src))
+            , Just ref <- [relationRef ctx (tsName src)]
+            , (Nothing, col) <- assignments
+            ]
         attributed =
             [ (src, mDesig, dedupPreserve cols, dedupPreserve unqualCols, cols)
             | (src, mDesig) <- initialTargets
@@ -616,7 +631,11 @@ updateFacts analyzeStmt ctx visitor stmtSpan upd baseFacts =
                         (isJust (AST.updateWith upd))
                         nested
                         writes
-                        (appendUnmodeledBarriers visitor excluded baseFacts)
+                        ( appendUnmodeledBarriers
+                            visitor
+                            excluded
+                            baseFacts {Core.factExactColumnRefs = Core.factExactColumnRefs baseFacts ++ exactUnqualifiedTargets}
+                        )
     where
         assignmentColumnTarget astName = do
             folded <- nameParts ctx IdentColumn astName
