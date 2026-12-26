@@ -119,6 +119,7 @@ tests =
         , postgresLateralSourceModelTests
         , mariadbCycleRestrictModelTests
         , mariadbUpdateReturningModelTests
+        , mariadbGroupedUpdateModelTests
         , mariaSystemTimeModelTests
         , mariaDeleteHistoryModelTests
         , statementHistoryTests
@@ -8948,6 +8949,47 @@ mariadbUpdateReturningModelTests =
                 (BSC.unpack stmt)
                 (if observesNote then [2, 3, 4, 5] else [2, 3, 5])
                 (IntSet.toList deps)
+
+mariadbGroupedUpdateModelTests :: TestTree
+mariadbGroupedUpdateModelTests =
+    testGroup
+        "MariaDB grouped single-table UPDATE dependencies"
+        [ testCase "singleton grouping preserves target and returned columns without unrelated writes"
+            $ forM_
+                [ ("UPDATE (t) SET v=v+1 WHERE id=1;", False)
+                , ("UPDATE ((t)) SET v=v+1 WHERE id=1;", False)
+                , ("UPDATE (t AS x) SET x.v=x.v+1 WHERE x.id=1;", False)
+                , ("UPDATE ((t AS x)) SET x.v=x.v+1 WHERE x.id=1;", False)
+                , ("UPDATE (t) SET v=v+1 WHERE id=1 RETURNING *;", True)
+                , ("UPDATE ((t AS x)) SET x.v=x.v+1 WHERE x.id=1 RETURNING x.*;", True)
+                ]
+            $ \(stmt, observesNote) -> do
+                let sql = BSC.unlines (setup ++ [stmt])
+                (_, graph, deps, _) <- parseAndSlice MariaDB sql 6
+                assertBool "not a global fence" (not (graphHasGlobalBarrier graph))
+                assertEqual
+                    (BSC.unpack stmt)
+                    (if observesNote then [2, 3, 4, 6] else [2, 3, 6])
+                    (IntSet.toList deps)
+        , testCase "grouped joins, comma targets and outer aliases stay conservative"
+            $ forM_
+                [ "UPDATE (t JOIN u USING(id)) SET t.v=1;"
+                , "UPDATE (t,u) SET t.v=1 WHERE t.id=u.id;"
+                , "UPDATE (t) AS x SET x.v=1;"
+                ]
+            $ \stmt -> do
+                let sql = BSC.unlines (setup ++ [stmt])
+                (_, graph, _, _) <- parseAndSlice MariaDB sql 6
+                assertBool (BSC.unpack stmt) (graphHasGlobalBarrier graph)
+        ]
+    where
+        setup =
+            [ "CREATE TABLE noise(x INT);"
+            , "CREATE TABLE t(id INT PRIMARY KEY,v INT,note INT);"
+            , "INSERT INTO t VALUES(1,10,101);"
+            , "UPDATE t SET note=900 WHERE id=1;"
+            , "CREATE TABLE u(id INT);"
+            ]
 
 mariadbCycleRestrictModelTests :: TestTree
 mariadbCycleRestrictModelTests =

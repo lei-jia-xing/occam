@@ -34,7 +34,7 @@ import Control.Applicative ((<|>))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Foldable qualified as Foldable
-import Data.List (unsnoc)
+import Data.List (unsnoc, (\\))
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -1368,7 +1368,9 @@ sqliteTriggerOwnerRefs ctx statements
     where
         collect stmt =
             let visitor = runAnalysisVisitor ctx True [] [] Nothing stmt
-                columns = vsColumns visitor
+                -- A bare TRUE/FALSE can fall back to a literal without a source;
+                -- retain any identical quoted occurrence as a separate read.
+                columns = vsColumns visitor \\ vsSqliteBooleanColumns visitor
                 relations = vsRelations visitor
                 aliases = vsAliases visitor
                 visible scope = any (\u -> relationVisible (relScope u) (relFactor u) scope aliases) relations

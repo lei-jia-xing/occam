@@ -46,7 +46,7 @@ import Occam.Core.Schema (
     ConflictAction (ConflictExplicitRollback),
     Constraint (ForeignKeyConstraint),
     DataWrite (dataWriteColumns, dataWriteKind, dataWriteOnly, dataWriteReads, dataWriteTarget),
-    DropObject (DropDomain, DropRelation, DropSchema, DropSequence, DropType),
+    DropObject (DropDomain, DropIndex, DropRelation, DropSchema, DropSequence, DropType),
     DropOp (dropIfExists, dropObjects),
     ForeignKey (..),
     Ident (..),
@@ -143,6 +143,7 @@ import Occam.Dependency.Query (
     duckCatalogAliasDeps,
     duckDBSequenceDefaultOwners,
     fieldReadDeps,
+    missingConcurrentRefreshIndex,
     partitionChildrenOf,
     reachableRelations,
     relationIndexDeps,
@@ -339,6 +340,7 @@ data TxForbiddenHit = TxForbiddenHit
 data InvalidConcurrentRefreshReason
     = RefreshConcurrentlyWithNoData
     | RefreshConcurrentlyUnpopulated !(Maybe StatementId)
+    | RefreshConcurrentlyMissingUniqueIndex
     deriving (Eq, Ord, Show)
 
 -- | Invalid concurrent materialized view refresh detected during catalog replay.
@@ -518,7 +520,14 @@ scanStatement capture priorState details (sid, facts) =
                 (flip addDeclaredBarrier)
                 eval1
                 ( effectiveBarriers
-                    ++ [possibleSqliteRollbackBarrier | uncertainNow, isNothing uncertainBefore]
+                    ++ [possibleSqliteRollbackBarrier | sqliteUncertainNow, isNothing uncertainBefore]
+                    ++ [ ScopedBarrier
+                            GlobalScope
+                            PostgreSQLTransactionBoundaryBarrier
+                            (Just "transaction-forbidden index DDL may abort the transaction")
+                       | pgForbiddenIndexMutation
+                       , isNothing uncertainBefore
+                       ]
                 )
         (eval2, sessionTouched) = applySessionEffects sid (factSession facts) eval1'
         state4 = evalToState (expireStorageEvidence eval2) state3
@@ -547,9 +556,30 @@ scanStatement capture priorState details (sid, facts) =
                     ]
                 cat1
                     | hasGlobalOpaque = clearAllRemovedObjects sid cat0
-                    | not (null scopedTargets) = clearRemovedForKeys scopedTargets cat0
+                    | not (null scopedTargets) =
+                        foldl'
+                            (\cat key -> modifyRelation key (\rel -> rel {relViewIndexInventoryKnown = False}) cat)
+                            (clearRemovedForKeys scopedTargets cat0)
+                            scopedTargets
                     | otherwise = cat0
-             in current {evalCatalog = cat1}
+                cat2
+                    | any ((== UnknownIndexBarrier) . barrierReason) barriers || pgForbiddenIndexMutation =
+                        cat1
+                            { catalogRelations =
+                                Map.map (\rel -> rel {relViewIndexInventoryKnown = False}) (catalogRelations cat1)
+                            }
+                    | otherwise = cat1
+             in current {evalCatalog = cat2}
+        pgForbiddenIndexMutation =
+            sessDefaultRelationSchema (scanSession priorState) == Just PostgreSQLPublic
+                && txActiveForForbidden
+                && isJust (factTxForbidden facts)
+                && any indexMutation effectiveOps
+        indexMutation (DefineIndexOp _) = True
+        indexMutation (DropCatalogOp op) = any isIndexDrop (dropObjects op)
+        indexMutation _ = False
+        isIndexDrop (DropIndex _) = True
+        isIndexDrop _ = False
         state5 = settleAutocommit sid state3 state4
         (state6, postTxDeps) = applyTxEffects sid (factPostTx facts) state5
         eval3 =
@@ -569,12 +599,13 @@ scanStatement capture priorState details (sid, facts) =
                 (factReadsSessionConfig facts)
                 priorState
                 state6
-        -- A failed OR ROLLBACK can remove unrelated objects and leave the
-        -- connection in autocommit. Later COMMIT/ROLLBACK need not reconverge
-        -- the two data histories. Do not speculate; keep an exact replay
-        -- prefix with one edge per subsequent statement, not a copied catalog.
+        -- A failed SQLite OR ROLLBACK can leave autocommit; a PostgreSQL
+        -- transaction-forbidden index mutation aborts instead of changing indexes.
+        -- Neither error history is modeled exactly. Keep the replay prefix and
+        -- tail with one edge per subsequent statement, not a copied catalog.
         uncertainBefore = scanUncertainRollbackTail priorState
-        uncertainNow = transactionActive state3 && any mayRollback effectiveOps
+        uncertainNow = sqliteUncertainNow || pgForbiddenIndexMutation
+        sqliteUncertainNow = transactionActive state3 && any mayRollback effectiveOps
         mayRollback (WriteDataOp w) = case dataWriteKind w of
             InsertWrite ConflictExplicitRollback -> True
             UpdateWrite (UpdateSqliteErrorRows SqliteRollback) -> True
@@ -1302,6 +1333,9 @@ collectInvalidConcurrentRefreshes session catalog ops =
                                  in [ InvalidConcurrentRefresh (relationKeyName key) (RefreshConcurrentlyUnpopulated origin)
                                     | not invalidated
                                     ]
+                            | relKind rel == MaterializedViewRelation
+                            , missingConcurrentRefreshIndex catalog rel ->
+                                [InvalidConcurrentRefresh (relationKeyName key) RefreshConcurrentlyMissingUniqueIndex]
                         _ -> []
         checkOp _ = []
 

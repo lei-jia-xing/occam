@@ -37,6 +37,7 @@ module Occam.Frontend.Semantics.Query (
     extractViewLineage,
     tableFactorSource,
     tableWithJoinsSources,
+    updateTargetItems,
     fromSources,
     findSource,
     sourceFromName,
@@ -371,7 +372,7 @@ visitUpdate upd = do
         visitLocatedExpr (AST.limitFirst lim)
         traverse_ visitLocatedExpr (AST.limitSecond lim)
     let target = do
-            L _ table <- listToMaybe (AST.fromItems (AST.updateTargets upd))
+            L _ table <- listToMaybe (updateTargetItems (AST.updateTargets upd))
             case locValue (AST.tableRefSource table) of
                 AST.TableSourceName name -> Just name
                 _ -> Nothing
@@ -848,7 +849,7 @@ visitQuery q = do
                 , vsExactAllowSelectAliases = not isSetOp
                 }
         )
-    traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
+    traverse_ visitOutputAliasExpr (AST.queryOrderExpressions q)
     modify' (\s -> s {vsExactSuppress = prevSuppress, vsExactAllowSelectAliases = prevAllowAliases})
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.
@@ -1463,10 +1464,27 @@ recordQualifiedWholeRow use ctx scope name = case nameParts ctx IdentRelation na
     Just parts -> modify' (\s -> s {vsWholeRows = use (map Core.identText parts) scope : vsWholeRows s})
     Nothing -> modify' (\s -> s {vsUnmodeledTableSource = True})
 
+-- PostgreSQL resolves output aliases only as standalone names in ORDER/GROUP BY,
+-- not as input names inside scalar expressions. Parentheses preserve a bare name.
+visitOutputAliasExpr :: Located AST.Expr -> VisitM ()
+visitOutputAliasExpr expr = do
+    dialect <- gets (ctxDialect . vsContext)
+    previous <- gets vsExactAllowSelectAliases
+    if dialect == PostgreSQL && not (bareName (locValue expr))
+        then do
+            modify' (\s -> s {vsExactAllowSelectAliases = False})
+            visitLocatedExpr expr
+            modify' (\s -> s {vsExactAllowSelectAliases = previous})
+        else visitLocatedExpr expr
+    where
+        bareName (AST.ExprColumn (L _ (AST.Name [_]))) = True
+        bareName (AST.ExprParen inner) = bareName (locValue inner)
+        bareName _ = False
+
 visitGroupByItem :: AST.GroupByItem -> VisitM ()
 visitGroupByItem = \case
-    AST.GroupByExpr e -> visitLocatedExpr e
-    AST.GroupByDirected e _ -> visitLocatedExpr e
+    AST.GroupByExpr e -> visitOutputAliasExpr e
+    AST.GroupByDirected e _ -> visitOutputAliasExpr e
     AST.GroupByParens xs -> traverse_ (visitGroupByItem . locValue) xs
     AST.GroupByGroupingSets xs -> traverse_ (visitGroupByItem . locValue) xs
     AST.GroupByRollup xs -> traverse_ (visitGroupByItem . locValue) xs
@@ -2369,7 +2387,11 @@ visitLocatedExpr (L sp expr) = do
                 let column = canonicalIdentText ctx IdentColumn part
                 -- SQLite falls back to boolean literals when no column matches,
                 -- so keep this as a possible dependency read only.
-                modify' \s -> s {vsColumns = ([column], scopeIdx) : vsColumns s}
+                modify' \s ->
+                    s
+                        { vsColumns = ([column], scopeIdx) : vsColumns s
+                        , vsSqliteBooleanColumns = ([column], scopeIdx) : vsSqliteBooleanColumns s
+                        }
             -- Selectors can read more than the adjacent explicit columns.
             -- Record the expansion here, then visit all operands below.
             _

@@ -38,6 +38,7 @@ module Occam.Dependency.Query (
     constraintColumnsOf,
     referencedParentColumns,
     relationIndexDeps,
+    missingConcurrentRefreshIndex,
     relationOwnedIndexes,
     knownIndex,
     duckDBHasBoundStandaloneIndex,
@@ -883,6 +884,22 @@ duckDBHasOwnedForeignKeyColumn session catalog key column
                 column `elem` foreignKeyChildColumns fk
                     || (foreignKeyParentBinding fk == self && column `elem` referencedParentColumns catalog key fk)
             | otherwise = False
+
+-- PostgreSQL concurrent refresh needs a unique column-only index over all rows.
+-- This proves absence only: PostgreSQL can simplify an expression key into a column.
+missingConcurrentRefreshIndex :: Catalog -> RelationState -> Bool
+missingConcurrentRefreshIndex catalog relation
+    | relViewIndexInventoryKnown relation
+    , Just origin <- relDefinition relation
+    , maybe True (< origin) (catalogOpaqueDdlHorizon catalog) =
+        not $
+            any
+                indexStateUnique
+                [ index
+                | key <- Set.toList (relIndexes relation)
+                , Just index <- [Map.lookup key (catalogIndexes catalog)]
+                ]
+    | otherwise = False
 
 -- The index must still be linked to this physical table generation.
 relationOwnedIndexes :: Catalog -> RelationKey -> RelationState -> [(IndexKey, IndexState)]
@@ -2012,8 +2029,8 @@ installConstraints session sid key constraints catalog =
             let resolved = bindParent current (resolveUsingIndex session current key constraint)
                 (identity, next') =
                     case constraintNameIdent resolved of
-                        Just name -> (NamedConstraint name, next)
-                        Nothing -> (UnnamedConstraint sid next, next + 1)
+                        Just name | not (sqliteCheck resolved) -> (NamedConstraint name, next)
+                        _ -> (UnnamedConstraint sid next, next + 1)
                 constraintKey = ConstraintKey key identity
                 state = ConstraintState key (Just sid) resolved Nothing
                 fks' = case resolved of
@@ -2027,6 +2044,11 @@ installConstraints session sid key constraints catalog =
                 , Set.insert constraintKey keys
                 , next'
                 )
+
+        -- SQLite CHECK names need not be unique. ALTER CONSTRAINT is not
+        -- modeled; retain declared names without conflating owners.
+        sqliteCheck CheckConstraint {} = sessDefaultRelationSchema session == Just SQLiteMain
+        sqliteCheck _ = False
 
         bindParent current (ForeignKeyConstraint fk)
             | foreignKeyParentBinding fk == BindParentAtDefinition =

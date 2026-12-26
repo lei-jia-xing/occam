@@ -99,6 +99,7 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsHasQuery = False
         , vsSelectIntoCount = 0
         , vsColumns = []
+        , vsSqliteBooleanColumns = []
         , vsExactColumns = []
         , vsExactSuppress = False
         , vsExactAllowSelectAliases = False

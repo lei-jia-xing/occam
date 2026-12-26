@@ -1324,6 +1324,13 @@ processDefineView sid definition =
                 | bindSources = fromMaybe [] boundConditions
                 | otherwise = viewConditionColumns definition
             existing = lookupRelation catalog key
+            fallbacks = creationFallbacks session catalog viewRef
+            freshSlot = isNothing existing && Set.null occupant
+            provedVacant =
+                freshSlot
+                    && Set.null fallbacks
+                    && Map.member key (catalogRemovedRelations catalog)
+                    && not (creationCollision RelationObject session catalog viewRef True)
             evalReads =
                 foldl'
                     (processReadWith (Just key) resolveSource)
@@ -1377,9 +1384,14 @@ processDefineView sid definition =
             relation =
                 (newRelation kind)
                     { relDefinition = Just sid
-                    , relCreationFallbacks = creationFallbacks session catalog viewRef
+                    , relCreationFallbacks = fallbacks
                     , relViewPopulation = viewPopulation definition
-                    , relViewPopulationUncertain = viewIfNotExists definition && isJust (viewPopulation definition)
+                    , relViewPopulationUncertain =
+                        viewIfNotExists definition && isJust (viewPopulation definition) && not provedVacant
+                    , relViewIndexInventoryKnown =
+                        kind == MaterializedViewRelation
+                            && freshSlot
+                            && (not (viewIfNotExists definition) || provedVacant)
                     , relDeferredSequenceEffects = viewDeferredSequenceEffects definition
                     , relViewTypeNames = if bindSources then [] else typeNames
                     , relColumnTypes = outputTypesMap
@@ -1623,7 +1635,12 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                     ( \oldKey ->
                         modifyRelation
                             oldKey
-                            (\relation -> relation {relIndexes = Set.delete indexKey (relIndexes relation)})
+                            ( \relation ->
+                                relation
+                                    { relIndexes = Set.delete indexKey (relIndexes relation)
+                                    , relViewIndexInventoryKnown = False
+                                    }
+                            )
                             (evalCatalog current1)
                     )
                     (existing >>= indexStateTable)
@@ -1642,7 +1659,12 @@ installDefinedIndex sid definition catalog tableKeys tableDeps indexKey =
                     ( \cat' tableKey ->
                         modifyRelation
                             tableKey
-                            (\relation -> relation {relIndexes = Set.insert indexKey (relIndexes relation)})
+                            ( \relation ->
+                                relation
+                                    { relIndexes = Set.insert indexKey (relIndexes relation)
+                                    , relViewIndexInventoryKnown = relViewIndexInventoryKnown relation && isNothing existing
+                                    }
+                            )
                             cat'
                     )
                     catalog1

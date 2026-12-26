@@ -112,6 +112,7 @@ import Occam.Dependency.Query (
     duckDBUpdateOrderImpact,
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
+    missingConcurrentRefreshIndex,
     partitionChildrenOf,
     possibleRowidAliases,
     referencedParentColumns,
@@ -2112,6 +2113,10 @@ processRefresh sid refresh =
                 addBarrier
                     (invalidPopulation "CONCURRENTLY requires a populated materialized view")
                     withTarget
+            | concurrently && missingConcurrentRefreshIndex catalog relation =
+                addBarrier
+                    (invalidPopulation "CONCURRENTLY requires a unique non-partial column index")
+                    withTarget
             | otherwise =
                 if Set.null unpopulated
                     then fenceDeferredSequences (withSources {evalCatalog = insertRelation key refreshed catalog})
@@ -2119,7 +2124,10 @@ processRefresh sid refresh =
             where
                 targetDeps =
                     relationReadDeps session catalog key ReadSchema [] False
-                        `Set.union` (if concurrently then relDataWrites relation else Set.empty)
+                        `Set.union` ( if concurrently
+                                        then relDataWrites relation `Set.union` relDroppedCheckingIndexes relation
+                                        else Set.empty
+                                    )
                 withTarget = addTouches (relationTouchKeys key) (addDeps targetDeps eval)
                 bound = viewSourcesBound session (relKind relation)
                 resolveSource
