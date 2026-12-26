@@ -7,6 +7,7 @@ module Occam.Frontend.Pipeline (
     isRoutineDDL,
 ) where
 
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.List.NonEmpty (NonEmpty (..))
@@ -107,16 +108,18 @@ and analysis passes.
 * Validates all unit, edit, and column byte spans against UTF-8 boundaries.
 -}
 parseFrontend :: ParseOptions -> ByteString -> Either ParserError ParsedSQL
-parseFrontend options sql = NE.head <$> parseFrontendFiles options (sql :| [])
+parseFrontend options sql = NE.head <$> first snd (parseFrontendFiles options (((), sql) :| []))
 
 {- | Split each file with its own byte offsets and client delimiter, but parse
 the resulting statements in one session and discover routines across files.
+Fatal errors retain the source label supplied by the caller.
 -}
-parseFrontendFiles :: ParseOptions -> NonEmpty ByteString -> Either ParserError (NonEmpty ParsedSQL)
+parseFrontendFiles ::
+    ParseOptions -> NonEmpty (source, ByteString) -> Either (source, ParserError) (NonEmpty ParsedSQL)
 parseFrontendFiles options sources = do
     files <- traverse splitFile sources
     let grouped = case files of
-            (sql, units) :| [] -> prepare sql (parseSplitUnits profile units) :| []
+            (source, units) :| [] -> prepare source (parseSplitUnits profile units) :| []
             _ -> snd (mapAccumL takeFile (parseSplitUnits profile (foldMap snd files)) files)
         hasLexError = any (\(_, lexError, _) -> lexError) grouped
         pending = foldMap (\(_, _, units) -> units) grouped
@@ -128,15 +131,15 @@ parseFrontendFiles options sources = do
     traverse (finish context) grouped
     where
         profile = configureSqlMode (parseServerConfig options) (dialectProfile (parseDialect options))
-        splitFile sql = case splitSQL profile sql of
-            Left err -> Left (ParserError ParserInvalidUtf8 (lexErrorMessage err))
-            Right units -> Right (sql, filter (isNothing . splitUnitDelimiterDirective) units)
-        takeFile remaining (sql, units) =
+        splitFile source@(label, sql) = case splitSQL profile sql of
+            Left err -> Left (label, ParserError ParserInvalidUtf8 (lexErrorMessage err))
+            Right units -> Right (source, filter (isNothing . splitUnitDelimiterDirective) units)
+        takeFile remaining (source, units) =
             let (local, rest) = splitAt (length units) remaining
-             in (rest, prepare sql local)
-        prepare sql parsed =
+             in (rest, prepare source local)
+        prepare source@(_, sql) parsed =
             let lexError = any (isJust . splitUnitLexError . fst) parsed
-             in (sql, lexError, parsePending checkBindings (BS.length sql) lexError parsed)
+             in (source, lexError, parsePending checkBindings (BS.length sql) lexError parsed)
         checkBindings
             | needsSemantics && parseDialect options == PostgreSQL = checkPostgreSQLCteOwners
             | needsSemantics && parseDialect options == DuckDB = checkDuckDBCteOwners
@@ -144,7 +147,7 @@ parseFrontendFiles options sources = do
         needsSemantics =
             not (parseSpanOnly options)
                 && (not (parseSyntaxOnly options) || parseColumnIR options || parseColumnBundles options)
-        finish context (sql, fileLexError, filePending) = do
+        finish context ((label, sql), fileLexError, filePending) = first (label,) $ do
             built <- buildUnits options profile sql fileLexError context filePending
             let units = map fst built
                 rawColumns =

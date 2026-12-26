@@ -1271,6 +1271,32 @@ staticSliceAndLintTests =
                         runOccamCLI (inputs ++ ["--slice", "backward", "--line", selector ++ ":1"])
                     assertEqual sliceErr (ExitFailure 2) sliceCode
                     assertContains "slice rejects unknown explicit file" "not found in inputs" sliceErr
+        , testCase "fatal migration parse failures identify the invalid file" $ do
+            tempBase <- getTemporaryDirectory
+            (sentinel, h) <- openTempFile tempBase "occam-invalid-migration-"
+            hClose h
+            removeFile sentinel
+            createDirectory sentinel
+            flip finally (removeDirectoryRecursive sentinel) $ do
+                let firstFile = sentinel </> "001_ok.sql"
+                    badFile = sentinel </> "002_invalid.sql"
+                    finalFile = sentinel </> "003_ok.sql"
+                    inputs = [sentinel, "-d", "postgresql"]
+                BSC.writeFile firstFile "CREATE TABLE t(x TEXT);\n"
+                BS.writeFile badFile (BS.pack [255])
+                BSC.writeFile finalFile "SELECT * FROM t;\n"
+                forM_ [["--lint", "json"], ["--slice", "backward", "--line", "003_ok.sql:1"]] $ \action -> do
+                    (code, out, err) <- runOccamCLI (inputs ++ action)
+                    assertEqual err (ExitFailure 1) code
+                    assertEqual "fatal failure does not emit a partial report" "" out
+                    assertContains "error names the original invalid migration" badFile err
+                    assertContains "existing reason retained" "SQL input is not valid UTF-8" err
+                -- Ordinary syntax diagnostics still produce the selected lint report.
+                BSC.writeFile badFile "SELECT (;"
+                (code, out, err) <- runOccamCLI (inputs ++ ["--lint", "json"])
+                assertEqual err (ExitFailure 1) code
+                assertContains "syntax error is a structured finding" "parse-error" out
+                assertContains "syntax finding retains its file" "002_invalid.sql" out
         , testCase "POSIX migration paths keep literal backslashes distinct in lint, slice, and SARIF" $
             unless (isPathSeparator '\\') $ do
                 tempBase <- getTemporaryDirectory

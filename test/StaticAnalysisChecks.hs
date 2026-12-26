@@ -4,6 +4,7 @@ import Control.Monad (forM_)
 import Data.Aeson (withObject, (.:))
 import Data.Aeson.Types (parseEither)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Foldable (fold)
 import Data.IntSet qualified as IntSet
@@ -2027,13 +2028,19 @@ tests =
                             (findingDependents allTrunc)
                         assertEqual "TRUNCATE elevated to warning" SeverityWarning (findingSeverity allTrunc)
                     other -> assertFailure ("expected 2 TRUNCATE inheritance findings, got " ++ show other)
+        , testCase "parseFrontendFiles retains caller-owned source identity on fatal errors" $ do
+            case parseFrontendFiles
+                (defaultParseOptions PostgreSQL)
+                ((False, "SELECT 1;") :| [(True, BS.pack [255])]) of
+                Left (label, _) -> assertEqual "failing source, not the first" True label
+                Right _ -> assertFailure "invalid UTF-8 was accepted"
         , testCase
             "parseFrontendFiles + staticSliceMultiSQL preserve DuckDB cross-file macros and file boundaries"
             $ do
                 -- 1. DuckDB scalar macro shadowing built-in abs across files (backward + forward).
                 let m1 = "CREATE MACRO abs(i) AS i * 2;\n"
                     m2 = "SELECT abs(21);\n"
-                (pm1, pm2) <- case parseFrontendFiles (defaultParseOptions DuckDB) (m1 :| [m2]) of
+                (pm1, pm2) <- case parseFrontendFiles (defaultParseOptions DuckDB) (((), m1) :| [((), m2)]) of
                     Left err -> assertFailure ("parseFrontendFiles failed: " ++ show err)
                     Right (a :| [b]) -> pure (a, b)
                     Right _ -> assertFailure "unexpected parseFrontendFiles count"
@@ -2076,7 +2083,7 @@ tests =
                     either
                         (assertFailure . show)
                         pure
-                        (parseFrontendFiles (defaultParseOptions DuckDB) (t1 :| [t2, t3]))
+                        (parseFrontendFiles (defaultParseOptions DuckDB) (((), t1) :| [((), t2), ((), t3)]))
                 let tblMacroFiles =
                         zipWith3
                             (\p bs ps -> MigrationFile p bs (parsedUnits ps) True)
@@ -2105,7 +2112,7 @@ tests =
                     either
                         (assertFailure . show)
                         pure
-                        (parseFrontendFiles (defaultParseOptions SQLite) (s1 :| [s2, s3]))
+                        (parseFrontendFiles (defaultParseOptions SQLite) (((), s1) :| [((), s2), ((), s3)]))
                 let sqliteFiles =
                         zipWith3
                             (\p bs ps -> MigrationFile p bs (parsedUnits ps) True)
@@ -2131,7 +2138,10 @@ tests =
                 let d1 = "DELIMITER $$\nCREATE TABLE t(x INT)$$\n"
                     d2 = "INSERT INTO t VALUES (1);\nSELECT * FROM t;\n"
                 dParsed <-
-                    either (assertFailure . show) pure (parseFrontendFiles (defaultParseOptions MySQL) (d1 :| [d2]))
+                    either
+                        (assertFailure . show)
+                        pure
+                        (parseFrontendFiles (defaultParseOptions MySQL) (((), d1) :| [((), d2)]))
                 let mysqlFiles =
                         zipWith3
                             (\p bs ps -> MigrationFile p bs (parsedUnits ps) True)
