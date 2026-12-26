@@ -183,7 +183,11 @@ dropObject ctx isTemp mTable kind name = case kind of
         pure (Core.DropIndex (indexRef ctx idxName mTable))
     AST.DropSequence -> Core.DropSequence . markTemp <$> relationRef ctx name
     AST.DropSchema -> Core.DropSchema <$> nameFromAST ctx IdentRelation name
-    AST.DropDatabase -> Core.DropSchema <$> nameFromAST ctx IdentRelation name
+    AST.DropDatabase ->
+        let ctor
+                | semNamespaceRule (dialectSemantics (ctxProfile ctx)) == NamespaceOneLevel = Core.DropSchema
+                | otherwise = Core.DropDatabase
+         in ctor <$> nameFromAST ctx IdentRelation name
     AST.DropType -> Core.DropType <$> nameFromAST ctx IdentRelation name
     AST.DropDomain -> Core.DropDomain <$> nameFromAST ctx IdentRelation name
     AST.DropStatistics -> Core.DropStatistics <$> nameFromAST ctx IdentRelation name
@@ -665,19 +669,26 @@ alterChange ctx visitor table actionSpan stmt action =
                             [ Core.ReadTypeOp (Core.TypeRefOp nm Nothing Nothing False)
                             | nm <- partitionBoundTypeOps ctx bound
                             ]
-                     in ([], Core.AttachPartitionOp (Core.PartitionLink table child) : boundTypes, [])
+                     in ( []
+                        , Core.AttachPartitionOp (Core.PartitionLink table child (AST.alterIfExists stmt)) : boundTypes
+                        , []
+                        )
                 Nothing -> unknownAlter
         AST.AlterDetachPartition (L _ partName) _ _ ->
             case relationRef ctx partName of
-                Just child -> resolvedRelationOp (Core.DetachPartitionOp (Core.PartitionLink table child))
+                Just child ->
+                    resolvedRelationOp
+                        (Core.DetachPartitionOp (Core.PartitionLink table child (AST.alterIfExists stmt)))
                 Nothing -> unknownAlter
         AST.AlterInherit (L _ parentName) ->
             case relationRef ctx parentName of
-                Just parent -> resolvedRelationOp (Core.AttachInheritOp (Core.PartitionLink parent table))
+                Just parent ->
+                    resolvedRelationOp (Core.AttachInheritOp (Core.PartitionLink parent table (AST.alterIfExists stmt)))
                 Nothing -> unknownAlter
         AST.AlterNoInherit (L _ parentName) ->
             case relationRef ctx parentName of
-                Just parent -> resolvedRelationOp (Core.DetachInheritOp (Core.PartitionLink parent table))
+                Just parent ->
+                    resolvedRelationOp (Core.DetachInheritOp (Core.PartitionLink parent table (AST.alterIfExists stmt)))
                 Nothing -> unknownAlter
         AST.AlterTableOption (L _ opt)
             | ctxDialect ctx `elem` [MySQL, MariaDB]

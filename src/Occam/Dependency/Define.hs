@@ -565,6 +565,7 @@ definedTableRelation sid frameId session catalog key definition unresolved copie
         , relOpaqueLike = opaqueLike
         , relProvenLocalStorage = localStorage
         , relCheckAlterPolicy = checkAlterPolicy
+        , relKeyColumns = tableKeyColumns definition
         , relDeferredReadEffects = if observesCatalog then Set.singleton ObserveLiveCatalog else Set.empty
         , relSqliteStorage = tableSqliteStorage definition
         , relSqliteVirtualModule = tableSqliteVirtualModule definition
@@ -1378,6 +1379,7 @@ processDefineView sid definition =
                     { relDefinition = Just sid
                     , relCreationFallbacks = creationFallbacks session catalog viewRef
                     , relViewPopulation = viewPopulation definition
+                    , relViewPopulationUncertain = viewIfNotExists definition && isJust (viewPopulation definition)
                     , relDeferredSequenceEffects = viewDeferredSequenceEffects definition
                     , relViewTypeNames = if bindSources then [] else typeNames
                     , relColumnTypes = outputTypesMap

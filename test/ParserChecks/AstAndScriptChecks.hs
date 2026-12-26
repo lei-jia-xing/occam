@@ -5395,6 +5395,100 @@ grammarGapTests =
             assertRejected mariadbProfile "CREATE INDEX sk ON t ((lower(b)))"
             _ <- parseSingleChecked mysqlProfile "CREATE INDEX sk ON t ((lower(b)))"
             pure ()
+        , testCase
+            "PostgreSQL CREATE/DROP INDEX CONCURRENTLY parses while non-PG preserves concurrently identifier"
+            $ do
+                pgCreate <-
+                    parseSingleChecked postgresqlProfile "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_u ON t (a)"
+                case locValue pgCreate of
+                    StatementCreate (L _ CreateStmt {createUnique = isUniq, createObject = L _ (CreateIndexObject ci)}) -> do
+                        assertBool "CREATE UNIQUE flag" isUniq
+                        assertBool "CREATE INDEX CONCURRENTLY flag" (createIndexConcurrently ci)
+                        assertBool "CREATE INDEX IF NOT EXISTS flag" (createIndexIfNotExists ci)
+                        assertBool "named index" (isJust (createIndexName ci))
+                    other -> assertFailure ("expected CreateIndexObject, got " <> show other)
+                pgUnnamed <- parseSingleChecked postgresqlProfile "CREATE INDEX CONCURRENTLY ON t (a)"
+                case locValue pgUnnamed of
+                    StatementCreate (L _ CreateStmt {createObject = L _ (CreateIndexObject ci)}) -> do
+                        assertBool "unnamed CONCURRENTLY flag" (createIndexConcurrently ci)
+                        assertEqual "unnamed index has Nothing name" Nothing (createIndexName ci)
+                    other -> assertFailure ("expected unnamed CreateIndexObject, got " <> show other)
+                pgQuoted <- parseSingleChecked postgresqlProfile "CREATE INDEX \"concurrently\" ON t (a)"
+                case locValue pgQuoted of
+                    StatementCreate (L _ CreateStmt {createObject = L _ (CreateIndexObject ci)}) -> do
+                        assertBool "quoted concurrently is name, not modifier" (not (createIndexConcurrently ci))
+                        assertBool "quoted name present" (isJust (createIndexName ci))
+                    other -> assertFailure ("expected CreateIndexObject, got " <> show other)
+                assertRejected postgresqlProfile "CREATE INDEX IF NOT EXISTS ON t (a)"
+                assertRejected postgresqlProfile "CREATE INDEX CONCURRENTLY IF NOT EXISTS ON t (a)"
+
+                pgDrop <-
+                    parseSingleChecked postgresqlProfile "DROP INDEX CONCURRENTLY IF EXISTS idx1, idx2 CASCADE"
+                case locValue pgDrop of
+                    StatementDrop (L _ ds) -> do
+                        assertEqual "DROP INDEX object" DropIndex (locValue (dropObject ds))
+                        assertBool "DROP INDEX CONCURRENTLY flag" (dropConcurrently ds)
+                        assertBool "DROP INDEX IF EXISTS flag" (dropIfExists ds)
+                        assertEqual "DROP INDEX target count" 2 (length (dropNames ds))
+                        assertEqual "DROP INDEX CASCADE" (Just DropCascade) (dropBehavior ds)
+                    other -> assertFailure ("expected DropStmt, got " <> show other)
+                pgDropQuoted <- parseSingleChecked postgresqlProfile "DROP INDEX \"concurrently\""
+                case locValue pgDropQuoted of
+                    StatementDrop (L _ ds) -> assertBool "quoted DROP INDEX is not CONCURRENTLY" (not (dropConcurrently ds))
+                    other -> assertFailure ("expected DropStmt, got " <> show other)
+                assertRejected postgresqlProfile "DROP TABLE CONCURRENTLY t"
+
+                forM_ [sqliteProfile, mysqlProfile, mariadbProfile, duckdbProfile] $ \prof -> do
+                    assertRejected prof "CREATE INDEX CONCURRENTLY idx ON t (a)"
+                    assertRejected prof "DROP INDEX CONCURRENTLY idx"
+                    nonPgCreate <- parseSingleChecked prof "CREATE INDEX concurrently ON t (a)"
+                    case locValue nonPgCreate of
+                        StatementCreate (L _ CreateStmt {createObject = L _ (CreateIndexObject ci)}) ->
+                            assertBool "non-PG concurrently is identifier" (not (createIndexConcurrently ci))
+                        other -> assertFailure ("expected CreateIndexObject, got " <> show other)
+                forM_ [sqliteProfile, duckdbProfile] $ \prof -> do
+                    nonPgDrop <- parseSingleChecked prof "DROP INDEX concurrently"
+                    case locValue nonPgDrop of
+                        StatementDrop (L _ ds) ->
+                            assertBool "non-PG DROP INDEX concurrently is identifier" (not (dropConcurrently ds))
+                        other -> assertFailure ("expected DropStmt, got " <> show other)
+
+                pgCond <- parseSingleChecked postgresqlProfile "CREATE INDEX IF NOT EXISTS idx_c ON t (a)"
+                case locValue pgCond of
+                    StatementCreate (L _ CreateStmt {createObject = L _ (CreateIndexObject ci)}) -> do
+                        assertBool "PG IF NOT EXISTS without CONCURRENTLY" (createIndexIfNotExists ci)
+                        assertBool "PG non-concurrent flag false" (not (createIndexConcurrently ci))
+                    other -> assertFailure ("expected CreateIndexObject, got " <> show other)
+
+                pgIfName <- parseSingleChecked postgresqlProfile "CREATE INDEX if ON t (a)"
+                case locValue pgIfName of
+                    StatementCreate (L _ CreateStmt {createObject = L _ (CreateIndexObject ci)}) -> do
+                        assertBool "PG unquoted if index is not IF NOT EXISTS" (not (createIndexIfNotExists ci))
+                        assertBool "PG unquoted if index has name" (isJust (createIndexName ci))
+                    other -> assertFailure ("expected CreateIndexObject, got " <> show other)
+
+                forM_
+                    [ ("REINDEX (CONCURRENTLY) TABLE t", True)
+                    , ("REINDEX (CONCURRENTLY true) TABLE t", True)
+                    , ("REINDEX (VERBOSE, CONCURRENTLY on) INDEX idx", True)
+                    , ("REINDEX (CONCURRENTLY false) TABLE t", False)
+                    , ("REINDEX (CONCURRENTLY 0) TABLE t", False)
+                    , ("REINDEX (CONCURRENTLY 'no') INDEX idx", False)
+                    , ("REINDEX (CONCURRENTLY 'n') INDEX idx", False)
+                    , ("REINDEX (CONCURRENTLY 'f') INDEX idx", False)
+                    , ("REINDEX (CONCURRENTLY no) INDEX idx", False)
+                    , ("REINDEX (CONCURRENTLY \"false\") INDEX idx", False)
+                    , ("REINDEX (CONCURRENTLY ' false ') INDEX idx", False)
+                    , ("REINDEX (CONCURRENTLY 00) INDEX idx", False)
+                    , ("REINDEX (CONCURRENTLY fa) INDEX idx", False)
+                    , ("REINDEX (CONCURRENTLY of) INDEX idx", False)
+                    ]
+                    $ \(sql, expectedConc) -> do
+                        rdx <- parseSingleChecked postgresqlProfile sql
+                        case locValue rdx of
+                            StatementReindex (L _ rs) ->
+                                assertEqual ("REINDEX concurrently for " <> show sql) expectedConc (reindexConcurrently rs)
+                            other -> assertFailure ("expected ReindexStmt, got " <> show other)
         ]
     where
         parseSingleChecked profile sql = do

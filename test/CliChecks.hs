@@ -1199,6 +1199,68 @@ staticSliceAndLintTests =
                 assertEqual err5 (ExitFailure 2) bad5
                 assertContains "rejects duplicate stdin" "at most once" err5
         , testCase
+            "--lint surfaces transaction-forbidden, invalid-concurrent-refresh, dropped-object-reference, and TRUNCATE CASCADE across files"
+            $ do
+                tempBase <- getTemporaryDirectory
+                (sentinel, h) <- openTempFile tempBase "occam-lint-hardening-"
+                hClose h
+                removeFile sentinel
+                let migDir = sentinel ++ "-dir"
+                    f1 = migDir </> "001_schema.sql"
+                    f2 = migDir </> "002_changes.sql"
+                    f3 = migDir </> "003_risks.sql"
+                createDirectory migDir
+                flip finally (removeDirectoryRecursive migDir) $ do
+                    BSC.writeFile
+                        f1
+                        ( "CREATE TABLE accounts (id INT PRIMARY KEY, legacy_col TEXT);\n"
+                            <> "CREATE TABLE invoices (id INT PRIMARY KEY, acct_id INT REFERENCES accounts(id));\n"
+                            <> "CREATE MATERIALIZED VIEW mv_inv AS SELECT id FROM invoices WITH NO DATA;\n"
+                        )
+                    BSC.writeFile
+                        f2
+                        ( "ALTER TABLE accounts DROP COLUMN legacy_col;\n"
+                            <> "BEGIN;\n"
+                        )
+                    BSC.writeFile
+                        f3
+                        ( "CREATE INDEX CONCURRENTLY idx_acct ON accounts (id);\n"
+                            <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_inv;\n"
+                            <> "SELECT legacy_col FROM accounts;\n"
+                            <> "TRUNCATE accounts CASCADE;\n"
+                        )
+                    (tCode, tOut, tErr) <-
+                        runOccamCLI [migDir, "-d", "postgresql", "--lint", "text", "--only", "003_risks.sql"]
+                    assertEqual tErr ExitSuccess tCode
+                    assertContains "text lint flags transaction-forbidden" "[transaction-forbidden]" tOut
+                    assertContains "text lint cites opener file" "002_changes.sql:#2" tOut
+                    assertContains "text lint flags invalid-concurrent-refresh" "[invalid-concurrent-refresh]" tOut
+                    assertContains "text lint flags dropped-object-reference" "[dropped-object-reference]" tOut
+                    assertContains "text lint cites dropped column" "accounts.legacy_col" tOut
+                    assertContains "text lint flags TRUNCATE CASCADE table" "table public.invoices" tOut
+
+                    (sCode, sOut, sErr) <-
+                        runOccamCLI [migDir, "-d", "postgresql", "--lint", "sarif", "--only", "003_risks.sql"]
+                    assertEqual sErr ExitSuccess sCode
+                    assertContains "SARIF emits transaction-forbidden" "\"ruleId\":\"transaction-forbidden\"" sOut
+                    assertContains
+                        "SARIF emits invalid-concurrent-refresh"
+                        "\"ruleId\":\"invalid-concurrent-refresh\""
+                        sOut
+                    assertContains "SARIF emits dropped-object-reference" "\"ruleId\":\"dropped-object-reference\"" sOut
+                    assertContains "SARIF emits destructive-ddl" "\"ruleId\":\"destructive-ddl\"" sOut
+
+                    (jCode, jOut, jErr) <-
+                        runOccamCLI [migDir, "-d", "postgresql", "--lint", "json", "--only", "003_risks.sql"]
+                    assertEqual jErr ExitSuccess jCode
+                    assertContains "JSON emits transaction-forbidden" "\"code\":\"transaction-forbidden\"" jOut
+                    assertContains
+                        "JSON emits invalid-concurrent-refresh"
+                        "\"code\":\"invalid-concurrent-refresh\""
+                        jOut
+                    assertContains "JSON emits dropped-object-reference" "\"code\":\"dropped-object-reference\"" jOut
+                    assertContains "JSON emits table dependent kind" "\"kind\":\"table\"" jOut
+        , testCase
             "--anonymize alpha-renames via CLI, preserves result oracle, and rejects static inspection flags"
             $ do
                 let sql =

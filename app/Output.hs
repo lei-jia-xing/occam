@@ -57,7 +57,7 @@ import Occam.Core (
  )
 import Occam.Dependency (
     DependencyGraph (graphFastEdges),
-    analyzeStatementsForLint,
+    analyzeStatementsForLintDetailed,
     analyzeStatementsWithBarriers,
  )
 import Occam.Evaluation (
@@ -94,7 +94,7 @@ import Occam.StaticAnalysis (
     MultiSliceResult (..),
     SliceDirection,
     SliceLineRef,
-    analyzeStaticRisks,
+    analyzeStaticRisksDetailed,
     analyzeStaticRisksMulti,
     renderLintSarif,
     renderLintText,
@@ -526,10 +526,10 @@ lintStaticSQL logger dialect rawInputs onlyFiles fmt outPath = do
             (sql, parsed) <- readParsedSnapshot logger dialect inputFile
             let units = parsedUnits parsed
                 initialSession = parsedInitialSession parsed
-                (graph, _, implicitCommits, liveDependents) = analyzeStatementsForLint initialSession units
+                (graph, _, lintDetails) = analyzeStatementsForLintDetailed initialSession units
             pure
                 ( T.pack inputFile
-                , analyzeStaticRisks dialect initialSession sql units graph implicitCommits liveDependents
+                , analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails
                 )
         _ -> do
             (initialSession, files) <- readMigrationFiles logger dialect inputFiles

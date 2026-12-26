@@ -43,6 +43,7 @@ import Occam.Frontend.Parser.Expr
 import Occam.Frontend.Parser.Query
 import Occam.Frontend.Span (ByteSpan (..), Located (..), mergeSpan, spanIsEmpty, spanStart)
 import Occam.Parser.Grammar (
+    AlterGrammar (alterTableSqliteSyntax),
     CreateObjectSpec (..),
     GrammarProfile (..),
     IndexGrammar (..),
@@ -309,11 +310,20 @@ validateCreateFlags flags objRaw = do
 
 parseCreateIndex :: P CreateIndex
 parseCreateIndex = do
+    concSupported <- allowSupport (idxConcurrently . gramIndex)
+    concurrently <- if concSupported then isJust <$> matchWordCI "CONCURRENTLY" else pure False
     conditional <- allowSupport (idxIfNotExists . gramIndex)
-    ifNotExists <- if conditional then parseIfNotExists else pure False
+    sqliteSyntax <- asksGrammar (alterTableSqliteSyntax . gramAlter)
+    hasIfNotExists <-
+        if sqliteSyntax
+            then pure True
+            else and <$> sequence [wordIsCurrent "IF", wordIsAt 1 "NOT", wordIsAt 2 "EXISTS"]
+    ifNotExists <- if conditional && hasIfNotExists then parseIfNotExists else pure False
     noName <- wordIsCurrent "ON"
     when noName $ do
         sp <- currentSpan
+        when ifNotExists $
+            throwParse ParseUnexpectedToken sp "CREATE INDEX IF NOT EXISTS requires an index name"
         _ <- requireSupport (idxUnnamed . gramIndex) sp "unnamed CREATE INDEX"
         pure ()
     name <- if noName then pure Nothing else Just <$> parseName
@@ -345,7 +355,7 @@ parseCreateIndex = do
     forM_ keys $ \(L sp key) ->
         when (isJust (indexKeyNulls key)) $
             void (requireSupport (idxKeyNullsOrder . gramIndex) sp "NULLS FIRST/LAST on CREATE INDEX keys")
-    when ifNotExists (validateSqliteConditionalIndex name table keys)
+    when (ifNotExists && sqliteSyntax) (validateSqliteConditionalIndex name table keys)
     includes <-
         fromMaybe [] <$> whenWordTok "INCLUDE" \tok -> do
             _ <- requireSupport (idxInclude . gramIndex) (locSpan tok) "CREATE INDEX ... INCLUDE"
@@ -361,6 +371,7 @@ parseCreateIndex = do
     pure
         CreateIndex
             { createIndexName = name
+            , createIndexConcurrently = concurrently
             , createIndexIfNotExists = ifNotExists
             , createIndexTable = table
             , createIndexMethod = mMethodBefore <|> mMethod <|> mMethodAfter

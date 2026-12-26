@@ -19,6 +19,7 @@ module Occam.Dependency.Resolve (
     creationCollision,
     sequenceFallbackKey,
     resolveRelationKeys,
+    unambiguousExternalRelation,
     resolveDuckMacroKeys,
     possibleDuckRelationOwner,
     resolvePostgresRelationAtDefinition,
@@ -260,6 +261,31 @@ duckDBForeignKeyParent childSchema childTemp (NameRef (Name parts) explicitTemp)
 relationFallbackKey :: SessionState -> NameRef -> RelationKey
 relationFallbackKey session (NameRef name temporary) =
     qualifiedKey session temporary (qualifyRelationDefinitionName session name temporary)
+
+{- | True when an external relation reference (absent from the local catalog)
+resolves to a single unambiguous namespace slot rather than a multi-entry
+search path, attached SQLite schema, or ambiguous DuckDB catalog.
+-}
+unambiguousExternalRelation :: SessionState -> NameRef -> Bool
+unambiguousExternalRelation session ref@(NameRef (Name parts) temporary) =
+    not (possibleDuckRelationOwner session ref)
+        && ( length parts > 1
+                || temporary
+                || ( length (effectiveSearchPath session) <= 1
+                        && Core.SearchPathCurrentUser `notElem` configuredSearchPath session
+                        && null (sessAttachedSchemas session)
+                        && Map.null (sessOpaqueAttachBy session)
+                        && not (duckDBNonMainFallback session)
+                        && case sessDuckScope session of
+                            PossibleSchemas _ -> False
+                            _ -> True
+                   )
+           )
+    where
+        duckDBNonMainFallback sess =
+            inMemoryCatalog sess && case effectiveNamespacePrefix sess of
+                [_, schema] -> schema /= Ident "main"
+                _ -> False
 
 -- | Fallback 'SequenceKey' derived solely from session rules when no matching sequence exists.
 sequenceFallbackKey :: SessionState -> NameRef -> SequenceKey

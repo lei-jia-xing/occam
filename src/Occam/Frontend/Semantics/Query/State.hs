@@ -33,6 +33,7 @@ import Data.Maybe (
  )
 
 import Data.Sequence qualified as Seq
+import Data.Set qualified as Set
 
 import Data.Text (Text)
 
@@ -98,6 +99,14 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsHasQuery = False
         , vsSelectIntoCount = 0
         , vsColumns = []
+        , vsExactColumns = []
+        , vsExactSuppress = False
+        , vsExactShadowed = Set.empty
+        , vsSelectAliases = Set.empty
+        , vsOpaqueScopes = Set.empty
+        , vsColumnAliasedSpans = Set.empty
+        , vsColumnAliasedNames = Set.empty
+        , vsExactUsingCols = []
         , vsNiladicColumns = []
         , vsJoinInputColumnAliases = []
         , vsInsideAssignmentTarget = False

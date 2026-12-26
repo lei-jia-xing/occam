@@ -299,6 +299,7 @@ dropObjectJson mode implicitDelete obj =
             DropDomain d -> ("drop-domain", nameText d)
             DropStatistics s -> ("drop-statistics", nameText s)
             DropSchema s -> ("drop-schema", nameText s)
+            DropDatabase d -> ("drop-database", nameText d)
         relKindName TableRelation = "drop-table"
         relKindName ViewRelation = "drop-view"
         relKindName MaterializedViewRelation = "drop-materialized-view"

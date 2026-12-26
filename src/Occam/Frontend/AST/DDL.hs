@@ -367,6 +367,7 @@ data ForeignKeyActionKind
 -- | CREATE INDEX definition.
 data CreateIndex = CreateIndex
     { createIndexName :: !(Maybe (Located Name))
+    , createIndexConcurrently :: !Bool
     , createIndexIfNotExists :: !Bool
     , createIndexTable :: !(Located Name)
     , createIndexMethod :: !(Maybe (Located Name))
@@ -573,6 +574,7 @@ data TableOption = TableOption
 data DropStmt = DropStmt
     { dropTemp :: !Bool
     , dropObject :: !(Located DropObject)
+    , dropConcurrently :: !Bool
     , dropIfExists :: !Bool
     , dropNames :: ![Located Name]
     , dropOnTable :: !(Maybe (Located Name))

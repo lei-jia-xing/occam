@@ -73,6 +73,10 @@ import Occam.Frontend.Lexer (
     lexSQL,
  )
 import Occam.Frontend.Parser (ParsedScript (parsedScriptStatements), parseScript)
+import Occam.Frontend.Parser.Core (parseParenList, runParser)
+import Occam.Frontend.Parser.Expr (parseExpr)
+import Occam.Frontend.Parser.Query (parseQueryIn)
+import Occam.Frontend.Parser.Stmt (parseStatement)
 import Occam.Frontend.Semantics.Expr (
     exprColumns,
     exprTypeNames,
@@ -481,6 +485,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableSqliteStorage = if ctxDialect ctx == SQLite then Just sqliteStorage else Nothing
             , Core.tableStorageReadOrigin = tableStorageReadOrigin ctx ct
             , Core.tableCheckAlterPolicy = tableCheckAlterPolicy ctx ct
+            , Core.tableKeyColumns = clickHouseKeyColumns ctx ct
             , Core.tableSqliteVirtualModule = Nothing
             }
     where
@@ -798,6 +803,97 @@ tableCheckAlterPolicy ctx ct
             Just "Memory" -> Core.CheckAlterForbidden
             Just "MergeTree" -> Core.CheckAlterAllowed
             _ -> Core.CheckAlterUnknown
+
+clickHouseKeyColumns :: AnalysisContext -> AST.CreateTable -> Set.Set Core.Ident
+clickHouseKeyColumns ctx ct
+    | ctxDialect ctx /= ClickHouse = Set.empty
+    | otherwise = Set.fromList (optionCols ++ partitionCols ++ skipIndexCols ++ engineCols)
+    where
+        optionCols =
+            [ col
+            | L _ opt <- AST.createTableOptions ct
+            , tableOptionWords opt
+                `elem` [["ORDER", "BY"], ["PRIMARY", "KEY"], ["SAMPLE", "BY"], ["ORDER"], ["PRIMARY"]]
+            , Just (L _ expr) <- [AST.tableOptionValue opt]
+            , col <- exprColumns ctx expr
+            ]
+        partitionCols =
+            [ col
+            | Just (L _ pb) <- [AST.createTablePartitionBy ct]
+            , L _ expr <- AST.partitionByExprs pb
+            , col <- exprColumns ctx expr
+            ]
+        skipIndexCols =
+            [ col
+            | L _ (AST.TableElementSkippingIndex (L _ si)) <- AST.createTableElements ct
+            , col <- exprColumns ctx (locValue (AST.skippingIndexExpr si))
+            ]
+        -- ClickHouse MergeTree layout clauses (ORDER BY, PRIMARY KEY, PARTITION BY,
+        -- SAMPLE BY, TTL) and MergeTree-family engine arguments live inside the
+        -- opaque ENGINE expression span.
+        engineCols =
+            [ col
+            | Just engine <- [AST.createTableEngine ct]
+            , let AST.OpaqueBody (ByteSpan eStart eEnd) _ = AST.tableEngineExpression engine
+                  sigToks =
+                    V.filter
+                        ( \t ->
+                            not (isTriviaToken (locValue t)) && spanStart (locSpan t) >= eStart && spanEnd (locSpan t) <= eEnd
+                        )
+                        (ctxUnitTokens ctx)
+                  engineName = unquoteNamePart (locValue (AST.tableEngineName engine))
+            , expr <- engineArgExprs engineName sigToks ++ extractKeyExprs sigToks
+            , col <- exprColumns ctx expr
+            ]
+        engineArgExprs engineName toks
+            | "MergeTree" `T.isSuffixOf` engineName
+            , V.length toks >= 2
+            , TokLParen <- locValue (V.unsafeIndex toks 1)
+            , Just (_, lastTok) <- V.unsnoc toks =
+                let rest = V.drop 1 toks
+                    !endOff = spanEnd (locSpan lastTok)
+                 in either (const []) (map locValue) $
+                        runParser (ctxProfile ctx) rest endOff parseQueryIn parseStatement (parseParenList parseExpr)
+            | otherwise = []
+        extractKeyExprs toks = case V.unsnoc toks of
+            Nothing -> []
+            Just (_, lastTok) -> go 0 (0 :: Int)
+                where
+                    !len = V.length toks
+                    !endOff = spanEnd (locSpan lastTok)
+                    isTokWordCI w idx =
+                        idx < len && case locValue (V.unsafeIndex toks idx) of
+                            TokWord wt -> isNothing (wordQuote wt) && asciiEqCI w (wordRaw wt)
+                            _ -> False
+                    clauseStep idx
+                        | (isTokWordCI "ORDER" idx && isTokWordCI "BY" (idx + 1))
+                            || (isTokWordCI "PRIMARY" idx && isTokWordCI "KEY" (idx + 1))
+                            || (isTokWordCI "PARTITION" idx && isTokWordCI "BY" (idx + 1))
+                            || (isTokWordCI "SAMPLE" idx && isTokWordCI "BY" (idx + 1)) =
+                            Just 2
+                        | isTokWordCI "TTL" idx = Just 1
+                        | otherwise = Nothing
+                    advancePast !i !targetEnd
+                        | i >= len = i
+                        | spanStart (locSpan (V.unsafeIndex toks i)) >= targetEnd = i
+                        | otherwise = advancePast (i + 1) targetEnd
+                    go !i !d
+                        | i >= len = []
+                        | otherwise = case locValue (V.unsafeIndex toks i) of
+                            TokLParen -> go (i + 1) (d + 1)
+                            TokRParen -> go (i + 1) (max 0 (d - 1))
+                            _
+                                | d == 0
+                                , Just step <- clauseStep i ->
+                                    let !start = i + step
+                                        rest = V.drop start toks
+                                     in if V.null rest
+                                            then []
+                                            else case runParser (ctxProfile ctx) rest endOff parseQueryIn parseStatement parseExpr of
+                                                Right (L sp expr) ->
+                                                    expr : go (max start (advancePast start (spanEnd sp))) 0
+                                                Left _ -> go start 0
+                                | otherwise -> go (i + 1) d
 
 tableCatalogEffects ::
     AnalysisContext ->
@@ -1603,6 +1699,7 @@ virtualTableDefinition ctx cvt name temporary =
                     Just Core.CatalogStoredRows
             _ -> Nothing
         , Core.tableCheckAlterPolicy = Nothing
+        , Core.tableKeyColumns = Set.empty
         , Core.tableSqliteVirtualModule = sqliteVirtualModule ctx cvt name temporary
         , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt
         , Core.tableOrReplace = False

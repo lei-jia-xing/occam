@@ -18,6 +18,7 @@ import Control.Monad.Trans.State.Strict (
  )
 
 import Data.Sequence (Seq)
+import Data.Set (Set)
 
 import Data.Text (Text)
 
@@ -145,6 +146,14 @@ data VisitorState = VisitorState
     , vsHasQuery :: !Bool
     , vsSelectIntoCount :: !Int
     , vsColumns :: ![([Text], Int)]
+    , vsExactColumns :: ![([Text], Int)]
+    , vsExactSuppress :: !Bool
+    , vsExactShadowed :: !(Set Text)
+    , vsSelectAliases :: !(Set Core.Ident)
+    , vsOpaqueScopes :: !(Set Int)
+    , vsColumnAliasedSpans :: !(Set ByteSpan)
+    , vsColumnAliasedNames :: !(Set (Int, Text))
+    , vsExactUsingCols :: ![(ByteSpan, Core.NameRef, Core.Ident)]
     , vsNiladicColumns :: ![(Text, Int)]
     , vsJoinInputColumnAliases :: ![ByteSpan]
     , vsInsideAssignmentTarget :: !Bool

@@ -104,6 +104,7 @@ import Occam.Dependency.State (
     rebuildChildRelations,
     rebuildForeignKeys,
     rebuildRelationsByLast,
+    relColumns,
     transactionActive,
     transactionOpener,
  )
@@ -591,6 +592,20 @@ restoreCatalog sid snapshot current =
               catalogStorageProofHorizon = catalogStorageProofHorizon current
             , catalogCopiedDeps = catalogCopiedDeps snapshot
             , catalogNameHistory = catalogNameHistory snapshot
+            , catalogRemovedRelations =
+                Map.withoutKeys
+                    (catalogRemovedRelations snapshot)
+                    (Map.keysSet (Map.filter (isJust . relDefinition) rels))
+            , catalogRemovedColumns =
+                Map.mapMaybeWithKey
+                    ( \k cols ->
+                        let surviving = case Map.lookup k rels of
+                                Just rel -> Map.withoutKeys cols (relColumns rel)
+                                Nothing -> cols
+                         in if Map.null surviving then Nothing else Just surviving
+                    )
+                    (catalogRemovedColumns snapshot)
+            , catalogOpaqueDdlHorizon = catalogOpaqueDdlHorizon snapshot
             , catalogGeneratedReleases = catalogGeneratedReleases snapshot
             , catalogOwnedReleases = catalogOwnedReleases snapshot
             , catalogIndexes =

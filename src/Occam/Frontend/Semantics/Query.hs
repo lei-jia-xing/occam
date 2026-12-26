@@ -15,6 +15,7 @@ module Occam.Frontend.Semantics.Query (
     storedColumnReads,
     visitorRelations,
     visitorFieldCandidates,
+    visitorExactColumnRefs,
     visitorReads,
     visitorViewSources,
     visitorTypeNames,
@@ -101,7 +102,7 @@ import Occam.Frontend.Context (
     splitIdentifierList,
     unquoteNamePart,
  )
-import Occam.Frontend.Lexer (LiteralKind (LitNumber, LitString))
+import Occam.Frontend.Lexer (LiteralKind (LitNumber, LitString), asciiEqCI)
 import Occam.Frontend.Semantics.Builtin (
     catalogSource,
     isExternalIOTableFuncInCtx,
@@ -209,6 +210,7 @@ runAnalysisVisitor ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq stmt =
      in st
             { vsRelations = reverse (vsRelations st)
             , vsColumns = reverse (vsColumns st)
+            , vsExactColumns = reverse (vsExactColumns st)
             , vsNiladicColumns = reverse (vsNiladicColumns st)
             , vsWholeRows = reverse (vsWholeRows st)
             , vsUserVars = reverse (vsUserVars st)
@@ -822,6 +824,8 @@ visitQuery q = do
     nested <- gets vsNestedDmlDepth
     when (nested == 0) (recordTableCommands (locSpan (AST.queryBody q)) (locValue (AST.queryBody q)))
     traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.queryWith q))
+    prevSuppress <- gets vsExactSuppress
+    modify' (\s -> s {vsExactSuppress = False})
     visitQueryBody (locValue (AST.queryBody q))
     ctx <- gets vsContext
     when (nested == 0) $
@@ -830,7 +834,12 @@ visitQuery q = do
         recordRowChoiceInputs ctx q
     when (ctxDialect ctx `elem` [SQLite, DuckDB]) $
         traverse_ recordPeerSourceRead (selectScanOrderInputs ctx q)
+    let isSetOp = case locValue (AST.queryBody q) of
+            AST.QueryBodySet {} -> True
+            _ -> False
+    when isSetOp $ modify' (\s -> s {vsExactSuppress = True})
     traverse_ visitLocatedExpr (AST.queryOrderExpressions q)
+    modify' (\s -> s {vsExactSuppress = prevSuppress})
     -- The native parser normalizes the disabled-mode sort key to lowercase.
     -- No session value is assumed: keep this read as well as the projection.
     forM_ (AST.queryOrderBy q) \case
@@ -1388,6 +1397,10 @@ visitSelectCore sc = do
         AST.SelectDistinctOn exprs -> traverse_ visitLocatedExpr exprs
         _ -> pure ()
     traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) (AST.selectItems sc)
+    forM_ (AST.selectItems sc) \(L _ item) ->
+        forM_ (AST.selectItemAlias item) \(L _ alias) ->
+            let ident = canonicalIdent ctx IdentColumn (locValue (AST.aliasName alias))
+             in modify' (\s -> s {vsSelectAliases = Set.insert ident (vsSelectAliases s)})
     case AST.selectInto sc of
         Just (L _ (AST.SelectIntoUserVars vars)) ->
             forM_ vars \(L _ raw) ->
@@ -1463,6 +1476,20 @@ visitTableRefFrom mLeftStart ref = do
             (AST.tableRefOnly ref)
             (AST.tableRefAlias ref)
             (AST.tableRefSource ref)
+        when (hasColumnAliases ref) do
+            scopeIdx <- currentAliasScope
+            ctx <- gets vsContext
+            let unwrapLat (L _ (AST.TableSourceLateral inner)) = unwrapLat inner
+                unwrapLat (L sp _) = sp
+                srcSp = unwrapLat (AST.tableRefSource ref)
+                mAliasName =
+                    canonicalIdentText ctx IdentRelation . locValue . AST.aliasName . locValue <$> AST.tableRefAlias ref
+            modify' \s ->
+                s
+                    { vsColumnAliasedSpans = Set.insert srcSp (vsColumnAliasedSpans s)
+                    , vsColumnAliasedNames =
+                        maybe id (Set.insert . (scopeIdx,)) mAliasName (vsColumnAliasedNames s)
+                    }
         when (ordinaryJoinDialect dialect && hasColumnAliases ref) $
             modify'
                 (\s -> s {vsJoinInputColumnAliases = locSpan (AST.tableRefSource ref) : vsJoinInputColumnAliases s})
@@ -1493,14 +1520,28 @@ visitTableRefFrom mLeftStart ref = do
     forM_ (AST.tableRefSample ref) \(L _ sample) -> case sample of
         AST.DuckDBTableSample _ -> modify' (\s -> s {vsDuckDBTableSample = True})
         _ -> traverse_ visitLocatedExpr (AST.tableSampleExpressions sample)
+    ctx <- gets vsContext
     let leftStart = fromMaybe (spanStart (locSpan (AST.tableRefSource ref))) mLeftStart
+        bareLeft
+            | isNothing mLeftStart
+            , not (hasColumnAliases ref)
+            , AST.TableSourceName (L nameSp tblName) <- locValue (AST.tableRefSource ref)
+            , Just target <- relationRef ctx tblName =
+                Just (nameSp, target)
+            | otherwise = Nothing
     foldM_
         (visitJoin dialect nested leftStart)
-        (AST.tableSourceCarriesRowsFrom (locValue (AST.tableRefSource ref)))
+        (AST.tableSourceCarriesRowsFrom (locValue (AST.tableRefSource ref)), bareLeft)
         (AST.tableRefJoins ref)
 
-visitJoin :: SQLDialect -> Int -> Int -> Bool -> Located AST.JoinClause -> VisitM Bool
-visitJoin dialect nested leftStart leftRowsFrom (L sp j) = do
+visitJoin ::
+    SQLDialect ->
+    Int ->
+    Int ->
+    (Bool, Maybe (ByteSpan, Core.NameRef)) ->
+    Located AST.JoinClause ->
+    VisitM (Bool, Maybe (ByteSpan, Core.NameRef))
+visitJoin dialect nested leftStart (leftRowsFrom, mBareLeft) (L sp j) = do
     scope <- currentAliasScope
     when (nested == 0 && AST.joinPairsByPosition j) $
         modify' (\s -> s {vsPositionalInputs = ByteSpan leftStart (spanEnd sp) : vsPositionalInputs s})
@@ -1516,9 +1557,15 @@ visitJoin dialect nested leftStart leftRowsFrom (L sp j) = do
         AST.JoinMatchOnlyTable (L _ rhs) ->
             withLocalBindings scope \rightScope ->
                 visitTableRef rhs >> visitConstraint [scope, rightScope]
-        AST.JoinArrayExpressions items ->
-            traverse_ (visitLocatedExpr . AST.arrayJoinExpr . locValue) items >> visitConstraint [scope]
-    pure joinedRowsFrom
+        AST.JoinArrayExpressions items -> do
+            ctx <- gets vsContext
+            forM_ items \(L _ item) -> do
+                visitLocatedExpr (AST.arrayJoinExpr item)
+                forM_ (AST.arrayJoinAlias item) \(L _ aliasPart) ->
+                    let ident = canonicalIdent ctx IdentColumn aliasPart
+                     in modify' (\s -> s {vsSelectAliases = Set.insert ident (vsSelectAliases s)})
+            visitConstraint [scope]
+    pure (joinedRowsFrom, Nothing)
     where
         joinedRowsFrom = leftRowsFrom || AST.joinRightCarriesRowsFrom j
         -- Keep the established DuckDB and STRAIGHT_JOIN policies unless the
@@ -1527,12 +1574,35 @@ visitJoin dialect nested leftStart leftRowsFrom (L sp j) = do
             dialect == ClickHouse
                 || joinedRowsFrom
                 || ordinaryScopedJoinKeys dialect j
+        recordExactUsing cols = do
+            ctx <- gets vsContext
+            uses <- gets vsRelations
+            let isCteSpan targetSp = any (\u -> relSpan u == targetSp && relIsCte u) uses
+                colIdents = map (canonicalIdent ctx IdentColumn . locValue) cols
+                bareRight = case AST.joinRightInput j of
+                    AST.JoinOutputTable (L _ rhs)
+                        | null (AST.tableRefJoins rhs)
+                        , not (hasColumnAliases rhs)
+                        , AST.TableSourceName (L rhsSp rhsName) <- locValue (AST.tableRefSource rhs)
+                        , Just rhsTarget <- relationRef ctx rhsName ->
+                            Just (rhsSp, rhsTarget)
+                    _ -> Nothing
+                exactTargets =
+                    [ (tSp, tRef)
+                    | Just (tSp, tRef) <- [mBareLeft, bareRight]
+                    , not (isCteSpan tSp)
+                    ]
+                entries = [(tSp, tRef, col) | (tSp, tRef) <- exactTargets, col <- colIdents]
+            unless (null entries) $
+                modify' (\s -> s {vsExactUsingCols = entries ++ vsExactUsingCols s})
         visitConstraint inputScopes = case AST.joinConstraint j of
             Just (AST.JoinOn e) -> visitLocatedExpr e
             Just (AST.JoinUsing cols) | nested == 0 && scopedKeys -> do
                 ctx <- gets vsContext
+                recordExactUsing cols
                 markJoinInputs (map (canonicalIdent ctx IdentColumn . locValue) cols)
             Just (AST.JoinUsing cols) | nested == 0 -> do
+                recordExactUsing cols
                 recordUnqualifiedMatchKeys cols
             Nothing | AST.joinNatural j && nested == 0 && scopedKeys -> markJoinInputs []
             Nothing | AST.joinNatural j && nested == 0 -> do
@@ -1595,12 +1665,17 @@ visitTableSource ::
     Bool -> Int -> Bool -> Maybe (Located AST.Alias) -> Located AST.TableSource -> VisitM ()
 visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
     ctx <- gets vsContext
+    let markUnnamedOpaque =
+            when (isNothing mAlias) do
+                sc <- currentAliasScope
+                modify' (\s -> s {vsOpaqueScopes = Set.insert sc (vsOpaqueScopes s)})
     case src of
         AST.TableSourceLateral (L _ inner) ->
             visitTableSource True factorIdx onlyFlag mAlias (L srcSpan inner)
         AST.TableSourceSimplifiedPivot (L _ p) -> do
             parent <- currentAliasScope
             withLocalBindings parent $ \_ -> visitPivot p
+            markUnnamedOpaque
             recordAliasOpt mAlias Nothing
         AST.TableSourceFixedPivot inner inputAlias spec -> do
             parent <- currentAliasScope
@@ -1622,6 +1697,7 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
                 Just (L _ written) -> recordAlias written Nothing
         AST.TableSourceName name -> recordNamedRelation LookupRelation factorIdx onlyFlag mAlias name
         AST.TableSourceFunction (L _ fn) -> do
+            markUnnamedOpaque
             visitTableFunction ctx fn >>= recordAliasOpt mAlias
             visitFunctionCallArgs fn
         AST.TableSourceRowsFrom items -> do
@@ -1634,9 +1710,11 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
                 visitFunctionCallArgs fn
                 traverse_ visitRecordDefinition (AST.rowsFromDefinition child)
             -- A zipped result has one alias, not one binding per child.
+            markUnnamedOpaque
             recordAliasOpt mAlias Nothing
         AST.TableSourceSpecialFunc (L fnSpan _) exprs -> do
             modify' (\s -> s {vsIgnoredRelationSpans = fnSpan : vsIgnoredRelationSpans s})
+            markUnnamedOpaque
             recordAliasOpt mAlias Nothing
             traverse_ visitLocatedExpr exprs
         AST.TableSourceSubquery (L _ q) -> do
@@ -1647,10 +1725,12 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
                 factorLimit = if lateral || ctxDialect ctx == DuckDB then factorIdx else 0
                 bodySpan = locSpan (AST.queryBody q)
             modify' (\s -> s {vsPendingDerivedLimits = Just (bodySpan, aliasLimit, factorLimit)})
+            markUnnamedOpaque
             recordAliasOpt mAlias Nothing
             visitQuery q
             modify' (\s -> s {vsPendingDerivedLimits = Nothing})
         AST.TableSourceValues rows -> do
+            markUnnamedOpaque
             recordAliasOpt mAlias Nothing
             traverse_ (traverse_ visitLocatedExpr) rows
         AST.TableSourceParens fc -> do
@@ -2241,10 +2321,27 @@ visitLocatedExpr (L sp expr) = do
                         foldPart idx (L _ p) =
                             canonicalIdentText ctx (if idx + 1 < n then IdentRelation else IdentColumn) p
                         folded = zipWith foldPart [0 ..] parts
-                    modify' (\s -> s {vsColumns = (folded, scopeIdx) : vsColumns s})
+                        isNiladicUser = case parts of
+                            [L _ p] ->
+                                ctxDialect ctx `elem` [PostgreSQL, DuckDB]
+                                    && not (AST.namePartQuoted p)
+                                    && asciiEqCI "USER" (AST.namePartRaw p)
+                            _ -> False
+                    modify' \s ->
+                        s
+                            { vsColumns = (folded, scopeIdx) : vsColumns s
+                            , vsExactColumns =
+                                if isNiladicUser
+                                    then vsExactColumns s
+                                    else recordExactCol s folded scopeIdx
+                            }
             _ | Just part <- sqliteBooleanInput ctx expr -> do
                 let column = canonicalIdentText ctx IdentColumn part
-                modify' (\s -> s {vsColumns = ([column], scopeIdx) : vsColumns s})
+                modify' \s ->
+                    s
+                        { vsColumns = ([column], scopeIdx) : vsColumns s
+                        , vsExactColumns = recordExactCol s [column] scopeIdx
+                        }
             -- Selectors can read more than the adjacent explicit columns.
             -- Record the expansion here, then visit all operands below.
             _
@@ -2273,10 +2370,15 @@ visitLocatedExpr (L sp expr) = do
             visitNamedInSource ctx r
             visitLocatedExpr l
             visitLocatedExpr r
+        AST.ExprBinary AST.OpJsonGet l r
+            | ctxDialect ctx == DuckDB
+            , Just params <- extractDuckLambdaParams (locValue l) ->
+                withExactShadowed (concatMap (paramNames ctx) params) (visitLocatedExpr l >> visitLocatedExpr r)
         AST.ExprBinary _ l r -> visitLocatedExpr l >> visitLocatedExpr r
         AST.ExprCast _ e (L _ ty) -> recordTypeName ty >> visitLocatedExpr e
         AST.ExprCastExpr e1 e2 -> visitLocatedExpr e1 >> visitLocatedExpr e2
-        AST.ExprLambda _ e -> visitLocatedExpr e
+        AST.ExprLambda params e ->
+            withExactShadowed (concatMap (paramNames ctx . locValue) params) (visitLocatedExpr e)
         AST.ExprSubscript base lo hi step ->
             traverse_ visitLocatedExpr (AST.subscriptExprs base lo hi step)
         AST.ExprField e _ -> visitLocatedExpr e
@@ -2309,7 +2411,8 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprQuantified _ _ l r -> visitLocatedExpr l >> visitLocatedExpr r
         AST.ExprArray xs -> traverse_ visitLocatedExpr xs
         AST.ExprArrayQuery (L _ q) -> visitOrderObservingQuery ctx q
-        AST.ExprKeyValues _ pairs -> forM_ pairs \(k, v) -> visitLocatedExpr k >> visitLocatedExpr v
+        AST.ExprKeyValues kind pairs ->
+            forM_ pairs \(k, v) -> when (kind == AST.MapLiteral) (visitLocatedExpr k) >> visitLocatedExpr v
         AST.ExprTuple xs -> traverse_ visitLocatedExpr xs
         -- SQLite scalar and row-value expressions use the first row,
         -- unlike the distinct EXISTS and IN constructors.
@@ -2322,6 +2425,33 @@ visitLocatedExpr (L sp expr) = do
         AST.ExprWildcardModifier base _ repls _ ->
             visitLocatedExpr base >> traverse_ (visitLocatedExpr . fst) repls
         AST.ExprWildcardApply base fn _ -> visitLocatedExpr base >> visitLocatedExpr fn
-        AST.ExprListComprehension body _ listExpr mCond ->
-            visitLocatedExpr body >> visitLocatedExpr listExpr >> traverse_ visitLocatedExpr mCond
+        AST.ExprListComprehension body var listExpr mCond -> do
+            withExactShadowed (paramNames ctx (locValue var)) (visitLocatedExpr body)
+            visitLocatedExpr listExpr
+            withExactShadowed (paramNames ctx (locValue var)) (traverse_ visitLocatedExpr mCond)
         _ -> pure ()
+    where
+        paramNames ctx part =
+            [ canonicalIdentText ctx IdentColumn part
+            , canonicalIdentText ctx IdentRelation part
+            ]
+        extractDuckLambdaParams = \case
+            AST.ExprColumn (L _ (AST.Name [L _ param])) -> Just [param]
+            AST.ExprParen (L _ inner) -> extractDuckLambdaParams inner
+            AST.ExprTuple items ->
+                let unwrapParam (L _ (AST.ExprColumn (L _ (AST.Name [L _ p])))) = Just p
+                    unwrapParam (L _ (AST.ExprParen (L _ inner))) = unwrapParam (L (ByteSpan 0 0) inner)
+                    unwrapParam _ = Nothing
+                 in traverse unwrapParam items
+            _ -> Nothing
+        withExactShadowed names act = do
+            prev <- gets vsExactShadowed
+            modify' (\s -> s {vsExactShadowed = foldr Set.insert prev names})
+            _ <- act
+            modify' (\s -> s {vsExactShadowed = prev})
+        recordExactCol s parts scopeIdx = case parts of
+            hd : _
+                | not (vsExactSuppress s)
+                , Set.notMember hd (vsExactShadowed s) ->
+                    (parts, scopeIdx) : vsExactColumns s
+            _ -> vsExactColumns s

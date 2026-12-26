@@ -530,8 +530,10 @@ data SemanticFacts = SemanticFacts
     , factBarriers :: ![ScopedBarrier]
     , factReadsSessionConfig :: !Bool
     , factResult :: !StatementResult
+    , factTxForbidden :: !(Maybe Text)
+    , factExactColumnRefs :: ![(NameRef, Ident, Maybe Ident)]
     }
     deriving (Eq, Show, Generic)
 
 emptySemanticFacts :: SemanticFacts
-emptySemanticFacts = SemanticFacts [] [] [] [] [] False UnknownResult
+emptySemanticFacts = SemanticFacts [] [] [] [] [] False UnknownResult Nothing []

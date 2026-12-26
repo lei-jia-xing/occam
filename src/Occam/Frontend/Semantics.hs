@@ -79,6 +79,7 @@ import Occam.Frontend.Semantics.Query (
     relIsCte,
     runAnalysisVisitor,
     selectIntoDefinition,
+    visitorExactColumnRefs,
     visitorFieldCandidates,
     visitorReads,
     visitorReadsCatalog,
@@ -371,6 +372,11 @@ analyzeStatement ctx stmt
                     , Core.factReadsSessionConfig =
                         readsSessionConfig stmt || vsHasFunction visitor || vsSqliteLike visitor
                     , Core.factResult = statementResult (ctxDialect ctx) visitor stmt
+                    , Core.factTxForbidden = txForbiddenCommand (ctxDialect ctx) stmt
+                    , Core.factExactColumnRefs =
+                        case exactColExcluded stmt of
+                            Nothing -> []
+                            Just excluded -> visitorExactColumnRefs visitor excluded (vsSelectAliases visitor)
                     }
             deferredSequences = schemaOnlyMatView && not (null (seqReads seqState) && null (seqWrites seqState))
             (factsWithBody, inertPragma) = dispatchStatement ctx visitor deferredSequences stmt baseFacts
@@ -727,7 +733,7 @@ dispatchStatement ctx visitor deferredSequences stmt baseFacts = case stmt of
                         ++ [ Core.ScopedBarrier
                                 (Core.RelationScope target)
                                 Core.UnknownStatementBarrier
-                                (Just (TE.decodeUtf8 (unitSource ctx)))
+                                (Just "ClickHouse ATTACH TABLE")
                            ]
                 }
             , False
@@ -1282,6 +1288,58 @@ createFacts ctx visitor deferredSequences cr baseFacts = case locValue (AST.crea
                             (Just (TE.decodeUtf8 (unitSource ctx)))
                        ]
             }
+
+exactColExcluded :: AST.Statement -> Maybe [ByteSpan]
+exactColExcluded = \case
+    AST.StatementQuery _ -> Just []
+    AST.StatementExplain (L _ ex) -> exactColExcluded (locValue (AST.explainStatement ex))
+    AST.StatementInsert (L _ ins)
+        | null (AST.insertReturning ins)
+        , null (AST.insertOnConflict ins)
+        , isNothing (AST.insertOnDuplicate ins) ->
+            Just [locSpan (AST.insertTable ins)]
+        | otherwise -> Just []
+    AST.StatementUpdate _ -> Just []
+    AST.StatementDelete _ -> Just []
+    AST.StatementMerge _ -> Just []
+    AST.StatementCreate (L _ cr) -> case locValue (AST.createObject cr) of
+        AST.CreateTableObject ct | isJust (AST.createTableAs ct) -> Just [locSpan (AST.createTableName ct)]
+        AST.CreateViewObject cv -> Just [locSpan (AST.createViewName cv)]
+        _ -> Nothing
+    _ -> Nothing
+
+{- | Return the command label when a statement cannot legally execute inside an
+active transaction block under the target dialect (e.g. PostgreSQL
+@PreventInTransactionBlock@ commands and SQLite @VACUUM@).
+-}
+txForbiddenCommand :: SQLDialect -> AST.Statement -> Maybe T.Text
+txForbiddenCommand PostgreSQL = \case
+    AST.StatementCreate (L _ cr) -> case locValue (AST.createObject cr) of
+        AST.CreateIndexObject ci | AST.createIndexConcurrently ci -> Just "CREATE INDEX CONCURRENTLY"
+        AST.CreateDatabaseObject _ -> Just "CREATE DATABASE"
+        _ -> Nothing
+    AST.StatementDrop (L _ dr) -> case locValue (AST.dropObject dr) of
+        AST.DropIndex | AST.dropConcurrently dr -> Just "DROP INDEX CONCURRENTLY"
+        AST.DropDatabase -> Just "DROP DATABASE"
+        _ -> Nothing
+    AST.StatementAlter (L _ alt)
+        | any isDetachConcurrently (AST.alterActions alt) ->
+            Just "ALTER TABLE ... DETACH PARTITION CONCURRENTLY"
+        where
+            isDetachConcurrently (L _ (AST.AlterDetachPartition _ concurrently _)) = concurrently
+            isDetachConcurrently _ = False
+    AST.StatementReindex (L _ rdx)
+        | AST.reindexConcurrently rdx -> Just "REINDEX CONCURRENTLY"
+        | AST.reindexKind rdx == AST.ReindexSchema -> Just "REINDEX SCHEMA"
+        | AST.reindexKind rdx == AST.ReindexDatabase -> Just "REINDEX DATABASE"
+        | AST.reindexKind rdx == AST.ReindexSystem -> Just "REINDEX SYSTEM"
+        | otherwise -> Nothing
+    AST.StatementVacuum _ -> Just "VACUUM"
+    _ -> Nothing
+txForbiddenCommand SQLite = \case
+    AST.StatementVacuum _ -> Just "VACUUM"
+    _ -> Nothing
+txForbiddenCommand _ = const Nothing
 
 {- | True when a statement defines or drops a user-defined routine (function,
 procedure, or macro), disabling script-wide pure-builtin assumptions.
