@@ -1324,6 +1324,13 @@ processDefineView sid definition =
                 | bindSources = fromMaybe [] boundConditions
                 | otherwise = viewConditionColumns definition
             existing = lookupRelation catalog key
+            fallbacks = creationFallbacks session catalog viewRef
+            freshSlot = isNothing existing && Set.null occupant
+            provedVacant =
+                freshSlot
+                    && Set.null fallbacks
+                    && Map.member key (catalogRemovedRelations catalog)
+                    && not (creationCollision RelationObject session catalog viewRef True)
             evalReads =
                 foldl'
                     (processReadWith (Just key) resolveSource)
@@ -1377,14 +1384,14 @@ processDefineView sid definition =
             relation =
                 (newRelation kind)
                     { relDefinition = Just sid
-                    , relCreationFallbacks = creationFallbacks session catalog viewRef
+                    , relCreationFallbacks = fallbacks
                     , relViewPopulation = viewPopulation definition
-                    , relViewPopulationUncertain = viewIfNotExists definition && isJust (viewPopulation definition)
+                    , relViewPopulationUncertain =
+                        viewIfNotExists definition && isJust (viewPopulation definition) && not provedVacant
                     , relViewIndexInventoryKnown =
                         kind == MaterializedViewRelation
-                            && not (viewIfNotExists definition)
-                            && isNothing existing
-                            && Set.null occupant
+                            && freshSlot
+                            && (not (viewIfNotExists definition) || provedVacant)
                     , relDeferredSequenceEffects = viewDeferredSequenceEffects definition
                     , relViewTypeNames = if bindSources then [] else typeNames
                     , relColumnTypes = outputTypesMap
