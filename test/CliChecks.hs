@@ -1028,6 +1028,46 @@ staticSliceAndLintTests =
                 "coverage is separate from findings and excludes session fences"
                 (Right ([2 :: Int], [] :: [Value]))
                 decoded
+        , testCase "--lint reports unmodeled DML coverage without turning it into a risk finding" $ do
+            let sql =
+                    "CREATE TABLE t(id INT,v INT);\n"
+                        <> "CREATE TABLE u(id INT);\n"
+                        <> "UPDATE (t JOIN u USING(id)) SET t.v=1;\n"
+                        <> "UPDATE t SET v=2;\n"
+            (textCode, out, textErr) <- runOccamCLIWithStdin ["-d", "mariadb", "--lint", "text", "-"] sql
+            assertEqual textErr ExitSuccess textCode
+            assertContains
+                "coverage identifies the unknown DML only"
+                "Static coverage is incomplete for unmodeled statements: #3."
+                out
+            assertBool "no clean-coverage claim" (not ("No static risks found" `isInfixOf` out))
+            (jsonCode, jOut, jsonErr) <- runOccamCLIWithStdin ["-d", "mariadb", "--lint", "json", "-"] sql
+            assertEqual jsonErr ExitSuccess jsonCode
+            let decoded =
+                    eitherDecodeStrict' (BSC.pack jOut)
+                        >>= parseEither
+                            (withObject "lint report" (\o -> (,) <$> o .: "unmodeled_statements" <*> o .: "findings"))
+            assertEqual "JSON separates coverage and findings" (Right ([3 :: Int], [] :: [Value])) decoded
+            (sarifCode, sOut, sarifErr) <- runOccamCLIWithStdin ["-d", "mariadb", "--lint", "sarif", "-"] sql
+            assertEqual sarifErr ExitSuccess sarifCode
+            let sarifDecoded =
+                    eitherDecodeStrict' (BSC.pack sOut)
+                        >>= parseEither
+                            ( withObject "SARIF" $ \o -> do
+                                runs <- o .: "runs"
+                                case runs of
+                                    [run] ->
+                                        withObject
+                                            "run"
+                                            ( \r ->
+                                                (,)
+                                                    <$> (r .: "properties" >>= withObject "properties" (.: "unmodeled_statements"))
+                                                    <*> r .: "results"
+                                            )
+                                            run
+                                    _ -> fail "expected one SARIF run"
+                            )
+            assertEqual "SARIF separates coverage and findings" (Right ([3 :: Int], [] :: [Value])) sarifDecoded
         , testCase "--lint emits text and JSON reports with live dependents and exits 1 on parse errors" $ do
             let mysqlTx = "BEGIN;\nCREATE TABLE t (x INT);\nROLLBACK;\n"
             (tCode, tOut, tErr) <- runOccamCLIWithStdin ["-d", "mysql", "--lint", "text", "-"] mysqlTx

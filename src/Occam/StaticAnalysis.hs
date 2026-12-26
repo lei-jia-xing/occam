@@ -85,6 +85,7 @@ import Occam.Core.Semantics (
         SQLiteSequenceAccessBarrier,
         SyntaxErrorBarrier,
         UnknownDDLBarrier,
+        UnknownDMLBarrier,
         UnknownStatementBarrier
     ),
     BarrierScope (GlobalScope),
@@ -788,6 +789,7 @@ isUnmodeledBarrier :: BarrierReason -> Bool
 isUnmodeledBarrier = \case
     UnknownStatementBarrier -> True
     UnknownDDLBarrier -> True
+    UnknownDMLBarrier -> True
     MariaDBAnonymousBlockBarrier -> True
     MySQLMergeTableBarrier -> True
     SQLiteExecutionModeBarrier -> True
