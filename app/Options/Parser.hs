@@ -292,7 +292,7 @@ baseOptionsParser =
         <*> strategyParser
         <*> switch
             ( long "anonymize"
-                <> help "After reduction, canonically rename user identifiers and literals with oracle verification"
+                <> help "After reduction, try oracle-verified identifier and literal renaming; values may remain"
             )
         <*> switch
             ( long "dump-facts"
@@ -482,7 +482,7 @@ quickHelp =
         , "  --timeout SECONDS     Per oracle run (default: 10)"
         , "  --budget SECONDS      Total time; exit 124 keeps the last checkpoint"
         , "  --scope LEVEL         statements (default), syntax, or syntax+columns"
-        , "  --anonymize           Rename identifiers & literals with oracle verification"
+        , "  --anonymize           Best-effort oracle-verified renaming; values may remain"
         , ""
         , "Example: occam case.sql -d sqlite --result-oracle -o small.sql"
         , "See --list-dialects for dialects or --help-all for every option."

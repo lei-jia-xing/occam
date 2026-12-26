@@ -39,6 +39,7 @@ import Occam.Logger (
     logError',
     logInfo',
     logWarn,
+    logWarn',
     withLogger,
  )
 import Occam.Metrics (MetricPolicy (..))
@@ -617,10 +618,17 @@ buildReductionAction valStrategy anonymize initialParsed failPrefixCache lookupT
                         pool
                         (reporter . AcceptedReplacement)
                         sql
-            logInfo'
+            let (logSummary, message)
+                    | anonBundlesRejected anonStats > 0
+                        || anonSkippedStrings anonStats > 0
+                        || anonSkippedNumbers anonStats > 0
+                        || anonSkippedIdentifierPhases anonStats =
+                        (logWarn', "Anonymization may be incomplete; review output before sharing")
+                    | otherwise = (logInfo', "Anonymization pass finished")
+            logSummary
                 reducerLogger
                 "anonymize"
-                "Anonymization pass finished"
+                message
                 [ ("accepted_bundles", toJSON (anonBundlesAccepted anonStats))
                 , ("rejected_bundles", toJSON (anonBundlesRejected anonStats))
                 , ("oracle_calls", toJSON (anonOracleCalls anonStats))
