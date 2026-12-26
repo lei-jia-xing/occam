@@ -149,7 +149,7 @@ data VisitorState = VisitorState
     , vsExactColumns :: ![([Text], Int)]
     , vsExactSuppress :: !Bool
     , vsExactShadowed :: !(Set Text)
-    , vsSelectAliases :: !(Set Core.Ident)
+    , vsSelectAliases :: !(Set (Int, Core.Ident))
     , vsOpaqueScopes :: !(Set Int)
     , vsColumnAliasedSpans :: !(Set ByteSpan)
     , vsColumnAliasedNames :: !(Set (Int, Text))

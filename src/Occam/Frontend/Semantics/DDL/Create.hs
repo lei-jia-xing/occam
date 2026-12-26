@@ -1335,17 +1335,53 @@ triggerDefinition analyzeStmt ctx createStmt tr = do
             , Core.triggerEvents = map (triggerEvent ctx . locValue) (AST.createTriggerEvents tr)
             , Core.triggerForEachRow = triggerForEachRow ctx tr
             , Core.triggerWhenReads = triggerWhenReads ctx tr
-            , Core.triggerBody = triggerBody analyzeStmt ctx tr
+            , Core.triggerBody = body
             , Core.triggerReferencedTable = Nothing
             , Core.triggerTemporary = AST.createTemp createStmt
             , Core.triggerCreateMode = mode
+            , Core.triggerOwnerColumnRefs = triggerOwnerColumnRefs ctx tr body
             }
     where
+        body = triggerBody analyzeStmt ctx tr
         mode
             | AST.createOrReplace createStmt = Core.ReplaceTrigger
             | not (AST.createTriggerIfNotExists tr) = Core.NewTrigger
             | ctxDialect ctx == MySQL = Core.SkipTriggerOnSameTable
             | otherwise = Core.SkipNamedTrigger
+
+{- | For SQLite triggers, conservatively collect every identifier token that could
+reference a column on the owning table (UPDATE OF, WHEN, and trigger body).
+Returns 'Nothing' when the trigger body is opaque or cannot be lexed cleanly.
+-}
+triggerOwnerColumnRefs ::
+    AnalysisContext -> AST.CreateTrigger -> Core.TriggerBody -> Maybe (Set.Set Core.Ident)
+triggerOwnerColumnRefs ctx tr body
+    | ctxDialect ctx /= SQLite = Nothing
+    | Core.TriggerOpaque <- body = Nothing
+    | otherwise = do
+        whenCols <- maybe (Just Set.empty) (tokenWordCols . locSpan) (AST.createTriggerWhen tr)
+        bodyCols <- case AST.createTriggerAction tr of
+            AST.TriggerRawBody opaque -> tokenWordCols (AST.opaqueBodySpan opaque)
+            AST.TriggerInvoke {} -> Just Set.empty
+        let eventCols =
+                Set.fromList
+                    [ col
+                    | Core.TriggerUpdate cols <- map (triggerEvent ctx . locValue) (AST.createTriggerEvents tr)
+                    , col <- cols
+                    ]
+        pure (Set.unions [eventCols, whenCols, bodyCols])
+    where
+        tokenWordCols sp = do
+            bytes <- sliceSource ctx sp
+            let res = lexSQL (ctxProfile ctx) bytes
+            case lexError res of
+                Just _ -> Nothing
+                Nothing ->
+                    Just $
+                        Set.fromList
+                            [ canonicalIdent ctx IdentColumn (AST.NamePart (wordRaw wt) (isJust (wordQuote wt)))
+                            | L _ (TokWord wt) <- V.toList (lexTokens res)
+                            ]
 
 triggerTiming :: AST.CreateTrigger -> Core.TriggerTiming
 triggerTiming tr = case fmap (T.toUpper . TE.decodeUtf8 . locValue) (AST.createTriggerTiming tr) of

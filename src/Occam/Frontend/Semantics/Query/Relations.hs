@@ -362,7 +362,10 @@ matching @SELECT@ output alias. Explicit @JOIN ... USING (c)@ keys are also
 included for each participating physical source.
 -}
 visitorExactColumnRefs ::
-    VisitorState -> [ByteSpan] -> Set.Set Core.Ident -> [(Core.NameRef, Core.Ident, Maybe Core.Ident)]
+    VisitorState ->
+    [ByteSpan] ->
+    Set.Set (Int, Core.Ident) ->
+    [(Core.NameRef, Core.Ident, Maybe Core.Ident)]
 visitorExactColumnRefs st excluded selectAliases
     | null (vsExactColumns st) && null (vsExactUsingCols st) = []
     | otherwise =
@@ -456,7 +459,7 @@ visitorExactColumnRefs st excluded selectAliases
 
         matchExact colScope qualifier colIdent = case qualifier of
             []
-                | Set.member colIdent selectAliases -> []
+                | Set.member (colScope, colIdent) selectAliases -> []
                 | otherwise ->
                     case [ (ref, usage)
                          | (ref, usage) <- exactPhysRelations

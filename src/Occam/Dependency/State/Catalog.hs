@@ -527,6 +527,7 @@ data TriggerState = TriggerState
     , triggerViewSourceReleases :: !(Set StatementId)
     -- ^ Releases of SQLite views bound by this trigger's stored reads.
     , triggerRestoredBy :: !(Maybe StatementId)
+    , triggerStateOwnerColumnRefs :: !(Maybe (Set Ident))
     }
     deriving (Eq, Show)
 

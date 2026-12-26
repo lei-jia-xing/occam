@@ -226,6 +226,7 @@ data TriggerDef = TriggerDef
     , triggerReferencedTable :: !(Maybe NameRef)
     , triggerTemporary :: !Bool
     , triggerCreateMode :: !TriggerCreateMode
+    , triggerOwnerColumnRefs :: !(Maybe (Set Ident))
     }
     deriving (Eq, Show)
 

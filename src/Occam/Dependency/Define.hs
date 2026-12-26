@@ -1856,6 +1856,7 @@ installDefinedTrigger sid definition catalog tableKeys triggerKey =
                     , triggerRewrites = Set.empty
                     , triggerViewSourceReleases = Set.empty
                     , triggerRestoredBy = Nothing
+                    , triggerStateOwnerColumnRefs = triggerOwnerColumnRefs definition
                     }
             catalog1 = catalog0 {catalogTriggers = Map.insert triggerKey newState (catalogTriggers catalog0)}
             catalog2 =

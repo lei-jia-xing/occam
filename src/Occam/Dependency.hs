@@ -70,8 +70,10 @@ import Occam.Core.Schema (
         tableConstraints,
         tableInheritParents,
         tableLike,
+        tableName,
         tablePartitionParent,
-        tableSources
+        tableSources,
+        tableTemporary
     ),
     TableLike (likeSource),
     TruncateBehavior (TruncateCascade, TruncateRestrict),
@@ -153,6 +155,7 @@ import Occam.Dependency.Rename (processPgSequenceRename, processRename, relation
 import Occam.Dependency.Resolve (
     canonicalSchemaName,
     postgresDomainTarget,
+    qualifyRelationDefinitionName,
     resolveDomainKeys,
     resolvePermanentRelationKeys,
     resolvePostgresRelationAtDefinition,
@@ -1326,6 +1329,19 @@ collectDroppedObjectRefs session catalog facts
                 , key <- resolveRelationKeys session catalog (alterTableTarget at)
                 , AddColumn add <- alterTableChanges at
                 ]
+        selfForeignKeyReads =
+            Set.fromList
+                [ ReadFact (foreignKeyParent fk) ReadSchema (foreignKeyParentColumns fk) False
+                | DefineTableOp td <- ops
+                , let selfKey =
+                        RelationKey
+                            (tableTemporary td)
+                            (qualifyRelationDefinitionName session (tableName td) (tableTemporary td))
+                , fk <-
+                    [fk' | ForeignKeyConstraint fk' <- tableConstraints td]
+                        ++ concatMap columnReferences (tableColumns td)
+                , resolveRelationKeys session catalog (foreignKeyParent fk) == [selfKey]
+                ]
         stmtRenamedCols =
             Map.fromListWith
                 Set.union
@@ -1396,6 +1412,7 @@ collectDroppedObjectRefs session catalog facts
         checkOp (acc, renamedTargets) op = case op of
             ReadOp rf
                 | Set.member (readSource rf) attachTableTargets -> (acc, renamedTargets)
+                | Set.member rf selfForeignKeyReads -> (acc, renamedTargets)
                 | otherwise -> (acc `Set.union` checkRel (readSource rf), renamedTargets)
             WriteDataOp dw ->
                 let hits =
@@ -1403,9 +1420,15 @@ collectDroppedObjectRefs session catalog facts
                             `Set.union` foldMap (checkRel . readSource) (dataWriteReads dw)
                  in (acc `Set.union` hits, renamedTargets)
             DefineTableOp td ->
-                let fks =
-                        [fk | ForeignKeyConstraint fk <- tableConstraints td]
-                            ++ concatMap columnReferences (tableColumns td)
+                let selfKey =
+                        RelationKey
+                            (tableTemporary td)
+                            (qualifyRelationDefinitionName session (tableName td) (tableTemporary td))
+                    isSelfForeignKey fk =
+                        resolveRelationKeys session catalog (foreignKeyParent fk) == [selfKey]
+                    fks =
+                        [fk | ForeignKeyConstraint fk <- tableConstraints td, not (isSelfForeignKey fk)]
+                            ++ concatMap (filter (not . isSelfForeignKey) . columnReferences) (tableColumns td)
                     hits =
                         foldMap (checkRel . readSource) (tableSources td)
                             `Set.union` maybe Set.empty checkRel (tablePartitionParent td)

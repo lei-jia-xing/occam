@@ -3408,4 +3408,74 @@ tests =
                         ("unquoted USER clean, quoted \"user\" (#4) caught in " ++ show dialect)
                         [4]
                         (map (locStatement . findingLocation) refs)
+        , testCase "self-ref FK, scoped SELECT alias, SQLite trigger cols, and boolean fallback" $ do
+            -- 1. Recreating a dropped PG table with a self-referential FK must not warn.
+            let selfFkSQL =
+                    "CREATE TABLE public.t (id int PRIMARY KEY);\n"
+                        <> "DROP TABLE public.t;\n"
+                        <> "CREATE TABLE public.t (id int PRIMARY KEY, parent_id int REFERENCES public.t(id));\n"
+            pSelfFk <- parseOrFail PostgreSQL selfFkSQL
+            let selfFkRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pSelfFk)
+                                [MigrationFile "self_fk.sql" selfFkSQL (parsedUnits pSelfFk) True]
+            assertEqual "recreated table self-ref FK stays clean" [] selfFkRefs
+
+            -- 2. Nested SELECT alias must not suppress outer dropped-column reference.
+            let scopedAliasSQL =
+                    "CREATE TABLE t (a int, b int);\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "SELECT b FROM t WHERE EXISTS (SELECT 1 AS b);\n"
+            pScopedAlias <- parseOrFail PostgreSQL scopedAliasSQL
+            let scopedAliasRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession pScopedAlias)
+                                [MigrationFile "scoped_alias.sql" scopedAliasSQL (parsedUnits pScopedAlias) True]
+            assertEqual
+                "nested SELECT alias does not hide outer dropped column (#3)"
+                [3]
+                (map (locStatement . findingLocation) scopedAliasRefs)
+
+            -- 3. SQLite trigger blocks only referenced columns, not unrelated dropped columns.
+            let sqTrigSQL =
+                    "CREATE TABLE t (a INT, b INT, c INT);\n"
+                        <> "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT NEW.a; END;\n"
+                        <> "ALTER TABLE t DROP COLUMN a;\n"
+                        <> "ALTER TABLE t DROP COLUMN b;\n"
+                        <> "SELECT a FROM t;\n"
+                        <> "SELECT b FROM t;\n"
+            pSqTrig <- parseOrFail SQLite sqTrigSQL
+            let sqTrigRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                SQLite
+                                (parsedInitialSession pSqTrig)
+                                [MigrationFile "sq_trig.sql" sqTrigSQL (parsedUnits pSqTrig) True]
+            assertEqual
+                "SQLite trigger blocks NEW.a (#5 clean) but allows dropping b (#6 caught)"
+                [6]
+                (map (locStatement . findingLocation) sqTrigRefs)
+
+            -- 4. SQLite unqualified TRUE/FALSE falls back to boolean literal after dropping same-named column.
+            let sqBoolSQL =
+                    "CREATE TABLE t (id INT, true INT, false INT);\n"
+                        <> "ALTER TABLE t DROP COLUMN true;\n"
+                        <> "ALTER TABLE t DROP COLUMN false;\n"
+                        <> "SELECT true, false FROM t;\n"
+            pSqBool <- parseOrFail SQLite sqBoolSQL
+            let sqBoolRefs =
+                    filter ((== "dropped-object-reference") . findingCode) $
+                        lintFindings $
+                            analyzeStaticRisksMulti
+                                SQLite
+                                (parsedInitialSession pSqBool)
+                                [MigrationFile "sq_bool.sql" sqBoolSQL (parsedUnits pSqBool) True]
+            assertEqual "SQLite TRUE/FALSE boolean fallback stays clean" [] sqBoolRefs
         ]

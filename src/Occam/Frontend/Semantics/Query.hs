@@ -1397,10 +1397,11 @@ visitSelectCore sc = do
         AST.SelectDistinctOn exprs -> traverse_ visitLocatedExpr exprs
         _ -> pure ()
     traverse_ (visitLocatedExpr . AST.selectItemExpr . locValue) (AST.selectItems sc)
+    selectScopeIdx <- currentAliasScope
     forM_ (AST.selectItems sc) \(L _ item) ->
         forM_ (AST.selectItemAlias item) \(L _ alias) ->
             let ident = canonicalIdent ctx IdentColumn (locValue (AST.aliasName alias))
-             in modify' (\s -> s {vsSelectAliases = Set.insert ident (vsSelectAliases s)})
+             in modify' (\s -> s {vsSelectAliases = Set.insert (selectScopeIdx, ident) (vsSelectAliases s)})
     case AST.selectInto sc of
         Just (L _ (AST.SelectIntoUserVars vars)) ->
             forM_ vars \(L _ raw) ->
@@ -1563,7 +1564,7 @@ visitJoin dialect nested leftStart (leftRowsFrom, mBareLeft) (L sp j) = do
                 visitLocatedExpr (AST.arrayJoinExpr item)
                 forM_ (AST.arrayJoinAlias item) \(L _ aliasPart) ->
                     let ident = canonicalIdent ctx IdentColumn aliasPart
-                     in modify' (\s -> s {vsSelectAliases = Set.insert ident (vsSelectAliases s)})
+                     in modify' (\s -> s {vsSelectAliases = Set.insert (scope, ident) (vsSelectAliases s)})
             visitConstraint [scope]
     pure (joinedRowsFrom, Nothing)
     where
@@ -2337,11 +2338,9 @@ visitLocatedExpr (L sp expr) = do
                             }
             _ | Just part <- sqliteBooleanInput ctx expr -> do
                 let column = canonicalIdentText ctx IdentColumn part
-                modify' \s ->
-                    s
-                        { vsColumns = ([column], scopeIdx) : vsColumns s
-                        , vsExactColumns = recordExactCol s [column] scopeIdx
-                        }
+                -- SQLite falls back to boolean literals when no column matches,
+                -- so keep this as a possible dependency read only.
+                modify' \s -> s {vsColumns = ([column], scopeIdx) : vsColumns s}
             -- Selectors can read more than the adjacent explicit columns.
             -- Record the expansion here, then visit all operands below.
             _

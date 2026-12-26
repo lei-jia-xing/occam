@@ -161,6 +161,7 @@ import Occam.Dependency.State (
     ScanState,
     SessionState (sessDefaultRelationSchema, sessSettingsSurviveRollback),
     StatisticsState (..),
+    TriggerState (triggerStateOwnerColumnRefs, triggerStateTable),
     TypeState (..),
     addBarrier,
     addDeps,
@@ -1355,13 +1356,18 @@ applyDropColumn session sid key (catalog, relation) column cascade =
         sqliteDropBlocked =
             sessDefaultRelationSchema session == Just SQLiteMain
                 && ( not (null (dceSameTableIndexes effects))
-                        || not (Set.null (relTriggers relation))
                         || hasBlockingConstraint \case
                             PrimaryKeyConstraint {} -> True
                             UniqueConstraint {} -> True
                             ForeignKeyConstraint {} -> True
                             CheckConstraint {} -> True
                             _ -> False
+                        || any
+                            ( \tr ->
+                                triggerStateTable tr == Just key
+                                    && maybe True (Set.member column) (triggerStateOwnerColumnRefs tr)
+                            )
+                            (Map.elems (catalogTriggers catalog))
                         || any
                             ( maybe False (Set.member column)
                                 . Map.lookup key

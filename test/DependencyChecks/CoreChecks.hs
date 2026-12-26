@@ -5053,6 +5053,7 @@ checks =
                     Nothing
                     False
                     NewTrigger
+                    Nothing
             graph =
                 buildGraph
                     defaultSessionInit

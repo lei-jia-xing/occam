@@ -947,7 +947,11 @@ renameTriggerColumns session catalog group rename state =
     where
         stateWithEvents
             | maybe False (`Set.member` group) (triggerStateTable state) =
-                state {triggerStateEvents = map renameHeader (triggerStateEvents state)}
+                state
+                    { triggerStateEvents = map renameHeader (triggerStateEvents state)
+                    , triggerStateOwnerColumnRefs =
+                        fmap (Set.map rename) (triggerStateOwnerColumnRefs state)
+                    }
             | otherwise = state
         renameHeader (TriggerUpdate columns) = TriggerUpdate (map rename columns)
         renameHeader other = other
