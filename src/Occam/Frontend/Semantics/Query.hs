@@ -2387,7 +2387,11 @@ visitLocatedExpr (L sp expr) = do
                 let column = canonicalIdentText ctx IdentColumn part
                 -- SQLite falls back to boolean literals when no column matches,
                 -- so keep this as a possible dependency read only.
-                modify' \s -> s {vsColumns = ([column], scopeIdx) : vsColumns s}
+                modify' \s ->
+                    s
+                        { vsColumns = ([column], scopeIdx) : vsColumns s
+                        , vsSqliteBooleanColumns = ([column], scopeIdx) : vsSqliteBooleanColumns s
+                        }
             -- Selectors can read more than the adjacent explicit columns.
             -- Record the expansion here, then visit all operands below.
             _

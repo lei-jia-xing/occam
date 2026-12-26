@@ -3301,6 +3301,116 @@ tests =
                                 (parsedInitialSession parsed)
                                 [MigrationFile "duck_field_roots.sql" sql (parsedUnits parsed) True]
             assertEqual "only missing roots warn" [6, 7, 8, 14] (map (locStatement . findingLocation) refs)
+        , testCase "SQLite DROP COLUMN lint tracks surviving declarations rather than trigger tokens" $ do
+            let cases =
+                    [
+                        ( "CREATE TABLE t(a INT,b INT); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT NEW.a; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , True
+                        )
+                    ,
+                        ( "CREATE TABLE t(a INT,b INT); CREATE TRIGGER tr AFTER UPDATE OF b ON t BEGIN SELECT NEW.a; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , True
+                        )
+                    ,
+                        ( "CREATE TABLE t(a INT,b INT); CREATE TABLE u(b INT); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT b FROM u; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , True
+                        )
+                    , ("CREATE TABLE t(a INT,b INT CHECK(b>0)); ALTER TABLE t DROP COLUMN b; SELECT b FROM t;", True)
+                    , ("CREATE TABLE t(a INT); ALTER TABLE t DROP COLUMN a; SELECT a FROM t;", False)
+                    ,
+                        ( "CREATE TABLE t(a INT,b INT); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT NEW.b; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , False
+                        )
+                    ,
+                        ( "CREATE TABLE t(a INT,b INT); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT b FROM t; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , False
+                        )
+                    ,
+                        ( "CREATE TABLE t(a INT,b INT); CREATE TRIGGER tr AFTER UPDATE ON t WHEN OLD.b>0 BEGIN SELECT NEW.a; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , False
+                        )
+                    , ("CREATE TABLE t(a INT,b INT,CHECK(b>0)); ALTER TABLE t DROP COLUMN b; SELECT b FROM t;", False)
+                    , ("CREATE TABLE t(a INT CHECK(b>0),b INT); ALTER TABLE t DROP COLUMN b; SELECT b FROM t;", False)
+                    ,
+                        ( "CREATE TABLE t(a INT,b INT CHECK(a>0),c INT); ALTER TABLE t DROP COLUMN b; ALTER TABLE t DROP COLUMN a; SELECT a FROM t;"
+                        , True
+                        )
+                    ,
+                        ( "CREATE TABLE t(a INT,b INT CHECK(b>0)); ALTER TABLE t RENAME COLUMN b TO c; ALTER TABLE t DROP COLUMN c; SELECT c FROM t;"
+                        , True
+                        )
+                    ]
+            forM_ cases $ \(sql, expected) -> do
+                parsed <- parseOrFail SQLite sql
+                let refs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    SQLite
+                                    (parsedInitialSession parsed)
+                                    [MigrationFile "sqlite_drop.sql" sql (parsedUnits parsed) True]
+                assertEqual (BSC.unpack sql) expected (not (null refs))
+        , testCase "SQLite trigger literal fallbacks and repeated CHECK names preserve ownership evidence" $ do
+            let cases =
+                    [
+                        ( "CREATE TABLE t(a,b); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT TRUE; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , True
+                        )
+                    ,
+                        ( "CREATE TABLE t(a,b); CREATE TRIGGER tr AFTER INSERT ON t WHEN TRUE BEGIN SELECT NEW.a; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , True
+                        )
+                    ,
+                        ( "CREATE TABLE t(a,b); CREATE TRIGGER tr AFTER INSERT ON t WHEN 1 IS NOT FALSE BEGIN SELECT NEW.a; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , True
+                        )
+                    ,
+                        ( "CREATE TABLE t(a,b); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT \"TRUE\"; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , False
+                        )
+                    ,
+                        ( "CREATE TABLE t(a,b); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT TRUE,\"TRUE\"; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , False
+                        )
+                    ,
+                        ( "CREATE TABLE t(a,b); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT missing; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , False
+                        )
+                    ,
+                        ( "CREATE TABLE t(a, true); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT TRUE; END; ALTER TABLE t DROP COLUMN true; SELECT t.true FROM t;"
+                        , True
+                        )
+                    ,
+                        ( "CREATE TABLE t(a, true); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT NEW.true; END; ALTER TABLE t DROP COLUMN true; SELECT t.true FROM t;"
+                        , False
+                        )
+                    ,
+                        ( "CREATE TABLE t(a INT CONSTRAINT x CHECK(b>0), b INT CONSTRAINT x CHECK(b>0)); ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , False
+                        )
+                    ,
+                        ( "CREATE TABLE t(a INT, b INT CONSTRAINT x CHECK(b>0) CONSTRAINT x CHECK(b<5)); ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , True
+                        )
+                    ,
+                        ( "CREATE TABLE t(a INT CONSTRAINT x CHECK(a>0), b INT CONSTRAINT x CHECK(b>0)); ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , True
+                        )
+                    ,
+                        ( "CREATE TABLE t(a INT,b INT CONSTRAINT x CHECK(b>0),CONSTRAINT x CHECK(b>0)); ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
+                        , False
+                        )
+                    ]
+            forM_ cases $ \(sql, expected) -> do
+                parsed <- parseOrFail SQLite sql
+                let refs =
+                        filter ((== "dropped-object-reference") . findingCode) $
+                            lintFindings $
+                                analyzeStaticRisksMulti
+                                    SQLite
+                                    (parsedInitialSession parsed)
+                                    [MigrationFile "sqlite_drop_review.sql" sql (parsedUnits parsed) True]
+                assertEqual (BSC.unpack sql) expected (not (null refs))
         , testCase
             "lint handles CTE shadowing of outer aliases, ClickHouse ARRAY JOIN aliases, and PG/DuckDB whole-row references"
             $ do

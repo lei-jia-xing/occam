@@ -664,13 +664,13 @@ uncertainValidation :: Catalog -> RelationKey -> [AlterChange] -> Bool
 uncertainValidation catalog key [ValidateConstraint name] =
     case constraintValue
         <$> Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog) of
-        Just (CheckConstraint _ _ validity _) -> validity == ConstraintNotValid
+        Just (CheckConstraint _ _ validity _ _) -> validity == ConstraintNotValid
         Just (ForeignKeyConstraint fk) -> foreignKeyNotValid fk
         _ -> True
 uncertainValidation _ _ changes = any pending changes
     where
         pending (ValidateConstraint _) = True
-        pending (AddConstraint (CheckConstraint _ _ ConstraintNotValid _)) = True
+        pending (AddConstraint (CheckConstraint _ _ ConstraintNotValid _ _)) = True
         pending (AddConstraint (ForeignKeyConstraint fk)) = foreignKeyNotValid fk
         pending _ = False
 
@@ -1204,6 +1204,7 @@ dropColumnEffects session catalog key relation column =
             , column `elem` constraintColumnsOf constraint
                 || case constraint of
                     ForeignKeyConstraint foreignKey -> isParentColumn (constraintStateTable state) foreignKey
+                    CheckConstraint _ _ _ _ owner -> owner == Just column
                     _ -> False
             ]
         sameTableStatistics =
@@ -1360,7 +1361,7 @@ applyDropColumn session sid key (catalog, relation) column cascade =
                             PrimaryKeyConstraint {} -> True
                             UniqueConstraint {} -> True
                             ForeignKeyConstraint {} -> True
-                            CheckConstraint {} -> True
+                            CheckConstraint _ _ _ _ owner -> owner /= Just column
                             _ -> False
                         || any
                             ( \tr ->
@@ -1400,9 +1401,9 @@ applyAddConstraint session sid key (catalog, relation) constraint
     , isCheckConstraint constraint =
         (catalog, relation)
     | Just policy <- relCheckAlterPolicy relation
-    , CheckConstraint name@(Just ident) columns validity inputs <- constraint
+    , CheckConstraint name@(Just ident) columns validity inputs owner <- constraint
     , Just state <- Map.lookup (ConstraintKey key (NamedConstraint ident)) (catalogConstraints catalog)
-    , CheckConstraint _ oldColumns _ oldInputs <- constraintValue state =
+    , CheckConstraint _ oldColumns _ oldInputs oldOwner <- constraintValue state =
         -- A duplicate known CHECK is rejected. For an unproven engine the
         -- old definition could survive a previous DROP, so keep both inputs.
         if policy == CheckAlterAllowed
@@ -1414,6 +1415,7 @@ applyAddConstraint session sid key (catalog, relation) constraint
                         (Set.toList (Set.fromList (columns ++ oldColumns)))
                         validity
                         (Set.union inputs oldInputs)
+                        (if owner == oldOwner then owner else Nothing)
                     )
     | otherwise = install constraint
     where
@@ -1741,8 +1743,8 @@ renameConstraintName name constraint =
         UniqueConstraint _ columns -> UniqueConstraint (Just name) columns
         ForeignKeyConstraint foreignKey ->
             ForeignKeyConstraint foreignKey {foreignKeyName = Just name}
-        CheckConstraint _ columns notValid inputs ->
-            CheckConstraint (Just name) columns notValid inputs
+        CheckConstraint _ columns notValid inputs owner ->
+            CheckConstraint (Just name) columns notValid inputs owner
         IndexConstraint _ columns unique ->
             IndexConstraint (Just name) columns unique
         UsingIndexConstraint _ index primary placement ->
@@ -1756,8 +1758,8 @@ validateConstraintValue constraint =
     case constraint of
         ForeignKeyConstraint foreignKey ->
             ForeignKeyConstraint foreignKey {foreignKeyNotValid = False}
-        CheckConstraint name columns _ inputs ->
-            CheckConstraint name columns ConstraintValid inputs
+        CheckConstraint name columns _ inputs owner ->
+            CheckConstraint name columns ConstraintValid inputs owner
         other -> other
 
 -- | Return the explicit name carried by either index-key representation.

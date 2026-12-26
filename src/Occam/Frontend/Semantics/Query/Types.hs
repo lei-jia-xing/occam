@@ -146,6 +146,7 @@ data VisitorState = VisitorState
     , vsHasQuery :: !Bool
     , vsSelectIntoCount :: !Int
     , vsColumns :: ![([Text], Int)]
+    , vsSqliteBooleanColumns :: ![([Text], Int)]
     , vsExactColumns :: ![([Text], Int, Bool)]
     , vsExactSuppress :: !Bool
     , vsExactAllowSelectAliases :: !Bool
