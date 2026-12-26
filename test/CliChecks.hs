@@ -3,7 +3,7 @@
 module CliChecks (tests) where
 
 import Control.Exception (SomeException, bracket, finally, try)
-import Control.Monad (filterM, forM_, when)
+import Control.Monad (filterM, forM_, unless, when)
 import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.:))
 import Data.Aeson.Types (parseEither)
 import Data.ByteString qualified as BS
@@ -48,7 +48,7 @@ import System.Directory (
  )
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
-import System.FilePath (takeDirectory, takeFileName, (</>))
+import System.FilePath (isPathSeparator, takeDirectory, takeFileName, (</>))
 import System.IO (hClose, openTempFile)
 import System.Process (
     CreateProcess (..),
@@ -1072,7 +1072,7 @@ staticSliceAndLintTests =
                 Right _ -> do
                     assertContains "sarif parse-error rule" "\"ruleId\":\"parse-error\"" spOut
                     assertContains "sarif error level" "\"level\":\"error\"" spOut
-                    assertContains "sarif stdin URI" "\"uri\":\"stdin\"" spOut
+                    assertContains "sarif stdin URI" "\"uri\":\"stdin:\"" spOut
 
             (xCode, xOut, xErr) <-
                 runOccamCLIWithStdin ["-d", "sqlite", "--lint", "text", "--oracle", "false", "-"] "SELECT 1;"
@@ -1119,7 +1119,7 @@ staticSliceAndLintTests =
                 assertEqual stErr ExitSuccess stCode
                 assertContains "stdin SARIF flags warning" "\"level\":\"warning\"" stOut
                 assertContains "stdin SARIF records live view" "public.v_orders" stOut
-                assertContains "stdin SARIF uses stdin URI" "\"uri\":\"stdin\"" stOut
+                assertContains "stdin SARIF uses stdin URI" "\"uri\":\"stdin:\"" stOut
                 assertBool "stdin SARIF excludes legacy_tmp" (not ("legacy_tmp" `isInfixOf` stOut))
                 -- 3. Directory input without --only lints all files with per-file SARIF URIs.
                 (posCode, posOut, posErr) <-
@@ -1198,6 +1198,36 @@ staticSliceAndLintTests =
                     runOccamCLIWithStdin ["-", "-", "-d", "postgresql", "--lint", "text"] "SELECT 1;"
                 assertEqual err5 (ExitFailure 2) bad5
                 assertContains "rejects duplicate stdin" "at most once" err5
+        , testCase "POSIX migration paths keep literal backslashes distinct in lint, slice, and SARIF" $
+            unless (isPathSeparator '\\') $ do
+                tempBase <- getTemporaryDirectory
+                (sentinel, h) <- openTempFile tempBase "occam-migration-paths-"
+                hClose h
+                removeFile sentinel
+                createDirectory sentinel
+                flip finally (removeDirectoryRecursive sentinel) $ do
+                    let directory = sentinel </> "literal"
+                        slashFile = directory </> "target.sql"
+                        backslashFile = sentinel </> "literal\\target.sql"
+                        inputs = [slashFile, backslashFile, "-d", "postgresql"]
+                    createDirectory directory
+                    BSC.writeFile slashFile "DROP TABLE nested_target;\n"
+                    BSC.writeFile backslashFile "DROP TABLE literal_target;\n"
+                    (lintCode, lintOut, lintErr) <-
+                        runOccamCLI (inputs ++ ["--lint", "text", "--only", backslashFile])
+                    assertEqual lintErr ExitSuccess lintCode
+                    assertContains "selects literal path" "literal_target" lintOut
+                    assertBool "does not select nested path" (not ("nested_target" `isInfixOf` lintOut))
+                    (sliceCode, sliceOut, sliceErr) <-
+                        runOccamCLI (inputs ++ ["--slice", "backward", "--line", slashFile ++ ":1"])
+                    assertEqual sliceErr ExitSuccess sliceCode
+                    assertContains "slice selects nested path" "DROP TABLE nested_target" sliceOut
+                    assertBool "slice excludes literal path" (not ("DROP TABLE literal_target" `isInfixOf` sliceOut))
+                    (sarifCode, sarifOut, sarifErr) <-
+                        runOccamCLI (inputs ++ ["--lint", "sarif"])
+                    assertEqual sarifErr ExitSuccess sarifCode
+                    assertContains "nested path URI" "literal/target.sql" sarifOut
+                    assertContains "literal backslash URI" "literal%5ctarget.sql" sarifOut
         , testCase
             "--lint surfaces transaction-forbidden, invalid-concurrent-refresh, dropped-object-reference, and TRUNCATE CASCADE across files"
             $ do

@@ -64,6 +64,7 @@ import Occam.StaticAnalysis (
     staticSliceSQL,
  )
 import Occam.Version (version)
+import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
@@ -1578,6 +1579,35 @@ tests =
                 assertBool
                     "timeout hint includes --budget and --jobs"
                     (maybe False ("raise --budget or add --jobs N" `T.isInfixOf`) (sdHintNote manyDiag))
+        , testCase "migration stdin alias does not collapse actual paths" $ do
+            let files =
+                    [ MigrationFile "-" "" [] False
+                    , MigrationFile "stdin" "" [] False
+                    , MigrationFile (T.pack ("." </> "-")) "" [] False
+                    ]
+                selected query = fmap (map mfIsTarget) (selectLintTargets [query] files)
+            assertEqual "stdin spelling selects actual file" (Right [False, True, False]) (selected "stdin")
+            assertEqual "dash selects stdin" (Right [True, False, False]) (selected "-")
+            assertEqual
+                "explicit dash path selects file"
+                (Right [False, False, True])
+                (selected (T.pack ("." </> "-")))
+            assertEqual
+                "stdin alias remains available"
+                (Right [True])
+                (fmap (map mfIsTarget) (selectLintTargets ["stdin"] (take 1 files)))
+            let sql = "DROP TABLE t;"
+            parsed <- parseOrFail PostgreSQL sql
+            let report =
+                    analyzeStaticRisksMulti
+                        PostgreSQL
+                        (parsedInitialSession parsed)
+                        [ MigrationFile "-" sql (parsedUnits parsed) True
+                        , MigrationFile "stdin" sql (parsedUnits parsed) True
+                        ]
+                labels = renderLintText report
+            assertBool "text identifies stream" ("<stdin>:1:1:" `T.isInfixOf` labels)
+            assertBool "text identifies file" ("stdin:1:1:" `T.isInfixOf` labels)
         , testCase "renderLintSarif produces valid SARIF 2.1.0 with severity mapping, URIs, and regions" $ do
             let sql =
                     "CREATE TABLE orders (id INT PRIMARY KEY);\n"
@@ -1590,7 +1620,7 @@ tests =
                 initSess = parsedInitialSession parsed
                 (graph, _, commits, deps) = analyzeStatementsForLint initSess units
                 report = analyzeStaticRisks PostgreSQL initSess sql units graph commits deps
-                sarifVal = renderLintSarif "./migrations\\001_drop.sql" report
+                sarifVal = renderLintSarif (T.pack ("." </> "migrations" </> "001_drop.sql")) report
                 parseSarif = withObject "sarif" $ \top -> do
                     schema <- top .: "$schema"
                     ver <- top .: "version"
@@ -1652,14 +1682,14 @@ tests =
                     assertBool
                         "all regions have non-negative offsets and positive byte lengths"
                         (all (\(_, _, _, _, _, bo, bl) -> bo >= 0 && bl > 0) results)
-            -- Stdin input maps to valid relative URI "stdin".
-            let stdinVal = renderLintSarif "-" report
-            case parseEither parseSarif stdinVal of
-                Left err -> assertFailure ("stdin SARIF decode failed: " ++ err)
-                Right (_, _, _, _, _, results, _) ->
-                    assertBool
-                        "stdin artifact URI is \"stdin\""
-                        (all (\(_, _, uri, _, _, _, _) -> uri == "stdin") results)
+            -- A stream artifact is not the real file named stdin (nor the real file named -).
+            forM_ [("-", "stdin:"), ("stdin", "stdin"), (T.pack ("." </> "-"), "-")] $ \(path, expectedUri) ->
+                case parseEither parseSarif (renderLintSarif path report) of
+                    Left err -> assertFailure ("SARIF artifact decode failed: " ++ err)
+                    Right (_, _, _, _, _, results, _) ->
+                        assertBool
+                            "SARIF keeps stream and filesystem artifacts distinct"
+                            (all (\(_, _, uri, _, _, _, _) -> uri == expectedUri) results)
         , testCase
             "analyzeStaticRisksMulti replays ordered files, scopes via selectLintTargets, and emits per-file SARIF URIs"
             $ do
@@ -2267,11 +2297,142 @@ tests =
                         (parsedInitialSession pDk)
                         [MigrationFile "dk.sql" duckVacSQL (parsedUnits pDk) True]
             assertEqual "DuckDB VACUUM inside BEGIN is clean" [] (lintFindings dkReport)
+        , testCase "concurrent materialized-view refresh requires a suitable unique index" $ do
+            let cases =
+                    [ ([], True)
+                    , (["CREATE INDEX idx ON mv(id);"], True)
+                    , (["CREATE UNIQUE INDEX idx ON mv(id) WHERE id>0;"], False)
+                    , (["CREATE UNIQUE INDEX idx ON mv((id+1));"], False)
+                    , (["CREATE UNIQUE INDEX idx ON mv((id));"], False)
+                    , (["CREATE UNIQUE INDEX idx ON mv((id::int));"], False)
+                    , (["CREATE UNIQUE INDEX idx ON mv(id);", "DROP INDEX idx;"], True)
+                    , (["CREATE UNIQUE INDEX idx ON mv(id);"], False)
+                    , (["CREATE UNIQUE INDEX idx ON mv(id);", "CREATE INDEX idx ON mv(id);"], False)
+                    , (["CREATE UNIQUE INDEX idx ON mv(id);", "CREATE INDEX IF NOT EXISTS idx ON mv(id);"], False)
+                    , (["CREATE UNIQUE INDEX idx ON mv(id);", "BEGIN;", "DROP INDEX idx;", "ROLLBACK;"], False)
+                    , (["CREATE UNIQUE INDEX idx ON mv(id);", "BEGIN;", "DROP INDEX CONCURRENTLY idx;", "COMMIT;"], False)
+                    , (["CREATE UNIQUE INDEX ON mv(id);"], False)
+                    , (["DO $$ BEGIN NULL; END $$;"], False)
+                    ]
+                invalidRefreshes sql = do
+                    parsed <- parseOrFail PostgreSQL sql
+                    let report =
+                            analyzeStaticRisksMulti
+                                PostgreSQL
+                                (parsedInitialSession parsed)
+                                [MigrationFile "refresh.sql" sql (parsedUnits parsed) True]
+                    assertEqual "fixture parses" [] (filter ((== "parse-error") . findingCode) (lintFindings report))
+                    pure (filter ((== "invalid-concurrent-refresh") . findingCode) (lintFindings report))
+            forM_ cases $ \(setup, rejected) -> do
+                let sql =
+                        BSC.unlines $
+                            ["CREATE MATERIALIZED VIEW mv AS SELECT 1 AS id;"]
+                                ++ setup
+                                ++ ["REFRESH MATERIALIZED VIEW CONCURRENTLY mv;"]
+                findings <- invalidRefreshes sql
+                assertEqual (show setup) rejected (not (null findings))
+            let collatedSQL =
+                    "CREATE MATERIALIZED VIEW mv AS SELECT 'a'::text AS id;\n"
+                        <> "CREATE UNIQUE INDEX idx ON mv((id COLLATE \"C\"));\n"
+                        <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;\n"
+            assertEqual "collation is eligible in PostgreSQL" [] =<< invalidRefreshes collatedSQL
+            let conditionalSQL =
+                    "CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT 1 AS id WITH NO DATA;\n"
+                        <> "REFRESH MATERIALIZED VIEW mv;\n"
+                        <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;\n"
+            assertEqual "conditional creation does not prove absent indexes even after population" []
+                =<< invalidRefreshes conditionalSQL
+        , testCase "anonymous index uncertainty does not suppress unrelated dropped-object findings" $ do
+            let sql =
+                    "CREATE TABLE t(id INT);\n"
+                        <> "DROP TABLE t;\n"
+                        <> "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS id;\n"
+                        <> "CREATE UNIQUE INDEX ON mv(id);\n"
+                        <> "SELECT * FROM t;\n"
+            parsed <- parseOrFail PostgreSQL sql
+            let report =
+                    analyzeStaticRisksMulti
+                        PostgreSQL
+                        (parsedInitialSession parsed)
+                        [MigrationFile "dropped.sql" sql (parsedUnits parsed) True]
+                findings = filter ((== "dropped-object-reference") . findingCode) (lintFindings report)
+            assertEqual
+                "unrelated removed relation still known"
+                [5]
+                (map (locStatement . findingLocation) findings)
+        , testCase "static slices preserve rejected refresh and unknown anonymous index effects" $ do
+            let base =
+                    [ "CREATE TABLE src(id INT);"
+                    , "INSERT INTO src VALUES (1);"
+                    , "CREATE MATERIALIZED VIEW mv AS SELECT id FROM src;"
+                    ]
+                check statements roots retained = do
+                    let sql = BSC.unlines statements
+                    parsed <- parseOrFail PostgreSQL sql
+                    sliced <-
+                        either (assertFailure . T.unpack) pure $
+                            staticSliceMultiSQL
+                                PostgreSQL
+                                (parsedInitialSession parsed)
+                                [MigrationFile "refresh.sql" sql (parsedUnits parsed) True]
+                                SliceBackward
+                                (map SliceLineOnly roots)
+                                []
+                    assertBool "index operation retained" (retained `BSC.isInfixOf` msrCombinedSQL sliced)
+            check
+                ( base
+                    ++ [ "CREATE UNIQUE INDEX idx ON mv(id);"
+                       , "SELECT id FROM mv;"
+                       , "DROP INDEX idx;"
+                       , "INSERT INTO src VALUES (2);"
+                       , "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;"
+                       , "SELECT id FROM mv;"
+                       ]
+                )
+                [5, 9]
+                "DROP INDEX idx"
+            check
+                ( base
+                    ++ [ "CREATE UNIQUE INDEX idx ON mv(id);"
+                       , "SELECT id FROM mv;"
+                       , "DROP INDEX idx;"
+                       , "CREATE UNIQUE INDEX partial ON mv(id) WHERE id>0;"
+                       , "INSERT INTO src VALUES (2);"
+                       , "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;"
+                       , "SELECT id FROM mv;"
+                       ]
+                )
+                [5, 10]
+                "DROP INDEX idx"
+            check
+                ( base
+                    ++ [ "CREATE UNIQUE INDEX ON mv(id);"
+                       , "INSERT INTO src VALUES (2);"
+                       , "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;"
+                       , "SELECT id FROM mv;"
+                       ]
+                )
+                [7]
+                "CREATE UNIQUE INDEX ON mv(id)"
+            check
+                ( base
+                    ++ [ "CREATE UNIQUE INDEX idx ON mv(id);"
+                       , "BEGIN;"
+                       , "DROP INDEX CONCURRENTLY idx;"
+                       , "COMMIT;"
+                       , "INSERT INTO src VALUES (2);"
+                       , "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;"
+                       , "SELECT id FROM mv;"
+                       ]
+                )
+                [10]
+                "BEGIN;\nDROP INDEX CONCURRENTLY idx;\nCOMMIT;"
         , testCase "lint flags invalid concurrent materialized view refresh across files" $ do
             let mvInit =
                     "CREATE TABLE items (id INT);\n"
                         <> "CREATE MATERIALIZED VIEW mv_empty AS SELECT id FROM items WITH NO DATA;\n"
                         <> "CREATE MATERIALIZED VIEW mv_full AS SELECT id FROM items WITH DATA;\n"
+                        <> "CREATE UNIQUE INDEX mv_empty_id ON mv_empty(id);\n"
                 mvOps =
                     "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_empty;\n"
                         <> "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_full WITH NO DATA;\n"
@@ -2857,6 +3018,7 @@ tests =
                             <> "DROP SCHEMA s1, s2 CASCADE;\n"
                             <> "CREATE TABLE mv_src (id INT);\n"
                             <> "CREATE MATERIALIZED VIEW mv_rb AS SELECT id FROM mv_src WITH DATA;\n"
+                            <> "CREATE UNIQUE INDEX mv_rb_id ON mv_rb(id);\n"
                             <> "BEGIN;\n"
                             <> "REFRESH MATERIALIZED VIEW mv_rb WITH NO DATA;\n"
                             <> "ROLLBACK;\n"
@@ -2882,8 +3044,8 @@ tests =
                     [3, 7]
                     (map (locStatement . findingLocation) medDropped)
                 assertEqual
-                    "ROLLBACK keeps mv_rb populated; ROLLBACK TO SAVEPOINT keeps mv_sp unpopulated (#24)"
-                    [24]
+                    "ROLLBACK keeps mv_rb populated; ROLLBACK TO SAVEPOINT keeps mv_sp unpopulated (#25)"
+                    [25]
                     (map (locStatement . findingLocation) medRefresh)
                 assertEqual
                     "multi-target DROP SCHEMA s1, s2 omits redundant cross-schema FK"
