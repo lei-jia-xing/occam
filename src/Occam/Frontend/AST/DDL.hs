@@ -196,6 +196,7 @@ data CreateTable = CreateTable
     , createTablePartitionOf :: !(Maybe (Located TablePartition))
     , createTablePartitionBy :: !(Maybe (Located PartitionBy))
     , createTablePartitionSpec :: !(Maybe OpaqueBody)
+    , createTablePartitionInterval :: !(Maybe (Located Expr))
     , createTableStructureSource :: !(Maybe (Located Name))
     , createTableAs :: !(Maybe (Located Query))
     , createTableWithData :: !(Maybe Bool)

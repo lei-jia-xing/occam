@@ -1117,7 +1117,11 @@ applyRelationWrite origin sid key kind columns only = do
             ForeignKeyAction -> NoDmlOutput
         (orderReleaseDeps, movesRows) = duckDBUpdateOrderImpact eval key relation kind columns output
         written =
-            let result = applyWriteState sid kind columns relation
+            let rowResult = applyWriteState sid kind columns relation
+                result
+                    | relWritesMayChangeLayout relation =
+                        rowResult {relPhysicalSchemaWrite = Just sid}
+                    | otherwise = rowResult
              in if movesRows
                     then result {relScanOrderWrites = Set.insert sid (relScanOrderWrites result)}
                     else result

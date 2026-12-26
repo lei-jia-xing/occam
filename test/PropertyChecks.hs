@@ -80,6 +80,7 @@ factOp fact =
                     , tableSqliteStorage = Nothing
                     , tableStorageReadOrigin = Nothing
                     , tableCheckAlterPolicy = Nothing
+                    , tableWritesMayChangeLayout = False
                     , tableKeyColumns = Set.empty
                     , tableSqliteVirtualModule = Nothing
                     , tableIfNotExists = False

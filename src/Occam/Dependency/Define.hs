@@ -566,6 +566,8 @@ definedTableRelation sid frameId session catalog key definition unresolved copie
         , relProvenLocalStorage = localStorage
         , relCheckAlterPolicy = checkAlterPolicy
         , relKeyColumns = tableKeyColumns definition
+        , relWritesMayChangeLayout =
+            tableWritesMayChangeLayout definition || any relWritesMayChangeLayout copies
         , relDeferredReadEffects = if observesCatalog then Set.singleton ObserveLiveCatalog else Set.empty
         , relSqliteStorage = tableSqliteStorage definition
         , relSqliteVirtualModule = tableSqliteVirtualModule definition

@@ -1065,6 +1065,7 @@ selectIntoDefinition ctx query sc
                 , Core.tableSqliteStorage = Nothing
                 , Core.tableStorageReadOrigin = Nothing
                 , Core.tableCheckAlterPolicy = Nothing
+                , Core.tableWritesMayChangeLayout = False
                 , Core.tableKeyColumns = Set.empty
                 , Core.tableSqliteVirtualModule = Nothing
                 , Core.tableIfNotExists = False

@@ -708,7 +708,15 @@ restoreRelationMap ::
     Map RelationKey RelationState
 restoreRelationMap sid = Map.mergeWithKey restoreBoth restoreDropped restoreCreated
     where
-        restoreBoth _ old new
+        restoreBoth _ old new =
+            let restored = restoreRelation old new
+             in if isJust (relDefinition old) && relDefinition old == relDefinition new
+                    then
+                        fmap
+                            (\rel -> rel {relPhysicalSchemaWrite = max (relPhysicalSchemaWrite old) (relPhysicalSchemaWrite new)})
+                            restored
+                    else restored
+        restoreRelation old new
             | relRollbackPolicy new `elem` [RollbackDefinitionMaybeRows, KeepDefinitionMaybeRows] =
                 Just $
                     if relDefinition old == relDefinition new

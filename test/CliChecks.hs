@@ -605,6 +605,51 @@ staticSliceAndLintTests =
                 check dialect "CREATE TABLE tracked (i INT);\n" "SHOW COLUMNS FROM tracked;\n"
                 check dialect "CREATE TABLE tracked (i INT);\n" "SHOW CREATE TABLE tracked;\n"
             check "clickhouse" "CREATE TABLE tracked (i Int32) ENGINE=Memory;\n" "show create table tracked;\n"
+        , testCase "MariaDB interval partition layout retains attempted writes across row rollback" $ do
+            let def =
+                    "CREATE TABLE tracked(d DATE NOT NULL,v INT) ENGINE=InnoDB PARTITION BY RANGE COLUMNS(d) INTERVAL 1 DAY (PARTITION p0 VALUES LESS THAN ('2026-12-24'));\n"
+                ordinary = "CREATE TABLE tracked(d DATE NOT NULL,v INT) ENGINE=InnoDB;\n"
+                noise = "CREATE TABLE noise(i INT);\n"
+                ins = "INSERT INTO tracked VALUES ('2026-12-22',1);\n"
+                failed = "INSERT INTO tracked VALUES (NULL,1);\n"
+                upd = "UPDATE tracked SET v=1 WHERE v=2;\n"
+                del = "DELETE FROM tracked WHERE v=2;\n"
+                truncateSql = "TRUNCATE TABLE tracked;\n"
+                begin = "START TRANSACTION;\n"
+                rollback = "ROLLBACK;\n"
+                copy = "CREATE TABLE copied LIKE tracked;\n"
+                copiedWrite = "INSERT INTO copied VALUES ('2026-12-22',1);\n"
+                rename = "RENAME TABLE tracked TO moved;\n"
+                dropTable = "DROP TABLE tracked;\n"
+                showTracked = "SHOW CREATE TABLE tracked;\n"
+            forM_
+                [ ([noise, def, ins], [def, ins], showTracked)
+                , ([noise, def, failed], [def, failed], showTracked)
+                , ([noise, def, upd], [def, upd], showTracked)
+                , ([noise, def, ins, del], [def, ins, del], showTracked)
+                , ([noise, def, ins, truncateSql], [def, ins, truncateSql], showTracked)
+                , ([noise, def, ins, showTracked, upd], [def, ins, upd], showTracked)
+                , ([noise, def, begin, ins, rollback], [def, begin, ins, rollback], showTracked)
+                , ([noise, def, copy, copiedWrite], [def, copy, copiedWrite], "SHOW CREATE TABLE copied;\n")
+                , ([noise, def, ins, copy], [def, ins, copy], "SHOW CREATE TABLE copied;\n")
+                , ([noise, def, ins, rename], [def, ins, rename], "SHOW CREATE TABLE moved;\n")
+                , ([noise, def, ins, dropTable, ordinary, ins], [ordinary], showTracked)
+                ]
+                \(prefix, expected, root) -> do
+                    (code, out, err) <-
+                        runOccamCLIWithStdin
+                            ["-d", "mariadb", "--slice", "backward", "--line", show (length prefix + 1), "-"]
+                            (mconcat prefix <> root)
+                    assertEqual err ExitSuccess code
+                    assertEqual "physical schema provenance" (mconcat expected <> root) out
+            let saved = [noise, def, begin, "SAVEPOINT s;\n", ins, "ROLLBACK TO s;\n", "COMMIT;\n", showTracked]
+            (code, out, err) <-
+                runOccamCLIWithStdin
+                    ["-d", "mariadb", "--slice", "backward", "--line", show (length saved), "-"]
+                    (mconcat saved)
+            assertEqual err ExitSuccess code
+            assertBool "physical frontier survives a savepoint rollback" (ins `isInfixOf` out)
+            assertBool "unrelated relation still omitted" (not (noise `isInfixOf` out))
         , testCase "MySQL-family SHOW CREATE TABLE retains only the matching counter history" $ do
             forM_ ["mysql", "mariadb"] $ \dialect -> do
                 let def = "CREATE TABLE tracked (i INT AUTO_INCREMENT PRIMARY KEY);\n"

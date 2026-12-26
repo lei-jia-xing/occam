@@ -3957,6 +3957,27 @@ dialectAstTests =
                         case parseScript profile sql of
                             Left _ -> pure ()
                             Right _ -> assertFailure "non-MySQL dialect accepted omitted AS"
+        , testCase "MariaDB RANGE COLUMNS INTERVAL retains native interval forms" $ do
+            let prefix = "CREATE TABLE t(d DATE) PARTITION BY RANGE COLUMNS(d) "
+                suffix = " (PARTITION p0 VALUES LESS THAN ('2026-12-24'));"
+            forM_
+                [ "INTERVAL 1 DAY"
+                , "INTERVAL 1 DAY AUTO"
+                , "INTERVAL (1+1) DAY"
+                , "INTERVAL (NUMTODSINTERVAL(1,'DAY'))"
+                , "INTERVAL (NUMTOYMINTERVAL(1,'MONTH'))"
+                ]
+                $ \clause -> do
+                    let sql = prefix <> clause <> suffix
+                    table <- expectCreateTable =<< parseSingle mariadbProfile sql
+                    assertBool "typed partition interval" (isJust (createTablePartitionInterval table))
+                    assertRejected mysqlProfile sql
+            ordinary <- expectCreateTable =<< parseSingle mariadbProfile (prefix <> suffix)
+            assertEqual
+                "ordinary partition has no automatic interval"
+                Nothing
+                (createTablePartitionInterval ordinary)
+            assertRejected mariadbProfile "CREATE TABLE t(i INT) PARTITION BY HASH(i) INTERVAL 1 DAY;"
         , testCase "MariaDB versioned table option is not an omitted-AS query" $ do
             let sql = "CREATE TABLE h(i INT) with /* option */ system versioning;"
             table <- expectCreateTable =<< parseSingle mariadbProfile sql

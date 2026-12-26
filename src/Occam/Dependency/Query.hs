@@ -721,6 +721,7 @@ relationDefinitionDeps catalog key =
                     ]
                 )
                 `Set.union` relSchemaWrites relation
+                `Set.union` maybe Set.empty Set.singleton (relPhysicalSchemaWrite relation)
 
 -- | Dependency edges from writes touching any column in @columns@ (transitive over composite constraints\/FKs).
 relationColumnWriteDeps ::

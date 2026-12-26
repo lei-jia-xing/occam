@@ -25,6 +25,7 @@ mariadbGrammar =
             (gramTable mysqlFamilyGrammar)
                 { tblPeriodFor = Native
                 , tblGeneratedRowStartEnd = Native
+                , tblAutoRangePartitions = Native
                 }
         , gramIndex =
             (gramIndex mysqlFamilyGrammar)

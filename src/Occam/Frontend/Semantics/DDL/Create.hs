@@ -489,6 +489,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
             , Core.tableSqliteStorage = if ctxDialect ctx == SQLite then Just sqliteStorage else Nothing
             , Core.tableStorageReadOrigin = tableStorageReadOrigin ctx ct
             , Core.tableCheckAlterPolicy = tableCheckAlterPolicy ctx ct
+            , Core.tableWritesMayChangeLayout = isJust (AST.createTablePartitionInterval ct)
             , Core.tableKeyColumns = clickHouseKeyColumns ctx ct
             , Core.tableSqliteVirtualModule = Nothing
             }
@@ -1745,6 +1746,7 @@ virtualTableDefinition ctx cvt name temporary =
                     Just Core.CatalogStoredRows
             _ -> Nothing
         , Core.tableCheckAlterPolicy = Nothing
+        , Core.tableWritesMayChangeLayout = False
         , Core.tableKeyColumns = Set.empty
         , Core.tableSqliteVirtualModule = sqliteVirtualModule ctx cvt name temporary
         , Core.tableIfNotExists = AST.createVirtualTableIfNotExists cvt

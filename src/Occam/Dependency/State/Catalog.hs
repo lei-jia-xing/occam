@@ -445,6 +445,11 @@ data RelationState = RelationState
     -- ^ In-place-looking writes that can physically move rows.
     , relColumnWrites :: !(Map Ident (Set StatementId))
     , relSchemaWrites :: !(Set StatementId)
+    , relWritesMayChangeLayout :: !Bool
+    , relPhysicalSchemaWrite :: !(Maybe StatementId)
+    {- ^ Frontier of potential physical layout changes that survive row rollback.
+    Each writer already depends on the previous definition frontier.
+    -}
     , relRestoredBy :: !(Maybe StatementId)
     , relImplicitRollback :: !Bool
     -- ^ PostgreSQL: the creating statement may belong to an aborted batch.
@@ -786,6 +791,8 @@ newRelation kind =
         , relScanOrderWrites = Set.empty
         , relColumnWrites = Map.empty
         , relSchemaWrites = Set.empty
+        , relWritesMayChangeLayout = False
+        , relPhysicalSchemaWrite = Nothing
         , relRestoredBy = Nothing
         , relImplicitRollback = False
         , relCreationRowsRestoredBy = Nothing

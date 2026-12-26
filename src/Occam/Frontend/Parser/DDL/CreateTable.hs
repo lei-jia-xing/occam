@@ -79,6 +79,7 @@ data CreateTableTail = CreateTableTail
     , cttSettings :: ![Located SettingItem]
     , cttPartitionBy :: !(Maybe (Located PartitionBy))
     , cttPartitionSpec :: !(Maybe OpaqueBody)
+    , cttPartitionInterval :: !(Maybe (Located Expr))
     , cttStructureSource :: !(Maybe (Located Name))
     , cttAs :: !(Maybe (Located Query))
     , cttWithData :: !(Maybe Bool)
@@ -120,7 +121,7 @@ parseCreateTable = do
                 _ <- requireSupport (tblPartitionOf . gramTable) (locSpan tok) "PARTITION OF"
                 parsePartitionOf (locSpan tok)
     sqlite <- allowSupport (tblOptSqliteStrict . tblOptions . gramTable)
-    let emptyTail = CreateTableTail [] Nothing [] Nothing Nothing Nothing Nothing Nothing
+    let emptyTail = CreateTableTail [] Nothing [] Nothing Nothing Nothing Nothing Nothing Nothing
     tailInfo <- case (likeOnly, sqlite) of
         (True, _) -> pure emptyTail
         (_, True) -> do
@@ -158,6 +159,7 @@ parseCreateTable = do
             , createTablePartitionOf = snd <$> partition
             , createTablePartitionBy = cttPartitionBy tailInfo
             , createTablePartitionSpec = cttPartitionSpec tailInfo
+            , createTablePartitionInterval = cttPartitionInterval tailInfo
             , createTableStructureSource = cttStructureSource tailInfo
             , createTableAs = cttAs tailInfo
             , createTableWithData = cttWithData tailInfo
@@ -245,8 +247,9 @@ parseCreateTableNonQueryTail =
                     else
                         if mysqlPart && isPartBy
                             then do
-                                (partBy, partSpec) <- lift parseMySQLPartitionSpec
-                                modify' (\s -> s {cttPartitionBy = Just partBy, cttPartitionSpec = partSpec})
+                                (partBy, partSpec, interval) <- lift parseMySQLPartitionSpec
+                                modify'
+                                    (\s -> s {cttPartitionBy = Just partBy, cttPartitionSpec = partSpec, cttPartitionInterval = interval})
                                 parseCreateTableTail
                             else do
                                 option <- lift parseTableOption
@@ -360,19 +363,61 @@ parsePeriodForElement = withLocated do
     _ <- expectTok TokRParen
     pure (TableElementPeriod mName col1 col2)
 
-parseMySQLPartitionSpec :: P (Located PartitionBy, Maybe OpaqueBody)
+-- MariaDB 13.1.2 sql_yacc.yy opt_part_interval2: normalize the two
+-- Oracle spellings to the same interval expression, retaining token spans.
+parseRangePartitionInterval :: P (Located Expr)
+parseRangePartitionInterval = do
+    oracle <- (||) <$> wordIsAt 2 "NUMTODSINTERVAL" <*> wordIsAt 2 "NUMTOYMINTERVAL"
+    if oracle
+        then withLocated do
+            _ <- expectWordCI "INTERVAL"
+            _ <- expectTok TokLParen
+            _ <-
+                matchAnyWordCI ["NUMTODSINTERVAL", "NUMTOYMINTERVAL"]
+                    >>= maybe (unexpectedHere "expected interval constructor") pure
+            _ <- expectTok TokLParen
+            quantity <-
+                peekTok >>= \case
+                    Just (L sp (TokLiteral LitNumber raw)) -> advanceTok $> L sp (ExprLiteral (Literal LitNumber raw))
+                    _ -> unexpectedHere "expected numeric interval quantity"
+            _ <- expectTok TokComma
+            unit <-
+                peekTok >>= \case
+                    Just (L sp (TokLiteral LitString raw)) -> advanceTok $> L sp raw
+                    _ -> unexpectedHere "expected string interval unit"
+            _ <- expectTok TokRParen
+            _ <- expectTok TokRParen
+            pure (ExprInterval quantity (IntervalUnit unit))
+        else do
+            expr <- parseExpr
+            case locValue expr of
+                ExprInterval {} -> do
+                    _ <- matchWordCI "AUTO"
+                    pure expr
+                _ -> unexpectedHere "expected time interval"
+
+parseMySQLPartitionSpec :: P (Located PartitionBy, Maybe OpaqueBody, Maybe (Located Expr))
 parseMySQLPartitionSpec = do
-    partBy <- withLocated do
+    L partSpan (partBy, rangeColumns) <- withLocated do
         _ <- expectWordCI "PARTITION"
         _ <- expectWordCI "BY"
         _ <- matchWordCI "LINEAR"
         (stratTok, stratRaw) <-
             matchAnyWordCI ["HASH", "KEY", "RANGE", "LIST"]
                 >>= maybe (unexpectedHere "expected HASH, KEY, RANGE, or LIST after PARTITION BY") pure
-        _ <- matchWordCI "COLUMNS"
+        columns <- isJust <$> matchWordCI "COLUMNS"
         _ <- whenWord "ALGORITHM" (expectTok TokEq *> parseExpr)
         exprs <- parseOptParenList parseExpr
-        pure (PartitionBy (L (locSpan stratTok) stratRaw) exprs)
+        pure (PartitionBy (L (locSpan stratTok) stratRaw) exprs, asciiEqCI "RANGE" stratRaw && columns)
+    intervalStart <- wordIsCurrent "INTERVAL"
+    interval <-
+        if intervalStart
+            then do
+                unless rangeColumns (unexpectedHere "INTERVAL requires RANGE COLUMNS partitioning")
+                sp <- currentSpan
+                _ <- requireSupport (tblAutoRangePartitions . gramTable) sp "RANGE COLUMNS INTERVAL"
+                Just <$> parseRangePartitionInterval
+            else pure Nothing
     hasTail <-
         (||)
             <$> ((||) <$> wordIsCurrent "PARTITIONS" <*> wordIsCurrent "SUBPARTITION")
@@ -396,7 +441,7 @@ parseMySQLPartitionSpec = do
                 let sp = ByteSpan (spanStart start) (max (spanStart start) end)
                 pure (if spanIsEmpty sp then Nothing else Just (OpaqueBody sp OpaquePartitionSpec))
             else pure Nothing
-    pure (partBy, mSpec)
+    pure (L partSpan partBy, mSpec, interval)
     where
         consumeBalancedAfterLParen = go (1 :: Int)
             where
