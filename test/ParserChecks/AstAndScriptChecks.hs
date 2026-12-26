@@ -707,6 +707,27 @@ mysqlUpdateTailTests =
             assertEqual "LIMIT absent" Nothing (updateLimit u)
         , testCase "MariaDB current profile still accepts a joined UPDATE with ORDER and LIMIT" $
             expectTail mariadbProfile "UPDATE t JOIN u ON t.id=u.id SET t.v=9 ORDER BY t.id LIMIT 1;"
+        , testCase "MariaDB 13.1 single-table UPDATE RETURNING preserves the output AST"
+            $ forM_
+                [ "UPDATE t SET v=v+1 WHERE id=1 RETURNING id;"
+                , "UPDATE t AS x SET x.v=x.v+1 ORDER BY x.id LIMIT 1 RETURNING x.v;"
+                , "UPDATE (t) SET v=v+1 RETURNING *;"
+                , "UPDATE t SET v=v+1 RETURNING OLD_VALUE(v);"
+                , "UPDATE t SET v=v+1 RETURNING (SELECT MAX(v) FROM u);"
+                ]
+            $ \sql -> do
+                u <- update mariadbProfile sql
+                assertEqual "RETURNING item" 1 (length (updateReturning u))
+        , testCase "MariaDB rejects multi-table UPDATE RETURNING and MySQL rejects any UPDATE RETURNING"
+            $ forM_
+                [ (mariadbProfile, "UPDATE t JOIN u USING(id) SET t.v=1 RETURNING t.id;")
+                , (mariadbProfile, "UPDATE t,u SET t.v=1 WHERE t.id=u.id RETURNING t.id;")
+                , (mysqlProfile, "UPDATE t SET v=1 RETURNING id;")
+                ]
+            $ \(profile, sql) ->
+                case parseScript profile sql of
+                    Left err -> assertEqual "unsupported returning" ParseUnsupported (parseErrorKind err)
+                    Right parsed -> assertFailure ("unexpected UPDATE RETURNING: " <> show parsed)
         ]
     where
         cases =

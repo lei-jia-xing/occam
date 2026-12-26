@@ -67,6 +67,7 @@ mariadbGrammar =
         , gramDml =
             (gramDml mysqlFamilyGrammar)
                 { dmlReturning = Native
+                , dmlUpdateReturning = Native
                 , dmlMariaDBDeleteHistory = Native
                 , dmlMultiTableUpdateOrderLimit = Native
                 , dmlLimitStyle = DmlLimitMariaDBCount

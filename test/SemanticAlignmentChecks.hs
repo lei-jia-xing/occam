@@ -118,6 +118,7 @@ tests =
         , postgresRowsFromModelTests
         , postgresLateralSourceModelTests
         , mariadbCycleRestrictModelTests
+        , mariadbUpdateReturningModelTests
         , mariaSystemTimeModelTests
         , mariaDeleteHistoryModelTests
         , statementHistoryTests
@@ -8921,6 +8922,32 @@ mariaSystemTimeModelTests =
             , "CREATE TABLE noise(x INT);"
             ]
         readShape facts = [(nameText (nameRefName (readSource r)), readMode r, readColumns r) | ReadOp r <- factOps facts]
+
+mariadbUpdateReturningModelTests :: TestTree
+mariadbUpdateReturningModelTests =
+    testCase "MariaDB UPDATE RETURNING preserves observed writes without a global fence"
+        $ forM_
+            [ ("UPDATE t SET v=v+1 WHERE id=1 RETURNING note;", True)
+            , ("UPDATE t SET v=v+1 WHERE id=1 RETURNING *;", True)
+            , ("UPDATE t SET v=v+1 WHERE id=1 RETURNING t.*;", True)
+            , ("UPDATE t AS x SET x.v=x.v+1 WHERE x.id=1 RETURNING x.*;", True)
+            , ("UPDATE t SET v=v+1 WHERE id=1 RETURNING v;", False)
+            ]
+        $ \(stmt, observesNote) -> do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE noise(x INT);"
+                        , "CREATE TABLE t(id INT PRIMARY KEY,v INT,note INT);"
+                        , "INSERT INTO t VALUES(1,10,101);"
+                        , "UPDATE t SET note=900 WHERE id=1;"
+                        , stmt
+                        ]
+            (_, graph, deps, _) <- parseAndSlice MariaDB sql 5
+            assertBool "not a global fence" (not (graphHasGlobalBarrier graph))
+            assertEqual
+                (BSC.unpack stmt)
+                (if observesNote then [2, 3, 4, 5] else [2, 3, 5])
+                (IntSet.toList deps)
 
 mariadbCycleRestrictModelTests :: TestTree
 mariadbCycleRestrictModelTests =
