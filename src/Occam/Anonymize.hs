@@ -463,6 +463,13 @@ alterStoredValueExpressions = \case
 fixedPivotExpressions :: AST.FixedPivotSpec -> [Located AST.Expr]
 fixedPivotExpressions spec = AST.fixedPivotAggregate spec : map fst (AST.fixedPivotEntries spec)
 
+-- | Traverse the parsed macro defaults and body without guessing identifier bindings.
+walkMacroValues ::
+    (Applicative m) => (Located AST.Expr -> m ()) -> (AST.Query -> m ()) -> AST.CreateMacro -> m ()
+walkMacroValues visitExpr visitQuery macro =
+    traverse_ (traverse_ visitExpr . AST.macroParamDefault . locValue) (AST.createMacroParams macro)
+        *> either (visitQuery . locValue) visitExpr (AST.createMacroBody macro)
+
 collectTypeNameSpans :: [AST.Statement] -> [ByteSpan]
 collectTypeNameSpans stmts = execState (traverse_ walkStmt stmts) []
     where
@@ -532,6 +539,7 @@ collectTypeNameSpans stmts = execState (traverse_ walkStmt stmts) []
                 AST.CreateIndexObject ci -> do
                     traverse_ (walkExprT . AST.indexKeyExpr . locValue) (AST.createIndexKeys ci)
                     traverse_ walkExprT (AST.createIndexWhere ci)
+                AST.CreateMacroObject macro -> walkMacroValues walkExprT walkQuery macro
                 AST.CreateDomainObject dm -> do
                     record (locSpan (AST.createDomainType dm))
                     traverse_ walkExprT (AST.createDomainDefault dm)
@@ -3115,6 +3123,7 @@ collectLitStmt skipPositions p = \case
             traverse_ (litExpr skipPositions p) (AST.createPolicyUsing pol)
             traverse_ (litExpr skipPositions p) (AST.createPolicyWithCheck pol)
         AST.CreateTriggerObject tr -> traverse_ (litExpr skipPositions p) (AST.createTriggerWhen tr)
+        AST.CreateMacroObject macro -> walkMacroValues (litExpr skipPositions p) (litQuery skipPositions p) macro
         AST.CreateDomainObject dm -> do
             traverse_ (litExpr skipPositions p) (AST.createDomainDefault dm)
             traverse_ (litExpr skipPositions p) (AST.createDomainChecks dm)
