@@ -44,7 +44,7 @@ import Data.IntSet qualified as IntSet
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Word (Word64, Word8)
+import Data.Word (Word64)
 import Foreign (
     Ptr,
     alloca,
@@ -122,7 +122,11 @@ readColumnValue api stmtPtr col = do
                 if ptr == nullPtr || len <= 0
                     then pure BS.empty
                     else BS.packCStringLen (castPtr ptr, len)
-            pure (String (TE.decodeUtf8Lenient bytes))
+            -- SQLite permits arbitrary bytes in TEXT. The native matcher
+            -- compares them byte-for-byte, separately from BLOB values.
+            pure $ case TE.decodeUtf8' bytes of
+                Right value -> String value
+                Left _ -> object ["text_bytes" .= BS.unpack bytes]
         4 -> do
             ptr <- apiColumnBlob api stmtPtr col
             len <- fromIntegral <$> apiColumnBytes api stmtPtr col
@@ -401,7 +405,9 @@ readSqliteResultSet api db stmt@(SqliteStatement stmtPtr) = do
         cName <- apiColumnName api stmtPtr i
         if cName == nullPtr
             then fail "SQLite omitted a result column name"
-            else TE.decodeUtf8Lenient <$> BSC.packCString cName
+            else do
+                bytes <- BSC.packCString cName
+                either (const (fail "Invalid UTF-8 in SQLite result column name")) pure (TE.decodeUtf8' bytes)
     rows <- stepAll api db stmt count
     pure (ResultSet names [] rows)
 
@@ -429,9 +435,7 @@ encodeSqliteExpected (ResultSet cols _ rows) = do
             | length row /= expectedCols = Nothing
             | otherwise = mconcat <$> mapM encodeVal row
         encodeVal Null = Just (BB.word8 5)
-        encodeVal (String t) =
-            let bs = TE.encodeUtf8 t
-             in Just (BB.word8 3 <> BB.word32LE (fromIntegral (BS.length bs)) <> BB.byteString bs)
+        encodeVal (String t) = Just (encodeBytes 3 (TE.encodeUtf8 t))
         encodeVal v@(Number _) = case fromJSON v of
             Success (n :: Int64) -> Just (BB.word8 1 <> BB.int64LE n)
             Error _ -> Nothing
@@ -440,11 +444,11 @@ encodeSqliteExpected (ResultSet cols _ rows) = do
             , Just fv <- KM.lookup "float64_bits" o = case fromJSON fv of
                 Success (bits :: Word64) -> Just (BB.word8 2 <> BB.word64LE bits)
                 Error _ -> Nothing
-            | KM.size o == 1
-            , Just bv <- KM.lookup "blob" o = case fromJSON bv of
-                Success (bytes :: [Word8]) ->
-                    let bs = BS.pack bytes
-                     in Just (BB.word8 4 <> BB.word32LE (fromIntegral (BS.length bs)) <> BB.byteString bs)
-                Error _ -> Nothing
+            | KM.size o == 1, Just raw <- KM.lookup "text_bytes" o = encodeRaw 3 raw
+            | KM.size o == 1, Just raw <- KM.lookup "blob" o = encodeRaw 4 raw
             | otherwise = Nothing
         encodeVal _ = Nothing
+        encodeRaw tag raw = case fromJSON raw of
+            Success bytes -> Just (encodeBytes tag (BS.pack bytes))
+            Error _ -> Nothing
+        encodeBytes tag bs = BB.word8 tag <> BB.word32LE (fromIntegral (BS.length bs)) <> BB.byteString bs

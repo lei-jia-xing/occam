@@ -184,8 +184,11 @@ cabal install exe:occam
 stack install
 ```
 
-See [stack.yaml](stack.yaml) for the resolver. For DuckDB result preservation,
-make `libduckdb` available on the library path or set `OCCAM_DUCKDB_LIB`.
+See [stack.yaml](stack.yaml) for the resolver.
+For result preservation, make the corresponding shared library available
+on the library path or set `OCCAM_SQLITE_LIB` or `OCCAM_DUCKDB_LIB` to the
+library file. On Linux, SQLite discovery also checks `../lib/libsqlite3.so`
+relative to the directory of `sqlite3` on `PATH`.
 Use `make install-completions` or `occam --completion bash|zsh|fish` for shells.
 
 ## Develop and verify

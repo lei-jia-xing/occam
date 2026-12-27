@@ -276,6 +276,7 @@ library occam-oracle
     Occam.Oracle.Sqlite.Match
     Occam.Oracle.Sqlite.Result
 
+  other-modules: Occam.Oracle.Interrupt
   build-depends:
     occam,
     safe-exceptions >=0.1 && <0.2,
