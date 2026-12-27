@@ -68,7 +68,7 @@ factOp fact =
                     , tableTemporary = False
                     , tableRollbackPolicy = Just RollbackDefinitionAndRows
                     , tableColumns =
-                        [ColumnDef (Ident "id") False NoColumnDefault False [] [] []]
+                        [ColumnDef (Ident "id") False NoColumnDefault False [] []]
                     , tableConstraints = []
                     , tableSources = []
                     , tableFromQuery = False

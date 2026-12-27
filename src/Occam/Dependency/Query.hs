@@ -84,6 +84,7 @@ module Occam.Dependency.Query (
     relationWriteDeps,
     relationAllDeps,
     allForeignKeys,
+    lookupForeignKey,
     foreignKeyParentKeys,
     detachedKeyDeps,
     detachedRelationDeps,
@@ -151,6 +152,7 @@ import Occam.Dependency.Enforcement (
     detachedRelationDeps,
     foreignKeyParentKeys,
     hasUnresolvedForeignKeyDefinition,
+    lookupForeignKey,
     recordForeignKeyRemovals,
     referencedParentColumns,
  )
@@ -175,7 +177,6 @@ import Occam.Dependency.Resolve (
  )
 import Occam.Dependency.State (
     Catalog (..),
-    ConstraintIdentity (..),
     ConstraintKey (..),
     ConstraintState (..),
     DefaultSequenceBinding (..),
@@ -879,7 +880,7 @@ duckDBHasOwnedForeignKeyColumn session catalog key column
     where
         self = BoundParent (NameRef (relationKeyName key) (relationKeyTemp key))
         usesColumn constraintKey
-            | Just (state, fk) <- Map.lookup constraintKey (catalogForeignKeys catalog)
+            | Just (state, fk) <- lookupForeignKey catalog constraintKey
             , constraintStateTable state == key
             , Just _ <- constraintDefinition state =
                 column `elem` foreignKeyChildColumns fk
@@ -2022,34 +2023,23 @@ installConstraints ::
     Catalog ->
     (Catalog, Set ConstraintKey)
 installConstraints session sid key constraints catalog =
-    let (catalog', keys, _) =
-            foldl' install (catalog, Set.empty, catalogNextUnnamedConstraint catalog) constraints
-     in (catalog', keys)
+    foldl' install (catalog, Set.empty) constraints
     where
-        install (current, keys, next) constraint =
+        install (current, keys) constraint =
             let resolved = bindParent current (resolveUsingIndex session current key constraint)
-                (identity, next') =
-                    case constraintNameIdent resolved of
-                        Just name | not (sqliteCheck resolved) -> (NamedConstraint name, next)
-                        _ -> (UnnamedConstraint sid next, next + 1)
-                constraintKey = ConstraintKey key identity
+                serial = catalogNextConstraint current
+                constraintKey = ConstraintKey serial
                 state = ConstraintState key (Just sid) resolved Nothing
-                fks' = case resolved of
-                    ForeignKeyConstraint fk -> Map.insert constraintKey (state, fk) (catalogForeignKeys current)
-                    _ -> catalogForeignKeys current
+                fks = case resolved of
+                    ForeignKeyConstraint {} -> Set.insert constraintKey (catalogForeignKeyIds current)
+                    _ -> catalogForeignKeyIds current
              in ( current
                     { catalogConstraints = Map.insert constraintKey state (catalogConstraints current)
-                    , catalogForeignKeys = fks'
-                    , catalogNextUnnamedConstraint = next'
+                    , catalogForeignKeyIds = fks
+                    , catalogNextConstraint = serial + 1
                     }
                 , Set.insert constraintKey keys
-                , next'
                 )
-
-        -- SQLite CHECK names need not be unique. ALTER CONSTRAINT is not
-        -- modeled; retain declared names without conflating owners.
-        sqliteCheck CheckConstraint {} = sessDefaultRelationSchema session == Just SQLiteMain
-        sqliteCheck _ = False
 
         bindParent current (ForeignKeyConstraint fk)
             | foreignKeyParentBinding fk == BindParentAtDefinition =

@@ -570,7 +570,7 @@ restoreCatalog sid snapshot current =
     let rels = restoreRelationMap sid (catalogRelations snapshot) (catalogRelations current)
         constraints = restoreConstraintMap sid snapshot current
         fks
-            | Map.null (catalogForeignKeys snapshot) && Map.null (catalogForeignKeys current) = Map.empty
+            | Set.null (catalogForeignKeyIds snapshot) && Set.null (catalogForeignKeyIds current) = Set.empty
             | otherwise = rebuildForeignKeys constraints
         children
             | Set.null (catalogChildRelations snapshot) && Set.null (catalogChildRelations current) = Set.empty
@@ -620,7 +620,7 @@ restoreCatalog sid snapshot current =
               -- Tokens for discarded definitions cannot bind a new column.
               catalogOwnedSequenceWrites = catalogOwnedSequenceWrites current
             , catalogConstraints = constraints
-            , catalogForeignKeys = fks
+            , catalogForeignKeyIds = fks
             , catalogChildRelations = children
             , catalogTypes =
                 restoreTypeMap sid (catalogTypes snapshot) (catalogTypes current)
@@ -646,10 +646,10 @@ restoreCatalog sid snapshot current =
             , catalogSequenceDefaultReleases = catalogSequenceDefaultReleases snapshot
             , catalogSqliteHeaders =
                 restoreDefinitionMap sid (catalogSqliteHeaders snapshot) (catalogSqliteHeaders current)
-            , catalogNextUnnamedConstraint =
+            , catalogNextConstraint =
                 max
-                    (catalogNextUnnamedConstraint snapshot)
-                    (catalogNextUnnamedConstraint current)
+                    (catalogNextConstraint snapshot)
+                    (catalogNextConstraint current)
             }
 
 -- | Policy for rolling back a catalog map to a previous snapshot.

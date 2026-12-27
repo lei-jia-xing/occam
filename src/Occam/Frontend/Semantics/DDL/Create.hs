@@ -285,10 +285,10 @@ constraintFromTable ctx = \case
 columnDefinition :: AnalysisContext -> AST.ColumnDef -> (Core.ColumnDef, [Core.Constraint])
 columnDefinition ctx col =
     let colName = canonicalIdent ctx IdentColumn (locValue (AST.columnName col))
-        (notNull, defaultKind, generated, refs, cons) =
+        (notNull, defaultKind, generated, cons) =
             Foldable.foldl'
                 (step colName Nothing)
-                (False, typeDefault, False, [], [])
+                (False, typeDefault, False, [])
                 (AST.columnConstraints col)
      in ( Core.ColumnDef
             { Core.columnName = colName
@@ -296,7 +296,6 @@ columnDefinition ctx col =
             , Core.columnDefault = defaultKind
             , Core.columnGenerated = generated
             , Core.columnValueInputs = valueInputs
-            , Core.columnReferences = reverse refs
             , Core.columnStorageFeatures = storageFeatures ++ automaticUpdate
             }
         , reverse cons
@@ -353,7 +352,7 @@ columnDefinition ctx col =
         stored timing expr = case storedColumnReads ctx expr of
             effects | not (Set.null effects) -> Core.StoredReadDefault timing effects
             _ -> Core.ValueDefault
-        step colName mConstraintName acc@(nn, hd, gen, refs, cons) (L _ cc) = case cc of
+        step colName mConstraintName acc@(nn, hd, gen, cons) (L _ cc) = case cc of
             AST.ColumnConstraintNamed (L _ namePart) inner ->
                 step colName (Just (canonicalIdent ctx IdentOther namePart)) acc (L (ByteSpan 0 0) inner)
             AST.ColumnConstraintOnConflict inner (L _ action) ->
@@ -367,54 +366,52 @@ columnDefinition ctx col =
                         AST.ColumnConstraintNotNull -> [Core.SkipNull | action == AST.ColumnConflictIgnore]
                         _ -> []
                     rules = map (Core.ColumnConflictConstraint colName) effects
-                 in step colName mConstraintName (nn, hd, gen, refs, rules ++ cons) (L (ByteSpan 0 0) inner)
-            AST.ColumnConstraintNotNull -> (True, hd, gen, refs, cons)
+                 in step colName mConstraintName (nn, hd, gen, rules ++ cons) (L (ByteSpan 0 0) inner)
+            AST.ColumnConstraintNotNull -> (True, hd, gen, cons)
             AST.ColumnConstraintAutoIncrement
-                | ctxDialect ctx `elem` [MySQL, MariaDB] -> (nn, Core.AutoIncrementDefault, gen, refs, cons)
+                | ctxDialect ctx `elem` [MySQL, MariaDB] -> (nn, Core.AutoIncrementDefault, gen, cons)
             AST.ColumnConstraintDefault arg@(L _ expr)
                 | ctxDialect ctx == DuckDB
                 , Just (SeqWrite ref) <- sequenceExprEffect ctx expr ->
-                    (nn, Core.BoundSequenceDefault ref, gen, refs, cons)
+                    (nn, Core.BoundSequenceDefault ref, gen, cons)
                 | ctxDialect ctx == MariaDB
                 , Just (SeqMariaNext ref) <- sequenceExprEffect ctx expr ->
-                    (nn, Core.LateMariaSequenceDefault ref, gen, refs, cons)
+                    (nn, Core.LateMariaSequenceDefault ref, gen, cons)
                 | Just (timing, ref) <- pgDefaultSequence ctx expr ->
-                    (nn, Core.PgSequenceDefault timing ref, gen, refs, cons)
-                | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, refs, cons)
+                    (nn, Core.PgSequenceDefault timing ref, gen, cons)
+                | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, cons)
                 | let effects = storedColumnReads ctx arg
                 , not (Set.null effects) ->
-                    (nn, Core.StoredReadDefault Core.OnInsert effects, gen, refs, cons)
+                    (nn, Core.StoredReadDefault Core.OnInsert effects, gen, cons)
                 | hd == Core.AutoIncrementDefault -> acc
-                | otherwise -> (nn, Core.ValueDefault, gen, refs, cons)
+                | otherwise -> (nn, Core.ValueDefault, gen, cons)
             AST.ColumnConstraintGenerated _ expr
-                | ctxDialect ctx == DuckDB -> (nn, stored Core.OnRead expr, True, refs, cons)
-                | otherwise -> (nn, Core.ValueDefault, True, refs, cons)
-            AST.ColumnConstraintGeneratedRow _ -> (nn, Core.ValueDefault, True, refs, cons)
-            AST.ColumnConstraintIdentity _ _ -> (nn, identityDefault, True, refs, cons)
-            AST.ColumnConstraintEphemeral mDef -> (nn, if isJust mDef then Core.ValueDefault else hd, gen, refs, cons)
-            AST.ColumnConstraintMaterialized expr -> (nn, stored Core.OnInsert expr, True, refs, cons)
-            AST.ColumnConstraintAlias expr -> (nn, stored Core.OnRead expr, True, refs, cons)
+                | ctxDialect ctx == DuckDB -> (nn, stored Core.OnRead expr, True, cons)
+                | otherwise -> (nn, Core.ValueDefault, True, cons)
+            AST.ColumnConstraintGeneratedRow _ -> (nn, Core.ValueDefault, True, cons)
+            AST.ColumnConstraintIdentity _ _ -> (nn, identityDefault, True, cons)
+            AST.ColumnConstraintEphemeral mDef -> (nn, if isJust mDef then Core.ValueDefault else hd, gen, cons)
+            AST.ColumnConstraintMaterialized expr -> (nn, stored Core.OnInsert expr, True, cons)
+            AST.ColumnConstraintAlias expr -> (nn, stored Core.OnRead expr, True, cons)
             AST.ColumnConstraintPrimaryKey _ ->
                 ( nn || ctxDialect ctx /= SQLite
                 , hd
                 , gen
-                , refs
                 , Core.PrimaryKeyConstraint mConstraintName [colName] : cons
                 )
             AST.ColumnConstraintKey ->
-                (True, hd, gen, refs, Core.PrimaryKeyConstraint mConstraintName [colName] : cons)
+                (True, hd, gen, Core.PrimaryKeyConstraint mConstraintName [colName] : cons)
             AST.ColumnConstraintUnique ->
-                (nn, hd, gen, refs, Core.UniqueConstraint mConstraintName [colName] : cons)
+                (nn, hd, gen, Core.UniqueConstraint mConstraintName [colName] : cons)
             AST.ColumnConstraintReferences (L _ fkRef) ->
                 maybe
                     acc
-                    (\fk -> (nn, hd, gen, fk {Core.foreignKeyName = mConstraintName} : refs, cons))
+                    (\fk -> (nn, hd, gen, Core.ForeignKeyConstraint fk {Core.foreignKeyName = mConstraintName} : cons))
                     (foreignKey ctx fkRef [colName])
             AST.ColumnConstraintCheck locatedExpr@(L _ expr) ->
                 ( nn
                 , hd
                 , gen
-                , refs
                 , Core.CheckConstraint
                     mConstraintName
                     (exprColumns ctx expr)
@@ -497,7 +494,7 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
         ctasColumns query =
             let peerFeatures = materializedOutputPeerFeatures ctx query
                 names = maybe [] (catalogResultNames ctx) (queryOutputColumns ctx query)
-             in [ Core.ColumnDef name False Core.NoColumnDefault False [] [] (fromMaybe [] (lookup name peerFeatures))
+             in [ Core.ColumnDef name False Core.NoColumnDefault False [] (fromMaybe [] (lookup name peerFeatures))
                 | name <- names
                 ]
         markNotNull required col
@@ -1036,10 +1033,6 @@ tableForeignKeyReads tbl =
     [ Core.ReadFact (Core.foreignKeyParent fk) Core.ReadSchema (Core.foreignKeyParentColumns fk) False
     | Core.ForeignKeyConstraint fk <- Core.tableConstraints tbl
     ]
-        ++ [ Core.ReadFact (Core.foreignKeyParent fk) Core.ReadSchema (Core.foreignKeyParentColumns fk) False
-           | col <- Core.tableColumns tbl
-           , fk <- Core.columnReferences col
-           ]
 
 -- | Extract view definition/read facts, output lineage, and opaque-body barriers.
 createViewFacts ::

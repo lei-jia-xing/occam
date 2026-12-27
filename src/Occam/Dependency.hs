@@ -43,7 +43,7 @@ import Occam.Core.Schema (
     AlterTable (..),
     ColumnAddition (..),
     ColumnAlteration (..),
-    ColumnDef (columnName, columnReferences, columnValueInputs),
+    ColumnDef (columnName, columnValueInputs),
     ColumnDrop (..),
     ColumnNullabilityChange (SetColumnNotNull),
     ConflictAction (ConflictExplicitRollback),
@@ -70,7 +70,6 @@ import Occam.Core.Schema (
     SqliteTableStorage (sqliteStorageRowLayout),
     StatisticsDef (statsColumns, statsTable),
     TableDef (
-        tableColumns,
         tableConstraints,
         tableInheritParents,
         tableLike,
@@ -103,6 +102,7 @@ import Occam.Core.Semantics (
     emptySemanticFacts,
     possibleSqliteRollbackBarrier,
     postgresHistoryColumns,
+    routineEffectsBarrier,
  )
 import Occam.Core.Types (Statement (..), StatementId (..))
 import Occam.Dependency.Alter (
@@ -139,7 +139,12 @@ import Occam.Dependency.Define (
  )
 import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.DuckMacro (defineMacro, dropMacro)
-import Occam.Dependency.Enforcement (foreignKeyParentKeys, referencedParentColumns)
+import Occam.Dependency.Enforcement (
+    allForeignKeys,
+    foreignKeyParentKeys,
+    lookupForeignKey,
+    referencedParentColumns,
+ )
 import Occam.Dependency.Query (
     childrenOf,
     constraintColumnsOf,
@@ -174,8 +179,7 @@ import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (..),
-    ConstraintIdentity (..),
-    ConstraintKey (..),
+    ConstraintState (constraintStateTable),
     DefaultSequenceBinding (EarlyPgSequenceOrigin),
     DefinitionState (..),
     DomainState (..),
@@ -1411,9 +1415,7 @@ collectDroppedObjectRefs session catalog facts
                         RelationKey
                             (tableTemporary td)
                             (qualifyRelationDefinitionName session (tableName td) (tableTemporary td))
-                , fk <-
-                    [fk' | ForeignKeyConstraint fk' <- tableConstraints td]
-                        ++ concatMap columnReferences (tableColumns td)
+                , ForeignKeyConstraint fk <- tableConstraints td
                 , resolveRelationKeys session catalog (foreignKeyParent fk) == [selfKey]
                 ]
         stmtRenamedCols =
@@ -1501,7 +1503,6 @@ collectDroppedObjectRefs session catalog facts
                         resolveRelationKeys session catalog (foreignKeyParent fk) == [selfKey]
                     fks =
                         [fk | ForeignKeyConstraint fk <- tableConstraints td, not (isSelfForeignKey fk)]
-                            ++ concatMap (filter (not . isSelfForeignKey) . columnReferences) (tableColumns td)
                     hits =
                         foldMap (checkRel . readSource) (tableSources td)
                             `Set.union` maybe Set.empty checkRel (tablePartitionParent td)
@@ -1590,9 +1591,7 @@ collectDroppedObjectRefs session catalog facts
             AddColumn addition ->
                 let colDef = columnAdditionDefinition addition
                     inputs = filter (`Set.notMember` addedCols) (columnValueInputs colDef)
-                    fks =
-                        columnReferences colDef
-                            ++ [fk | ForeignKeyConstraint fk <- columnAdditionConstraints addition]
+                    fks = [fk | ForeignKeyConstraint fk <- columnAdditionConstraints addition]
                     hits = checkRelCols target inputs `Set.union` foldMap checkForeignKey fks
                  in (hitsAcc `Set.union` hits, Set.insert (columnName colDef) addedCols)
             DropColumn cd
@@ -1643,9 +1642,9 @@ collectLiveDependents session catalog ops =
             _ -> DepTable
 
         fkChildTables key =
-            [ constraintKeyTable ck
-            | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
-            , let owner = constraintKeyTable ck
+            [ owner
+            | (_, fkState, fk) <- allForeignKeys catalog
+            , let owner = constraintStateTable fkState
             , owner /= key
             , key `elem` foreignKeyParentKeys session catalog owner fk
             ]
@@ -1686,9 +1685,9 @@ collectLiveDependents session catalog ops =
                             | not (sessForeignKeyChecks session) = Set.empty
                             | behavior == TruncateRestrict =
                                 Set.fromList
-                                    [ LiveDependent DepForeignKey (fkDisplayName ck fk)
-                                    | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
-                                    , let owner = constraintKeyTable ck
+                                    [ LiveDependent DepForeignKey (fkDisplayName fkState fk)
+                                    | (_, fkState, fk) <- allForeignKeys catalog
+                                    , let owner = constraintStateTable fkState
                                     , Set.notMember owner allTruncatedWithChildren
                                     , let parentKeys = Set.fromList (foreignKeyParentKeys session catalog owner fk)
                                     , not (Set.disjoint parentKeys effectiveTargets)
@@ -1788,12 +1787,12 @@ collectLiveDependents session catalog ops =
                         | sessDefaultRelationSchema session == Just PostgreSQLPublic =
                             let fkDeps' =
                                     Set.fromList
-                                        [ LiveDependent DepForeignKey (fkDisplayName ck fk)
+                                        [ LiveDependent DepForeignKey (fkDisplayName fkState fk)
                                         | key <- Set.toList targets
                                         , Just relation <- [lookupRelation catalog key]
                                         , DropConstraint name _ _ <- changes
                                         , ck <- dceDependentConstraints (dropConstraintEffects session catalog key relation name)
-                                        , Just (_, fk) <- [Map.lookup ck (catalogForeignKeys catalog)]
+                                        , Just (fkState, fk) <- [lookupForeignKey catalog ck]
                                         ]
                                 partConstraintDeps =
                                     if any isDropConstraint changes
@@ -1892,9 +1891,9 @@ collectLiveDependents session catalog ops =
 
         fkDepsExcluding targetKeys excluded mCols =
             Set.fromList
-                [ LiveDependent DepForeignKey (fkDisplayName ck fk)
-                | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
-                , let owner = constraintKeyTable ck
+                [ LiveDependent DepForeignKey (fkDisplayName fkState fk)
+                | (_, fkState, fk) <- allForeignKeys catalog
+                , let owner = constraintStateTable fkState
                 , let parentKeys = Set.fromList (foreignKeyParentKeys session catalog owner fk)
                 , let ownerAffected = Set.member owner excluded
                       affectedParents = Set.intersection parentKeys targetKeys
@@ -1907,13 +1906,11 @@ collectLiveDependents session catalog ops =
 
         matchesColumns cols fkCols = null fkCols || any (`Set.member` cols) fkCols
 
-        fkDisplayName ck fk =
-            let ownerParts = nameParts (relationKeyName (constraintKeyTable ck))
+        fkDisplayName fkState fk =
+            let owner = relationKeyName (constraintStateTable fkState)
              in case foreignKeyName fk of
-                    Just fkIdent -> Name (ownerParts ++ [fkIdent])
-                    Nothing -> case constraintKeyIdentity ck of
-                        NamedConstraint cIdent -> Name (ownerParts ++ [cIdent])
-                        UnnamedConstraint _ _ -> relationKeyName (constraintKeyTable ck)
+                    Just fkIdent -> Name (nameParts owner ++ [fkIdent])
+                    Nothing -> owner
 
         indexDeps targetKeys mCols =
             Set.fromList

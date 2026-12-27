@@ -1929,7 +1929,7 @@ applyForeignKeys sid key kind columns = do
     eval <- get
     let catalog = evalCatalog eval
         noReferences =
-            Map.null (catalogForeignKeys catalog)
+            Set.null (catalogForeignKeyIds catalog)
                 && maybe True (Map.null . relDetachedForeignKeys) (lookupRelation catalog key)
     if not (sessForeignKeyChecks (evalSession eval)) || noReferences
         then pure ()

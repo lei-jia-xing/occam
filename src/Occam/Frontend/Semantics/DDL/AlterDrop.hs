@@ -328,7 +328,6 @@ addedColumnBindingOps _ = []
 unsupportedDuckAlterDeclaration :: Core.AlterChange -> Bool
 unsupportedDuckAlterDeclaration (Core.AddColumn addition) =
     Core.columnGenerated column
-        || not (null (Core.columnReferences column))
         || any unsupportedConstraint constraints
         || ( Core.columnAdditionIfNotExists addition
                 && (Core.columnNotNull column || any uniqueConstraint constraints)
@@ -336,6 +335,7 @@ unsupportedDuckAlterDeclaration (Core.AddColumn addition) =
     where
         column = Core.columnAdditionDefinition addition
         constraints = Core.columnAdditionConstraints addition
+        unsupportedConstraint Core.ForeignKeyConstraint {} = True
         unsupportedConstraint Core.PrimaryKeyConstraint {} = True
         unsupportedConstraint Core.CheckConstraint {} = True
         unsupportedConstraint _ = False

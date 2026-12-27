@@ -1044,7 +1044,7 @@ selectIntoDefinition ctx query sc
         (name, temporary) <- definitionName ctx declaredTemp targetName
         let cols = fromMaybe [] (selectOutputColumns ctx sc)
             colDefs =
-                [ Core.ColumnDef col False Core.NoColumnDefault False [] [] []
+                [ Core.ColumnDef col False Core.NoColumnDefault False [] []
                 | col <- cols
                 ]
             transactional = semTableTransactional (dialectSemantics (ctxProfile ctx)) temporary

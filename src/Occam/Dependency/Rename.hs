@@ -59,6 +59,7 @@ import Occam.Dependency.Barrier (relationTouchKeys, sequenceTouchKeys)
 import Occam.Dependency.Define (installInFreeSqliteSlot)
 import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
+    allForeignKeys,
     childrenOf,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
@@ -97,7 +98,6 @@ import Occam.Dependency.Resolve (
  )
 import Occam.Dependency.State (
     Catalog (..),
-    ConstraintKey (..),
     ConstraintState (..),
     Eval (..),
     IndexKey (..),
@@ -134,7 +134,6 @@ import Occam.Dependency.State (
     mutateResolved,
     nameLast,
     newRelation,
-    rebuildForeignKeys,
     recordRelationNameEvent,
     recordRemovedColumn,
     recordRemovedRelation,
@@ -614,22 +613,19 @@ renameRelationColumns from to sid relation =
 
 renameCatalogColumns ::
     StatementId -> SessionState -> Catalog -> Set.Set RelationKey -> (Ident -> Ident) -> Catalog
-renameCatalogColumns sid session currentCatalog group renameColumn
-    | Map.null (catalogForeignKeys catalog1) = catalog1
-    | otherwise = catalog1 {catalogForeignKeys = rebuildForeignKeys (catalogConstraints catalog1)}
+renameCatalogColumns sid session currentCatalog group renameColumn =
+    currentCatalog
+        { catalogConstraints = Map.map renameConstraint (catalogConstraints currentCatalog)
+        , catalogIndexes = Map.map renameIndex (catalogIndexes currentCatalog)
+        , catalogStatistics = Map.map renameStatistics (catalogStatistics currentCatalog)
+        , catalogTriggers =
+            rewriteTriggers sid (renameTriggerColumns session currentCatalog group renameColumn) currentCatalog
+        , catalogRelations =
+            Map.mapWithKey
+                (renameSourceReadColumns session currentCatalog group renameColumn)
+                (catalogRelations currentCatalog)
+        }
     where
-        catalog1 =
-            currentCatalog
-                { catalogConstraints = Map.map renameConstraint (catalogConstraints currentCatalog)
-                , catalogIndexes = Map.map renameIndex (catalogIndexes currentCatalog)
-                , catalogStatistics = Map.map renameStatistics (catalogStatistics currentCatalog)
-                , catalogTriggers =
-                    rewriteTriggers sid (renameTriggerColumns session currentCatalog group renameColumn) currentCatalog
-                , catalogRelations =
-                    Map.mapWithKey
-                        (renameSourceReadColumns session currentCatalog group renameColumn)
-                        (catalogRelations currentCatalog)
-                }
         renameConstraint state =
             renameForeignKeyParentColumn session currentCatalog group renameColumn childRenamed
             where
@@ -668,11 +664,12 @@ moveRelationObjects placement _sid _oldKey newKey relation catalog =
                 (moveRelationTrigger newKey)
                 (catalog1, Set.empty)
                 (Set.toList (relTriggers relation))
-        (catalog3, newConstraints) =
-            foldl'
-                (moveRelationConstraint newKey)
-                (catalog2, Set.empty)
-                (Set.toList (relConstraints relation))
+        catalog3 =
+            catalog2
+                { catalogConstraints = Set.foldl' moveOwner (catalogConstraints catalog2) (relConstraints relation)
+                }
+        moveOwner constraints key =
+            Map.adjust (\state -> state {constraintStateTable = newKey}) key constraints
         catalog4 =
             foldl'
                 (moveRelationStatistics newKey)
@@ -682,7 +679,6 @@ moveRelationObjects placement _sid _oldKey newKey relation catalog =
             relation
                 { relIndexes = newIndexes
                 , relTriggers = newTriggers
-                , relConstraints = newConstraints
                 }
 
 moveRelationStatistics :: RelationKey -> Catalog -> Name -> Catalog
@@ -742,28 +738,6 @@ moveRelationTrigger new (current, keys) triggerKey
         newTriggerKey = case triggerKey of
             NamedTriggerKey name -> NamedTriggerKey name
             TableTriggerKey _ ident -> TableTriggerKey new ident
-
-moveRelationConstraint ::
-    RelationKey ->
-    (Catalog, Set.Set ConstraintKey) ->
-    ConstraintKey ->
-    (Catalog, Set.Set ConstraintKey)
-moveRelationConstraint new (current, keys) constraintKey
-    | Just state <- Map.lookup constraintKey (catalogConstraints current) =
-        let newConstraintKey = ConstraintKey new (constraintKeyIdentity constraintKey)
-            state1 = state {constraintStateTable = new}
-            fks' = case constraintValue state1 of
-                ForeignKeyConstraint fk ->
-                    Map.insert newConstraintKey (state1, fk) (Map.delete constraintKey (catalogForeignKeys current))
-                _ -> catalogForeignKeys current
-            catalog' =
-                current
-                    { catalogConstraints =
-                        Map.insert newConstraintKey state1 (Map.delete constraintKey (catalogConstraints current))
-                    , catalogForeignKeys = fks'
-                    }
-         in (catalog', Set.insert newConstraintKey keys)
-    | otherwise = (current, keys)
 
 keepsViewNames :: SessionState -> RelationState -> Bool
 keepsViewNames session relation =
@@ -840,7 +814,7 @@ markSqliteForeignKeyRewrites sid session before parents column after
         children =
             Set.fromList
                 [ child
-                | (state, foreignKey) <- Map.elems (catalogForeignKeys before)
+                | (_, state, foreignKey) <- allForeignKeys before
                 , let child = constraintStateTable state
                 , any (`Set.member` parents) (foreignKeyParentKeys session before child foreignKey)
                 , maybe True (`elem` foreignKeyParentColumns foreignKey) column
@@ -859,13 +833,8 @@ updateForeignKeyParents ::
     Catalog ->
     Catalog
 updateForeignKeyParents session resolutionCatalog oldKey newKey catalog
-    | Map.null (catalogForeignKeys catalog) = catalog
-    | otherwise =
-        let constraints' = Map.map adjust (catalogConstraints catalog)
-         in catalog
-                { catalogConstraints = constraints'
-                , catalogForeignKeys = rebuildForeignKeys constraints'
-                }
+    | Set.null (catalogForeignKeyIds catalog) = catalog
+    | otherwise = catalog {catalogConstraints = Map.map adjust (catalogConstraints catalog)}
     where
         newRef = NameRef (relationKeyName newKey) (relationKeyTemp newKey)
         adjust state

@@ -345,7 +345,6 @@ data ColumnDef = ColumnDef
     {- ^ Local references in a generated expression or, on a nongenerated
     column, a row-dependent DEFAULT expression.
     -}
-    , columnReferences :: ![ForeignKey]
     , columnStorageFeatures :: ![ColumnStorageFeature]
     }
     deriving (Eq, Show)
@@ -399,6 +398,7 @@ data TableDef = TableDef
     -- ^ Nothing binds the MySQL-family session engine at CREATE time.
     , tableColumns :: ![ColumnDef]
     , tableConstraints :: ![Constraint]
+    -- ^ Table and inline constraints in declaration order, including foreign keys.
     , tableSources :: ![ReadFact]
     , tableFromQuery :: !Bool
     -- ^ CTAS or SELECT INTO may produce rows even without a FROM clause.

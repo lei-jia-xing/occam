@@ -22,7 +22,6 @@ module Occam.Dependency.State (
     SequenceKey (..),
     AllocationOwner (..),
     isTableCounter,
-    ConstraintIdentity (..),
     ConstraintKey (..),
     ObjectKey (..),
     BarrierKey (..),
@@ -140,7 +139,7 @@ module Occam.Dependency.State (
     nameSuffix,
     -- | Return the final identifier component, if present.
     nameLast,
-    -- | Rebuild the foreign-key lookup map from stored constraint states.
+    -- | Rebuild the foreign-key index from stored constraint states.
     rebuildForeignKeys,
     -- | Rebuild the set of relations that have partition or inheritance parents.
     rebuildChildRelations,
