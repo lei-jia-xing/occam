@@ -854,7 +854,9 @@ foldQueryExprs step q st0 =
             (AST.querySettings q)
     where
         foldWith w a =
-            foldl' (\acc (L _ cte) -> foldCteBody (locValue (AST.cteBody cte)) acc) a (AST.withCtes w)
+            foldl' (\acc (L _ item) -> foldWithItem item acc) a (AST.withItems w)
+        foldWithItem (AST.WithCte cte) a = foldCteBody (locValue (AST.cteBody cte)) a
+        foldWithItem (AST.WithScalar (L _ e) _) a = step e a
         foldCteBody (AST.CteQuery (L _ iq)) a = foldQueryExprs step iq a
         foldCteBody (AST.CteStatement _) a = a
         foldQueryBody body a = case body of

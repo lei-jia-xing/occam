@@ -331,7 +331,7 @@ cteMaterializationTests =
             stmt <- parseSingle profile (statement hint)
             case locValue stmt of
                 StatementQuery (L _ q) -> case queryWith q of
-                    Just (L _ (WithClause False [L _ cte])) ->
+                    Just (L _ (WithClause False [L _ (WithCte cte)])) ->
                         assertEqual "CTE hint AST" expected (cteMaterialized cte)
                     other -> assertFailure (show other)
                 other -> assertFailure (show other)
@@ -1449,6 +1449,82 @@ sqliteAlterTableTests =
                 assertEqual "error kind" kind (parseErrorKind err)
                 assertSlice sql (parseErrorSpan err) token
             Right parsed -> assertFailure ("unexpected ALTER: " <> show parsed)
+
+clickhouseScalarWithTests :: TestTree
+clickhouseScalarWithTests =
+    testGroup
+        "ClickHouse scalar WITH expressions"
+        [ testCase "accepts all three issue #723 forms with typed WithScalar / WithCte items" $ do
+            let case1 = "WITH 2 AS n SELECT n+1;"
+                case2 = "WITH a+1 AS k SELECT sum(k) FROM t;"
+                case3 = "WITH 2 AS n, q AS (SELECT n+1 AS k) SELECT k FROM q;"
+            parseSingle clickhouseProfile case1 >>= \stmt -> case locValue stmt of
+                StatementQuery (L _ q) -> case queryWith q of
+                    Just (L _ wc@(WithClause False [L _ (WithScalar expr alias)])) -> do
+                        assertEqual "withCtes excludes scalar item" [] (withCtes wc)
+                        assertSlice case1 (locSpan expr) "2"
+                        assertSlice case1 (locSpan alias) "n"
+                    other -> assertFailure ("expected single WithScalar, got " <> show other)
+                other -> assertFailure ("expected Query, got " <> show other)
+            parseSingle clickhouseProfile case2 >>= \stmt -> case locValue stmt of
+                StatementQuery (L _ q) -> case queryWith q of
+                    Just (L _ wc@(WithClause False [L _ (WithScalar expr alias)])) -> do
+                        assertEqual "withCtes excludes scalar item" [] (withCtes wc)
+                        assertSlice case2 (locSpan expr) "a+1"
+                        assertSlice case2 (locSpan alias) "k"
+                    other -> assertFailure ("expected single WithScalar, got " <> show other)
+                other -> assertFailure ("expected Query, got " <> show other)
+            parseSingle clickhouseProfile case3 >>= \stmt -> case locValue stmt of
+                StatementQuery (L _ q) -> case queryWith q of
+                    Just (L _ wc@(WithClause False [L _ (WithScalar expr alias), L _ (WithCte cte)])) -> do
+                        assertEqual "withCtes returns only relation CTE" 1 (length (withCtes wc))
+                        assertSlice case3 (locSpan expr) "2"
+                        assertSlice case3 (locSpan alias) "n"
+                        assertSlice case3 (locSpan (cteName cte)) "q"
+                    other -> assertFailure ("expected WithScalar then WithCte, got " <> show other)
+                other -> assertFailure ("expected Query, got " <> show other)
+        , testCase "disambiguates scalar expressions from relation CTEs in ClickHouse" $ do
+            forM_
+                [ "WITH sum(a) AS k SELECT k FROM t;"
+                , "WITH a AS b SELECT b FROM t;"
+                , "WITH (SELECT max(a) FROM t) AS m SELECT m + 1;"
+                , "WITH x -> x * 2 AS f SELECT f(3);"
+                , "WITH 2 AS \"n\" SELECT \"n\" + 1;"
+                ]
+                $ \sql ->
+                    parseSingle clickhouseProfile sql >>= \stmt -> case locValue stmt of
+                        StatementQuery (L _ q) -> case queryWith q of
+                            Just (L _ wc) -> do
+                                assertEqual (BSC.unpack sql) 1 (length (withItems wc))
+                                assertEqual ("not a CTE: " <> BSC.unpack sql) [] (withCtes wc)
+                            Nothing -> assertFailure ("expected WITH clause for " <> BSC.unpack sql)
+                        other -> assertFailure ("expected Query, got " <> show other)
+            forM_
+                [ "WITH q(x) AS (SELECT 1) SELECT x FROM q;"
+                , "WITH q AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM q;"
+                , "WITH \"q\" AS (SELECT 1 AS x) SELECT x FROM \"q\";"
+                ]
+                $ \sql ->
+                    parseSingle clickhouseProfile sql >>= \stmt -> case locValue stmt of
+                        StatementQuery (L _ q) -> case queryWith q of
+                            Just (L _ wc) ->
+                                assertEqual ("should parse as CTE: " <> BSC.unpack sql) 1 (length (withCtes wc))
+                            Nothing -> assertFailure ("expected WITH clause for " <> BSC.unpack sql)
+                        other -> assertFailure ("expected Query, got " <> show other)
+        , testCase "rejects malformed ClickHouse scalar WITH items" $ do
+            assertRejected clickhouseProfile "WITH a + 1 SELECT a;"
+            assertRejected clickhouseProfile "WITH 2 AS 3 SELECT 1;"
+        , testCase "non-ClickHouse dialects still reject scalar WITH expressions" $
+            forM_
+                [postgresqlProfile, mysqlProfile, mariadbProfile, sqliteProfile, duckdbProfile]
+                ( forM_
+                    [ "WITH 2 AS n SELECT n+1;"
+                    , "WITH a+1 AS k SELECT sum(k) FROM t;"
+                    , "WITH 2 AS n, q AS (SELECT n+1 AS k) SELECT k FROM q;"
+                    ]
+                    . assertRejected
+                )
+        ]
 
 clickhouseTypedParameterTests :: TestTree
 clickhouseTypedParameterTests =
@@ -3924,6 +4000,7 @@ dialectAstTests =
         , clickhouseJoinStrictnessTests
         , clickhousePasteJoinTests
         , clickhouseOrderCollationTests
+        , clickhouseScalarWithTests
         , clickhouseTypedParameterTests
         , clickhouseOptimizeDedupTests
         , clickhouseLightweightDmlTests
@@ -5293,7 +5370,7 @@ grammarGapTests =
                     "WITH outer_cte AS (WITH inner_cte AS (INSERT INTO t VALUES (1) RETURNING id) INSERT INTO t VALUES (2) RETURNING id) INSERT INTO t VALUES (3)"
             case locValue cte of
                 StatementInsert (L _ ins) -> case insertWith ins of
-                    Just (L _ (WithClause False [L _ outerCte])) ->
+                    Just (L _ (WithClause False [L _ (WithCte outerCte)])) ->
                         case locValue (cteBody outerCte) of
                             CteStatement (L _ (StatementInsert _)) -> pure ()
                             other -> assertFailure ("expected nested CteStatement Insert, got " <> show other)

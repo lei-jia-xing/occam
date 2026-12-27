@@ -91,8 +91,63 @@ import Occam.Parser.Grammar (
 parseOptionalWith :: P (Maybe (Located WithClause))
 parseOptionalWith = whenWordTok "WITH" \tok -> do
     recursive <- isJust <$> matchWordCI "RECURSIVE"
-    ctes <- parseCommaSeparated (parseCte recursive)
-    locatedSpanning (locSpan tok) (WithClause recursive ctes)
+    items <- parseCommaSeparated (parseWithItem recursive)
+    locatedSpanning (locSpan tok) (WithClause recursive items)
+
+parseWithItem :: Bool -> P (Located WithItem)
+parseWithItem recursive = do
+    allowScalar <- isSupported <$> asksGrammar (qryScalarWith . gramQuery)
+    if not allowScalar
+        then fmap (fmap WithCte) (parseCte recursive)
+        else do
+            isCte <- looksLikeRelationCte
+            if isCte
+                then fmap (fmap WithCte) (parseCte recursive)
+                else withLocated do
+                    expr <- parseExpr
+                    _ <- expectWordCI "AS"
+                    WithScalar expr <$> parseNamePart
+
+{- | True when the upcoming @WITH@ item has the shape
+@name [(col, ...)] AS [MATERIALIZED | NOT MATERIALIZED] (@.
+-}
+looksLikeRelationCte :: P Bool
+looksLikeRelationCte =
+    peekTokAt 0 >>= \case
+        Just (L _ (TokWord _)) -> do
+            isAs <- wordIsAt 1 "AS"
+            if isAs
+                then startsCteBody 2
+                else
+                    peekTokAt 1 >>= \case
+                        Just (L _ TokLParen) -> skipIdentList 2 >>= maybe (pure False) startsCteBody
+                        _ -> pure False
+        _ -> pure False
+    where
+        startsCteBody offset = do
+            isLParen <- (== Just TokLParen) . fmap locValue <$> peekTokAt offset
+            if isLParen
+                then pure True
+                else do
+                    isMat <- wordIsAt offset "MATERIALIZED"
+                    if isMat
+                        then (== Just TokLParen) . fmap locValue <$> peekTokAt (offset + 1)
+                        else do
+                            isNot <- wordIsAt offset "NOT"
+                            isNotMat <- if isNot then wordIsAt (offset + 1) "MATERIALIZED" else pure False
+                            if isNotMat
+                                then (== Just TokLParen) . fmap locValue <$> peekTokAt (offset + 2)
+                                else pure False
+        skipIdentList offset =
+            peekTokAt offset >>= \case
+                Just (L _ (TokWord _)) ->
+                    peekTokAt (offset + 1) >>= \case
+                        Just (L _ TokComma) -> skipIdentList (offset + 2)
+                        Just (L _ TokRParen) -> do
+                            isAs <- wordIsAt (offset + 2) "AS"
+                            pure (if isAs then Just (offset + 3) else Nothing)
+                        _ -> pure Nothing
+                _ -> pure Nothing
 
 parseCte :: Bool -> P (Located Cte)
 parseCte recursive = withLocated do

@@ -134,14 +134,14 @@ checkCteOwners restricted message raw = case foldNested ignoreDml check True Not
                 ctes = AST.withCtes (locValue clause)
                 unsupported found = Just . ParseError ParseUnsupported (locSpan (AST.cteName (locValue found)))
 
-ignoreDml :: a -> Maybe AST.WithClause -> AST.Statement -> a
+ignoreDml :: a -> Maybe (Located AST.WithClause) -> AST.Statement -> a
 ignoreDml acc _ _ = acc
 
 -- Visit each WITH, including those inside a write, but emit only outermost
 -- nested writes. Their own analysis handles deeper writes exactly once.
 foldNested ::
     forall a.
-    (a -> Maybe AST.WithClause -> AST.Statement -> a) ->
+    (a -> Maybe (Located AST.WithClause) -> AST.Statement -> a) ->
     (a -> Located AST.WithClause -> a) ->
     Bool ->
     a ->
@@ -282,13 +282,17 @@ foldNested onDml onWith skipRoot = collectStmt skipRoot Nothing (0 :: Int)
             _ -> acc
 
         collectOptionalWith depth acc =
-            maybe acc (\withClause -> collectWith depth (locValue withClause) (onWith acc withClause))
+            maybe acc (\withClause -> collectWith depth withClause (onWith acc withClause))
 
         collectWith depth withClause acc =
             Foldable.foldl'
-                (\state (L _ cte) -> collectCteBody depth withClause state (locValue (AST.cteBody cte)))
+                (\state (L _ item) -> collectWithItem depth withClause state item)
                 acc
-                (AST.withCtes withClause)
+                (AST.withItems (locValue withClause))
+
+        collectWithItem depth owner acc = \case
+            AST.WithCte cte -> collectCteBody depth owner acc (locValue (AST.cteBody cte))
+            AST.WithScalar expr _ -> collectLocatedExpr depth expr acc
 
         collectCteBody depth owner acc = \case
             AST.CteQuery (L _ q) -> collectQuery depth q acc

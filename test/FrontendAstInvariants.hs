@@ -86,6 +86,7 @@ deriving instance Data QueryOrdering
 deriving instance Data QueryOrderItem
 deriving instance Data OrderFill
 deriving instance Data WithClause
+deriving instance Data WithItem
 deriving instance Data Cte
 deriving instance Data CteSearch
 deriving instance Data CteSearchOrder

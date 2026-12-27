@@ -12,6 +12,8 @@ module Occam.Frontend.AST.Query (
     orderingHasFill,
     queryHasOrderFill,
     WithClause (..),
+    WithItem (..),
+    withCtes,
     Cte (..),
     CteBody (..),
     CteSearch (..),
@@ -201,12 +203,22 @@ data LimitByClause = LimitByClause
     }
     deriving (Eq, Show)
 
--- | WITH clause and its CTE list.
+-- | One item in a @WITH@ clause: a relation CTE or a ClickHouse scalar alias.
+data WithItem
+    = WithCte !Cte
+    | WithScalar !(Located Expr) !(Located NamePart)
+    deriving (Eq, Show)
+
+-- | WITH clause and its ordered CTE / scalar expression items.
 data WithClause = WithClause
     { withRecursive :: !Bool
-    , withCtes :: ![Located Cte]
+    , withItems :: ![Located WithItem]
     }
     deriving (Eq, Show)
+
+-- | Relation CTEs declared by a @WITH@ clause, excluding scalar aliases.
+withCtes :: WithClause -> [Located Cte]
+withCtes clause = [L sp cte | L sp (WithCte cte) <- withItems clause]
 
 -- | One common table expression.
 data Cte = Cte

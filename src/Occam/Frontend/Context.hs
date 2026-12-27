@@ -207,7 +207,7 @@ data AnalysisContext = AnalysisContext
     -- ^ Offset added by 'toAbsoluteSpan' to convert AST spans into 'ctxSource' offsets (@0@ in full-script parses).
     , ctxUnitTokens :: !(Vector SpannedToken)
     -- ^ Token slice (including trivia) covering this statement unit.
-    , ctxEnclosingWith :: ![AST.WithClause]
+    , ctxEnclosingWith :: ![Located AST.WithClause]
     -- ^ Lexical WITH owners for a separately analyzed CTE body, innermost first.
     , ctxChunkEdits :: !Bool
     -- ^ Emit coarse-to-fine list-chunk deletions alongside single-item edits.

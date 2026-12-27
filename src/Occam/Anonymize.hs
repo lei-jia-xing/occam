@@ -568,9 +568,11 @@ collectTypeNameSpans stmts = execState (traverse_ walkStmt stmts) []
         walkAssign a = do
             traverse_ walkExprT (AST.assignmentTargetExpressions a)
             walkExprT (AST.assignValue a)
-        walkWith wc = forM_ (AST.withCtes wc) \(L _ c) -> case locValue (AST.cteBody c) of
-            AST.CteQuery q -> walkQuery (locValue q)
-            AST.CteStatement st -> walkStmt (locValue st)
+        walkWith wc = forM_ (AST.withItems wc) \(L _ item) -> case item of
+            AST.WithCte c -> case locValue (AST.cteBody c) of
+                AST.CteQuery q -> walkQuery (locValue q)
+                AST.CteStatement st -> walkStmt (locValue st)
+            AST.WithScalar ex _ -> walkExprT ex
         walkQuery q = do
             traverse_ (walkWith . locValue) (AST.queryWith q)
             walkBody (locValue (AST.queryBody q))
@@ -1150,9 +1152,11 @@ visitWithRel dialect profile rules defs shadowed wc = do
             if AST.withRecursive wc
                 then foldl' (flip Set.insert) shadowed names
                 else shadowed
-    forM_ (AST.withCtes wc) \(L _ c) -> case locValue (AST.cteBody c) of
-        AST.CteQuery q -> visitQueryRel dialect profile rules defs innerShadowed (locValue q)
-        AST.CteStatement st -> collectRelRefs dialect profile rules defs innerShadowed (locValue st)
+    forM_ (AST.withItems wc) \(L _ item) -> case item of
+        AST.WithCte c -> case locValue (AST.cteBody c) of
+            AST.CteQuery q -> visitQueryRel dialect profile rules defs innerShadowed (locValue q)
+            AST.CteStatement st -> collectRelRefs dialect profile rules defs innerShadowed (locValue st)
+        AST.WithScalar ex _ -> visitExprRel dialect profile rules defs innerShadowed (locValue ex)
 
 visitQueryRel ::
     SQLDialect ->
@@ -1584,12 +1588,21 @@ collectCteWith rules outerEnv wc = do
     forM_ indexed \(_, sk, lp, _) -> modify' (addReplacement sk lp)
     let innerEnv = foldl' (\acc (rk, sk, _, _) -> Map.insert rk sk acc) outerEnv indexed
     if AST.withRecursive wc
-        then forM_ indexed \(_, _, _, c) -> visitBody innerEnv c
+        then forM_ (AST.withItems wc) \(L _ item) -> case item of
+            AST.WithCte c -> visitBody innerEnv c
+            AST.WithScalar ex _ -> collectCteExpr rules innerEnv (locValue ex)
         else do
-            let step accEnv (rk, sk, _, c) = do
-                    visitBody accEnv c
-                    pure (Map.insert rk sk accEnv)
-            foldM_ step outerEnv indexed
+            let step (accEnv, !n) (L _ item) = case item of
+                    AST.WithCte c -> do
+                        visitBody accEnv c
+                        let L sp np = AST.cteName c
+                            rawKey = foldPart rules IdentRelation np
+                            scopeKey = rawKey <> "@" <> T.pack (show (spanStart sp)) <> "#" <> T.pack (show n)
+                        pure (Map.insert rawKey scopeKey accEnv, n + 1)
+                    AST.WithScalar ex _ -> do
+                        collectCteExpr rules accEnv (locValue ex)
+                        pure (accEnv, n)
+            foldM_ step (outerEnv, 0 :: Int) (AST.withItems wc)
     pure innerEnv
     where
         foldM_ _ _ [] = pure ()
@@ -1730,9 +1743,11 @@ planAliases rules usedNames stmts =
 collectAliasWith ::
     IdentifierRules -> Map Text Text -> AST.WithClause -> State (Map Text [Located AST.NamePart]) ()
 collectAliasWith rules env wc =
-    forM_ (AST.withCtes wc) \(L _ c) -> case locValue (AST.cteBody c) of
-        AST.CteQuery cq -> collectAliasQuery rules env (locValue cq)
-        AST.CteStatement st -> collectAliasStmt rules env (locValue st)
+    forM_ (AST.withItems wc) \(L _ item) -> case item of
+        AST.WithCte c -> case locValue (AST.cteBody c) of
+            AST.CteQuery cq -> collectAliasQuery rules env (locValue cq)
+            AST.CteStatement st -> collectAliasStmt rules env (locValue st)
+        AST.WithScalar ex _ -> collectAliasExpr rules env (locValue ex)
 
 collectAliasStmt ::
     IdentifierRules -> Map Text Text -> AST.Statement -> State (Map Text [Located AST.NamePart]) ()
@@ -1901,7 +1916,7 @@ collectAliasQuery ::
     IdentifierRules -> Map Text Text -> AST.Query -> State (Map Text [Located AST.NamePart]) ()
 collectAliasQuery rules env q = do
     forM_ (AST.queryWith q) \(L _ wc) ->
-        forM_ (AST.withCtes wc) (visitCte . locValue)
+        forM_ (AST.withItems wc) (visitItem . locValue)
     let tailEnv = case locValue (AST.queryBody q) of
             AST.QueryBodySelect sc ->
                 maybe env (collectDirectFromAliasDefs rules env) (AST.selectFrom sc)
@@ -1911,9 +1926,11 @@ collectAliasQuery rules env q = do
     collectAliasBody rules env (locValue (AST.queryBody q))
     traverse_ (collectAliasExpr rules tailEnv . locValue) (AST.queryOrderExpressions q)
     where
-        visitCte c = case locValue (AST.cteBody c) of
-            AST.CteQuery cq -> collectAliasQuery rules env (locValue cq)
-            AST.CteStatement st -> collectAliasStmt rules env (locValue st)
+        visitItem = \case
+            AST.WithCte c -> case locValue (AST.cteBody c) of
+                AST.CteQuery cq -> collectAliasQuery rules env (locValue cq)
+                AST.CteStatement st -> collectAliasStmt rules env (locValue st)
+            AST.WithScalar ex _ -> collectAliasExpr rules env (locValue ex)
 
 collectAliasBody ::
     IdentifierRules -> Map Text Text -> AST.QueryBody -> State (Map Text [Located AST.NamePart]) ()
@@ -2085,12 +2102,15 @@ collectColDef dialect rules = \case
 
 blockAliasesWith :: IdentifierRules -> AST.WithClause -> State ColCollect ()
 blockAliasesWith rules wc =
-    forM_ (AST.withCtes wc) \(L _ c) -> do
-        forM_ (AST.cteColumns c) \(L _ np) ->
+    forM_ (AST.withItems wc) \(L _ item) -> case item of
+        AST.WithCte c -> do
+            forM_ (AST.cteColumns c) \(L _ np) ->
+                modify' \s -> s {ccBlocked = Set.insert (foldPart rules IdentColumn np) (ccBlocked s)}
+            case locValue (AST.cteBody c) of
+                AST.CteQuery q -> blockAliasesQuery rules (locValue q)
+                AST.CteStatement _ -> pure ()
+        AST.WithScalar _ (L _ np) ->
             modify' \s -> s {ccBlocked = Set.insert (foldPart rules IdentColumn np) (ccBlocked s)}
-        case locValue (AST.cteBody c) of
-            AST.CteQuery q -> blockAliasesQuery rules (locValue q)
-            AST.CteStatement _ -> pure ()
 
 blockAliasesFrom :: IdentifierRules -> AST.FromClause -> State ColCollect ()
 blockAliasesFrom rules (AST.FromClause refs) = traverse_ (blockRef . locValue) refs
@@ -2569,11 +2589,14 @@ colWith ::
     AST.WithClause ->
     State ColCollect ColScope
 colWith dialect rules tableCols owners outerScope wc =
-    foldlM step outerScope (AST.withCtes wc)
+    foldlM step outerScope (AST.withItems wc)
     where
         foldlM _ z [] = pure z
         foldlM f z (x : xs) = f z x >>= \z' -> foldlM f z' xs
-        step accScope (L _ c) = do
+        step accScope (L _ (AST.WithScalar ex _)) = do
+            colExpr dialect rules tableCols owners accScope (locValue ex)
+            pure accScope
+        step accScope (L _ (AST.WithCte c)) = do
             let cteKey = foldPart rules IdentRelation (locValue (AST.cteName c))
                 hasExplicitCols = not (null (AST.cteColumns c))
             derived <- case locValue (AST.cteBody c) of
@@ -3019,14 +3042,16 @@ isBareLiteralExpr _ = False
 
 litWith :: Bool -> (AST.Literal -> Bool) -> AST.WithClause -> State LitCollect ()
 litWith skipPositions p wc =
-    forM_ (AST.withCtes wc) \(L _ c) -> do
-        case locValue (AST.cteBody c) of
-            AST.CteQuery q -> litQuery skipPositions p (locValue q)
-            AST.CteStatement st -> collectLitStmt skipPositions p (locValue st)
-        forM_ (AST.cteCycle c) \(L _ cyc) -> case cyc of
-            AST.PostgreSQLCteCycle _ _ (Just (mVal, dVal)) _ ->
-                litExpr skipPositions p mVal >> litExpr skipPositions p dVal
-            _ -> pure ()
+    forM_ (AST.withItems wc) \(L _ item) -> case item of
+        AST.WithCte c -> do
+            case locValue (AST.cteBody c) of
+                AST.CteQuery q -> litQuery skipPositions p (locValue q)
+                AST.CteStatement st -> collectLitStmt skipPositions p (locValue st)
+            forM_ (AST.cteCycle c) \(L _ cyc) -> case cyc of
+                AST.PostgreSQLCteCycle _ _ (Just (mVal, dVal)) _ ->
+                    litExpr skipPositions p mVal >> litExpr skipPositions p dVal
+                _ -> pure ()
+        AST.WithScalar ex _ -> litExpr skipPositions p ex
 
 litAssign :: Bool -> (AST.Literal -> Bool) -> AST.Assignment -> State LitCollect ()
 litAssign skipPositions p a = do

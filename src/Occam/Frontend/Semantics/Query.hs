@@ -291,10 +291,8 @@ visitStatementBody = \case
     _ -> pure ()
 
 visitInsert :: AST.InsertStmt -> VisitM ()
-visitInsert ins = do
+visitInsert ins = withDmlWithClause (AST.insertWith ins) do
     ctx <- gets vsContext
-    when (isJust (AST.insertWith ins)) (pushCteScope (AST.insertWith ins))
-    traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.insertWith ins))
     let target@(L tblSpan tblName) = AST.insertTable ins
         partialConflict = hasPostgreSQLPartialConflict ctx (AST.insertConflictAssignments ins)
         bindTarget = partialConflict || (ctxDialect ctx == PostgreSQL && not (null (AST.insertReturning ins)))
@@ -334,7 +332,6 @@ visitInsert ins = do
         forM_ (AST.insertOnDuplicate ins) $
             traverse_ visitAssignment
         visitReturning (Just target) (AST.insertReturningAliases ins) (AST.insertReturning ins)
-    when (isJust (AST.insertWith ins)) popCteScope
 
 -- The old-row interpretation discussed in visitLocatedExpr applies only
 -- to executable expressions within the assignment target, not its RHS.
@@ -350,9 +347,7 @@ visitAssignment (L _ assignment) = do
     visitLocatedExpr (AST.assignValue assignment)
 
 visitUpdate :: AST.UpdateStmt -> VisitM ()
-visitUpdate upd = do
-    when (isJust (AST.updateWith upd)) (pushCteScope (AST.updateWith upd))
-    traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.updateWith upd))
+visitUpdate upd = withDmlWithClause (AST.updateWith upd) do
     dialect <- gets (ctxDialect . vsContext)
     if dialect == PostgreSQL
         then traverse_ (visitPostgreSQLUpdateTarget . locValue) (AST.fromItems (AST.updateTargets upd))
@@ -381,7 +376,6 @@ visitUpdate upd = do
     when (dialect == DuckDB && isJust (AST.updateFrom upd) && not (null (AST.updateReturning upd))) $
         forM_ target (recordScanOrderInputs . pure . locSpan)
     visitReturning target (AST.updateReturningAliases upd) (AST.updateReturning upd)
-    when (isJust (AST.updateWith upd)) popCteScope
 
 visitPostgreSQLUpdateTarget :: AST.TableRef -> VisitM ()
 visitPostgreSQLUpdateTarget target =
@@ -399,10 +393,7 @@ visitPostgreSQLUpdateTarget target =
         _ -> visitTableRef target
 
 visitDeleteHistory :: AST.DeleteHistoryStmt -> VisitM ()
-visitDeleteHistory del = do
-    let mWith = AST.deleteHistoryWith del
-    when (isJust mWith) (pushCteScope mWith)
-    traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) mWith)
+visitDeleteHistory del = withDmlWithClause (AST.deleteHistoryWith del) do
     factor <- nextFactor
     recordNamedRelation
         LookupRelation
@@ -411,13 +402,10 @@ visitDeleteHistory del = do
         (AST.deleteHistoryAlias del)
         (AST.deleteHistoryTable del)
     traverse_ visitLocatedExpr (AST.deleteHistoryCutoffExpr del)
-    when (isJust mWith) popCteScope
 
 visitDelete :: AST.DeleteStmt -> VisitM ()
-visitDelete del = do
+visitDelete del = withDmlWithClause (AST.deleteWith del) do
     ctx <- gets vsContext
-    when (isJust (AST.deleteWith del)) (pushCteScope (AST.deleteWith del))
-    traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.deleteWith del))
     if null (AST.deleteTargets del)
         then do
             nested <- gets vsNestedDmlDepth
@@ -446,13 +434,10 @@ visitDelete del = do
         (Just (AST.deleteTable del))
         (AST.deleteReturningAliases del)
         (AST.deleteReturning del)
-    when (isJust (AST.deleteWith del)) popCteScope
 
 visitMerge :: AST.MergeStmt -> VisitM ()
-visitMerge m = do
+visitMerge m = withDmlWithClause (AST.mergeWith m) do
     ctx <- gets vsContext
-    when (isJust (AST.mergeWith m)) (pushCteScope (AST.mergeWith m))
-    traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.mergeWith m))
     nested <- gets vsNestedDmlDepth
     when (nested == 0) do
         factorIdx <- nextFactor
@@ -495,7 +480,6 @@ visitMerge m = do
         (Just (AST.mergeTarget m))
         (AST.mergeReturningAliases m)
         (AST.mergeReturning m)
-    when (isJust (AST.mergeWith m)) popCteScope
     where
         matchedUpdate cl
             | AST.MergeUpdate _ <- AST.mergeClauseAction cl = AST.mergeClauseMatched cl
@@ -743,6 +727,43 @@ visitSet stmt =
     forM_ (AST.setItems stmt) \(L _ item) ->
         traverse_ visitLocatedExpr (AST.setItemValue item)
 
+withDmlWithClause :: Maybe (Located AST.WithClause) -> VisitM a -> VisitM a
+withDmlWithClause Nothing act = act
+withDmlWithClause mWith act = do
+    parentPending <- gets vsPendingScalars
+    modify' (\s -> s {vsPendingScalars = []})
+    pushCteScope mWith
+    visitWithItems mWith
+    result <- act
+    drainPendingScalars False
+    modify' (\s -> s {vsPendingScalars = parentPending})
+    popCteScope
+    pure result
+
+visitWithItems :: Maybe (Located AST.WithClause) -> VisitM ()
+visitWithItems = traverse_ (traverse_ (visitWithItem . locValue) . AST.withItems . locValue)
+
+visitWithItem :: AST.WithItem -> VisitM ()
+visitWithItem = \case
+    AST.WithCte cte -> visitWithCteBody cte
+    AST.WithScalar expr _ -> visitLocatedExpr expr
+
+drainPendingScalars :: Bool -> VisitM ()
+drainPendingScalars suppressExact = do
+    prevSuppress <- gets vsExactSuppress
+    prevAllowAliases <- gets vsExactAllowSelectAliases
+    modify'
+        (\s -> s {vsExactSuppress = suppressExact || prevSuppress, vsExactAllowSelectAliases = False})
+    go
+    modify' (\s -> s {vsExactSuppress = prevSuppress, vsExactAllowSelectAliases = prevAllowAliases})
+    where
+        go = do
+            pending <- gets vsPendingScalars
+            unless (null pending) do
+                modify' (\s -> s {vsPendingScalars = []})
+                forM_ (reverse pending) visitLocatedExpr
+                go
+
 visitWithCteBody :: AST.Cte -> VisitM ()
 visitWithCteBody cte = case locValue (AST.cteBody cte) of
     -- Visit every output position of every arm: CYCLE keys can affect
@@ -793,10 +814,19 @@ visitQuery q = do
             , vsSelectScopes = Nothing : vsSelectScopes s
             , vsPendingDerivedLimits = newPending
             }
+    let isSetOp = case locValue (AST.queryBody q) of
+            AST.QueryBodySet {} -> True
+            _ -> False
+        withItemList = maybe [] (AST.withItems . locValue) (AST.queryWith q)
+    parentPending <- gets vsPendingScalars
+    modify' (\s -> s {vsPendingScalars = []})
     pushCteScope (AST.queryWith q)
     nested <- gets vsNestedDmlDepth
     when (nested == 0) (recordTableCommands (locSpan (AST.queryBody q)) (locValue (AST.queryBody q)))
-    traverse_ (visitWithCteBody . locValue) (maybe [] (AST.withCtes . locValue) (AST.queryWith q))
+    forM_ withItemList \(L _ item) -> case item of
+        AST.WithCte cte -> visitWithCteBody cte
+        AST.WithScalar expr _ | isSetOp -> visitLocatedExpr expr
+        AST.WithScalar _ _ -> pure ()
     prevSuppress <- gets vsExactSuppress
     prevAllowAliases <- gets vsExactAllowSelectAliases
     modify' (\s -> s {vsExactSuppress = False, vsExactAllowSelectAliases = False})
@@ -808,9 +838,6 @@ visitQuery q = do
         recordRowChoiceInputs ctx q
     when (ctxDialect ctx `elem` [SQLite, DuckDB]) $
         traverse_ recordPeerSourceRead (selectScanOrderInputs ctx q)
-    let isSetOp = case locValue (AST.queryBody q) of
-            AST.QueryBodySet {} -> True
-            _ -> False
     modify'
         ( \s ->
             s
@@ -829,6 +856,12 @@ visitQuery q = do
     traverse_ visitLocatedExpr (AST.queryLimitExpressions q)
     forM_ (AST.querySettings q) \(L _ items) ->
         traverse_ (visitLocatedExpr . AST.settingValue . locValue) items
+    unless isSetOp $
+        forM_ withItemList \(L itemSp item) -> case item of
+            AST.WithScalar expr _ -> queueScalarExpansion itemSp expr
+            AST.WithCte _ -> pure ()
+    drainPendingScalars isSetOp
+    modify' (\s -> s {vsPendingScalars = parentPending})
     popCteScope
     selScopes <- gets vsSelectScopes
     case selScopes of
@@ -1407,6 +1440,7 @@ visitSelectCore sc = do
         False
         (forM_ (AST.selectWindows sc) \(L _ wd) -> visitWindowSpec (AST.windowDefSpec wd))
     withAllowAliases lateralAliases (traverse_ (visitLocatedExpr . locValue) (AST.selectQualify sc))
+    drainPendingScalars False
 
 recordStars :: AnalysisContext -> [ProjectionStar] -> VisitM ()
 recordStars _ [] = pure ()
@@ -2356,11 +2390,15 @@ visitLocatedExpr (L sp expr) = do
                                     && AST.namePartQuoted p
                                     && BS.isPrefixOf "\"" (AST.namePartRaw p)
                             _ -> False
+                    mScalar <- case folded of
+                        [name] -> lookupScalarWithAliasAt name (spanStart sp)
+                        _ -> pure Nothing
+                    forM_ mScalar (uncurry queueScalarExpansion)
                     modify' \s ->
                         s
                             { vsColumns = (folded, scopeIdx) : vsColumns s
                             , vsExactColumns =
-                                if isNiladicUser || isSqliteDoubleQuoted
+                                if isNiladicUser || isSqliteDoubleQuoted || isJust mScalar
                                     then vsExactColumns s
                                     else recordExactCol s folded scopeIdx
                             }

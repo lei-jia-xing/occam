@@ -35,12 +35,17 @@ import Occam.Frontend.Semantics.Sequence (
  )
 import Occam.Frontend.Span (
     ByteSpan (..),
+    Located (..),
  )
 
--- | Lexical CTE scope introduced by a @WITH@ clause.
+-- | Lexical @WITH@ scope for relation CTEs and ClickHouse scalar aliases.
 data CteScope = CteScope
     { cteScopeRecursive :: !Bool
-    , cteScopeBindings :: ![(Text, ByteSpan)]
+    , cteScopeSpan :: !ByteSpan
+    , cteScopeBindings :: ![(Text, ByteSpan, ByteSpan)]
+    -- ^ @(canonical relation name, item span, body span)@
+    , cteScopeScalars :: ![(Text, ByteSpan, Located AST.Expr)]
+    -- ^ @(canonical scalar alias name, item span, expression)@
     }
     deriving (Eq, Show)
 
@@ -119,6 +124,8 @@ data VisitorState = VisitorState
     , vsNestedDmlDepth :: !Int
     , vsCteScopes :: ![CteScope]
     , vsVisitedCteBodies :: ![ByteSpan]
+    , vsPendingScalars :: ![Located AST.Expr]
+    , vsVisitedScalarUses :: !(Set (Int, ByteSpan))
     , vsRelations :: ![RelationUse]
     , vsUnmodeledRelationSpans :: ![ByteSpan]
     , vsReadsCatalogExpression :: !Bool

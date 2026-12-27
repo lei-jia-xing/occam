@@ -249,7 +249,8 @@ emitSettingsEdits visitStmt ctx policy q =
 
 singleCteQuery :: AST.Query -> Maybe (Located AST.Query)
 singleCteQuery q
-    | Just (L _ AST.WithClause {withRecursive = False, withCtes = [L _ cte]}) <- AST.queryWith q
+    | Just (L _ AST.WithClause {withRecursive = False, withItems = [L _ (AST.WithCte cte)]}) <-
+        AST.queryWith q
     , isNothing (AST.cteSearch cte)
     , isNothing (AST.cteCycle cte)
     , AST.CteQuery inner <- locValue (AST.cteBody cte) =
@@ -284,30 +285,33 @@ withClauseEdits (L withSp withClause) = do
     ctx <- askCtx
     ti <- askTokens
     let !srcLen = BS.length (ctxSource ctx)
+        items = AST.withItems withClause
         ctes = AST.withCtes withClause
     when (AST.withRecursive withClause) $
         addRecursivePredicateSpans (collectRecursivePredicateSpans ctx ti ctes)
-    listEdits L.removeCte ctes (pure . Just . absTuple ctx . locSpan)
-    case reverse ctes of
-        lastCte : _ ->
-            let (_, lastEnd) = absTuple ctx (locSpan lastCte)
+    listEdits L.removeCte items (pure . Just . absTuple ctx . locSpan)
+    case reverse items of
+        lastItem : _ ->
+            let (_, lastEnd) = absTuple ctx (locSpan lastItem)
                 !afterIdx = partitionPoint (\t -> spanEnd (locSpan t) <= lastEnd) (tiTokens ti)
                 (withStart, _) = absTuple ctx withSp
              in forM_ (nextSignificant ti afterIdx srcLen) \(_, nextTok) ->
                     addEditBytes withStart (spanStart (locSpan nextTok)) "" EditList L.removeWith
         [] -> pure ()
 
--- | Traverse CTE bodies inside a WITH clause.
+-- | Traverse CTE bodies and scalar expressions inside a WITH clause.
 visitWithClause :: (Located AST.Statement -> EditM ()) -> Located AST.WithClause -> EditM ()
 visitWithClause visitStmt (L _ withClause) =
-    forM_ (AST.withCtes withClause) \(L _ cte) -> case AST.cteCycle cte of
-        -- The declared key names refer to positions shared by the anchor
-        -- and recursive arms. Do not offer independent edits inside that
-        -- body; whole-CTE removal still owns the complete clause span.
-        Just (L _ AST.MariaDBCteCycleRestrict {}) -> pure ()
-        _ -> case locValue (AST.cteBody cte) of
-            AST.CteQuery inner -> visitQuery visitStmt False inner
-            AST.CteStatement stmt -> visitStmt stmt
+    forM_ (AST.withItems withClause) \(L _ item) -> case item of
+        AST.WithCte cte -> case AST.cteCycle cte of
+            -- The declared key names refer to positions shared by the anchor
+            -- and recursive arms. Do not offer independent edits inside that
+            -- body; whole-CTE removal still owns the complete clause span.
+            Just (L _ AST.MariaDBCteCycleRestrict {}) -> pure ()
+            _ -> case locValue (AST.cteBody cte) of
+                AST.CteQuery inner -> visitQuery visitStmt False inner
+                AST.CteStatement stmt -> visitStmt stmt
+        AST.WithScalar expr _ -> visitExpr (visitQuery visitStmt False) expr
 
 limitAndOffsetEdits ::
     Maybe (Int, Int) ->

@@ -3,9 +3,11 @@ module Occam.Frontend.Semantics.Query.State (
     currentAliasScope,
     cteBindingAt,
     initialVisitorState,
+    lookupScalarWithAliasAt,
     nextFactor,
     popCteScope,
     pushCteScope,
+    queueScalarExpansion,
     recordAlias,
     recordAliasOpt,
     recordAliasTarget,
@@ -18,6 +20,7 @@ module Occam.Frontend.Semantics.Query.State (
 ) where
 
 import Control.Monad (
+    unless,
     when,
  )
 import Control.Monad.Trans.State.Strict (
@@ -25,7 +28,6 @@ import Control.Monad.Trans.State.Strict (
     modify',
  )
 import Data.Foldable as Foldable (traverse_)
-import Data.List (findIndex)
 
 import Data.Maybe (
     fromMaybe,
@@ -71,6 +73,8 @@ initialVisitorState ctx gateNestedDml ignoredFnRoots ignoredVarSpans mSeq =
         , vsNestedDmlDepth = 0
         , vsCteScopes = map (cteScope ctx) (ctxEnclosingWith ctx)
         , vsVisitedCteBodies = []
+        , vsPendingScalars = []
+        , vsVisitedScalarUses = Set.empty
         , vsRelations = []
         , vsUnmodeledRelationSpans = []
         , vsReadsCatalogExpression = False
@@ -180,14 +184,48 @@ cteBindingAt parts start = case parts of
     where
         matchScope name scope =
             let bindings = cteScopeBindings scope
-                containsStart (_, ByteSpan a b) = a <= start && start < b
+                inClause = spanContains (cteScopeSpan scope) start
                 visible
-                    | cteScopeRecursive scope = bindings
-                    | otherwise = maybe bindings (`take` bindings) (findIndex containsStart bindings)
-             in case [body | (candidate, body) <- visible, candidate == name] of
+                    | cteScopeRecursive scope || not inClause = bindings
+                    | otherwise = [b | b@(_, itemSp, _) <- bindings, spanEnd itemSp <= start]
+             in case [body | (candidate, _, body) <- visible, candidate == name] of
                     [] -> Nothing
                     [body] -> Just (Just body)
                     _ -> Just Nothing
+
+spanContains :: ByteSpan -> Int -> Bool
+spanContains (ByteSpan a b) pos = a <= pos && pos < b
+
+{- | Resolve a ClickHouse scalar @WITH expr AS alias@ binding visible at @start@.
+Within the defining @WITH@ clause, only strictly preceding bindings are visible.
+-}
+lookupScalarWithAliasAt :: Text -> Int -> VisitM (Maybe (ByteSpan, Located AST.Expr))
+lookupScalarWithAliasAt name start = do
+    scopes <- gets vsCteScopes
+    pure $
+        listToMaybe
+            [ (itemSp, expr)
+            | scope <- scopes
+            , let inClause = spanContains (cteScopeSpan scope) start
+                  visible
+                    | not inClause = cteScopeScalars scope
+                    | otherwise =
+                        [s | s@(_, itemSp, _) <- cteScopeScalars scope, spanEnd itemSp <= start]
+            , (candidate, itemSp, expr) <- visible
+            , candidate == name
+            ]
+
+-- | Schedule a scalar @WITH@ expression to be visited once in the current alias scope.
+queueScalarExpansion :: ByteSpan -> Located AST.Expr -> VisitM ()
+queueScalarExpansion itemSp expr = do
+    scopeIdx <- currentAliasScope
+    visited <- gets vsVisitedScalarUses
+    unless (Set.member (scopeIdx, itemSp) visited) $
+        modify' \s ->
+            s
+                { vsVisitedScalarUses = Set.insert (scopeIdx, itemSp) (vsVisitedScalarUses s)
+                , vsPendingScalars = expr : vsPendingScalars s
+                }
 
 recordRelationWith :: Maybe Core.NameRef -> ByteSpan -> Int -> Maybe Text -> Bool -> VisitM ()
 recordRelationWith = recordRelationUse LookupRelation
@@ -242,19 +280,26 @@ recordUserVar var =
 
 pushCteScope :: Maybe (Located AST.WithClause) -> VisitM ()
 pushCteScope Nothing =
-    modify' (\s -> s {vsCteScopes = CteScope False [] : vsCteScopes s})
-pushCteScope (Just (L _ withClause)) = do
+    modify' (\s -> s {vsCteScopes = CteScope False (ByteSpan 0 0) [] [] : vsCteScopes s})
+pushCteScope (Just locatedWith) = do
     ctx <- gets vsContext
-    modify' (\s -> s {vsCteScopes = cteScope ctx withClause : vsCteScopes s})
+    modify' (\s -> s {vsCteScopes = cteScope ctx locatedWith : vsCteScopes s})
 
 -- Both the outer traversal and a CTE writer's separate visitor must resolve
--- names using the same folding, recursive flag and body positions.
-cteScope :: AnalysisContext -> AST.WithClause -> CteScope
-cteScope ctx withClause =
+-- names using the same folding, recursive flag, item spans and body positions.
+cteScope :: AnalysisContext -> Located AST.WithClause -> CteScope
+cteScope ctx (L withSp withClause) =
     CteScope
         (AST.withRecursive withClause)
-        [ (canonicalIdentText ctx IdentRelation (locValue (AST.cteName cte)), locSpan (AST.cteBody cte))
-        | L _ cte <- AST.withCtes withClause
+        withSp
+        [ ( canonicalIdentText ctx IdentRelation (locValue (AST.cteName cte))
+          , itemSp
+          , locSpan (AST.cteBody cte)
+          )
+        | L itemSp (AST.WithCte cte) <- AST.withItems withClause
+        ]
+        [ (canonicalIdentText ctx IdentColumn (locValue alias), itemSp, expr)
+        | L itemSp (AST.WithScalar expr alias) <- AST.withItems withClause
         ]
 
 popCteScope :: VisitM ()
