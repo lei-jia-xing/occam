@@ -104,9 +104,12 @@ whose effects lint cannot assess (for example, opaque procedural blocks).
 Text output notes these separately from findings; they do not change the
 exit status.
 
-A static slice emits original SQL bytes for the selected statements and
-their graph dependencies (`backward`) or dependents (`forward`). Use
-`--line LINE` for a read-only statement; `--object NAME` selects statements
+A static slice retains the original SQL for selected statements and their
+graph dependencies (`backward`) or dependents (`forward`). With multiple
+input files, the output adds `-- source:` headers and statement boundaries
+where needed. Select a read-only statement by its one-based line with
+`--line LINE` for a single file or `--line FILE:LINE` for multiple files
+(for example, `--line 002_views.sql:1`); `--object NAME` selects statements
 that operate on the named object, not its readers. Use the dialect's SQL
 identifier quoting and pass the name as one shell argument, for example
 `--object '[Team.Events]'` for a single SQLite name containing a dot.
