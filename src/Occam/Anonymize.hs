@@ -24,7 +24,7 @@ module Occam.Anonymize (
     anonymizeSQLWithCommit,
 ) where
 
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -521,18 +521,13 @@ collectTypeNameSpans stmts = execState (traverse_ walkStmt stmts) []
             AST.StatementCreate (L _ cs) -> case locValue (AST.createObject cs) of
                 AST.CreateTableObject ct -> do
                     forM_ (AST.createTableElements ct) \(L _ el) -> case el of
-                        AST.TableElementColumn (L _ cd) -> do
-                            forM_ (AST.columnType cd) (record . locSpan)
-                            forM_ (AST.columnConstraints cd) \(L _ cc) -> walkColConstraint cc
-                        AST.TableElementConstraint (L _ tc) -> case tc of
-                            AST.TableConstraintCheck _ e -> walkExprT e
-                            _ -> pure ()
-                        AST.TableElementProjection (L _ pr) -> walkQuery (locValue (AST.projectionQuery pr))
-                        AST.TableElementSkippingIndex (L _ si) -> do
-                            record (locSpan (AST.skippingIndexType si))
-                            walkExprT (AST.skippingIndexExpr si)
+                        AST.TableElementColumn (L _ cd) -> forM_ (AST.columnType cd) (record . locSpan)
+                        AST.TableElementSkippingIndex (L _ si) -> record (locSpan (AST.skippingIndexType si))
                         _ -> pure ()
-                    traverse_ (walkQuery . locValue) (AST.createTableAs ct)
+                    forM_ (AST.createTableValues ct) \case
+                        AST.TableExpression _ e -> walkExprT e
+                        AST.TableProjectionQuery q -> walkQuery (locValue q)
+                        AST.TableAsQuery q -> walkQuery (locValue q)
                 AST.CreateViewObject cv -> case AST.createViewBody cv of
                     AST.ViewBodyQuery q -> walkQuery (locValue q)
                     AST.ViewBodyOpaque _ -> pure ()
@@ -569,13 +564,6 @@ collectTypeNameSpans stmts = execState (traverse_ walkStmt stmts) []
                 AST.PrepareStatement st -> walkStmt (locValue st)
                 AST.PrepareExpression ex -> walkExprT ex
             AST.StatementCursor (L _ (AST.DeclareCursor _ _ _ q)) -> walkQuery (locValue q)
-            _ -> pure ()
-        walkColConstraint = \case
-            AST.ColumnConstraintNamed _ inner -> walkColConstraint inner
-            AST.ColumnConstraintDefault e -> walkExprT e
-            AST.ColumnConstraintCheck e -> walkExprT e
-            AST.ColumnConstraintGenerated _ e -> walkExprT e
-            AST.ColumnConstraintOnConflict inner _ -> walkColConstraint inner
             _ -> pure ()
         walkAssign a = do
             traverse_ walkExprT (AST.assignmentTargetExpressions a)
@@ -2398,15 +2386,14 @@ collectColRefs dialect rules tableCols owners outerScope = \case
                         colConstraint dialect rules tableCols owners tblScope cc
                 AST.TableElementConstraint (L _ tc) ->
                     colTableConstraint dialect rules tableCols owners mTbl tblScope tc
-                AST.TableElementProjection (L _ pr) -> do
-                    _ <- colQuery dialect rules tableCols owners tblScope (locValue (AST.projectionQuery pr))
-                    pure ()
-                AST.TableElementSkippingIndex (L _ si) ->
-                    colExpr dialect rules tableCols owners tblScope (locValue (AST.skippingIndexExpr si))
                 _ -> pure ()
-            forM_ (AST.createTableAs ct) \(L _ q) -> do
-                _ <- colQuery dialect rules tableCols owners outerScope q
-                pure ()
+            forM_ (AST.createTableValues ct) \case
+                AST.TableProjectionQuery q -> void (colQuery dialect rules tableCols owners tblScope (locValue q))
+                AST.TableAsQuery q -> void (colQuery dialect rules tableCols owners outerScope (locValue q))
+                AST.TableExpression role e
+                    | role `elem` [AST.SkippingIndexExpr, AST.PartitionKeyExpr] ->
+                        colExpr dialect rules tableCols owners tblScope (locValue e)
+                _ -> pure ()
         AST.CreateIndexObject ci -> do
             let mTbl = knownUserTableKey dialect rules tableCols (locValue (AST.createIndexTable ci))
                 idxScope = singleTableScope rules mTbl Nothing [] outerScope
@@ -3102,17 +3089,7 @@ collectLitStmt skipPositions p = \case
                 _ -> pure ()
         traverse_ (litExpr skipPositions p . AST.selectItemExpr . locValue) (AST.mergeReturning mg)
     AST.StatementCreate (L _ cs) -> case locValue (AST.createObject cs) of
-        AST.CreateTableObject ct -> do
-            forM_ (AST.createTableElements ct) \(L _ el) -> case el of
-                AST.TableElementColumn (L _ cd) ->
-                    forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
-                AST.TableElementConstraint (L _ tc) -> case tc of
-                    AST.TableConstraintCheck _ e -> litExpr skipPositions p e
-                    _ -> pure ()
-                AST.TableElementProjection (L _ pr) -> litQuery skipPositions p (locValue (AST.projectionQuery pr))
-                AST.TableElementSkippingIndex (L _ si) -> litExpr skipPositions p (AST.skippingIndexExpr si)
-                _ -> pure ()
-            traverse_ (litQuery skipPositions p . locValue) (AST.createTableAs ct)
+        AST.CreateTableObject ct -> traverse_ (litTableValue skipPositions p) (AST.createTableValues ct)
         AST.CreateViewObject cv -> case AST.createViewBody cv of
             AST.ViewBodyQuery q -> litQuery skipPositions p (locValue q)
             AST.ViewBodyOpaque _ -> pure ()
@@ -3134,18 +3111,16 @@ collectLitStmt skipPositions p = \case
     AST.StatementAlter (L _ al) ->
         forM_ (AST.alterActions al) \(L _ act) -> do
             traverse_ (litExpr skipPositions p) (alterStoredValueExpressions act)
+            let visitValues = traverse_ (litTableValue skipPositions p)
+                visitColumn = visitValues . AST.columnValues . locValue
+                visitConstraint = visitValues . AST.tableConstraintValues . locValue
             case act of
                 AST.AlterViewAsQuery q -> litQuery skipPositions p (locValue q)
-                AST.AlterAddConstraint _ (L _ (AST.TableConstraintCheck _ e)) -> litExpr skipPositions p e
-                AST.AlterAddNotValid (L _ (AST.TableConstraintCheck _ e)) -> litExpr skipPositions p e
-                AST.AlterAddColumn _ cds _ ->
-                    forM_ cds \(L _ cd) ->
-                        forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
-                AST.AlterModifyColumn cds _ ->
-                    forM_ cds \(L _ cd) ->
-                        forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
-                AST.AlterChangeColumn _ (L _ cd) _ ->
-                    forM_ (AST.columnConstraints cd) \(L _ cc) -> litColConstraint skipPositions p cc
+                AST.AlterAddConstraint _ tc -> visitConstraint tc
+                AST.AlterAddNotValid tc -> visitConstraint tc
+                AST.AlterAddColumn _ cds _ -> traverse_ visitColumn cds
+                AST.AlterModifyColumn cds _ -> traverse_ visitColumn cds
+                AST.AlterChangeColumn _ cd _ -> visitColumn cd
                 _ -> pure ()
     AST.StatementExplain (L _ ex) -> collectLitStmt skipPositions p (locValue (AST.explainStatement ex))
     AST.StatementPrepare (L _ pr) -> case AST.prepareSource pr of
@@ -3154,14 +3129,22 @@ collectLitStmt skipPositions p = \case
     AST.StatementCursor (L _ (AST.DeclareCursor _ _ _ q)) -> litQuery skipPositions p (locValue q)
     _ -> pure ()
 
-litColConstraint :: Bool -> (AST.Literal -> Bool) -> AST.ColumnConstraint -> State LitCollect ()
-litColConstraint sp p = \case
-    AST.ColumnConstraintNamed _ inner -> litColConstraint sp p inner
-    AST.ColumnConstraintDefault e -> litExpr sp p e
-    AST.ColumnConstraintCheck e -> litExpr sp p e
-    AST.ColumnConstraintGenerated _ e -> litExpr sp p e
-    AST.ColumnConstraintOnConflict inner _ -> litColConstraint sp p inner
-    _ -> pure ()
+litTableValue :: Bool -> (AST.Literal -> Bool) -> AST.TableValue -> State LitCollect ()
+litTableValue sp p = \case
+    AST.TableProjectionQuery q -> litQuery sp p (locValue q)
+    AST.TableAsQuery q -> litQuery sp p (locValue q)
+    AST.TableExpression role e -> case role of
+        AST.StoredValueExpr -> litExpr sp p e
+        AST.SkippingIndexExpr -> litExpr sp p e
+        -- Preserve physical layout, including automatic partition intervals.
+        AST.PartitionIntervalExpr -> pure ()
+        AST.PartitionKeyExpr -> pure ()
+        AST.PartitionBoundExpr -> pure ()
+        AST.IndexKeyExpr -> pure ()
+        AST.OptionExpr -> pure ()
+        AST.SettingExpr -> pure ()
+        AST.ColumnActionExpr -> pure ()
+        AST.MetadataExpr -> pure ()
 
 litQuery :: Bool -> (AST.Literal -> Bool) -> AST.Query -> State LitCollect ()
 litQuery sp p q = do

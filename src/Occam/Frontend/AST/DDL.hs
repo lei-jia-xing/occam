@@ -10,6 +10,11 @@ module Occam.Frontend.AST.DDL (
     CreateDictionary (..),
     CreateSecret (..),
     CreateTable (..),
+    TableValue (..),
+    TableExprRole (..),
+    createTableValues,
+    columnValues,
+    tableConstraintValues,
     TableEngineClause (..),
     PartitionBy (..),
     PartitionBound (..),
@@ -69,11 +74,12 @@ module Occam.Frontend.AST.DDL (
 
 import Data.ByteString (ByteString)
 import Data.List.NonEmpty (NonEmpty)
+import Data.Maybe (maybeToList)
 import Occam.Frontend.AST.DML (Assignment (..))
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import {-# SOURCE #-} Occam.Frontend.AST.Statement (Statement)
-import Occam.Frontend.Span (ByteSpan, Located)
+import Occam.Frontend.Span (ByteSpan, Located (..))
 
 -- ---------------------------------------------------------------------------
 -- DDL
@@ -318,6 +324,93 @@ data TableConstraint
     | TableConstraintUsingIndex !(Maybe (Located NamePart)) !Bool !(Located NamePart)
     | TableConstraintLike !(Located Name) ![Located TableLikeOption]
     deriving (Eq, Show)
+
+{- | The same expression can be a stored value or physical layout metadata.
+Keep its role so consumers can choose their own traversal policy.
+-}
+data TableExprRole
+    = StoredValueExpr
+    | ColumnActionExpr
+    | IndexKeyExpr
+    | SkippingIndexExpr
+    | OptionExpr
+    | SettingExpr
+    | PartitionKeyExpr
+    | PartitionIntervalExpr
+    | PartitionBoundExpr
+    | MetadataExpr
+    deriving (Eq, Show)
+
+data TableValue
+    = TableExpression !TableExprRole !(Located Expr)
+    | TableProjectionQuery !(Located Query)
+    | TableAsQuery !(Located Query)
+    deriving (Eq, Show)
+
+-- | Parsed values only. Opaque engine and partition specifications stay opaque.
+createTableValues :: CreateTable -> [TableValue]
+createTableValues table =
+    concatMap (element . locValue) (createTableElements table)
+        ++ [ TableExpression OptionExpr e | L _ opt <- createTableOptions table, Just e <- [tableOptionValue opt]
+           ]
+        ++ map (TableExpression SettingExpr . settingValue . locValue) (createTableSettings table)
+        ++ [ TableExpression PartitionKeyExpr e
+           | L _ pb <- maybeToList (createTablePartitionBy table)
+           , e <- partitionByExprs pb
+           ]
+        ++ map (TableExpression PartitionIntervalExpr) (maybeToList (createTablePartitionInterval table))
+        ++ [ TableExpression PartitionBoundExpr e
+           | L _ tp <- maybeToList (createTablePartitionOf table)
+           , e <- bounds (tablePartitionBound tp)
+           ]
+        ++ map TableAsQuery (maybeToList (createTableAs table))
+    where
+        element = \case
+            TableElementColumn col -> columnValues (locValue col)
+            TableElementConstraint tc -> tableConstraintValues (locValue tc)
+            TableElementProjection pr -> [TableProjectionQuery (projectionQuery (locValue pr))]
+            TableElementSkippingIndex (L _ si) ->
+                TableExpression SkippingIndexExpr (skippingIndexExpr si)
+                    : map (TableExpression MetadataExpr) (maybeToList (skippingIndexGranularity si))
+            TableElementPeriod {} -> []
+        bounds = \case
+            PartitionBoundDefault -> []
+            PartitionBoundIn es -> es
+            PartitionBoundFromTo lo hi -> lo ++ hi
+            PartitionBoundWith pairs -> map snd pairs
+
+columnValues :: ColumnDef -> [TableValue]
+columnValues col =
+    concatMap (constraint . locValue) (columnConstraints col)
+        ++ map (TableExpression SettingExpr . settingValue . locValue) (columnSettings col)
+    where
+        constraint = \case
+            ColumnConstraintNamed _ inner -> constraint inner
+            ColumnConstraintOnConflict inner _ -> constraint inner
+            ColumnConstraintDefault e -> [TableExpression StoredValueExpr e]
+            ColumnConstraintCheck e -> [TableExpression StoredValueExpr e]
+            ColumnConstraintGenerated _ e -> [TableExpression StoredValueExpr e]
+            ColumnConstraintOnUpdate e -> [TableExpression ColumnActionExpr e]
+            ColumnConstraintEphemeral me -> map (TableExpression ColumnActionExpr) (maybeToList me)
+            ColumnConstraintMaterialized e -> [TableExpression ColumnActionExpr e]
+            ColumnConstraintAlias e -> [TableExpression ColumnActionExpr e]
+            ColumnConstraintTtl e -> [TableExpression ColumnActionExpr e]
+            ColumnConstraintComment e -> [TableExpression MetadataExpr e]
+            ColumnConstraintIdentity _ opts ->
+                [TableExpression MetadataExpr e | L _ opt <- opts, Just e <- [tableOptionValue opt]]
+            _ -> []
+
+tableConstraintValues :: TableConstraint -> [TableValue]
+tableConstraintValues = \case
+    TableConstraintCheck _ e -> [TableExpression StoredValueExpr e]
+    TableConstraintPrimaryKey _ keys -> indexValues keys
+    TableConstraintUnique _ keys -> indexValues keys
+    TableConstraintIndex _ keys -> indexValues keys
+    TableConstraintForeignKey {} -> []
+    TableConstraintUsingIndex {} -> []
+    TableConstraintLike {} -> []
+    where
+        indexValues = map (TableExpression IndexKeyExpr . indexKeyExpr . locValue)
 
 -- | Optional names and index method shared by table constraints.
 data ConstraintIndexOptions = ConstraintIndexOptions

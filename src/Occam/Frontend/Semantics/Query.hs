@@ -578,30 +578,10 @@ visitCreate cr = case locValue (AST.createObject cr) of
                                     modify' (\s -> s {vsIgnoredFunctionRoots = sp : vsIgnoredFunctionRoots s})
                             _ -> pure ()
                     _ -> pure ()
-        forM_ (AST.createTableElements ct) \(L _ el) -> case el of
-            AST.TableElementColumn (L _ col) -> visitColumnDef col
-            AST.TableElementConstraint (L _ tc) -> visitTableConstraint tc
-            AST.TableElementProjection (L _ proj) -> visitQuery (locValue (AST.projectionQuery proj))
-            AST.TableElementSkippingIndex (L _ si) -> visitLocatedExpr (AST.skippingIndexExpr si)
-            AST.TableElementPeriod {} -> pure ()
-        forM_ (AST.createTableOptions ct) \(L _ opt) ->
-            traverse_ visitLocatedExpr (AST.tableOptionValue opt)
-        forM_ (AST.createTableSettings ct) \(L _ si) ->
-            visitLocatedExpr (AST.settingValue si)
-        forM_ (AST.createTablePartitionBy ct) \(L _ pb) ->
-            traverse_ visitLocatedExpr (AST.partitionByExprs pb)
-        traverse_ visitLocatedExpr (AST.createTablePartitionInterval ct)
         forM_ (AST.createTablePartitionOf ct) \(L _ tp) -> do
             let L pSpan pName = AST.tablePartitionParent tp
             recordRelationWith (relationRef ctx pName) pSpan 0 Nothing False
-            case AST.tablePartitionBound tp of
-                AST.PartitionBoundDefault -> pure ()
-                AST.PartitionBoundIn es -> traverse_ visitLocatedExpr es
-                AST.PartitionBoundFromTo es1 es2 -> traverse_ visitLocatedExpr es1 >> traverse_ visitLocatedExpr es2
-                AST.PartitionBoundWith ps -> traverse_ (visitLocatedExpr . snd) ps
-        -- The new table's rowids can expose the delivered order in
-        -- SQLite and DuckDB.
-        traverse_ (visitOrderObservingQuery ctx . locValue) (AST.createTableAs ct)
+        traverse_ visitTableValue (AST.createTableValues ct)
     AST.CreateViewObject cv -> do
         ctx <- gets vsContext
         let L vSpan vName = AST.createViewName cv
@@ -651,24 +631,17 @@ visitCreate cr = case locValue (AST.createObject cr) of
         traverse_ visitLocatedExpr (AST.createStatisticsColumns cs)
     _ -> pure ()
 
+visitTableValue :: AST.TableValue -> VisitM ()
+visitTableValue = \case
+    AST.TableExpression AST.MetadataExpr _ -> pure ()
+    AST.TableExpression AST.IndexKeyExpr e -> visitIndexExpr e
+    AST.TableExpression _ e -> visitLocatedExpr e
+    AST.TableProjectionQuery q -> visitQuery (locValue q)
+    -- The new table's rowids can expose delivered order in SQLite and DuckDB.
+    AST.TableAsQuery q -> gets vsContext >>= \ctx -> visitOrderObservingQuery ctx (locValue q)
+
 visitColumnDef :: AST.ColumnDef -> VisitM ()
-visitColumnDef col = do
-    forM_ (AST.columnConstraints col) \(L _ cc) -> visitColConstraint cc
-    forM_ (AST.columnSettings col) \(L _ si) -> visitLocatedExpr (AST.settingValue si)
-    where
-        visitColConstraint = \case
-            AST.ColumnConstraintNamed _ inner -> visitColConstraint inner
-            AST.ColumnConstraintOnConflict inner _ -> visitColConstraint inner
-            AST.ColumnConstraintDefault e -> visitLocatedExpr e
-            AST.ColumnConstraintCheck e -> visitLocatedExpr e
-            AST.ColumnConstraintGenerated _ e -> visitLocatedExpr e
-            AST.ColumnConstraintOnUpdate e -> visitLocatedExpr e
-            AST.ColumnConstraintEphemeral mE -> traverse_ visitLocatedExpr mE
-            AST.ColumnConstraintMaterialized e -> visitLocatedExpr e
-            AST.ColumnConstraintAlias e -> visitLocatedExpr e
-            AST.ColumnConstraintTtl e -> visitLocatedExpr e
-            AST.ColumnConstraintCodec _ -> pure ()
-            _ -> pure ()
+visitColumnDef = traverse_ visitTableValue . AST.columnValues
 
 visitIndexKey :: Located AST.IndexKeyPart -> VisitM ()
 visitIndexKey = visitIndexExpr . AST.indexKeyExpr . locValue
@@ -682,12 +655,7 @@ visitIndexExpr expr = do
     visitLocatedExpr expr
 
 visitTableConstraint :: AST.TableConstraint -> VisitM ()
-visitTableConstraint = \case
-    AST.TableConstraintCheck _ e -> visitLocatedExpr e
-    AST.TableConstraintPrimaryKey _ keys -> traverse_ visitIndexKey keys
-    AST.TableConstraintUnique _ keys -> traverse_ visitIndexKey keys
-    AST.TableConstraintIndex _ keys -> traverse_ visitIndexKey keys
-    _ -> pure ()
+visitTableConstraint = traverse_ visitTableValue . AST.tableConstraintValues
 
 visitAlter :: AST.AlterStmt -> VisitM ()
 visitAlter alt = case AST.alterObject alt of
