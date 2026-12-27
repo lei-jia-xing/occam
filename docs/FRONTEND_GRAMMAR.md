@@ -681,11 +681,11 @@ SQLite, DuckDB, ClickHouse, MySQL, and MariaDB execute natively. No engine
 version override or version-switching grammar is implied by this test entry
 point.
 
-The preflight uses in-process `direct-sqlite` and `libduckdb`, `libpg_query`,
+The preflight uses in-process `libsqlite3`, `libduckdb`, `libpg_query`,
 `clickhouse format` and `clickhouse local`, and isolated socket-only
 MySQL/MariaDB servers and clients. The existing `.#syntax` shell provides
 those tools on Linux. For local binaries use the usual overrides:
-`OCCAM_PG_QUERY_LIB`, `OCCAM_DUCKDB_LIB`, `OCCAM_CLICKHOUSE_BIN`,
+`OCCAM_SQLITE_LIB`, `OCCAM_PG_QUERY_LIB`, `OCCAM_DUCKDB_LIB`, `OCCAM_CLICKHOUSE_BIN`,
 `OCCAM_MYSQLD_BIN`, `OCCAM_MYSQL_CLIENT_BIN`, `OCCAM_MARIADBD_BIN`,
 `OCCAM_MARIADB_CLIENT_BIN`, and `OCCAM_MARIADB_INSTALL_DB_BIN` as needed.
 The general `make test` target still includes existing product tests that

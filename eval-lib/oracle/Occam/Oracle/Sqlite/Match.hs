@@ -23,8 +23,6 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
-import Database.SQLite3 (interruptibly)
-import Database.SQLite3.Direct qualified as Direct
 import Foreign (
     alloca,
     allocaArray,
@@ -41,6 +39,7 @@ import Occam.Oracle (OracleObservation (..))
 import Occam.Oracle.Result (ResultSet (..))
 import Occam.Oracle.Sqlite.FFI (
     SqliteConn (..),
+    SqliteDatabase (..),
     c_checkSql,
     c_hasNondetKeyword,
     c_occamSqliteBuildCkpts,
@@ -54,7 +53,10 @@ import Occam.Oracle.Sqlite.FFI (
     dirtyNondet,
     dirtyPragma,
     dirtyTemp,
+    getSqliteAPI,
     resetSqliteConn,
+    sqliteErrmsg,
+    sqliteInterruptibly,
     withPooledSqliteConn,
     withSqliteDeadline,
  )
@@ -86,12 +88,12 @@ buildSqliteCheckpoints remaining expectedBytes sql count conn = do
     unless (current == Just expectedBytes) $ do
         c_occamSqliteCacheClearCkpts (scCachePtr conn)
         writeIORef (scCheckpointContract conn) (Just expectedBytes)
-    let Direct.Database dbPtr = scDb conn
-        Direct.Database tmplPtr = scTemplate conn
+    let SqliteDatabase dbPtr = scDb conn
+        SqliteDatabase tmplPtr = scTemplate conn
     -- Replay can change connection-local counters even after restoring the
     -- database contents. A later counter query must retry on a fresh connection.
     writeIORef (scDmlTainted conn) True
-    interruptibly (scDb conn) $
+    sqliteInterruptibly (scApi conn) (scDb conn) $
         BSU.unsafeUseAsCStringLen sql $ \(sqlPtr, sqlLen) ->
             BSU.unsafeUseAsCStringLen expectedBytes $ \(expPtr, expLen) -> do
                 -- Leave time for cleanup even if optional replay uses its budget.
@@ -120,29 +122,35 @@ prepareSqliteResultObserver ::
     IO (OracleObservation, Maybe ResultTrace)
 prepareSqliteResultObserver fresh needTrace micros expected onFailingPrefix
     | Just expectedBytes <- encodeSqliteExpected expected = \candidate ->
-        withSqliteDeadline micros (OracleTimedOut, Nothing) $ \remaining -> do
-            let runFresh = bracket createSqliteConn destroySqliteConn $ \conn -> do
-                    (_, _, outcome) <-
-                        matchCandidateOnConn remaining expectedBytes candidate False needTrace onFailingPrefix conn
-                    pure outcome
-            checkStatus <- BSU.unsafeUseAsCStringLen candidate $ \(ptr, len) ->
-                c_checkSql (castPtr ptr) (fromIntegral len)
-            case checkStatus of
-                1 -> pure (OracleFinished (ExitFailure 1), Nothing)
-                2 ->
-                    pure $ case TE.decodeUtf8' candidate of
-                        Left err -> (OracleIOFailed (T.pack (show err)), Nothing)
-                        Right _ -> (OracleIOFailed "Invalid UTF-8", Nothing)
-                _ | fresh -> runFresh
-                _ -> do
-                    (retryFresh, outcome) <- withPooledSqliteConn $ \conn -> do
-                        (keepConn, needsFresh, res) <-
-                            matchCandidateOnConn remaining expectedBytes candidate True needTrace onFailingPrefix conn
-                        pure (keepConn, (needsFresh, res))
-                    if retryFresh then runFresh else pure outcome
+        getSqliteAPI >>= \case
+            Left err -> pure (OracleIOFailed err, Nothing)
+            Right _ ->
+                withSqliteDeadline micros (OracleTimedOut, Nothing) $ \remaining -> do
+                    let runFresh = bracket createSqliteConn destroySqliteConn $ \conn -> do
+                            (_, _, outcome) <-
+                                matchCandidateOnConn remaining expectedBytes candidate False needTrace onFailingPrefix conn
+                            pure outcome
+                    checkStatus <- BSU.unsafeUseAsCStringLen candidate $ \(ptr, len) ->
+                        c_checkSql (castPtr ptr) (fromIntegral len)
+                    case checkStatus of
+                        1 -> pure (OracleFinished (ExitFailure 1), Nothing)
+                        2 ->
+                            pure $ case TE.decodeUtf8' candidate of
+                                Left err -> (OracleIOFailed (T.pack (show err)), Nothing)
+                                Right _ -> (OracleIOFailed "Invalid UTF-8", Nothing)
+                        _ | fresh -> runFresh
+                        _ -> do
+                            (retryFresh, outcome) <- withPooledSqliteConn $ \conn -> do
+                                (keepConn, needsFresh, res) <-
+                                    matchCandidateOnConn remaining expectedBytes candidate True needTrace onFailingPrefix conn
+                                pure (keepConn, (needsFresh, res))
+                            if retryFresh then runFresh else pure outcome
     | otherwise = \candidate ->
-        withSqliteDeadline micros (OracleTimedOut, Nothing) $ \remaining ->
-            sqliteContractObservationFallback needTrace remaining fresh expected candidate
+        getSqliteAPI >>= \case
+            Left err -> pure (OracleIOFailed err, Nothing)
+            Right _ ->
+                withSqliteDeadline micros (OracleTimedOut, Nothing) $ \remaining ->
+                    sqliteContractObservationFallback needTrace remaining fresh expected candidate
 
 matchCandidateOnConn ::
     IO Int ->
@@ -188,7 +196,7 @@ matchCandidateOnConn remaining expectedBytes sql allowCkpt needTrace onFailingPr
 invokeSqliteRunAndMatch ::
     IO Int -> ByteString -> ByteString -> Bool -> Bool -> SqliteConn -> IO SqliteMatchCall
 invokeSqliteRunAndMatch remaining expectedBytes sql useCheckpoint needTrace conn =
-    interruptibly db $ evalContT do
+    sqliteInterruptibly api db $ evalContT do
         (sqlPtr, sqlLen) <- ContT $ BSU.unsafeUseAsCStringLen sql
         (expPtr, expLen) <- ContT $ BSU.unsafeUseAsCStringLen expectedBytes
         stmtCountPtr <- ContT alloca
@@ -226,9 +234,7 @@ invokeSqliteRunAndMatch remaining expectedBytes sql useCheckpoint needTrace conn
             failEnd <- fromIntegral <$> peek failEndPtr
             symbol <-
                 if status == 2 && failEnd > 0
-                    then do
-                        Direct.Utf8 bytes <- Direct.errmsg db
-                        pure $ either (const Nothing) missingSqliteSymbol (TE.decodeUtf8' bytes)
+                    then missingSqliteSymbol <$> sqliteErrmsg api db
                     else pure Nothing
             (offsets, flags) <-
                 if status == 0 && needTrace && stmtCount <= maxOffsets
@@ -239,7 +245,8 @@ invokeSqliteRunAndMatch remaining expectedBytes sql useCheckpoint needTrace conn
                     else pure (Nothing, [])
             pure (SqliteMatchCall status stmtCount firstRes lastRes offsets flags usedCkptDml failEnd symbol)
     where
-        db@(Direct.Database dbPtr) = scDb conn
+        api = scApi conn
+        db@(SqliteDatabase dbPtr) = scDb conn
         maxOffsets = if needTrace then max 64 (BS.count 59 sql + 16) else 0
         allocOffsets = if needTrace then allocaArray maxOffsets else ($ nullPtr)
         allocFlags = if needTrace then allocaArray maxOffsets else ($ nullPtr)

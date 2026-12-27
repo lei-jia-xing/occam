@@ -141,13 +141,14 @@ tests =
                     assertEqual "pooled contract matcher accepts" OracleAccepted
                         =<< sqliteContractOracleTimeout 1000000 fresh sql
         , testCase "SQLite checkpointed prefixes cannot bypass defer_foreign_keys fresh retry" $ do
-            let prefix = BSC.concat (replicate 8 "SELECT 0 AS defer_foreign_keys;")
+            let prefix = BSC.concat (replicate 4 "BEGIN;COMMIT;")
+                warm = prefix <> "SELECT 0 AS defer_foreign_keys;"
                 sql = prefix <> "PRAGMA defer_foreign_keys=ON; SELECT * FROM pragma_defer_foreign_keys;"
             (fresh, _) <-
                 generateSqliteContractWithFootprintTrace 1000000 sql >>= either (assertFailure . T.unpack) pure
             assertEqual "fresh prefix result" [[Number 0]] (contractExpectedRows fresh)
             assertEqual "warm prefix checkpoints" OracleAccepted
-                =<< sqliteContractOracleTimeout 1000000 fresh prefix
+                =<< sqliteContractOracleTimeout 1000000 fresh warm
             assertEqual "candidate still matches the fresh contract" OracleAccepted
                 =<< sqliteContractOracleTimeout 1000000 fresh sql
         , testCase "SQLite checkpoints bind result evidence to the expected contract" $ do
@@ -403,6 +404,18 @@ tests =
                         assertBool
                             "recorded prefix is a prefix of the broken script"
                             (all (`BS.isPrefixOf` broken) recorded)
+        , testCase "dynamically loaded libsqlite3 executes SQLite 3.54 ALTER constraint and conflict forms" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT, b INT DEFAULT 7);"
+                        , "ALTER TABLE t ADD CONSTRAINT c CHECK(b > 0);"
+                        , "ALTER TABLE t DROP CONSTRAINT c;"
+                        , "ALTER TABLE t ALTER COLUMN b SET NOT NULL ON CONFLICT REPLACE;"
+                        , "INSERT INTO t VALUES(1, NULL);"
+                        , "SELECT b FROM t;"
+                        ]
+            res <- executeSqliteCandidate sql
+            assertEqual "SQLite 3.54 ALTER executes natively" (Right [[Number 7]]) res
         ]
     where
         isLeft (Left _) = True

@@ -74,6 +74,7 @@ isolatedEnvWithBin binDir = do
             , "LD_LIBRARY_PATH"
             , "OCCAM_PG_QUERY_LIB"
             , "OCCAM_DUCKDB_LIB"
+            , "OCCAM_SQLITE_LIB"
             , "OCCAM_BIN"
             , "OCCAM_HARNESS_BIN"
             ]

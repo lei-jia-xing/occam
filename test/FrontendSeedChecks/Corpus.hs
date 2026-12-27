@@ -34,9 +34,7 @@ import Data.List (unsnoc)
 import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
 import Data.Vector qualified as V
-import Database.SQLite3 qualified as Sqlite
 import ExtraEngineOracles (
     MysqlServer,
     MysqlSyntaxError (..),
@@ -91,6 +89,11 @@ import Occam.Oracle.DuckDB.FFI (
     closeDatabase,
     getDuckDBAPI,
     openFreshDatabase,
+ )
+import Occam.Oracle.Sqlite.FFI (
+    SqliteExecException (..),
+    execSqlite,
+    withSqliteMemory,
  )
 import Occam.Parser (
     DialectProfile (..),
@@ -288,8 +291,8 @@ sqliteTest :: SeedCase -> TestTree
 sqliteTest seedCase = testCase (seedLabel seedCase) $ do
     result <-
         try
-            ( bracket (Sqlite.open ":memory:") Sqlite.close $ \database ->
-                Sqlite.exec database (TE.decodeUtf8 (seedCaseSql seedCase))
+            ( withSqliteMemory $ \api database ->
+                execSqlite api database (seedCaseSql seedCase)
             ) ::
             IO (Either SomeException ())
     case result of
@@ -302,15 +305,15 @@ sqliteInvalidTest :: SeedCase -> TestTree
 sqliteInvalidTest seedCase = testCase (seedLabel seedCase) $ do
     result <-
         try
-            ( bracket (Sqlite.open ":memory:") Sqlite.close $ \database ->
-                Sqlite.exec database (TE.decodeUtf8 (seedCaseSql seedCase))
+            ( withSqliteMemory $ \api database ->
+                execSqlite api database (seedCaseSql seedCase)
             ) ::
-            IO (Either Sqlite.SQLError ())
+            IO (Either SqliteExecException ())
     case result of
         Right () ->
             assertFailure (seedLabel seedCase <> ": SQLite accepted invalid SQLite seed")
         Left err ->
-            let details = T.toLower (Sqlite.sqlErrorDetails err)
+            let details = T.toLower (sqliteExecDetails err)
                 isSyntaxErr =
                     any
                         (`T.isInfixOf` details)
@@ -327,8 +330,8 @@ sqliteInvalidTest seedCase = testCase (seedLabel seedCase) $ do
 sqliteCrossRejectTest :: SeedCase -> TestTree
 sqliteCrossRejectTest seedCase = testCase (seedLabel seedCase) $ do
     result <-
-        bracket (Sqlite.open ":memory:") Sqlite.close \db ->
-            sqlitePrepareSyntaxCheck db (seedCaseSql seedCase)
+        withSqliteMemory \api db ->
+            sqlitePrepareSyntaxCheck api db (seedCaseSql seedCase)
     case result of
         Left _ -> pure ()
         Right () ->

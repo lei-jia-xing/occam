@@ -1,14 +1,12 @@
 -- | Real and regression corpus alignment across database parsers.
 module SyntaxAlignmentChecks.Corpus (realFuzzCorpusAlignment, regressionCorpusAlignment) where
 
-import Control.Exception (bracket)
 import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Text (Text)
 import Data.Text qualified as T
-import Database.SQLite3 qualified as Sqlite
 import ExtraEngineOracles (
     ExtraOracles (..),
     MysqlServer,
@@ -18,6 +16,7 @@ import ExtraEngineOracles (
  )
 import FrontendCorpusChecks (CorpusCase (..), loadRealFuzzCorpus, loadRegressionCases)
 import Occam.Frontend.Parser (ParsedScript (..), parseScript)
+import Occam.Oracle.Sqlite.FFI (withSqliteMemory)
 import Occam.Parser (SQLDialect (..))
 import Occam.Parser.Dialect (
     DialectProfile,
@@ -94,8 +93,8 @@ realFuzzCorpusAlignment pgAvail extraOracles =
                     assertEqual "SQLite real_fuzz_corpus count" 12 (length sqliteCases)
                     forM_ sqliteCases \item -> do
                         _ <- parseCorpusStmts sqliteProfile item
-                        bracket (Sqlite.open ":memory:") Sqlite.close \db -> do
-                            res <- sqlitePrepareSyntaxCheck db (corpusSql item)
+                        withSqliteMemory \api db -> do
+                            res <- sqlitePrepareSyntaxCheck api db (corpusSql item)
                             case res of
                                 Left synErr ->
                                     assertFailure
@@ -364,7 +363,7 @@ collectSqliteMismatches (item : rest) = do
     let sql = corpusSql item
         cid = T.unpack (corpusId item)
         occamRes = parseScript sqliteProfile sql
-    sqliteRes <- bracket (Sqlite.open ":memory:") Sqlite.close (`sqlitePrepareSyntaxCheck` sql)
+    sqliteRes <- withSqliteMemory (\api db -> sqlitePrepareSyntaxCheck api db sql)
     let here = case (occamRes, sqliteRes) of
             (Right _, Right ()) -> []
             (Left _, Left _) -> []

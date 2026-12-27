@@ -277,7 +277,6 @@ library occam-oracle
     Occam.Oracle.Sqlite.Result
 
   build-depends:
-    direct-sqlite >=2.3 && <2.4,
     occam,
     safe-exceptions >=0.1 && <0.2,
 
@@ -461,7 +460,6 @@ test-suite occam-test
     occam:occam-harness,
 
   build-depends:
-    direct-sqlite >=2.3 && <2.4,
     occam,
     occam:occam-harness-lib,
     occam:occam-oracle,

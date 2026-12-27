@@ -335,26 +335,74 @@ typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
 typedef struct sqlite3_backup sqlite3_backup;
 
-extern int sqlite3_open(const char *filename, sqlite3 **ppDb);
-extern int sqlite3_close(sqlite3 *);
-extern void sqlite3_progress_handler(sqlite3 *, int, int (*)(void *), void *);
-extern int sqlite3_get_autocommit(sqlite3 *);
-extern int sqlite3_limit(sqlite3 *, int id, int newVal);
-extern int sqlite3_exec(sqlite3 *, const char *sql, int (*callback)(void *, int, char **, char **), void *, char **errmsg);
-extern sqlite3_backup *sqlite3_backup_init(sqlite3 *pDest, const char *zDestName, sqlite3 *pSource, const char *zSourceName);
-extern int sqlite3_backup_step(sqlite3_backup *p, int nPage);
-extern int sqlite3_backup_finish(sqlite3_backup *p);
-extern int sqlite3_prepare_v2(sqlite3 *db, const char *zSql, int nByte, sqlite3_stmt **ppStmt, const char **pzTail);
-extern int sqlite3_column_count(sqlite3_stmt *pStmt);
-extern const char *sqlite3_column_name(sqlite3_stmt *pStmt, int N);
-extern int sqlite3_column_type(sqlite3_stmt *pStmt, int iCol);
-extern int64_t sqlite3_column_int64(sqlite3_stmt *pStmt, int iCol);
-extern double sqlite3_column_double(sqlite3_stmt *pStmt, int iCol);
-extern const unsigned char *sqlite3_column_text(sqlite3_stmt *pStmt, int iCol);
-extern const void *sqlite3_column_blob(sqlite3_stmt *pStmt, int iCol);
-extern int sqlite3_column_bytes(sqlite3_stmt *pStmt, int iCol);
-extern int sqlite3_step(sqlite3_stmt *pStmt);
-extern int sqlite3_finalize(sqlite3_stmt *pStmt);
+typedef struct {
+    int (*open)(const char *filename, sqlite3 **ppDb);
+    int (*close)(sqlite3 *);
+    void (*progress_handler)(sqlite3 *, int, int (*)(void *), void *);
+    int (*get_autocommit)(sqlite3 *);
+    int (*limit)(sqlite3 *, int id, int newVal);
+    int (*exec)(sqlite3 *, const char *sql, int (*callback)(void *, int, char **, char **), void *, char **errmsg);
+    sqlite3_backup *(*backup_init)(sqlite3 *pDest, const char *zDestName, sqlite3 *pSource, const char *zSourceName);
+    int (*backup_step)(sqlite3_backup *p, int nPage);
+    int (*backup_finish)(sqlite3_backup *p);
+    int (*prepare_v2)(sqlite3 *db, const char *zSql, int nByte, sqlite3_stmt **ppStmt, const char **pzTail);
+    int (*column_count)(sqlite3_stmt *pStmt);
+    const char *(*column_name)(sqlite3_stmt *pStmt, int N);
+    int (*column_type)(sqlite3_stmt *pStmt, int iCol);
+    int64_t (*column_int64)(sqlite3_stmt *pStmt, int iCol);
+    double (*column_double)(sqlite3_stmt *pStmt, int iCol);
+    const unsigned char *(*column_text)(sqlite3_stmt *pStmt, int iCol);
+    const void *(*column_blob)(sqlite3_stmt *pStmt, int iCol);
+    int (*column_bytes)(sqlite3_stmt *pStmt, int iCol);
+    int (*step)(sqlite3_stmt *pStmt);
+    int (*finalize)(sqlite3_stmt *pStmt);
+} occam_sqlite_api;
+
+static occam_sqlite_api g_sqlite;
+
+void occam_sqlite_init_api(
+    int (*fn_open)(const char *, sqlite3 **),
+    int (*fn_close)(sqlite3 *),
+    void (*fn_progress_handler)(sqlite3 *, int, int (*)(void *), void *),
+    int (*fn_get_autocommit)(sqlite3 *),
+    int (*fn_limit)(sqlite3 *, int, int),
+    int (*fn_exec)(sqlite3 *, const char *, int (*)(void *, int, char **, char **), void *, char **),
+    sqlite3_backup *(*fn_backup_init)(sqlite3 *, const char *, sqlite3 *, const char *),
+    int (*fn_backup_step)(sqlite3_backup *, int),
+    int (*fn_backup_finish)(sqlite3_backup *),
+    int (*fn_prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **),
+    int (*fn_column_count)(sqlite3_stmt *),
+    const char *(*fn_column_name)(sqlite3_stmt *, int),
+    int (*fn_column_type)(sqlite3_stmt *, int),
+    int64_t (*fn_column_int64)(sqlite3_stmt *, int),
+    double (*fn_column_double)(sqlite3_stmt *, int),
+    const unsigned char *(*fn_column_text)(sqlite3_stmt *, int),
+    const void *(*fn_column_blob)(sqlite3_stmt *, int),
+    int (*fn_column_bytes)(sqlite3_stmt *, int),
+    int (*fn_step)(sqlite3_stmt *),
+    int (*fn_finalize)(sqlite3_stmt *)
+) {
+    g_sqlite.open = fn_open;
+    g_sqlite.close = fn_close;
+    g_sqlite.progress_handler = fn_progress_handler;
+    g_sqlite.get_autocommit = fn_get_autocommit;
+    g_sqlite.limit = fn_limit;
+    g_sqlite.exec = fn_exec;
+    g_sqlite.backup_init = fn_backup_init;
+    g_sqlite.backup_step = fn_backup_step;
+    g_sqlite.backup_finish = fn_backup_finish;
+    g_sqlite.prepare_v2 = fn_prepare_v2;
+    g_sqlite.column_count = fn_column_count;
+    g_sqlite.column_name = fn_column_name;
+    g_sqlite.column_type = fn_column_type;
+    g_sqlite.column_int64 = fn_column_int64;
+    g_sqlite.column_double = fn_column_double;
+    g_sqlite.column_text = fn_column_text;
+    g_sqlite.column_blob = fn_column_blob;
+    g_sqlite.column_bytes = fn_column_bytes;
+    g_sqlite.step = fn_step;
+    g_sqlite.finalize = fn_finalize;
+}
 
 /* Returns 1 if connection reset cleanly and is poolable, 0 if connection must be destroyed. */
 int occam_sqlite_reset(sqlite3 *db, sqlite3 *tmpl, int *dirty_ptr) {
@@ -362,13 +410,13 @@ int occam_sqlite_reset(sqlite3 *db, sqlite3 *tmpl, int *dirty_ptr) {
     if ((dirty & OCCAM_DIRTY_TEMP) != 0) {
         return 0;
     }
-    if (sqlite3_get_autocommit(db) == 0) {
-        if (sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL) != 0) {
+    if (g_sqlite.get_autocommit(db) == 0) {
+        if (g_sqlite.exec(db, "ROLLBACK;", NULL, NULL, NULL) != 0) {
             return 0;
         }
     }
     if ((dirty & OCCAM_DIRTY_PRAGMA) != 0) {
-        if (sqlite3_exec(
+        if (g_sqlite.exec(
                 db,
                 "PRAGMA foreign_keys = OFF; PRAGMA defer_foreign_keys = OFF; PRAGMA recursive_triggers = OFF; PRAGMA user_version = 0;",
                 NULL,
@@ -379,12 +427,12 @@ int occam_sqlite_reset(sqlite3 *db, sqlite3 *tmpl, int *dirty_ptr) {
         }
     }
     if ((dirty & OCCAM_DIRTY_MAIN) != 0) {
-        sqlite3_backup *bk = sqlite3_backup_init(db, "main", tmpl, "main");
+        sqlite3_backup *bk = g_sqlite.backup_init(db, "main", tmpl, "main");
         if (bk == NULL) {
             return 0;
         }
-        int step_rc = sqlite3_backup_step(bk, -1);
-        int finish_rc = sqlite3_backup_finish(bk);
+        int step_rc = g_sqlite.backup_step(bk, -1);
+        int finish_rc = g_sqlite.backup_finish(bk);
         if (step_rc != 101 || finish_rc != 0) {
             return 0;
         }
@@ -415,7 +463,7 @@ int occam_sqlite_next_result(
     sqlite3_stmt **out_stmt,
     int *out_ordinal
 ) {
-    int sql_limit = sqlite3_limit(db, 1 /* SQLITE_LIMIT_SQL_LENGTH */, -1);
+    int sql_limit = g_sqlite.limit(db, 1 /* SQLITE_LIMIT_SQL_LENGTH */, -1);
     while (start < end) {
         if (footprints) {
             footprints->ordinal = ordinal;
@@ -429,7 +477,7 @@ int occam_sqlite_next_result(
         int nbyte = rem <= sql_limit && rem < INT_MAX
             ? (int)rem + 1
             : (rem > INT_MAX ? INT_MAX : (int)rem);
-        int rc = sqlite3_prepare_v2(db, start, nbyte, &stmt, &tail);
+        int rc = g_sqlite.prepare_v2(db, start, nbyte, &stmt, &tail);
         if (rc != 0) {
             *out_stmt = NULL;
             *out_tail = tail;
@@ -446,8 +494,8 @@ int occam_sqlite_next_result(
         if (end_offsets != NULL && ordinal >= 0 && ordinal < max_offsets) {
             end_offsets[ordinal] = (int)(tail - base);
         }
-        if (sqlite3_column_count(stmt) == 0) {
-            while ((rc = sqlite3_step(stmt)) == 100) {
+        if (g_sqlite.column_count(stmt) == 0) {
+            while ((rc = g_sqlite.step(stmt)) == 100) {
             }
             if (rc != 101) {
                 *out_stmt = stmt;
@@ -455,7 +503,7 @@ int occam_sqlite_next_result(
                 *out_ordinal = ordinal;
                 return -2;
             }
-            sqlite3_finalize(stmt);
+            g_sqlite.finalize(stmt);
             ordinal++;
             if (tail <= start) {
                 break;
@@ -536,7 +584,7 @@ occam_sqlite_cache *occam_sqlite_cache_create(void) {
 static void free_checkpoints_after(occam_sqlite_cache *cache, int retained) {
     for (int i = retained; i < cache->num_ckpts; i++) {
         occam_sqlite_ckpt *slot = &cache->ckpts[i];
-        sqlite3_close(slot->db);
+        g_sqlite.close(slot->db);
         free(slot->end_offsets);
         free(slot->result_flags);
     }
@@ -623,7 +671,7 @@ static int match_stmt_against_expected(
     *out_matched = 0;
     *out_rc = 0;
 
-    int col_count = sqlite3_column_count(stmt);
+    int col_count = g_sqlite.column_count(stmt);
     size_t pos = 0;
     uint32_t exp_cols = 0;
     uint32_t exp_rows = 0;
@@ -636,7 +684,7 @@ static int match_stmt_against_expected(
 
     /* Validate column names (also check non-NULL column names unconditionally). */
     for (int c = 0; c < col_count; c++) {
-        const char *cname = sqlite3_column_name(stmt, c);
+        const char *cname = g_sqlite.column_name(stmt, c);
         if (cname == NULL) {
             return -2;
         }
@@ -655,7 +703,7 @@ static int match_stmt_against_expected(
 
     uint32_t row_idx = 0;
     int rc;
-    while ((rc = sqlite3_step(stmt)) == 100 /* SQLITE_ROW */) {
+    while ((rc = g_sqlite.step(stmt)) == 100 /* SQLITE_ROW */) {
         if (!matched) {
             continue;
         }
@@ -668,7 +716,7 @@ static int match_stmt_against_expected(
                 return -2;
             }
             uint8_t exp_tag = exp_buf[pos++];
-            int actual_tag = sqlite3_column_type(stmt, c);
+            int actual_tag = g_sqlite.column_type(stmt, c);
             if (actual_tag != (int)exp_tag) {
                 matched = 0;
                 break;
@@ -680,7 +728,7 @@ static int match_stmt_against_expected(
                 }
                 int64_t exp_i = 0;
                 memcpy(&exp_i, &exp_u, 8);
-                if (sqlite3_column_int64(stmt, c) != exp_i) {
+                if (g_sqlite.column_int64(stmt, c) != exp_i) {
                     matched = 0;
                     break;
                 }
@@ -689,7 +737,7 @@ static int match_stmt_against_expected(
                 if (!read_u64_le(exp_buf, exp_len, &pos, &exp_bits)) {
                     return -2;
                 }
-                double d = sqlite3_column_double(stmt, c);
+                double d = g_sqlite.column_double(stmt, c);
                 uint64_t actual_bits = 0;
                 memcpy(&actual_bits, &d, 8);
                 if (actual_bits != exp_bits) {
@@ -701,8 +749,8 @@ static int match_stmt_against_expected(
                 if (!read_u32_le(exp_buf, exp_len, &pos, &blen) || pos + blen > exp_len) {
                     return -2;
                 }
-                const unsigned char *txt = sqlite3_column_text(stmt, c);
-                int alen = sqlite3_column_bytes(stmt, c);
+                const unsigned char *txt = g_sqlite.column_text(stmt, c);
+                int alen = g_sqlite.column_bytes(stmt, c);
                 if (alen != (int)blen || (blen > 0 && (txt == NULL || memcmp(txt, exp_buf + pos, blen) != 0))) {
                     matched = 0;
                     break;
@@ -713,8 +761,8 @@ static int match_stmt_against_expected(
                 if (!read_u32_le(exp_buf, exp_len, &pos, &blen) || pos + blen > exp_len) {
                     return -2;
                 }
-                const void *blob = sqlite3_column_blob(stmt, c);
-                int alen = sqlite3_column_bytes(stmt, c);
+                const void *blob = g_sqlite.column_blob(stmt, c);
+                int alen = g_sqlite.column_bytes(stmt, c);
                 if (alen != (int)blen || (blen > 0 && (blob == NULL || memcmp(blob, exp_buf + pos, blen) != 0))) {
                     matched = 0;
                     break;
@@ -739,15 +787,15 @@ static int match_stmt_against_expected(
 }
 
 static int backup_db_main(sqlite3 *dest, sqlite3 *src, occam_sqlite_deadline *deadline) {
-    sqlite3_backup *bk = sqlite3_backup_init(dest, "main", src, "main");
+    sqlite3_backup *bk = g_sqlite.backup_init(dest, "main", src, "main");
     if (!bk) {
         return 0;
     }
     int step_rc;
     do {
-        step_rc = sqlite3_backup_step(bk, 128);
+        step_rc = g_sqlite.backup_step(bk, 128);
     } while (step_rc == 0 /* SQLITE_OK */ && !occam_sqlite_progress_cb(deadline));
-    int finish_rc = sqlite3_backup_finish(bk);
+    int finish_rc = g_sqlite.backup_finish(bk);
     return (step_rc == 101 && finish_rc == 0) ? 1 : 0;
 }
 
@@ -820,7 +868,7 @@ int occam_sqlite_run_and_match(
     const occam_sqlite_ckpt *matched_ckpt = NULL;
 
     int status = 1;
-    sqlite3_progress_handler(db, 1000, occam_sqlite_progress_cb, &dl);
+    g_sqlite.progress_handler(db, 1000, occam_sqlite_progress_cb, &dl);
 
     /* Find longest matching deterministic semicolon-terminated prefix checkpoint. */
     if (allow_ckpt_use && cache->num_ckpts > 0 && cache->base_sql != NULL) {
@@ -848,7 +896,7 @@ int occam_sqlite_run_and_match(
         }
     }
 
-    int sql_limit = sqlite3_limit(db, 1 /* SQLITE_LIMIT_SQL_LENGTH */, -1);
+    int sql_limit = g_sqlite.limit(db, 1 /* SQLITE_LIMIT_SQL_LENGTH */, -1);
 
     while (start < end) {
         if (occam_sqlite_progress_cb(&dl)) {
@@ -860,7 +908,7 @@ int occam_sqlite_run_and_match(
         int nbyte = rem <= sql_limit && rem < INT_MAX
             ? (int)rem + 1
             : (rem > INT_MAX ? INT_MAX : (int)rem);
-        int rc = sqlite3_prepare_v2(db, start, nbyte, &stmt, &tail);
+        int rc = g_sqlite.prepare_v2(db, start, nbyte, &stmt, &tail);
         if (rc != 0) {
             if (rc == 9 /* SQLITE_INTERRUPT */) {
                 status = 3;
@@ -882,10 +930,10 @@ int occam_sqlite_run_and_match(
         if (out_end_offsets != NULL && ordinal >= 0 && ordinal < max_offsets) {
             out_end_offsets[ordinal] = (int)(tail - base);
         }
-        if (sqlite3_column_count(stmt) == 0) {
-            while ((rc = sqlite3_step(stmt)) == 100 /* SQLITE_ROW */) {
+        if (g_sqlite.column_count(stmt) == 0) {
+            while ((rc = g_sqlite.step(stmt)) == 100 /* SQLITE_ROW */) {
             }
-            sqlite3_finalize(stmt);
+            g_sqlite.finalize(stmt);
             if (rc != 101 /* SQLITE_DONE */) {
                 if (rc == 9 /* SQLITE_INTERRUPT */) {
                     status = 3;
@@ -904,7 +952,7 @@ int occam_sqlite_run_and_match(
             int stmt_matched = 0;
             int step_rc = 0;
             int mrc = match_stmt_against_expected(stmt, expected_buf, expected_len, &stmt_matched, &step_rc);
-            sqlite3_finalize(stmt);
+            g_sqlite.finalize(stmt);
             if (mrc == -2) {
                 status = 4;
                 goto done;
@@ -956,7 +1004,7 @@ int occam_sqlite_run_and_match(
     }
 
 done:
-    sqlite3_progress_handler(db, 0, NULL, NULL);
+    g_sqlite.progress_handler(db, 0, NULL, NULL);
     if (occam_sqlite_progress_cb(&dl)) {
         status = 3;
     }
@@ -1067,8 +1115,8 @@ int occam_sqlite_build_ckpts(
     int last_result = -1;
     int has_result = 0;
     int last_matched = 0;
-    int sql_limit = sqlite3_limit(db, 1, -1);
-    sqlite3_progress_handler(db, 1000, occam_sqlite_progress_cb, &dl);
+    int sql_limit = g_sqlite.limit(db, 1, -1);
+    g_sqlite.progress_handler(db, 1000, occam_sqlite_progress_cb, &dl);
 
     while (start < end && ordinal < total_stmts && !occam_sqlite_progress_cb(&dl)) {
         sqlite3_stmt *stmt = NULL;
@@ -1077,7 +1125,7 @@ int occam_sqlite_build_ckpts(
         int nbyte = rem <= sql_limit && rem < INT_MAX
             ? (int)rem + 1
             : (rem > INT_MAX ? INT_MAX : (int)rem);
-        int rc = sqlite3_prepare_v2(db, start, nbyte, &stmt, &tail);
+        int rc = g_sqlite.prepare_v2(db, start, nbyte, &stmt, &tail);
         if (rc != 0) {
             break;
         }
@@ -1089,10 +1137,10 @@ int occam_sqlite_build_ckpts(
             continue;
         }
         offsets[ordinal] = (int)(tail - base);
-        if (sqlite3_column_count(stmt) == 0) {
-            while ((rc = sqlite3_step(stmt)) == 100) {
+        if (g_sqlite.column_count(stmt) == 0) {
+            while ((rc = g_sqlite.step(stmt)) == 100) {
             }
-            sqlite3_finalize(stmt);
+            g_sqlite.finalize(stmt);
             if (rc != 101) {
                 break;
             }
@@ -1101,7 +1149,7 @@ int occam_sqlite_build_ckpts(
             int stmt_matched = 0;
             int step_rc = 0;
             int mrc = match_stmt_against_expected(stmt, expected_buf, expected_len, &stmt_matched, &step_rc);
-            sqlite3_finalize(stmt);
+            g_sqlite.finalize(stmt);
             if (mrc != 0) {
                 break;
             }
@@ -1125,9 +1173,9 @@ int occam_sqlite_build_ckpts(
             prefix_len > 0 &&
             sql[prefix_len - 1] == ';' &&
             (dirty & (OCCAM_DIRTY_TEMP | OCCAM_DIRTY_PRAGMA | OCCAM_DIRTY_CONN_COUNTER | OCCAM_DIRTY_NONDET)) == 0 &&
-            sqlite3_get_autocommit(db) == 1) {
+            g_sqlite.get_autocommit(db) == 1) {
             sqlite3 *snap = NULL;
-            if (sqlite3_open(":memory:", &snap) == 0 && snap != NULL) {
+            if (g_sqlite.open(":memory:", &snap) == 0 && snap != NULL) {
                 if (backup_db_main(snap, db, &dl)) {
                     int *off_copy = (int *)malloc((size_t)completed_stmts * sizeof(int));
                     uint8_t *flg_copy = (uint8_t *)malloc((size_t)completed_stmts);
@@ -1149,10 +1197,10 @@ int occam_sqlite_build_ckpts(
                     } else {
                         free(off_copy);
                         free(flg_copy);
-                        sqlite3_close(snap);
+                        g_sqlite.close(snap);
                     }
                 } else {
-                    sqlite3_close(snap);
+                    g_sqlite.close(snap);
                 }
             }
         }
@@ -1164,7 +1212,7 @@ int occam_sqlite_build_ckpts(
         start = tail;
     }
 
-    sqlite3_progress_handler(db, 0, NULL, NULL);
+    g_sqlite.progress_handler(db, 0, NULL, NULL);
     free(offsets);
     free(flags);
     return occam_sqlite_reset(db, tmpl, dirty_ptr);
