@@ -42,6 +42,8 @@ import Occam.Core.Schema (
     CheckBinding (..),
     ColumnAddition (..),
     ColumnAlteration (..),
+    ColumnConflictEffect (..),
+    ColumnConstraintRetention (..),
     ColumnDef (..),
     ColumnDefault (StoredReadDefault),
     ColumnDefaultTracking (..),
@@ -66,7 +68,7 @@ import Occam.Core.Schema (
     uncertainRowRollback,
  )
 import Occam.Core.Semantics (
-    BarrierReason (UnknownAlterBarrier),
+    BarrierReason (SQLiteAlterValidationBarrier, SQLiteRejectedAlterBarrier, UnknownAlterBarrier),
     BarrierScope (GlobalScope, SessionStateScope),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
@@ -357,6 +359,13 @@ processAlterTable scan sid alter = do
                             (Just "DuckDB cannot change column attributes or add constraints on a view")
                         )
                     )
+            | Just SQLiteMain <- sessDefaultRelationSchema session
+            , Just barrier <- sqliteConstraintBarrier session catalog key changes ->
+                let retain current
+                        | barrierReason barrier == SQLiteAlterValidationBarrier =
+                            current {evalCatalog = modifyRelation key (\r -> r {relSqliteUnverifiedAlter = True}) catalog}
+                        | otherwise = current
+                 in modify' (addBarrier barrier . retain)
             | Just detail <- sqliteColumnAlterFailure session catalog key changes ->
                 modify'
                     ( addBarrier
@@ -431,6 +440,67 @@ processAlterTable scan sid alter = do
         cascades (DropColumn dropRequest) = columnDropMode dropRequest == DropCascade
         cascades (DropConstraint _ mode _) = mode == DropCascade
         cascades _ = False
+
+-- A constraint can reject the ALTER while scanning old rows, regardless
+-- of the policy requested for future writes. Keep the last proven schema
+-- and the validation history until the table is replaced or rolled back.
+sqliteConstraintBarrier ::
+    SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe ScopedBarrier
+sqliteConstraintBarrier session catalog key [change]
+    | not relevant = Nothing
+    | Just owner <- lookupRelation catalog key
+    , relDefinition owner > catalogOpaqueDdlHorizon catalog
+    , relKind owner == ViewRelation || isJust (relSqliteVirtualModule owner) =
+        rejected "SQLite cannot alter constraints on a view or virtual table"
+    | Just owner <- lookupRelation catalog key
+    , Just columns <- sqliteDeclaredColumns owner
+    , relDefinition owner > catalogOpaqueDdlHorizon catalog
+    , not (relSqliteUnverifiedAlter owner) =
+        let named name = constraintValue . snd <$> findConstraint session catalog owner name
+            validate what
+                | Set.null (relDataWrites owner) = Nothing
+                | otherwise = uncertain ("SQLite " <> what <> " depends on validation of existing rows")
+         in case change of
+                AddConstraint (CheckConstraint name inputs _ _ _)
+                    | isJust (name >>= named) -> rejected "SQLite ADD CHECK duplicates a constraint name"
+                    | any (`Set.notMember` columns) inputs -> uncertain "SQLite ADD CHECK has an unresolved input"
+                    | otherwise -> validate "ADD CHECK"
+                DropConstraint name _ _ -> case named name of
+                    Just CheckConstraint {} -> Nothing
+                    Just ForeignKeyConstraint {} -> Nothing
+                    Just (ColumnConflictConstraint _ _ (OnNull _)) -> Nothing
+                    Just (NamedColumnConstraint _ _ DroppableColumnConstraint) -> Nothing
+                    Just (NamedColumnConstraint _ _ FixedColumnConstraint) ->
+                        rejected "SQLite cannot drop a NULL column constraint"
+                    Just OtherConstraint {} -> uncertain "SQLite DROP CONSTRAINT has an unresolved declaration"
+                    Just _ -> rejected "SQLite cannot drop a primary or unique key constraint"
+                    Nothing -> rejected "SQLite DROP CONSTRAINT names no declared constraint"
+                AlterColumn column _ _ _ (ChangeColumnNullability action)
+                    | Set.notMember column columns -> rejected "SQLite ALTER COLUMN names no declared column"
+                    | _ : _ : _ <- sqliteNullRules catalog owner column ->
+                        uncertain "SQLite ALTER COLUMN has multiple NOT NULL declarations"
+                    | SetSqliteNotNull _ <- action -> validate "SET NOT NULL"
+                _ -> Nothing
+    | otherwise = uncertain "SQLite ALTER depends on an unverified table definition"
+    where
+        relevant = case change of
+            AddConstraint CheckConstraint {} -> True
+            DropConstraint {} -> True
+            AlterColumn _ _ _ _ (ChangeColumnNullability _) -> True
+            DropColumn {} -> maybe False relSqliteUnverifiedAlter (lookupRelation catalog key)
+            _ -> False
+        uncertain = Just . ScopedBarrier GlobalScope SQLiteAlterValidationBarrier . Just
+        rejected = Just . ScopedBarrier GlobalScope SQLiteRejectedAlterBarrier . Just
+sqliteConstraintBarrier _ _ _ _ = Nothing
+
+sqliteNullRules :: Catalog -> RelationState -> Ident -> [ConstraintKey]
+sqliteNullRules catalog owner column =
+    [ ck
+    | ck <- Set.toList (relConstraints owner)
+    , Just state <- [Map.lookup ck (catalogConstraints catalog)]
+    , ColumnConflictConstraint _ source (OnNull _) <- [constraintValue state]
+    , source == column
+    ]
 
 -- SQLite cannot append a primary/unique key column or drop a column still
 -- used by a table-owned key, live index, or surviving generated column.
@@ -1180,6 +1250,19 @@ applyAlterChange session sid key current change =
             updateNamedConstraint session current name validateConstraintValue
         DropIndexChange name ->
             applyDropIndexChange current name
+        AlterColumn column _ _ _ (ChangeColumnNullability action)
+            | sessDefaultRelationSchema session == Just SQLiteMain ->
+                let (catalog, relation) = current
+                    previous = sqliteNullRules catalog relation column
+                    without =
+                        ( Foldable.foldl' (flip deleteConstraint) catalog previous
+                        , relation {relConstraints = Foldable.foldl' (flip Set.delete) (relConstraints relation) previous}
+                        )
+                 in case action of
+                        SetSqliteNotNull policy ->
+                            applyAddConstraint session sid key without (ColumnConflictConstraint Nothing column (OnNull policy))
+                        DropColumnNotNull -> without
+                        _ -> current
         AlterColumn column _ refs _ effect ->
             applyAlterColumn session key sid current column refs effect
         AlterStorageEngine ->
@@ -1416,7 +1499,7 @@ applyDropColumn session sid key (catalog, relation) column cascade =
                         || hasBlockingConstraint \case
                             PrimaryKeyConstraint {} -> True
                             UniqueConstraint {} -> True
-                            ForeignKeyConstraint {} -> True
+                            ForeignKeyConstraint fk -> not (foreignKeyInline fk) || column `notElem` foreignKeyChildColumns fk
                             CheckConstraint _ _ _ _ owner -> owner /= SQLiteColumnCheck column
                             _ -> False
                         || any
@@ -1435,11 +1518,11 @@ applyDropColumn session sid key (catalog, relation) column cascade =
      in if usedByExpression
             || usedByCheck
             || duckCheckBlocked
+            || sqliteDropBlocked
             || (not cascade && dceHasExternalDependents effects)
             then (catalog, relation)
             else
-                ( if sqliteDropBlocked
-                    || pgInheritedColBlocked
+                ( if pgInheritedColBlocked
                     || mysqlDropBlocked
                     || clickHouseDropBlocked
                     then catalog2
@@ -1746,6 +1829,7 @@ renameConstraintName name constraint =
         UsingIndexConstraint _ index primary placement ->
             UsingIndexConstraint (Just name) index primary placement
         ColumnConflictConstraint {} -> constraint
+        NamedColumnConstraint _ column retention -> NamedColumnConstraint name column retention
         OtherConstraint _ -> OtherConstraint (Just name)
 
 -- | Mark a validated foreign key or check constraint valid.

@@ -715,6 +715,7 @@ data AlterColumnAction
     = AlterSetDefault !(Located Expr)
     | AlterDropDefault
     | AlterSetNotNull
+    | AlterSetNotNullOnConflict !(Located ColumnConflictAction)
     | AlterSetStatistics !(Maybe Int)
     | AlterDropNotNull
     | AlterType !(Located TypeName) !(Maybe (Located Expr))

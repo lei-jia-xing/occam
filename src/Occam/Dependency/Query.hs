@@ -852,7 +852,8 @@ constraintColumnsOf constraint =
         CheckConstraint _ columns _ _ _ -> columns
         IndexConstraint _ columns _ -> columns
         UsingIndexConstraint {} -> []
-        ColumnConflictConstraint column _ -> [column]
+        ColumnConflictConstraint _ column _ -> [column]
+        NamedColumnConstraint _ column _ -> [column]
         OtherConstraint _ -> []
 
 -- | Dependency edges for all indexes currently attached to @relation@.
@@ -2011,7 +2012,8 @@ constraintNameIdent constraint =
         CheckConstraint name _ _ _ _ -> name
         IndexConstraint name _ _ -> name
         UsingIndexConstraint name _ _ _ -> name
-        ColumnConflictConstraint {} -> Nothing
+        ColumnConflictConstraint name _ _ -> name
+        NamedColumnConstraint name _ _ -> Just name
         OtherConstraint name -> name
 
 -- Constraint installation

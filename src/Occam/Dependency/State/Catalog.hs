@@ -414,6 +414,10 @@ data RelationState = RelationState
     , relColumnShape :: !ColumnShape
     , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
     , relSqliteStorage :: !(Maybe SqliteTableStorage)
+    , relSqliteUnverifiedAlter :: !Bool
+    {- ^ Existing rows may have prevented a constraint change. Do not use
+    the last proven definition to justify another destructive change.
+    -}
     , relSqliteVirtualModule :: !(Maybe SqliteVirtualModule)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
@@ -766,6 +770,7 @@ newRelation kind =
         , relColumnShape = UnorderedColumns Set.empty
         , relColumnStorageFeatures = Map.empty
         , relSqliteStorage = Nothing
+        , relSqliteUnverifiedAlter = False
         , relSqliteVirtualModule = Nothing
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty

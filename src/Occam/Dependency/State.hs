@@ -430,6 +430,7 @@ data Eval = Eval
     , evalPriorCatalogChanges :: !(Set StatementId)
     -- ^ Shared scan frontier for a direct or deferred live catalog read.
     , evalWroteSequence :: !Bool
+    , evalSqliteMayRollback :: !Bool
     , evalNeedsReplayPrefix :: !Bool
     , evalDeps :: !(Set StatementId)
     , evalTouches :: !(Set BarrierKey)
@@ -461,6 +462,7 @@ initialEval sid state =
         { evalCurrentStatement = sid
         , evalPriorCatalogChanges = scanCatalogChanges state
         , evalWroteSequence = False
+        , evalSqliteMayRollback = False
         , evalNeedsReplayPrefix = False
         , evalDeps = Set.empty
         , evalTouches = Set.empty

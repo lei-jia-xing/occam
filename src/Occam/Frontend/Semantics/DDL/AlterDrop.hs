@@ -42,6 +42,7 @@ import Occam.Frontend.Semantics.DDL.Create (
     mysqlMergeTableBarrier,
     nonUniqueIndexConstraint,
     qualifyRename,
+    sqliteNullPolicy,
     triggerRef,
  )
 import Occam.Frontend.Semantics.Expr (exprColumns, exprTypeNames)
@@ -569,7 +570,12 @@ alterChange ctx visitor table actionSpan stmt action =
                 effect = case colAct of
                     AST.AlterType (L _ ty) _ ->
                         Core.ReplaceColumnType (declaredColumnStorageFeatures ctx (Just ty)) (alterStoragePeerAlias ctx ty)
-                    AST.AlterSetNotNull -> Core.ChangeColumnNullability Core.SetColumnNotNull
+                    AST.AlterSetNotNull
+                        | ctxDialect ctx == SQLite ->
+                            Core.ChangeColumnNullability (Core.SetSqliteNotNull (Core.RejectNull Core.SqliteAbort))
+                        | otherwise -> Core.ChangeColumnNullability Core.SetColumnNotNull
+                    AST.AlterSetNotNullOnConflict (L _ policy) ->
+                        Core.ChangeColumnNullability (Core.SetSqliteNotNull (sqliteNullPolicy policy))
                     AST.AlterDropNotNull -> Core.ChangeColumnNullability Core.DropColumnNotNull
                     AST.AlterSetStatistics target -> Core.SetColumnStatistics target
                     AST.AlterAddIdentity {} | ctxDialect ctx == PostgreSQL -> Core.AddColumnIdentity

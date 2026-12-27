@@ -21,6 +21,8 @@ module Occam.Core.Schema (
     IndexSchemaPlacement (..),
     Constraint (..),
     ColumnConflictEffect (..),
+    ColumnConstraintRetention (..),
+    SqliteNullPolicy (..),
     usesDeclaredConflicts,
     ForeignKey (..),
     ForeignKeyParentBinding (..),
@@ -259,19 +261,28 @@ data Constraint
     | CheckConstraint !(Maybe Ident) ![Ident] !ConstraintValidity !(Set ColumnReadInput) !CheckBinding
     | IndexConstraint !(Maybe Ident) ![Ident] !InlineIndexKind
     | UsingIndexConstraint !(Maybe Ident) !Ident !IndexRole !IndexSchemaPlacement
-    | -- | An independent non-error effect of a SQLite column constraint.
-      ColumnConflictConstraint !Ident !ColumnConflictEffect
+    | ColumnConflictConstraint !(Maybe Ident) !Ident !ColumnConflictEffect
+    | NamedColumnConstraint !Ident !Ident !ColumnConstraintRetention
     | OtherConstraint !(Maybe Ident)
     deriving (Eq, Show)
 
+-- | Whether SQLite DROP CONSTRAINT may remove a named non-key column declaration.
+data ColumnConstraintRetention = DroppableColumnConstraint | FixedColumnConstraint
+    deriving (Eq, Show)
+
 -- | NOT NULL ... REPLACE substitutes a default, never deletes a row.
-data ColumnConflictEffect = SkipNull | SkipDuplicate | ReplaceDuplicate
+data SqliteNullPolicy = SkipNull | ReplaceNull | RejectNull !SqliteErrorPolicy
+    deriving (Eq, Show)
+
+data ColumnConflictEffect = OnNull !SqliteNullPolicy | SkipDuplicate | ReplaceDuplicate
     deriving (Eq, Show)
 
 -- | Foreign-key relationship linking child columns on a table to parent columns.
 data ForeignKey = ForeignKey
     { foreignKeyName :: !(Maybe Ident)
     , foreignKeyChildColumns :: ![Ident]
+    , foreignKeyInline :: !Bool
+    -- ^ A SQLite REFERENCES clause on a column disappears with that column.
     , foreignKeyParent :: !NameRef
     , foreignKeyParentBinding :: !ForeignKeyParentBinding
     , foreignKeyParentColumns :: ![Ident]
@@ -841,10 +852,12 @@ data WriteKind
     deriving (Eq, Show)
 
 {- | An explicit SQLite OR action overrides the declared rule. An UPSERT
-arm, by contrast, may leave a different uniqueness constraint unhandled.
+arm, by contrast, may leave a different uniqueness or NOT NULL constraint unhandled.
 -}
 usesDeclaredConflicts :: WriteKind -> Bool
-usesDeclaredConflicts (InsertWrite action) = action `elem` [ConflictError, ConflictUpdate, ConflictIgnore]
+usesDeclaredConflicts (InsertWrite action) =
+    action
+        `elem` [ConflictError, ConflictUpdate, ConflictIgnore, ConflictTargetlessIgnore, ConflictExplicitUpdate]
 usesDeclaredConflicts (UpdateWrite scope) = scope `elem` [UpdateAllRows, UpdateFilteredRows]
 usesDeclaredConflicts _ = False
 
@@ -899,7 +912,7 @@ data ColumnDefaultTracking
     | BindPgDefault !PgSequenceReference !NameRef
     deriving (Eq, Show)
 
-data ColumnNullabilityChange = SetColumnNotNull | DropColumnNotNull
+data ColumnNullabilityChange = SetColumnNotNull | SetSqliteNotNull !SqliteNullPolicy | DropColumnNotNull
     deriving (Eq, Show)
 
 -- | Which parts of the column definition an ALTER replaces.

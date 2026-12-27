@@ -165,7 +165,8 @@ foldConstraint chain c gen = case c of
                     pCols -> g1 {fsTouched = Set.union (fsTouched g1) (Set.fromList pCols)}
                 else g1
     Core.UsingIndexConstraint {} -> gen {fsAll = True}
-    Core.ColumnConflictConstraint column _ -> touch [column]
+    Core.ColumnConflictConstraint _ column _ -> touch [column]
+    Core.NamedColumnConstraint _ column _ -> touch [column]
     Core.OtherConstraint _ -> gen {fsAll = True}
     where
         touch cols = gen {fsTouched = Set.union (fsTouched gen) (Set.fromList cols)}

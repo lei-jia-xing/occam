@@ -178,7 +178,8 @@ renameConstraintChildColumns rename constraint =
             IndexConstraint name (map rename columns) unique
         UsingIndexConstraint name index primary placement ->
             UsingIndexConstraint name index primary placement
-        ColumnConflictConstraint column effect -> ColumnConflictConstraint (rename column) effect
+        ColumnConflictConstraint name column effect -> ColumnConflictConstraint name (rename column) effect
+        NamedColumnConstraint name column retention -> NamedColumnConstraint name (rename column) retention
         OtherConstraint name -> OtherConstraint name
 
 -- RENAME

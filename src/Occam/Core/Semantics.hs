@@ -456,6 +456,8 @@ data BarrierReason
     | MariaDBRowsExaminedBarrier
     | MariaDBAnonymousBlockBarrier
     | MySQLMergeTableBarrier
+    | SQLiteRejectedAlterBarrier
+    | SQLiteAlterValidationBarrier
     | SQLiteExecutionModeBarrier
     | SQLiteSequenceAccessBarrier
     | UnmodeledRelationSourceBarrier

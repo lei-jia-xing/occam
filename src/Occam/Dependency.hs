@@ -45,7 +45,7 @@ import Occam.Core.Schema (
     ColumnAlteration (..),
     ColumnDef (columnName, columnValueInputs),
     ColumnDrop (..),
-    ColumnNullabilityChange (SetColumnNotNull),
+    ColumnNullabilityChange (SetColumnNotNull, SetSqliteNotNull),
     ConflictAction (ConflictExplicitRollback),
     Constraint (ForeignKeyConstraint),
     DataWrite (dataWriteColumns, dataWriteKind, dataWriteOnly, dataWriteReads, dataWriteTarget),
@@ -372,12 +372,13 @@ data LintDetails = LintDetails
     , lintTxForbidden :: !(Map StatementId TxForbiddenHit)
     , lintInvalidConcurrentRefreshes :: !(Map StatementId [InvalidConcurrentRefresh])
     , lintDroppedObjectRefs :: !(Map StatementId [DroppedObjectRef])
+    , lintUnverifiedAlters :: !(Map StatementId Text)
     }
     deriving (Eq, Show)
 
 -- | Empty 'LintDetails' with no recorded findings.
 emptyLintDetails :: LintDetails
-emptyLintDetails = LintDetails Map.empty Map.empty Map.empty Map.empty Map.empty
+emptyLintDetails = LintDetails Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty
 
 {- | Analyze the graph together with emitted barrier actions, DDL implicit
 commits executed while a transaction or autocommit-off session is active, and
@@ -646,7 +647,7 @@ scanStatement capture priorState details (sid, facts) =
         -- tail with one edge per subsequent statement, not a copied catalog.
         uncertainBefore = scanUncertainRollbackTail priorState
         uncertainNow = sqliteUncertainNow || pgForbiddenIndexMutation
-        sqliteUncertainNow = transactionActive state3 && any mayRollback effectiveOps
+        sqliteUncertainNow = transactionActive state3 && (evalSqliteMayRollback eval1 || any mayRollback effectiveOps)
         mayRollback (WriteDataOp w) = case dataWriteKind w of
             InsertWrite ConflictExplicitRollback -> True
             UpdateWrite (UpdateSqliteErrorRows SqliteRollback) -> True
@@ -791,7 +792,10 @@ scanStatement capture priorState details (sid, facts) =
                         if null droppedRefsHere
                             then lint4
                             else lint4 {lintDroppedObjectRefs = Map.insert sid droppedRefsHere (lintDroppedObjectRefs lint4)}
-                 in withBarriers {detailedLint = lint5}
+                    lint6 = case [msg | ScopedBarrier _ SQLiteAlterValidationBarrier (Just msg) <- evalBarriers eval3] of
+                        msg : _ -> lint5 {lintUnverifiedAlters = Map.insert sid msg (lintUnverifiedAlters lint5)}
+                        [] -> lint5
+                 in withBarriers {detailedLint = lint6}
             | Just writes@(_ : _) <- evalCapturedCascades eval3 =
                 details {detailedCascades = Map.insert sid (reverse writes) (detailedCascades details)}
             | otherwise = details
@@ -1328,6 +1332,7 @@ breakingAlterChange = \case
     AlterColumn column _ _ _ alteration -> case alteration of
         ReplaceColumnType {} -> Just (ChangeColumnTypeRisk column)
         ChangeColumnNullability SetColumnNotNull -> Just (SetColumnNotNullRisk column)
+        ChangeColumnNullability (SetSqliteNotNull _) -> Just (SetColumnNotNullRisk column)
         ReplaceColumnDefinition {} -> Just (ReplaceColumnRisk column)
         OtherColumnAlteration -> Just (UnknownColumnAlterRisk column)
         ReplaceColumnDefault {} -> Nothing

@@ -11,6 +11,7 @@ module Occam.Frontend.Semantics.DDL.Create (
     nonUniqueIndexConstraint,
     columnDefinition,
     columnDefinitionTypeRefs,
+    sqliteNullPolicy,
     tableDefinition,
     mysqlEngineOption,
     mysqlMergeTableBarrier,
@@ -216,6 +217,7 @@ foreignKey ctx fk childCols = do
         Core.ForeignKey
             { Core.foreignKeyName = Nothing
             , Core.foreignKeyChildColumns = childCols
+            , Core.foreignKeyInline = False
             , Core.foreignKeyParent = parent
             , Core.foreignKeyParentBinding =
                 if ctxDialect ctx `elem` [PostgreSQL, DuckDB, MySQL, MariaDB]
@@ -229,6 +231,14 @@ foreignKey ctx fk childCols = do
             , Core.foreignKeyInitiallyDeferred =
                 deferred && deferrable && ctxDialect ctx `elem` [SQLite, PostgreSQL]
             }
+
+sqliteNullPolicy :: AST.ColumnConflictAction -> Core.SqliteNullPolicy
+sqliteNullPolicy = \case
+    AST.ColumnConflictIgnore -> Core.SkipNull
+    AST.ColumnConflictReplace -> Core.ReplaceNull
+    AST.ColumnConflictRollback -> Core.RejectNull Core.SqliteRollback
+    AST.ColumnConflictFail -> Core.RejectNull Core.SqliteFail
+    AST.ColumnConflictAbort -> Core.RejectNull Core.SqliteAbort
 
 -- Bind only complete declaration-local paths. DuckDB consumes a table
 -- qualifier first, then the physical column, then any struct fields.
@@ -382,6 +392,12 @@ columnDefinition ctx scope col =
         step colName mConstraintName acc@(nn, hd, gen, cons) (L _ cc) = case cc of
             AST.ColumnConstraintNamed (L _ namePart) inner ->
                 step colName (Just (canonicalIdent ctx IdentOther namePart)) acc (L (ByteSpan 0 0) inner)
+            AST.ColumnConstraintOnConflict AST.ColumnConstraintNotNull (L _ action) ->
+                ( True
+                , hd
+                , gen
+                , Core.ColumnConflictConstraint mConstraintName colName (Core.OnNull (sqliteNullPolicy action)) : cons
+                )
             AST.ColumnConstraintOnConflict inner (L _ action) ->
                 let keyEffect = case action of
                         AST.ColumnConflictIgnore -> [Core.SkipDuplicate]
@@ -390,11 +406,21 @@ columnDefinition ctx scope col =
                     effects = case inner of
                         AST.ColumnConstraintPrimaryKey {} -> keyEffect
                         AST.ColumnConstraintUnique -> keyEffect
-                        AST.ColumnConstraintNotNull -> [Core.SkipNull | action == AST.ColumnConflictIgnore]
                         _ -> []
-                    rules = map (Core.ColumnConflictConstraint colName) effects
+                    rules = map (Core.ColumnConflictConstraint Nothing colName) effects
                  in step colName mConstraintName (nn, hd, gen, rules ++ cons) (L (ByteSpan 0 0) inner)
-            AST.ColumnConstraintNotNull -> (True, hd, gen, cons)
+            AST.ColumnConstraintNotNull
+                | ctxDialect ctx == SQLite ->
+                    ( True
+                    , hd
+                    , gen
+                    , Core.ColumnConflictConstraint
+                        mConstraintName
+                        colName
+                        (Core.OnNull (Core.RejectNull Core.SqliteAbort))
+                        : cons
+                    )
+                | otherwise -> (True, hd, gen, cons)
             AST.ColumnConstraintAutoIncrement
                 | ctxDialect ctx `elem` [MySQL, MariaDB] -> (nn, Core.AutoIncrementDefault, gen, cons)
             AST.ColumnConstraintDefault arg@(L _ expr)
@@ -409,12 +435,16 @@ columnDefinition ctx scope col =
                 | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, cons)
                 | let effects = storedColumnReads ctx arg
                 , not (Set.null effects) ->
-                    (nn, Core.StoredReadDefault Core.OnInsert effects, gen, cons)
-                | hd == Core.AutoIncrementDefault -> acc
-                | otherwise -> (nn, Core.ValueDefault, gen, cons)
+                    (nn, Core.StoredReadDefault Core.OnInsert effects, gen, namedColumn Core.DroppableColumnConstraint)
+                | hd == Core.AutoIncrementDefault -> (nn, hd, gen, namedColumn Core.DroppableColumnConstraint)
+                | otherwise -> (nn, Core.ValueDefault, gen, namedColumn Core.DroppableColumnConstraint)
             AST.ColumnConstraintGenerated _ expr
                 | ctxDialect ctx == DuckDB -> (nn, stored Core.OnRead expr, True, cons)
-                | otherwise -> (nn, Core.ValueDefault, True, cons)
+                | otherwise -> (nn, Core.ValueDefault, True, namedColumn Core.DroppableColumnConstraint)
+            AST.ColumnConstraintCollate _ ->
+                (nn, hd, gen, namedColumn Core.DroppableColumnConstraint)
+            AST.ColumnConstraintNull ->
+                (nn, hd, gen, namedColumn Core.FixedColumnConstraint)
             AST.ColumnConstraintGeneratedRow _ -> (nn, Core.ValueDefault, True, cons)
             AST.ColumnConstraintIdentity _ _ -> (nn, identityDefault, True, cons)
             AST.ColumnConstraintEphemeral mDef -> (nn, if isJust mDef then Core.ValueDefault else hd, gen, cons)
@@ -433,11 +463,25 @@ columnDefinition ctx scope col =
             AST.ColumnConstraintReferences (L _ fkRef) ->
                 maybe
                     acc
-                    (\fk -> (nn, hd, gen, Core.ForeignKeyConstraint fk {Core.foreignKeyName = mConstraintName} : cons))
+                    ( \fk ->
+                        ( nn
+                        , hd
+                        , gen
+                        , Core.ForeignKeyConstraint fk {Core.foreignKeyName = mConstraintName, Core.foreignKeyInline = True}
+                            : cons
+                        )
+                    )
                     (foreignKey ctx fkRef [colName])
             AST.ColumnConstraintCheck e ->
                 (nn, hd, gen, checkConstraint ctx scope (Just colName) mConstraintName e : cons)
             _ -> acc
+            where
+                namedColumn retention =
+                    [ Core.NamedColumnConstraint name colName retention
+                    | ctxDialect ctx == SQLite
+                    , Just name <- [mConstraintName]
+                    ]
+                        ++ cons
 
 -- SQLite makes boolean-looking result names positional in a view or
 -- CTAS. Normalize before the duplicate-name guard: a written column2

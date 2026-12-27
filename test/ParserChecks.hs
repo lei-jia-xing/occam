@@ -795,10 +795,10 @@ dialectTests =
                 ParseUnsupported
                 Nothing
             , rejectCase
-                "SQLite rejects ALTER TABLE ... ADD CONSTRAINT"
+                "SQLite rejects ALTER TABLE ... ADD CONSTRAINT UNIQUE"
                 sqliteProfile
                 "CREATE TABLE t (a INT); ALTER TABLE t ADD CONSTRAINT uq UNIQUE (a);"
-                ParseUnsupported
+                ParseUnexpectedToken
                 Nothing
             , rejectCase
                 "SQLite rejects FOR UPDATE"

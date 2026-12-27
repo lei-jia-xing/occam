@@ -31,6 +31,7 @@ import Occam.Frontend.Parser.Core
 import Occam.Frontend.Parser.DDL.CreateTable (
     ColumnDefOpts (..),
     parseAlterTableConstraint,
+    parseColumnConflict,
     parseColumnDef,
     parseColumnDefWith,
     parseIfNotExists,
@@ -294,19 +295,33 @@ parseSqliteAlterTable = do
     rejectIfExists "ALTER TABLE"
     table <- parseName
     action <- withLocated $ evalContT do
-        onWord "ADD" do
-            _ <- matchWordCI "COLUMN"
-            notExists <- and <$> sequence [wordIsCurrent "IF", wordIsAt 1 "NOT", wordIsAt 2 "EXISTS"]
-            when notExists (unexpectedHere "SQLite ADD COLUMN does not accept IF NOT EXISTS")
-            unsupportedConstraint ["CONSTRAINT", "CHECK", "FOREIGN"]
-            col <- parseColumnDef
-            pure (AlterAddColumn False [col] Nothing)
-        onWord "DROP" do
-            _ <- matchWordCI "COLUMN"
-            rejectIfExists "DROP COLUMN"
-            unsupportedConstraint ["CONSTRAINT"]
-            name <- parseNamePart
-            pure (AlterDropColumn False name Nothing)
+        onWord "ADD" $ evalContT do
+            onWord "CONSTRAINT" do
+                check <- wordIsCurrent "CHECK"
+                when check (unexpectedHere "expected a constraint name before CHECK")
+                name <- parseNamePart
+                AlterAddConstraint False <$> withLocated (sqliteCheck (Just name))
+            lift do
+                check <- wordIsCurrent "CHECK"
+                if check
+                    then AlterAddConstraint False <$> withLocated (sqliteCheck Nothing)
+                    else do
+                        _ <- matchWordCI "COLUMN"
+                        notExists <- and <$> sequence [wordIsCurrent "IF", wordIsAt 1 "NOT", wordIsAt 2 "EXISTS"]
+                        when notExists (unexpectedHere "SQLite ADD COLUMN does not accept IF NOT EXISTS")
+                        rejectConstraint ["CONSTRAINT", "CHECK", "FOREIGN", "UNIQUE", "PRIMARY"]
+                        col <- parseColumnDef
+                        pure (AlterAddColumn False [col] Nothing)
+        onWord "DROP" $ evalContT do
+            onWord "CONSTRAINT" do
+                rejectIfExists "DROP CONSTRAINT"
+                AlterDropConstraint False <$> parseNamePart <*> pure Nothing
+            lift do
+                _ <- matchWordCI "COLUMN"
+                rejectIfExists "DROP COLUMN"
+                rejectConstraint ["CONSTRAINT", "CHECK"]
+                name <- parseNamePart
+                pure (AlterDropColumn False name Nothing)
         onWord "RENAME" $ evalContT do
             onWord "TO" do
                 part <- parseNamePart
@@ -320,11 +335,7 @@ parseSqliteAlterTable = do
             change <- evalContT do
                 onWord "SET" do
                     expectWordsCI ["NOT", "NULL"]
-                    conflict <- (&&) <$> wordIsCurrent "ON" <*> wordIsAt 1 "CONFLICT"
-                    when conflict do
-                        sp <- currentSpan
-                        throwParse ParseUnsupported sp "SQLite ALTER SET NOT NULL conflict policy is not modeled"
-                    pure AlterSetNotNull
+                    maybe AlterSetNotNull AlterSetNotNullOnConflict <$> parseColumnConflict
                 onWord "DROP" (expectWordsCI ["NOT", "NULL"] $> AlterDropNotNull)
                 lift (unexpectedHere "expected SET NOT NULL or DROP NOT NULL")
             pure (AlterAlterColumn name change)
@@ -336,10 +347,15 @@ parseSqliteAlterTable = do
         rejectIfExists form = do
             starts <- (&&) <$> wordIsCurrent "IF" <*> wordIsAt 1 "EXISTS"
             when starts (unexpectedHere (form <> " does not accept IF EXISTS in SQLite"))
-        unsupportedConstraint keywords =
-            currentWord >>= traverse_ \(tok, word) ->
-                when (wordIn keywords word) $
-                    throwParse ParseUnsupported (locSpan tok) "SQLite ALTER TABLE constraint changes are not modeled"
+        rejectConstraint keywords =
+            currentWord >>= traverse_ \(_, word) ->
+                when (wordIn keywords word) (unexpectedHere "expected a SQLite column name")
+        sqliteCheck name = do
+            _ <- expectWordCI "CHECK"
+            expression <- inParens parseExpr
+            -- SQLite accepts, but ignores, a table CHECK conflict clause.
+            _ <- parseColumnConflict
+            pure (TableConstraintCheck name expression)
 
 parseOtherAlter :: P AlterStmt
 parseOtherAlter = do

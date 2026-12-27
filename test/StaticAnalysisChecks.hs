@@ -18,7 +18,7 @@ import Data.Text.Encoding qualified as TE
 import Occam.Core (
     BarrierReason (..),
     CatalogOp (AdvanceMariaSequenceOp, ReadMariaSequencePreviousOp),
-    ScopedBarrier (barrierDetail),
+    ScopedBarrier (barrierDetail, barrierReason),
     SemanticFacts (factOps),
     Statement (stmtId),
     StatementId (..),
@@ -37,6 +37,7 @@ import Occam.Facts (
 import Occam.Frontend.Pipeline (parseFrontendFiles)
 import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, parseSQL)
 import Occam.Proposals (buildRelaxedGraph)
+import Occam.Slicer (backwardSlice)
 import Occam.StaticAnalysis (
     DependentObject (..),
     FindingLocation (..),
@@ -3411,6 +3412,203 @@ tests =
                                 (parsedInitialSession parsed)
                                 [MigrationFile "duck_field_roots.sql" sql (parsedUnits parsed) True]
             assertEqual "only missing roots warn" [6, 7, 8, 14] (map (locStatement . findingLocation) refs)
+        , testCase "SQLite 3.54 constraint actions validate before mutation and respect declaration order" $ do
+            let checkWithUnmodeled rows expectedRejected expectedUnmodeled expectedUnverified expectedRefs = do
+                    let sql = BSC.unlines rows
+                    parsed <- parseOrFail SQLite sql
+                    let units = parsedUnits parsed
+                        session = parsedInitialSession parsed
+                        (graph, barriers, details) = analyzeStatementsForLintDetailed session units
+                        report = analyzeStaticRisksDetailed SQLite session sql units graph details
+                        multi = analyzeStaticRisksMulti SQLite session [MigrationFile "changes.sql" sql units True]
+                        rejected =
+                            [ unStatementId sid
+                            | (sid, bs) <- Map.toList barriers
+                            , any ((== SQLiteRejectedAlterBarrier) . barrierReason) bs
+                            ]
+                        locations code =
+                            [ locStatement (findingLocation finding) | finding <- lintFindings report, findingCode finding == code
+                            ]
+                        label = BSC.unpack sql
+                    assertEqual label (replicate (length rows) Nothing) (map unitParseError units)
+                    assertEqual label expectedRejected rejected
+                    assertEqual label expectedUnmodeled (lintUnmodeledStatements report)
+                    assertEqual label expectedUnmodeled (lintUnmodeledStatements multi)
+                    assertEqual label expectedUnverified (locations "unverified-alter")
+                    assertEqual label expectedRefs (locations "dropped-object-reference")
+                check rows expectedRejected expectedUnknown =
+                    checkWithUnmodeled rows expectedRejected expectedUnknown expectedUnknown
+                create = "CREATE TABLE t(a INT,b INT);"
+                add = "ALTER TABLE t ADD CONSTRAINT c CHECK(b>0);"
+                dropC = "ALTER TABLE t DROP CONSTRAINT c;"
+                dropB = "ALTER TABLE t DROP COLUMN b;"
+                readB = "SELECT b FROM t;"
+            check [create, add, dropB, dropC, dropB, readB] [] [] [6]
+            check [create, "ALTER TABLE t ADD CHECK(b>0);", dropB, readB] [] [] []
+            check
+                [create, add, "ALTER TABLE t ADD CONSTRAINT C CHECK(a>0);", dropC, dropC, dropB, readB]
+                [3, 5]
+                []
+                [7]
+            check
+                [ "CREATE TABLE t(a INT,b INT,CONSTRAINT c CHECK(b>0),CONSTRAINT c CHECK(a>0));"
+                , dropC
+                , dropB
+                , readB
+                ]
+                []
+                []
+                [4]
+            check
+                ["CREATE TABLE t(a INT,b INT,CONSTRAINT c UNIQUE(b),CONSTRAINT c CHECK(a>0));", dropC, dropB, readB]
+                [2]
+                []
+                []
+            check
+                [ "CREATE TABLE p(id INT PRIMARY KEY);"
+                , "CREATE TABLE t(a INT,b INT,CONSTRAINT c FOREIGN KEY(b) REFERENCES p(id));"
+                , dropC
+                , dropB
+                , readB
+                ]
+                []
+                []
+                [5]
+            check [create, "INSERT INTO t VALUES(0,-1);", add, dropB, readB] [] [3, 4] []
+            forM_ ["IGNORE", "REPLACE", "ROLLBACK", "FAIL", "ABORT"] $ \policy ->
+                check
+                    [ create
+                    , "INSERT INTO t VALUES(0,NULL);"
+                    , "ALTER TABLE t ALTER b SET NOT NULL ON CONFLICT " <> policy <> ";"
+                    , readB
+                    ]
+                    []
+                    [3]
+                    []
+            check [create, "BEGIN;", "INSERT INTO t VALUES(0,NULL);", add, "ROLLBACK;", dropB, readB] [] [4] [7]
+            check
+                [ create
+                , "CREATE VIEW v AS SELECT a,b FROM t;"
+                , "ALTER TABLE v ADD CONSTRAINT c CHECK(b>0);"
+                , "ALTER TABLE v DROP CONSTRAINT c;"
+                , "ALTER TABLE v ALTER COLUMN b SET NOT NULL;"
+                ]
+                [3, 4, 5]
+                []
+                []
+            checkWithUnmodeled
+                [ "CREATE VIRTUAL TABLE vt USING fts5(a);"
+                , "ALTER TABLE vt ADD CONSTRAINT c CHECK(a>0);"
+                , "ALTER TABLE vt ALTER COLUMN a SET NOT NULL;"
+                ]
+                [2, 3]
+                [1]
+                []
+                []
+            check
+                [ "CREATE TABLE t(a INT CONSTRAINT c DEFAULT 1,b INT,CONSTRAINT c CHECK(b>0));"
+                , "ALTER TABLE t ADD CONSTRAINT c CHECK(a>0);"
+                , dropC
+                , dropB
+                , dropC
+                , dropB
+                , readB
+                ]
+                [2]
+                []
+                [7]
+            check
+                [ "CREATE TABLE t(a INT CONSTRAINT c NULL,b INT,CONSTRAINT c CHECK(b>0));"
+                , dropC
+                , dropB
+                , readB
+                ]
+                [2]
+                []
+                []
+            check
+                [ "CREATE TABLE t(a INT CONSTRAINT c DEFAULT 1,b INT);"
+                , "ALTER TABLE t DROP COLUMN a;"
+                , add
+                , dropB
+                , readB
+                ]
+                []
+                []
+                []
+        , testCase "SQLite declared rollback follows NOT NULL replacement, removal and DML overrides" $ do
+            let setRule = "ALTER TABLE t ALTER b SET NOT NULL ON CONFLICT ROLLBACK;"
+                insert = "INSERT INTO t VALUES(1,NULL);"
+            forM_
+                [ ([], insert, True)
+                , ([], "UPDATE t SET b=NULL;", True)
+                , ([], "INSERT INTO t VALUES(1,NULL) ON CONFLICT DO NOTHING;", True)
+                , ([], "INSERT OR IGNORE INTO t VALUES(1,NULL);", False)
+                , (["ALTER TABLE t ALTER b DROP NOT NULL;"], insert, False)
+                , (["ALTER TABLE t ALTER b SET NOT NULL ON CONFLICT IGNORE;"], insert, False)
+                , (["ALTER TABLE t RENAME COLUMN b TO k;"], insert, True)
+                ]
+                $ \(changes, write, expected) -> do
+                    let sql =
+                            BSC.unlines (["CREATE TABLE t(a INT,b INT);", setRule] ++ changes ++ ["BEGIN;", write, "ROLLBACK;"])
+                    parsed <- parseOrFail SQLite sql
+                    let (_, barriers, _, _) = analyzeStatementsForLint (parsedInitialSession parsed) (parsedUnits parsed)
+                    assertEqual
+                        (BSC.unpack sql)
+                        expected
+                        ( any
+                            (maybe False (T.isPrefixOf "possible implicit SQLite transaction rollback") . barrierDetail)
+                            (fold barriers)
+                        )
+            let namedSql =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT,b INT CONSTRAINT nn NOT NULL ON CONFLICT ROLLBACK);"
+                        , "ALTER TABLE t DROP CONSTRAINT nn;"
+                        , "BEGIN;"
+                        , insert
+                        , "ROLLBACK;"
+                        ]
+            parsedNamed <- parseOrFail SQLite namedSql
+            let (_, namedBarriers, _, _) = analyzeStatementsForLint (parsedInitialSession parsedNamed) (parsedUnits parsedNamed)
+            assertBool
+                "dropping named NOT NULL removes declared rollback hazard"
+                ( not
+                    ( any
+                        (maybe False (T.isPrefixOf "possible implicit SQLite transaction rollback") . barrierDetail)
+                        (fold namedBarriers)
+                    )
+                )
+            let updateAfterUnverified =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT,b INT);"
+                        , "INSERT INTO t VALUES(1,10);"
+                        , "ALTER TABLE t ALTER COLUMN b SET NOT NULL ON CONFLICT IGNORE;"
+                        , "UPDATE t SET b=20;"
+                        , "UPDATE t SET b=NULL;"
+                        , "SELECT b FROM t;"
+                        ]
+            parsedUpd <- parseOrFail SQLite updateAfterUnverified
+            let (updGraph, _, _, _) = analyzeStatementsForLint (parsedInitialSession parsedUpd) (parsedUnits parsedUpd)
+                kept = backwardSlice (StatementId 6) updGraph
+            assertBool
+                "unverified SET NOT NULL preserves prior UPDATE before unqualified UPDATE"
+                (Set.member (StatementId 4) kept)
+            let sarifReport =
+                    let (g, _, d) = analyzeStatementsForLintDetailed (parsedInitialSession parsedUpd) (parsedUnits parsedUpd)
+                     in renderLintSarif
+                            "changes.sql"
+                            ( analyzeStaticRisksDetailed
+                                SQLite
+                                (parsedInitialSession parsedUpd)
+                                updateAfterUnverified
+                                (parsedUnits parsedUpd)
+                                g
+                                d
+                            )
+                sarifText = T.pack (show sarifReport)
+            assertBool
+                "SARIF includes builtin unverified-alter rule description"
+                ("ALTER TABLE depends on runtime row validation" `T.isInfixOf` sarifText)
         , testCase "SQLite DROP COLUMN lint tracks surviving declarations rather than trigger tokens" $ do
             let cases =
                     [
