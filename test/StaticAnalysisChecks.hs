@@ -24,8 +24,9 @@ import Occam.Core (
     StatementId (..),
  )
 import Occam.Dependency (
-    DependencyGraph (graphEdgeCount, graphEdges),
+    DependencyGraph (graphEdgeCount, graphEdges, graphFacts),
     DependentKind (..),
+    analyzeStatements,
     analyzeStatementsForLint,
     analyzeStatementsForLintDetailed,
  )
@@ -290,6 +291,39 @@ tests =
                     assertEqual (BSC.unpack change) expected (StatementId 4 `elem` map stmtId kept)
             check "ALTER TABLE public.t ALTER i SET DEFAULT missing_column;" True
             check "ALTER TABLE public.t ALTER i DROP DEFAULT;" False
+        , testCase "relaxing declared fences preserves opaque changes for catalog readers only" $ do
+            forM_
+                [ (PostgreSQL, "pg_catalog.pg_class")
+                , (SQLite, "sqlite_schema")
+                , (DuckDB, "information_schema.tables")
+                , (MySQL, "information_schema.tables")
+                , (MariaDB, "information_schema.tables")
+                , (ClickHouse, "system.tables")
+                ]
+                $ \(dialect, catalog) -> do
+                    let sql =
+                            BSC.unlines
+                                [ "CREATE SCHEMA moved_schema;"
+                                , "CREATE TABLE t(id INT);"
+                                , "ALTER TABLE t SET SCHEMA moved_schema;"
+                                , "SELECT * FROM " <> catalog <> ";"
+                                , "SELECT 17;"
+                                ]
+                    parsed <- parseOrFail dialect sql
+                    let units = parsedUnits parsed
+                        stmts = map unitStatement units
+                        session = parsedInitialSession parsed
+                        strict = analyzeStatements session units
+                        (lintGraph, _, _, _) = analyzeStatementsForLint session units
+                        relaxed = buildRelaxedGraph session stmts strict
+                        kept graph root =
+                            map (unStatementId . stmtId) . fst $
+                                staticSliceSQL sql stmts graph SliceBackward (IntSet.singleton root)
+                    assertEqual "lint uses the strict graph" strict lintGraph
+                    assertEqual "declared facts survive replay" (graphFacts strict) (graphFacts relaxed)
+                    assertBool "strict fence" (3 `elem` kept strict 5)
+                    assertBool (show dialect <> " catalog history") (3 `elem` kept relaxed 4)
+                    assertEqual "unrelated constant is independent" [5] (kept relaxed 5)
         , testCase "PostgreSQL literal regclass lookups keep catalog history in the relaxed slice" $ do
             let table = "CREATE TABLE t(i int);"
                 shadow =

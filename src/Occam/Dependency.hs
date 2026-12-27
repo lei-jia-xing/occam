@@ -13,6 +13,8 @@ module Occam.Dependency (
     emptyLintDetails,
     emptyGraph,
     buildGraph,
+    buildRelaxedGraph,
+    relaxableGlobalBarrier,
     analyzeStatements,
     analyzeStatementsWithBarriers,
     analyzeStatementsForLint,
@@ -29,6 +31,7 @@ import Data.IntMap.Lazy (IntMap)
 import Data.IntMap.Lazy qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
+import Data.List (partition)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
@@ -412,7 +415,33 @@ statementFacts units =
 
 -- | Construct a dependency graph from extracted statement facts.
 buildGraph :: SessionInit -> [(StatementId, SemanticFacts)] -> DependencyGraph
-buildGraph initialSession stmtFacts = fst (buildGraphWithDetails CaptureNothing initialSession stmtFacts)
+buildGraph initialSession stmtFacts = fst (buildGraphWithDetails StrictGraph initialSession stmtFacts)
+
+{- | Opaque blocks, unmodeled storage routes and execution modes can
+change the outcome of other statements. Keep their replay chains in static slices.
+-}
+relaxableGlobalBarrier :: ScopedBarrier -> Bool
+relaxableGlobalBarrier b =
+    barrierScope b == GlobalScope
+        && barrierReason b
+            `notElem` [ MariaDBAnonymousBlockBarrier
+                      , MySQLMergeTableBarrier
+                      , SQLiteExecutionModeBarrier
+                      , SQLiteSequenceAccessBarrier
+                      , UnknownIndexBarrier
+                      ]
+
+-- | Relax global barriers for static slicing and oracle-gated proposals.
+buildRelaxedGraph :: SessionInit -> [Statement] -> DependencyGraph -> DependencyGraph
+buildRelaxedGraph initialSession statements graph =
+    fst $
+        buildGraphWithDetails
+            RelaxedGraph
+            initialSession
+            [ (stmtId stmt, facts)
+            | stmt <- statements
+            , Just facts <- [Map.lookup (stmtId stmt) (graphFacts graph)]
+            ]
 
 {- | Collect diagnostics during the same catalog scan that records
 dependencies. Only the facts dump asks the scan to capture these writes.
@@ -428,7 +457,7 @@ cascadeWrites initialSession units =
             let (!next, _, _, _, _, !captured) = scanStatement CaptureCascades prior details input
              in (next, captured)
 
-data GraphDetail = CaptureNothing | CaptureCascades | CaptureBarriers | CaptureLint
+data ScanMode = StrictGraph | RelaxedGraph | CaptureCascades | CaptureBarriers | CaptureLint
     deriving (Eq)
 
 data CapturedDetails = CapturedDetails
@@ -441,7 +470,7 @@ emptyDetails :: CapturedDetails
 emptyDetails = CapturedDetails Map.empty Map.empty emptyLintDetails
 
 buildGraphWithDetails ::
-    GraphDetail ->
+    ScanMode ->
     SessionInit ->
     [(StatementId, SemanticFacts)] ->
     (DependencyGraph, CapturedDetails)
@@ -473,7 +502,7 @@ buildGraphWithDetails capture initialSession stmtFacts =
         )
 
 step ::
-    GraphDetail ->
+    ScanMode ->
     (ScanState, IntMap IntSet, Int, Int, Int, CapturedDetails) ->
     (StatementId, SemanticFacts) ->
     (ScanState, IntMap IntSet, Int, Int, Int, CapturedDetails)
@@ -490,7 +519,7 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
         )
 
 scanStatement ::
-    GraphDetail ->
+    ScanMode ->
     ScanState ->
     CapturedDetails ->
     (StatementId, SemanticFacts) ->
@@ -508,6 +537,12 @@ scanStatement capture priorState details (sid, facts) =
         effectiveBarriers
             | resolvedAttachedMeta = filter (not . isFallbackSessionBarrier) (factBarriers facts)
             | otherwise = factBarriers facts
+        -- Only suppress declared fence edges. Catalog observations and
+        -- proof invalidation still see opaque changes, and replay can
+        -- discover additional (non-relaxable) barriers of its own.
+        (suppressed, emitted)
+            | capture == RelaxedGraph = partition relaxableGlobalBarrier effectiveBarriers
+            | otherwise = ([], effectiveBarriers)
         eval1 =
             preserveTransactionBoundaries
                 state1
@@ -519,7 +554,7 @@ scanStatement capture priorState details (sid, facts) =
             foldl'
                 (flip addDeclaredBarrier)
                 eval1
-                ( effectiveBarriers
+                ( emitted
                     ++ [possibleSqliteRollbackBarrier | sqliteUncertainNow, isNothing uncertainBefore]
                     ++ [ ScopedBarrier
                             GlobalScope
@@ -540,7 +575,7 @@ scanStatement capture priorState details (sid, facts) =
             opaqueRelationBarriers
                 ++ [SyntaxErrorBarrier, ExecutableCommentBarrier, MariaDBAnonymousBlockBarrier]
         expireStorageEvidence current =
-            let barriers = evalBarriers current
+            let barriers = suppressed ++ evalBarriers current
                 cat0 =
                     if any ((`elem` opaqueRelationBarriers) . barrierReason) barriers
                         then expireStorageProofs sid (evalCatalog current)
@@ -664,6 +699,7 @@ scanStatement capture priorState details (sid, facts) =
         -- changes, but do not chain ordinary reads to one another.
         changes
             | hasBarrier
+                || not (null suppressed)
                 || evalWroteSequence eval3
                 || any mutates (factOps facts)
                 || not (null (factPreTx facts) && null (factPostTx facts) && null (factSession facts)) =
