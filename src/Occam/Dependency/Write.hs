@@ -1794,7 +1794,8 @@ writeResolvedSequence sid write key = modify' $ \current ->
     let catalog = evalCatalog current
         transactional = sequenceWriteTransactional write
         existing = Map.lookup key (catalogSequences catalog)
-        state = fromMaybe (SequenceState Nothing Nothing Set.empty Set.empty Nothing transactional) existing
+        state =
+            fromMaybe (SequenceState Nothing Nothing Nothing Set.empty Set.empty Nothing transactional) existing
         nextState = recordSequenceWrite sid transactional state
         rememberAllocation ev
             | sessDefaultRelationSchema (evalSession ev) == Just PostgreSQLPublic

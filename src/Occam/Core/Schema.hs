@@ -70,6 +70,7 @@ module Occam.Core.Schema (
     TriggerRef (..),
     ConstraintRef (..),
     SequenceDef (..),
+    SequenceOwner (..),
     TypeDef (..),
     TypePeerSource (..),
     DomainDef (..),
@@ -686,6 +687,13 @@ data DmlEvent
     | DmlTruncate !NameRef !TruncateBehavior
     deriving (Eq, Show)
 
+-- | Explicit ownership declared by PostgreSQL @CREATE SEQUENCE ... OWNED BY@.
+data SequenceOwner
+    = SequenceOwnerNone
+    | SequenceOwnerColumn !NameRef !Ident
+    | SequenceOwnerUnknown
+    deriving (Eq, Show)
+
 -- | Metadata extracted from @CREATE [TEMP] SEQUENCE@.
 data SequenceDef = SequenceDef
     { sequenceName :: !Name
@@ -693,6 +701,7 @@ data SequenceDef = SequenceDef
     , sequenceTransactional :: !Bool
     , sequenceIfNotExists :: !Bool
     , sequenceOrReplace :: !Bool
+    , sequenceOwner :: !SequenceOwner
     }
     deriving (Eq, Show)
 

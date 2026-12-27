@@ -46,6 +46,7 @@ import Occam.Core (
     SearchPathValue (..),
     SemanticFacts (..),
     SequenceDef (..),
+    SequenceOwner (..),
     SequenceWrite (..),
     SessionEffect (..),
     SessionScope (..),
@@ -454,23 +455,47 @@ sequenceAndPureTableTests =
             fPg <- parseSingleFacts PostgreSQL "CREATE SEQUENCE s1;"
             assertEqual
                 "PG sequence def"
-                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True False False)]
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True False False SequenceOwnerNone)]
                 (factOps fPg)
+            fOwned <- parseSingleFacts PostgreSQL "CREATE SEQUENCE s1 OWNED BY t.id;"
+            assertEqual
+                "PG OWNED BY sequence def"
+                [ DefineSequenceOp
+                    ( SequenceDef
+                        (Name [Ident "s1"])
+                        False
+                        True
+                        False
+                        False
+                        (SequenceOwnerColumn (plainRef [Ident "t"]) (Ident "id"))
+                    )
+                ]
+                (factOps fOwned)
+            fNone <- parseSingleFacts PostgreSQL "CREATE SEQUENCE s1 OWNED BY NONE;"
+            assertEqual
+                "PG OWNED BY NONE sequence def"
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True False False SequenceOwnerNone)]
+                (factOps fNone)
+            fUnknown <- parseSingleFacts PostgreSQL "CREATE SEQUENCE s1 OWNED BY \"NONE\";"
+            assertEqual
+                "PG quoted NONE is unknown owner"
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True False False SequenceOwnerUnknown)]
+                (factOps fUnknown)
             fMaria <- parseSingleFacts MariaDB "CREATE SEQUENCE s1;"
             assertEqual
                 "MariaDB sequence def"
-                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False False False False)]
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False False False False SequenceOwnerNone)]
                 (factOps fMaria)
         , testCase "DuckDB CREATE SEQUENCE distinguishes replacement from a skipped name" do
             skipped <- parseSingleFacts DuckDB "CREATE SEQUENCE IF NOT EXISTS s1;"
             replaced <- parseSingleFacts DuckDB "CREATE OR REPLACE SEQUENCE s1;"
             assertEqual
                 "skip does not replace"
-                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True True False)]
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True True False SequenceOwnerNone)]
                 (factOps skipped)
             assertEqual
                 "replacement is not a skip"
-                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True False True)]
+                [DefineSequenceOp (SequenceDef (Name [Ident "s1"]) False True False True SequenceOwnerNone)]
                 (factOps replaced)
         , testCase "routine DDL disables COUNT(*) pure-table specialization across the script" do
             unitsClean <-

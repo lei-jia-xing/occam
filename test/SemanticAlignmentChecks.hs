@@ -1339,6 +1339,234 @@ tests =
                             [1, 2, 3, 4, 6, 7]
                     check (script shadow [] call) [1, 2, 3, 4, 5, 7]
                     check (script shadow [] qualified) [1, 2, 3, 4, 7]
+        , testCase "PostgreSQL explicit sequence OWNED BY tracks owner dependencies and lifetime" $ do
+            let checkExact label sql target expected = do
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) target
+                    assertBool (label <> ": no global fence") (not (graphHasGlobalBarrier graph))
+                    assertEqual label expected (IntSet.toList deps)
+                checkFenced label sql target = do
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) target
+                    assertBool (label <> ": global fence") (graphHasGlobalBarrier graph)
+                    assertBool (label <> ": keeps target") (IntSet.member target deps)
+            checkExact
+                "owned sequence keeps owner table"
+                [ "CREATE TABLE t(id INT);"
+                , "CREATE TABLE noise(x INT);"
+                , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                4
+                [1, 3, 4]
+            checkFenced
+                "unqualified nextval still keeps owner and sequence"
+                [ "CREATE TABLE t(id INT);"
+                , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                , "SELECT nextval('seq') AS result;"
+                ]
+                3
+            checkExact
+                "DROP TABLE cascades to owned sequence before recreation"
+                [ "CREATE TABLE t(id INT);"
+                , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                , "CREATE TABLE noise(x INT);"
+                , "DROP TABLE t;"
+                , "CREATE SEQUENCE seq START 2;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                6
+                [1, 2, 4, 5, 6]
+            checkExact
+                "DROP TABLE frees owned sequence name for CREATE TABLE"
+                [ "CREATE TABLE t(id INT);"
+                , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                , "DROP TABLE t;"
+                , "CREATE TABLE seq(v INT);"
+                , "INSERT INTO seq VALUES (7);"
+                , "SELECT v FROM seq;"
+                ]
+                6
+                [1, 2, 3, 4, 5, 6]
+            checkExact
+                "OWNED BY NONE leaves sequence independent of dropped table"
+                [ "CREATE TABLE t(id INT);"
+                , "CREATE SEQUENCE seq START 10 OWNED BY NONE;"
+                , "DROP TABLE t;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                4
+                [2, 4]
+            checkExact
+                "omitted OWNED BY matches NONE"
+                [ "CREATE TABLE t(id INT);"
+                , "CREATE SEQUENCE seq START 10;"
+                , "DROP TABLE t;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                4
+                [2, 4]
+            do
+                let defaultSql =
+                        BSC.unlines
+                            [ "CREATE SEQUENCE seq START 10;"
+                            , "CREATE TABLE t(id INT DEFAULT pg_catalog.nextval('seq'));"
+                            , "DROP TABLE t;"
+                            , "SELECT pg_catalog.nextval('seq') AS result;"
+                            ]
+                (_, defaultGraph, _, _) <- parseAndSlice PostgreSQL defaultSql 4
+                let dropEdges = Map.findWithDefault Set.empty (StatementId 3) (graphEdges defaultGraph)
+                assertBool
+                    "DEFAULT nextval does not make DROP TABLE own or drop the sequence"
+                    (Set.notMember (StatementId 1) dropEdges)
+                assertEqual
+                    "DROP TABLE depends only on CREATE TABLE"
+                    (Set.singleton (StatementId 2))
+                    dropEdges
+                assertBool
+                    "DROP TABLE does not touch standalone sequence"
+                    (Set.member (StatementId 1) (Map.findWithDefault Set.empty (StatementId 4) (graphEdges defaultGraph)))
+            checkExact
+                "ALTER TABLE DROP COLUMN cascades to owned sequence"
+                [ "CREATE TABLE t(id INT, other INT);"
+                , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                , "ALTER TABLE t DROP COLUMN id;"
+                , "CREATE SEQUENCE seq START 2;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                5
+                [1, 2, 3, 4, 5]
+            checkExact
+                "ALTER TABLE DROP COLUMN on unrelated column keeps owned sequence"
+                [ "CREATE TABLE t(id INT, other INT);"
+                , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                , "ALTER TABLE t DROP COLUMN other;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                4
+                [1, 2, 4]
+            checkExact
+                "ALTER TABLE RENAME TO preserves sequence ownership until DROP"
+                [ "CREATE TABLE t(id INT);"
+                , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                , "ALTER TABLE t RENAME TO t2;"
+                , "DROP TABLE t2;"
+                , "CREATE SEQUENCE seq START 2;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                6
+                [1, 2, 3, 4, 5, 6]
+            checkExact
+                "ALTER TABLE RENAME COLUMN preserves sequence ownership until DROP COLUMN"
+                [ "CREATE TABLE t(id INT, other INT);"
+                , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                , "ALTER TABLE t RENAME COLUMN id TO id2;"
+                , "ALTER TABLE t DROP COLUMN id2;"
+                , "CREATE SEQUENCE seq START 2;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                6
+                [1, 2, 3, 4, 5, 6]
+            checkExact
+                "schema-qualified OWNED BY tracks owner in matching schema"
+                [ "CREATE SCHEMA s;"
+                , "CREATE TABLE s.t(id INT);"
+                , "CREATE SEQUENCE s.seq START 10 OWNED BY s.t.id;"
+                , "DROP TABLE s.t;"
+                , "CREATE SEQUENCE s.seq START 2;"
+                , "SELECT pg_catalog.nextval('s.seq') AS result;"
+                ]
+                6
+                [1, 2, 3, 4, 5, 6]
+            checkExact
+                "TEMP sequence OWNED BY TEMP table tracks owner lifecycle"
+                [ "CREATE TEMP TABLE t(id INT);"
+                , "CREATE TEMP SEQUENCE seq START 10 OWNED BY t.id;"
+                , "DROP TABLE t;"
+                , "CREATE TEMP SEQUENCE seq START 2;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                5
+                [1, 2, 3, 4, 5]
+            checkExact
+                "rollback of owner DROP preserves sequence ownership"
+                [ "CREATE TABLE t(id INT);"
+                , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                , "BEGIN;"
+                , "DROP TABLE t;"
+                , "ROLLBACK;"
+                , "DROP TABLE t;"
+                , "CREATE SEQUENCE seq START 2;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                8
+                [1, 2, 3, 5, 6, 7, 8]
+            forM_
+                [
+                    ( "cross-schema mismatch"
+                    ,
+                        [ "CREATE TABLE t(id INT);"
+                        , "CREATE SCHEMA s;"
+                        , "CREATE SEQUENCE s.seq START 10 OWNED BY public.t.id;"
+                        , "SELECT pg_catalog.nextval('s.seq');"
+                        ]
+                    )
+                ,
+                    ( "temp/permanent mismatch"
+                    ,
+                        [ "CREATE TEMP TABLE t(id INT);"
+                        , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                        , "SELECT pg_catalog.nextval('seq');"
+                        ]
+                    )
+                ,
+                    ( "missing owner table"
+                    ,
+                        [ "CREATE SEQUENCE seq START 10 OWNED BY missing.id;"
+                        , "SELECT pg_catalog.nextval('seq');"
+                        ]
+                    )
+                ,
+                    ( "missing owner column"
+                    ,
+                        [ "CREATE TABLE t(other INT);"
+                        , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
+                        , "SELECT pg_catalog.nextval('seq');"
+                        ]
+                    )
+                ,
+                    ( "quoted NONE is not OWNED BY NONE"
+                    ,
+                        [ "CREATE TABLE t(id INT);"
+                        , "CREATE SEQUENCE seq START 10 OWNED BY \"NONE\";"
+                        , "SELECT pg_catalog.nextval('seq');"
+                        ]
+                    )
+                ,
+                    ( "unknown single-part OWNED BY target"
+                    ,
+                        [ "CREATE TABLE t(id INT);"
+                        , "CREATE SEQUENCE seq START 10 OWNED BY t;"
+                        , "SELECT pg_catalog.nextval('seq');"
+                        ]
+                    )
+                ,
+                    ( "duplicate OWNED BY clause"
+                    ,
+                        [ "CREATE TABLE t(id INT, other INT);"
+                        , "CREATE SEQUENCE seq START 10 OWNED BY t.id OWNED BY t.other;"
+                        , "SELECT pg_catalog.nextval('seq');"
+                        ]
+                    )
+                ,
+                    ( "ordinary view cannot own a sequence"
+                    ,
+                        [ "CREATE TABLE t(id INT);"
+                        , "CREATE VIEW v AS SELECT id FROM t;"
+                        , "CREATE SEQUENCE seq START 10 OWNED BY v.id;"
+                        , "SELECT pg_catalog.nextval('seq');"
+                        ]
+                    )
+                ]
+                $ \(label, sql) -> checkFenced label sql (length sql)
         , testCase "an ordinary INSERT can reuse a key freed by an UPDATE" $
             forM_ [SQLite, DuckDB, PostgreSQL, MySQL, MariaDB] $ \dialect ->
                 forM_ ["UNIQUE", ""] $ \constraint -> do

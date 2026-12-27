@@ -83,7 +83,13 @@ import Occam.Core.Semantics (
     TriggerColumnRef (..),
  )
 import Occam.Core.Types (StatementId)
-import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
+import Occam.Dependency.Barrier (
+    domainTouchKeys,
+    relationTouchKeys,
+    sequenceTouchKeys,
+    statsTouchKeys,
+    typeTouchKeys,
+ )
 import Occam.Dependency.Define (
     bindDefaultSequence,
     bindLateMariaDefault,
@@ -123,6 +129,7 @@ import Occam.Dependency.Query (
     installConstraints,
     knownIndex,
     ownedReleaseDeps,
+    ownedSequencesForColumn,
     partitionChildrenOf,
     reachableRelations,
     recordForeignKeyRemovals,
@@ -193,6 +200,7 @@ import Occam.Dependency.State (
     definedRelationKind,
     deleteConstraint,
     deleteIndex,
+    deleteSequence,
     deleteStatistics,
     duckDBDeclaredColumns,
     duckDBReadOnlyRelationBarrier,
@@ -214,7 +222,7 @@ import Occam.Dependency.State (
     sqliteDeclaredColumns,
  )
 
-import Occam.Dependency.State.Catalog (storageProofCurrent)
+import Occam.Dependency.State.Catalog (sequenceOrigins, storageProofCurrent)
 
 -- Constraint columns
 
@@ -1248,9 +1256,17 @@ alterRelationKey session sid only changes foreignKeyDeps key =
             -- An ALTER that adds a reference can retain the old parent
             -- through the child even after the constraint is removed.
             releasedState =
-                retainNewDefaultBindings $
-                    recordExternalInputs key (foreignKeyDeps `Set.union` validationDeps) $
-                        (addDeps prior current1) {evalCatalog = releasedCatalog}
+                let droppedOwnedSeqs =
+                        Map.difference (catalogSequences currentCatalog) (catalogSequences catalog1)
+                    ownedSeqDeps = foldMap sequenceOrigins droppedOwnedSeqs
+                    ownedSeqTouches = concatMap sequenceTouchKeys (Map.keys droppedOwnedSeqs)
+                 in retainNewDefaultBindings $
+                        recordExternalInputs key (foreignKeyDeps `Set.union` validationDeps) $
+                            addTouches
+                                ownedSeqTouches
+                                (addDeps (prior `Set.union` ownedSeqDeps) current1)
+                                    { evalCatalog = releasedCatalog
+                                    }
             retainNewDefaultBindings
                 | relBoundDefaultSequences relation2 /= relBoundDefaultSequences relation =
                     retainBoundDefaultSchemaDeps key
@@ -1898,7 +1914,14 @@ applyDropColumn session sid key (catalog, relation) column cascade =
                     || mysqlDropBlocked
                     || clickHouseDropBlocked
                     then catalog2
-                    else recordRemovedColumn key column (RemovalInfo RemovedByDrop sid Nothing) catalog2
+                    else
+                        let releaseOwnedSeq cat (seqKey, _) =
+                                deleteSequence seqKey (releaseNamedObject session sid (OwnedSequence seqKey) cat)
+                            withoutOwnedSeqs
+                                | sessDefaultRelationSchema session == Just PostgreSQLPublic =
+                                    Foldable.foldl' releaseOwnedSeq catalog2 (ownedSequencesForColumn key column catalog2)
+                                | otherwise = catalog2
+                         in recordRemovedColumn key column (RemovalInfo RemovedByDrop sid Nothing) withoutOwnedSeqs
                 , relation1
                 )
 
