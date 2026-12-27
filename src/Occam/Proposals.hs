@@ -47,23 +47,14 @@ import Occam.Core.Schema (
     nameText,
  )
 import Occam.Core.Semantics (
-    BarrierReason (
-        MariaDBAnonymousBlockBarrier,
-        MySQLMergeTableBarrier,
-        SQLiteExecutionModeBarrier,
-        SQLiteSequenceAccessBarrier,
-        UnknownIndexBarrier
-    ),
-    BarrierScope (GlobalScope),
     CatalogOp (..),
-    ScopedBarrier (barrierReason, barrierScope),
     SemanticFacts (..),
     SessionInit,
     TriggerDef (triggerTable),
     TxEffect (..),
  )
 import Occam.Core.Types (ResultStatement (..), Span (..), Statement (..), StatementId (..))
-import Occam.Dependency (DependencyGraph (..), buildGraph)
+import Occam.Dependency (DependencyGraph (..), buildRelaxedGraph, relaxableGlobalBarrier)
 import Occam.Slicer (backwardSliceFast)
 
 -- | Category classifying a coordinated multi-statement deletion group proposal.
@@ -112,30 +103,6 @@ isNoncontiguousIn statements removed =
             | (idx, stmt) <- zip [0 :: Int ..] statements
             , IntSet.member (unStatementId (stmtId stmt)) removed
             ]
-
-{- | Opaque blocks, unmodeled storage routes and execution modes can
-change the outcome of other statements. Keep their replay chains in static slices.
--}
-relaxableGlobalBarrier :: ScopedBarrier -> Bool
-relaxableGlobalBarrier b =
-    barrierScope b == GlobalScope
-        && barrierReason b
-            `notElem` [ MariaDBAnonymousBlockBarrier
-                      , MySQLMergeTableBarrier
-                      , SQLiteExecutionModeBarrier
-                      , SQLiteSequenceAccessBarrier
-                      , UnknownIndexBarrier
-                      ]
-
--- | Relax global barriers for static slicing and oracle-gated proposals.
-buildRelaxedGraph :: SessionInit -> [Statement] -> DependencyGraph -> DependencyGraph
-buildRelaxedGraph initialSession statements graph =
-    buildGraph
-        initialSession
-        [ (stmtId stmt, facts {factBarriers = filter (not . relaxableGlobalBarrier) (factBarriers facts)})
-        | stmt <- statements
-        , Just facts <- [Map.lookup (stmtId stmt) (graphFacts graph)]
-        ]
 
 {- | Extract tiered deletion proposal groups ordered from weakest ties to the
 observed (or trailing) result statement toward coupled transaction/relation moves.

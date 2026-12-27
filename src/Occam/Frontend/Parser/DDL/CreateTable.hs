@@ -15,6 +15,7 @@ module Occam.Frontend.Parser.DDL.CreateTable (
     parseOptionalOnCluster,
     parseOptionalOnClusterName,
     parseColumnDef,
+    parseColumnConflict,
     parseColumnDefWith,
     parseTableConstraint,
     parseAlterTableConstraint,
@@ -478,6 +479,24 @@ startsTableConstraint :: ByteString -> Bool
 startsTableConstraint =
     wordIn ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "KEY", "INDEX", "FULLTEXT", "LIKE"]
 
+parseColumnConflict :: P (Maybe (Located ColumnConflictAction))
+parseColumnConflict = do
+    starts <- (&&) <$> wordIsCurrent "ON" <*> wordIsAt 1 "CONFLICT"
+    if starts
+        then do
+            expectWordsCI ["ON", "CONFLICT"]
+            Just
+                <$> withLocated
+                    ( evalContT do
+                        onWord "ROLLBACK" (pure ColumnConflictRollback)
+                        onWord "ABORT" (pure ColumnConflictAbort)
+                        onWord "FAIL" (pure ColumnConflictFail)
+                        onWord "IGNORE" (pure ColumnConflictIgnore)
+                        onWord "REPLACE" (pure ColumnConflictReplace)
+                        lift (unexpectedHere "expected a conflict resolution action")
+                    )
+        else pure Nothing
+
 -- | Parse PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK, KEY/INDEX, FULLTEXT, or LIKE.
 parseTableConstraint :: P (Located TableConstraint)
 parseTableConstraint = snd <$> parseTableConstraintWith False
@@ -834,20 +853,9 @@ parseColumnConstraint allowReferences = do
         requireStandardColumnConstraint tok what =
             void (requireSupport (tblColumnConstraintNamed . gramTable) (locSpan tok) what)
         withConflict constraint = do
-            allowOnConflict <- allowSupport (tblColumnOnConflict . gramTable)
-            onConflict <- (&&) <$> wordIsCurrent "ON" <*> wordIsAt 1 "CONFLICT"
-            if allowOnConflict && onConflict
-                then do
-                    expectWordsCI ["ON", "CONFLICT"]
-                    action <- withLocated $ evalContT do
-                        onWord "ROLLBACK" (pure ColumnConflictRollback)
-                        onWord "ABORT" (pure ColumnConflictAbort)
-                        onWord "FAIL" (pure ColumnConflictFail)
-                        onWord "IGNORE" (pure ColumnConflictIgnore)
-                        onWord "REPLACE" (pure ColumnConflictReplace)
-                        lift (unexpectedHere "expected a conflict resolution action")
-                    pure (ColumnConstraintOnConflict constraint action)
-                else pure constraint
+            allowed <- allowSupport (tblColumnOnConflict . gramTable)
+            policy <- if allowed then parseColumnConflict else pure Nothing
+            pure (maybe constraint (ColumnConstraintOnConflict constraint) policy)
         parseGeneratedBody = flip ColumnConstraintGenerated <$> inParens parseExpr <*> parseGeneratedStorage
         isValidMySQLDefaultExpr = \case
             ExprLiteral _ -> True

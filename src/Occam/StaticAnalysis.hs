@@ -680,7 +680,8 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
         , lintUnmodeledStatements =
             [ unStatementId sid
             | (sid, facts) <- Map.toAscList (graphFacts graph)
-            , any (isUnmodeledBarrier . barrierReason) (factBarriers facts)
+            , Map.member sid (lintUnverifiedAlters lintDetails)
+                || any (isUnmodeledBarrier . barrierReason) (factBarriers facts)
             ]
         , lintUnmodeledLocations = []
         }
@@ -785,7 +786,8 @@ analyzeStaticRisksMulti dialect initialSession files =
                 (stmtSpan (unitStatement (soLocalUnit origin)))
             | (gid, origin) <- targetOrigins
             , Just facts <- [Map.lookup (StatementId gid) (graphFacts graph)]
-            , any (isUnmodeledBarrier . barrierReason) (factBarriers facts)
+            , Map.member (StatementId gid) (lintUnverifiedAlters lintDetails)
+                || any (isUnmodeledBarrier . barrierReason) (factBarriers facts)
             ]
 
 isUnmodeledBarrier :: BarrierReason -> Bool
@@ -822,6 +824,7 @@ buildUnitFindings ::
     [StaticFinding]
 buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRelated unit graph relaxedGraph lintDetails =
     parseFindings
+        ++ unverifiedAlterFindings
         ++ txForbiddenFindings
         ++ implicitCommitFindings
         ++ invalidRefreshFindings
@@ -845,6 +848,18 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
                         , findingRelatedStatements = []
                         }
                     ]
+        unverifiedAlterFindings =
+            [ StaticFinding
+                { findingSeverity = SeverityInfo
+                , findingCode = "unverified-alter"
+                , findingMessage = message
+                , findingLocation = stmtLoc
+                , findingTargets = []
+                , findingDependents = []
+                , findingRelatedStatements = []
+                }
+            | Just message <- [Map.lookup globalStmtId (lintUnverifiedAlters lintDetails)]
+            ]
         txForbiddenFindings = case Map.lookup globalStmtId (lintTxForbidden lintDetails) of
             Nothing -> []
             Just hit ->
@@ -1164,6 +1179,13 @@ renderLintSarif rawArtifactUri LintReport {..} =
 builtinSarifRules :: [(Text, (Text, Text))]
 builtinSarifRules =
     [ ("parse-error", ("SQL syntax error under target dialect", "error"))
+    ,
+        ( "unverified-alter"
+        ,
+            ( "ALTER TABLE depends on runtime row validation or an unverified table definition"
+            , "note"
+            )
+        )
     ,
         ( "transaction-forbidden"
         , ("Statement cannot execute inside an active transaction block", "warning")

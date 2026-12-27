@@ -13,6 +13,8 @@ module Occam.Dependency (
     emptyLintDetails,
     emptyGraph,
     buildGraph,
+    buildRelaxedGraph,
+    relaxableGlobalBarrier,
     analyzeStatements,
     analyzeStatementsWithBarriers,
     analyzeStatementsForLint,
@@ -29,6 +31,7 @@ import Data.IntMap.Lazy (IntMap)
 import Data.IntMap.Lazy qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
+import Data.List (partition)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
@@ -40,9 +43,9 @@ import Occam.Core.Schema (
     AlterTable (..),
     ColumnAddition (..),
     ColumnAlteration (..),
-    ColumnDef (columnName, columnReferences, columnValueInputs),
+    ColumnDef (columnName, columnValueInputs),
     ColumnDrop (..),
-    ColumnNullabilityChange (SetColumnNotNull),
+    ColumnNullabilityChange (SetColumnNotNull, SetSqliteNotNull),
     ConflictAction (ConflictExplicitRollback),
     Constraint (ForeignKeyConstraint),
     DataWrite (dataWriteColumns, dataWriteKind, dataWriteOnly, dataWriteReads, dataWriteTarget),
@@ -67,7 +70,6 @@ import Occam.Core.Schema (
     SqliteTableStorage (sqliteStorageRowLayout),
     StatisticsDef (statsColumns, statsTable),
     TableDef (
-        tableColumns,
         tableConstraints,
         tableInheritParents,
         tableLike,
@@ -100,6 +102,7 @@ import Occam.Core.Semantics (
     emptySemanticFacts,
     possibleSqliteRollbackBarrier,
     postgresHistoryColumns,
+    routineEffectsBarrier,
  )
 import Occam.Core.Types (Statement (..), StatementId (..))
 import Occam.Dependency.Alter (
@@ -136,7 +139,12 @@ import Occam.Dependency.Define (
  )
 import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.DuckMacro (defineMacro, dropMacro)
-import Occam.Dependency.Enforcement (foreignKeyParentKeys, referencedParentColumns)
+import Occam.Dependency.Enforcement (
+    allForeignKeys,
+    foreignKeyParentKeys,
+    lookupForeignKey,
+    referencedParentColumns,
+ )
 import Occam.Dependency.Query (
     childrenOf,
     constraintColumnsOf,
@@ -171,8 +179,7 @@ import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (..),
-    ConstraintIdentity (..),
-    ConstraintKey (..),
+    ConstraintState (constraintStateTable),
     DefaultSequenceBinding (EarlyPgSequenceOrigin),
     DefinitionState (..),
     DomainState (..),
@@ -365,12 +372,13 @@ data LintDetails = LintDetails
     , lintTxForbidden :: !(Map StatementId TxForbiddenHit)
     , lintInvalidConcurrentRefreshes :: !(Map StatementId [InvalidConcurrentRefresh])
     , lintDroppedObjectRefs :: !(Map StatementId [DroppedObjectRef])
+    , lintUnverifiedAlters :: !(Map StatementId Text)
     }
     deriving (Eq, Show)
 
 -- | Empty 'LintDetails' with no recorded findings.
 emptyLintDetails :: LintDetails
-emptyLintDetails = LintDetails Map.empty Map.empty Map.empty Map.empty Map.empty
+emptyLintDetails = LintDetails Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty
 
 {- | Analyze the graph together with emitted barrier actions, DDL implicit
 commits executed while a transaction or autocommit-off session is active, and
@@ -412,7 +420,33 @@ statementFacts units =
 
 -- | Construct a dependency graph from extracted statement facts.
 buildGraph :: SessionInit -> [(StatementId, SemanticFacts)] -> DependencyGraph
-buildGraph initialSession stmtFacts = fst (buildGraphWithDetails CaptureNothing initialSession stmtFacts)
+buildGraph initialSession stmtFacts = fst (buildGraphWithDetails StrictGraph initialSession stmtFacts)
+
+{- | Opaque blocks, unmodeled storage routes and execution modes can
+change the outcome of other statements. Keep their replay chains in static slices.
+-}
+relaxableGlobalBarrier :: ScopedBarrier -> Bool
+relaxableGlobalBarrier b =
+    barrierScope b == GlobalScope
+        && barrierReason b
+            `notElem` [ MariaDBAnonymousBlockBarrier
+                      , MySQLMergeTableBarrier
+                      , SQLiteExecutionModeBarrier
+                      , SQLiteSequenceAccessBarrier
+                      , UnknownIndexBarrier
+                      ]
+
+-- | Relax global barriers for static slicing and oracle-gated proposals.
+buildRelaxedGraph :: SessionInit -> [Statement] -> DependencyGraph -> DependencyGraph
+buildRelaxedGraph initialSession statements graph =
+    fst $
+        buildGraphWithDetails
+            RelaxedGraph
+            initialSession
+            [ (stmtId stmt, facts)
+            | stmt <- statements
+            , Just facts <- [Map.lookup (stmtId stmt) (graphFacts graph)]
+            ]
 
 {- | Collect diagnostics during the same catalog scan that records
 dependencies. Only the facts dump asks the scan to capture these writes.
@@ -428,7 +462,7 @@ cascadeWrites initialSession units =
             let (!next, _, _, _, _, !captured) = scanStatement CaptureCascades prior details input
              in (next, captured)
 
-data GraphDetail = CaptureNothing | CaptureCascades | CaptureBarriers | CaptureLint
+data ScanMode = StrictGraph | RelaxedGraph | CaptureCascades | CaptureBarriers | CaptureLint
     deriving (Eq)
 
 data CapturedDetails = CapturedDetails
@@ -441,7 +475,7 @@ emptyDetails :: CapturedDetails
 emptyDetails = CapturedDetails Map.empty Map.empty emptyLintDetails
 
 buildGraphWithDetails ::
-    GraphDetail ->
+    ScanMode ->
     SessionInit ->
     [(StatementId, SemanticFacts)] ->
     (DependencyGraph, CapturedDetails)
@@ -473,7 +507,7 @@ buildGraphWithDetails capture initialSession stmtFacts =
         )
 
 step ::
-    GraphDetail ->
+    ScanMode ->
     (ScanState, IntMap IntSet, Int, Int, Int, CapturedDetails) ->
     (StatementId, SemanticFacts) ->
     (ScanState, IntMap IntSet, Int, Int, Int, CapturedDetails)
@@ -490,7 +524,7 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
         )
 
 scanStatement ::
-    GraphDetail ->
+    ScanMode ->
     ScanState ->
     CapturedDetails ->
     (StatementId, SemanticFacts) ->
@@ -508,6 +542,12 @@ scanStatement capture priorState details (sid, facts) =
         effectiveBarriers
             | resolvedAttachedMeta = filter (not . isFallbackSessionBarrier) (factBarriers facts)
             | otherwise = factBarriers facts
+        -- Only suppress declared fence edges. Catalog observations and
+        -- proof invalidation still see opaque changes, and replay can
+        -- discover additional (non-relaxable) barriers of its own.
+        (suppressed, emitted)
+            | capture == RelaxedGraph = partition relaxableGlobalBarrier effectiveBarriers
+            | otherwise = ([], effectiveBarriers)
         eval1 =
             preserveTransactionBoundaries
                 state1
@@ -519,7 +559,7 @@ scanStatement capture priorState details (sid, facts) =
             foldl'
                 (flip addDeclaredBarrier)
                 eval1
-                ( effectiveBarriers
+                ( emitted
                     ++ [possibleSqliteRollbackBarrier | sqliteUncertainNow, isNothing uncertainBefore]
                     ++ [ ScopedBarrier
                             GlobalScope
@@ -540,9 +580,11 @@ scanStatement capture priorState details (sid, facts) =
             opaqueRelationBarriers
                 ++ [SyntaxErrorBarrier, ExecutableCommentBarrier, MariaDBAnonymousBlockBarrier]
         expireStorageEvidence current =
-            let barriers = evalBarriers current
+            let barriers = suppressed ++ evalBarriers current
+                -- Deferred function calls do not rebind ClickHouse engines.
+                changesStorage b = b /= routineEffectsBarrier && barrierReason b `elem` opaqueRelationBarriers
                 cat0 =
-                    if any ((`elem` opaqueRelationBarriers) . barrierReason) barriers
+                    if any changesStorage barriers
                         then expireStorageProofs sid (evalCatalog current)
                         else evalCatalog current
                 hasGlobalOpaque =
@@ -605,7 +647,7 @@ scanStatement capture priorState details (sid, facts) =
         -- tail with one edge per subsequent statement, not a copied catalog.
         uncertainBefore = scanUncertainRollbackTail priorState
         uncertainNow = sqliteUncertainNow || pgForbiddenIndexMutation
-        sqliteUncertainNow = transactionActive state3 && any mayRollback effectiveOps
+        sqliteUncertainNow = transactionActive state3 && (evalSqliteMayRollback eval1 || any mayRollback effectiveOps)
         mayRollback (WriteDataOp w) = case dataWriteKind w of
             InsertWrite ConflictExplicitRollback -> True
             UpdateWrite (UpdateSqliteErrorRows SqliteRollback) -> True
@@ -664,6 +706,7 @@ scanStatement capture priorState details (sid, facts) =
         -- changes, but do not chain ordinary reads to one another.
         changes
             | hasBarrier
+                || not (null suppressed)
                 || evalWroteSequence eval3
                 || any mutates (factOps facts)
                 || not (null (factPreTx facts) && null (factPostTx facts) && null (factSession facts)) =
@@ -749,7 +792,10 @@ scanStatement capture priorState details (sid, facts) =
                         if null droppedRefsHere
                             then lint4
                             else lint4 {lintDroppedObjectRefs = Map.insert sid droppedRefsHere (lintDroppedObjectRefs lint4)}
-                 in withBarriers {detailedLint = lint5}
+                    lint6 = case [msg | ScopedBarrier _ SQLiteAlterValidationBarrier (Just msg) <- evalBarriers eval3] of
+                        msg : _ -> lint5 {lintUnverifiedAlters = Map.insert sid msg (lintUnverifiedAlters lint5)}
+                        [] -> lint5
+                 in withBarriers {detailedLint = lint6}
             | Just writes@(_ : _) <- evalCapturedCascades eval3 =
                 details {detailedCascades = Map.insert sid (reverse writes) (detailedCascades details)}
             | otherwise = details
@@ -1286,6 +1332,7 @@ breakingAlterChange = \case
     AlterColumn column _ _ _ alteration -> case alteration of
         ReplaceColumnType {} -> Just (ChangeColumnTypeRisk column)
         ChangeColumnNullability SetColumnNotNull -> Just (SetColumnNotNullRisk column)
+        ChangeColumnNullability (SetSqliteNotNull _) -> Just (SetColumnNotNullRisk column)
         ReplaceColumnDefinition {} -> Just (ReplaceColumnRisk column)
         OtherColumnAlteration -> Just (UnknownColumnAlterRisk column)
         ReplaceColumnDefault {} -> Nothing
@@ -1373,9 +1420,7 @@ collectDroppedObjectRefs session catalog facts
                         RelationKey
                             (tableTemporary td)
                             (qualifyRelationDefinitionName session (tableName td) (tableTemporary td))
-                , fk <-
-                    [fk' | ForeignKeyConstraint fk' <- tableConstraints td]
-                        ++ concatMap columnReferences (tableColumns td)
+                , ForeignKeyConstraint fk <- tableConstraints td
                 , resolveRelationKeys session catalog (foreignKeyParent fk) == [selfKey]
                 ]
         stmtRenamedCols =
@@ -1463,7 +1508,6 @@ collectDroppedObjectRefs session catalog facts
                         resolveRelationKeys session catalog (foreignKeyParent fk) == [selfKey]
                     fks =
                         [fk | ForeignKeyConstraint fk <- tableConstraints td, not (isSelfForeignKey fk)]
-                            ++ concatMap (filter (not . isSelfForeignKey) . columnReferences) (tableColumns td)
                     hits =
                         foldMap (checkRel . readSource) (tableSources td)
                             `Set.union` maybe Set.empty checkRel (tablePartitionParent td)
@@ -1552,9 +1596,7 @@ collectDroppedObjectRefs session catalog facts
             AddColumn addition ->
                 let colDef = columnAdditionDefinition addition
                     inputs = filter (`Set.notMember` addedCols) (columnValueInputs colDef)
-                    fks =
-                        columnReferences colDef
-                            ++ [fk | ForeignKeyConstraint fk <- columnAdditionConstraints addition]
+                    fks = [fk | ForeignKeyConstraint fk <- columnAdditionConstraints addition]
                     hits = checkRelCols target inputs `Set.union` foldMap checkForeignKey fks
                  in (hitsAcc `Set.union` hits, Set.insert (columnName colDef) addedCols)
             DropColumn cd
@@ -1605,9 +1647,9 @@ collectLiveDependents session catalog ops =
             _ -> DepTable
 
         fkChildTables key =
-            [ constraintKeyTable ck
-            | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
-            , let owner = constraintKeyTable ck
+            [ owner
+            | (_, fkState, fk) <- allForeignKeys catalog
+            , let owner = constraintStateTable fkState
             , owner /= key
             , key `elem` foreignKeyParentKeys session catalog owner fk
             ]
@@ -1648,9 +1690,9 @@ collectLiveDependents session catalog ops =
                             | not (sessForeignKeyChecks session) = Set.empty
                             | behavior == TruncateRestrict =
                                 Set.fromList
-                                    [ LiveDependent DepForeignKey (fkDisplayName ck fk)
-                                    | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
-                                    , let owner = constraintKeyTable ck
+                                    [ LiveDependent DepForeignKey (fkDisplayName fkState fk)
+                                    | (_, fkState, fk) <- allForeignKeys catalog
+                                    , let owner = constraintStateTable fkState
                                     , Set.notMember owner allTruncatedWithChildren
                                     , let parentKeys = Set.fromList (foreignKeyParentKeys session catalog owner fk)
                                     , not (Set.disjoint parentKeys effectiveTargets)
@@ -1750,12 +1792,12 @@ collectLiveDependents session catalog ops =
                         | sessDefaultRelationSchema session == Just PostgreSQLPublic =
                             let fkDeps' =
                                     Set.fromList
-                                        [ LiveDependent DepForeignKey (fkDisplayName ck fk)
+                                        [ LiveDependent DepForeignKey (fkDisplayName fkState fk)
                                         | key <- Set.toList targets
                                         , Just relation <- [lookupRelation catalog key]
                                         , DropConstraint name _ _ <- changes
                                         , ck <- dceDependentConstraints (dropConstraintEffects session catalog key relation name)
-                                        , Just (_, fk) <- [Map.lookup ck (catalogForeignKeys catalog)]
+                                        , Just (fkState, fk) <- [lookupForeignKey catalog ck]
                                         ]
                                 partConstraintDeps =
                                     if any isDropConstraint changes
@@ -1854,9 +1896,9 @@ collectLiveDependents session catalog ops =
 
         fkDepsExcluding targetKeys excluded mCols =
             Set.fromList
-                [ LiveDependent DepForeignKey (fkDisplayName ck fk)
-                | (ck, (_, fk)) <- Map.toAscList (catalogForeignKeys catalog)
-                , let owner = constraintKeyTable ck
+                [ LiveDependent DepForeignKey (fkDisplayName fkState fk)
+                | (_, fkState, fk) <- allForeignKeys catalog
+                , let owner = constraintStateTable fkState
                 , let parentKeys = Set.fromList (foreignKeyParentKeys session catalog owner fk)
                 , let ownerAffected = Set.member owner excluded
                       affectedParents = Set.intersection parentKeys targetKeys
@@ -1869,13 +1911,11 @@ collectLiveDependents session catalog ops =
 
         matchesColumns cols fkCols = null fkCols || any (`Set.member` cols) fkCols
 
-        fkDisplayName ck fk =
-            let ownerParts = nameParts (relationKeyName (constraintKeyTable ck))
+        fkDisplayName fkState fk =
+            let owner = relationKeyName (constraintStateTable fkState)
              in case foreignKeyName fk of
-                    Just fkIdent -> Name (ownerParts ++ [fkIdent])
-                    Nothing -> case constraintKeyIdentity ck of
-                        NamedConstraint cIdent -> Name (ownerParts ++ [cIdent])
-                        UnnamedConstraint _ _ -> relationKeyName (constraintKeyTable ck)
+                    Just fkIdent -> Name (nameParts owner ++ [fkIdent])
+                    Nothing -> owner
 
         indexDeps targetKeys mCols =
             Set.fromList

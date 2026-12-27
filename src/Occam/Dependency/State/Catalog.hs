@@ -28,7 +28,6 @@ module Occam.Dependency.State.Catalog (
     SequenceKey (..),
     AllocationOwner (..),
     isTableCounter,
-    ConstraintIdentity (..),
     ConstraintKey (..),
     ObjectKey (..),
     BarrierKey (..),
@@ -113,7 +112,6 @@ import Occam.Core.Schema (
     Constraint (..),
     DeleteScope,
     DuckMacroKind,
-    ForeignKey,
     Ident,
     IndexShape,
     MaterializedViewPopulation,
@@ -326,17 +324,8 @@ data SequenceKey = SequenceKey
     }
     deriving (Eq, Ord, Show)
 
--- | Explicit constraint identifier or synthetic positional key for unnamed table constraints.
-data ConstraintIdentity
-    = NamedConstraint !Ident
-    | UnnamedConstraint !StatementId !Int
-    deriving (Eq, Ord, Show)
-
--- | Canonical key identifying a constraint belonging to a relation.
-data ConstraintKey = ConstraintKey
-    { constraintKeyTable :: !RelationKey
-    , constraintKeyIdentity :: !ConstraintIdentity
-    }
+-- | A declaration occurrence survives changes to its name and owner.
+newtype ConstraintKey = ConstraintKey Int
     deriving (Eq, Ord, Show)
 
 -- | Sum of catalog object keys tracked by statement dependency edges.
@@ -349,7 +338,7 @@ data ObjectKey
     | BarrierDomainKey !Name
     | BarrierStatisticsKey !Name
     | BarrierSchemaKey !Name
-    | BarrierConstraintKey !ConstraintKey
+    | BarrierConstraintKey !RelationKey !Ident
     deriving (Eq, Ord, Show)
 
 -- | Barrier scope keys enforcing ordering across global, session, transaction, relation, schema, or variable mutations.
@@ -425,6 +414,10 @@ data RelationState = RelationState
     , relColumnShape :: !ColumnShape
     , relColumnStorageFeatures :: !(Map Ident (Set ColumnStorageFeature))
     , relSqliteStorage :: !(Maybe SqliteTableStorage)
+    , relSqliteUnverifiedAlter :: !Bool
+    {- ^ Existing rows may have prevented a constraint change. Do not use
+    the last proven definition to justify another destructive change.
+    -}
     , relSqliteVirtualModule :: !(Maybe SqliteVirtualModule)
     , relOpaqueLike :: !Bool
     -- ^ LIKE copied metadata not represented by the catalog model.
@@ -684,7 +677,8 @@ data Catalog = Catalog
     , catalogOwnedSequenceWrites :: !(Map AllocationOwner StatementId)
     -- ^ Declaration or most recent possible allocation for each implicit sequence.
     , catalogConstraints :: !(Map ConstraintKey ConstraintState)
-    , catalogForeignKeys :: !(Map ConstraintKey (ConstraintState, ForeignKey))
+    , catalogForeignKeyIds :: !(Set ConstraintKey)
+    -- ^ Index only. Constraint values and provenance live in catalogConstraints.
     , catalogChildRelations :: !(Set RelationKey)
     , catalogTypes :: !(Map Name TypeState)
     , catalogDomains :: !(Map Name DomainState)
@@ -699,8 +693,8 @@ data Catalog = Catalog
     -}
     , catalogSequenceDefaultReleases :: !(Map (SequenceKey, StatementId) (Set StatementId))
     , catalogSqliteHeaders :: !(Map (SqliteHeaderDatabase StatementId, SqliteHeaderField) DefinitionState)
-    , catalogNextUnnamedConstraint :: !Int
-    -- ^ Monotonic serial for naming unnamed constraints.
+    , catalogNextConstraint :: !Int
+    -- ^ Monotone across rollback so a new declaration cannot reuse an old key.
     }
     deriving (Eq, Show, Generic)
 
@@ -726,7 +720,7 @@ emptyCatalog =
         , catalogSequenceFallbacks = Map.empty
         , catalogOwnedSequenceWrites = Map.empty
         , catalogConstraints = Map.empty
-        , catalogForeignKeys = Map.empty
+        , catalogForeignKeyIds = Set.empty
         , catalogChildRelations = Set.empty
         , catalogTypes = Map.empty
         , catalogDomains = Map.empty
@@ -737,7 +731,7 @@ emptyCatalog =
         , catalogDuckAliases = Map.empty
         , catalogSequenceDefaultReleases = Map.empty
         , catalogSqliteHeaders = Map.empty
-        , catalogNextUnnamedConstraint = 0
+        , catalogNextConstraint = 0
         }
 
 storageProofCurrent :: Catalog -> RelationState -> Bool
@@ -776,6 +770,7 @@ newRelation kind =
         , relColumnShape = UnorderedColumns Set.empty
         , relColumnStorageFeatures = Map.empty
         , relSqliteStorage = Nothing
+        , relSqliteUnverifiedAlter = False
         , relSqliteVirtualModule = Nothing
         , relOpaqueLike = False
         , relGeneratedInputs = Map.empty
@@ -1005,25 +1000,24 @@ deleteStatistics key catalog =
      in withoutOwner & #catalogStatistics %~ Map.delete key
 
 deleteConstraint :: ConstraintKey -> Catalog -> Catalog
-deleteConstraint key catalog =
-    let fks = catalogForeignKeys catalog
-        fks' = if Map.null fks then fks else Map.delete key fks
-     in catalog
+deleteConstraint key catalog = case Map.lookup key (catalogConstraints catalog) of
+    Nothing -> catalog
+    Just state ->
+        catalog
             { catalogConstraints = Map.delete key (catalogConstraints catalog)
-            , catalogForeignKeys = fks'
+            , catalogForeignKeyIds = Set.delete key (catalogForeignKeyIds catalog)
             , catalogRelations =
                 Map.adjust
                     (\relation -> relation {relConstraints = Set.delete key (relConstraints relation)})
-                    (constraintKeyTable key)
+                    (constraintStateTable state)
                     (catalogRelations catalog)
             }
 
-rebuildForeignKeys ::
-    Map ConstraintKey ConstraintState -> Map ConstraintKey (ConstraintState, ForeignKey)
-rebuildForeignKeys =
-    Map.mapMaybe $ \state -> case constraintValue state of
-        ForeignKeyConstraint fk -> Just (state, fk)
-        _ -> Nothing
+rebuildForeignKeys :: Map ConstraintKey ConstraintState -> Set ConstraintKey
+rebuildForeignKeys = Map.keysSet . Map.filter (isForeignKey . constraintValue)
+    where
+        isForeignKey ForeignKeyConstraint {} = True
+        isForeignKey _ = False
 
 rebuildChildRelations :: Map RelationKey RelationState -> Set RelationKey
 rebuildChildRelations =

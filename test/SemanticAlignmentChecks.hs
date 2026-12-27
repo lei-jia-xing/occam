@@ -105,6 +105,8 @@ tests =
     testGroup
         "Multi-engine semantic alignment"
         [ duckdbSliceTests Nothing
+        , repeatedConstraintTests DuckDB Nothing
+        , repeatedConstraintTests SQLite Nothing
         , catalogSourceTests
         , catalogHistoryTests
         , mysqlFamilyCatalogViewTests
@@ -2083,6 +2085,50 @@ engineTests oracles = \case
 -- Shared slice & inspection helpers
 -- ---------------------------------------------------------------------------
 
+repeatedConstraintTests :: SQLDialect -> Maybe (ByteString -> IO [[Value]]) -> TestTree
+repeatedConstraintTests dialect replay =
+    testCase
+        (show dialect <> " preserves repeated constraint names across DDL")
+        $ do
+            let setup =
+                    ["PRAGMA foreign_keys=ON;" | dialect == SQLite]
+                        ++ [ "CREATE TABLE p(id INT PRIMARY KEY);"
+                           , "INSERT INTO p VALUES(1);"
+                           , "CREATE TABLE q(id INT PRIMARY KEY);"
+                           , "INSERT INTO q VALUES(2);"
+                           ]
+            forM_
+                [ "a INT CONSTRAINT x REFERENCES p(id), b INT CONSTRAINT x REFERENCES q(id)"
+                , "a INT, b INT, CONSTRAINT x FOREIGN KEY(a) REFERENCES p(id), CONSTRAINT x FOREIGN KEY(b) REFERENCES q(id)"
+                , "a INT CONSTRAINT x REFERENCES p(id), b INT REFERENCES q(id), CONSTRAINT x CHECK(a>0)"
+                ]
+                $ \body ->
+                    forM_
+                        [ ([], "t")
+                        , (["ALTER TABLE t RENAME TO moved;"], "moved")
+                        , (["BEGIN;", "DROP TABLE t;", "ROLLBACK;"], "t")
+                        , (["DROP TABLE t;", "CREATE TABLE t(" <> body <> ");"], "t")
+                        ]
+                        $ \(actions, name) -> do
+                            let rows =
+                                    setup
+                                        ++ ["CREATE TABLE t(" <> body <> ");"]
+                                        ++ actions
+                                        ++ ["INSERT INTO " <> name <> " VALUES(1,2);", "SELECT a,b FROM " <> name <> ";"]
+                                sql = BSC.unlines rows
+                                root = length rows
+                            (parsed, graph, _, _) <- parseAndSlice dialect sql root
+                            let (kept, cut) = relaxedBackwardSlice sql parsed graph root
+                            assertEqual
+                                "all statements parse"
+                                (replicate root Nothing)
+                                (map unitParseError (parsedUnits parsed))
+                            assertBool "first parent row" (IntSet.member (length setup - 2) kept)
+                            assertBool "second parent row" (IntSet.member (length setup) kept)
+                            forM_ replay $ \execute ->
+                                forM_ [sql, cut] $ \source ->
+                                    assertEqual (BSC.unpack source) [[Number 1, Number 2]] =<< execute source
+
 -- Check stored values or a native constraint rejection, not table_info's
 -- declaration bit (which does not count INTEGER PRIMARY KEY as NOT NULL).
 sqlitePrimaryKeyNullTest ::
@@ -3113,6 +3159,7 @@ sqliteSemanticTests =
     testGroup
         "SQLite 3 live semantic alignment"
         [ windowFrameExclusionNativeTest SQLite execSqliteOrFail
+        , repeatedConstraintTests SQLite (Just execSqliteOrFail)
         , updateReturningTests SQLite (Just execSqliteOrFail)
         , conflictReturningTests SQLite (Just execSqliteOrFail)
         , sqliteIgnoreConflictKeyTests
@@ -5384,6 +5431,7 @@ duckdbSemanticTests =
     testGroup
         "DuckDB 2.0.1 live semantic alignment"
         [ duckdbSliceTests (Just execDuckOrFail)
+        , repeatedConstraintTests DuckDB (Just execDuckOrFail)
         , updateReturningTests DuckDB (Just execDuckOrFail)
         , testCase "fixed PIVOT aggregate aliases keep grouping and positional column order" $
             forM_ ["AS p ORDER BY p.id", "AS p(i,zz,a2,b2) ORDER BY i"] $ \suffix -> do

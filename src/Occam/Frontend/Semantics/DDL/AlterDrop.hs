@@ -42,6 +42,7 @@ import Occam.Frontend.Semantics.DDL.Create (
     mysqlMergeTableBarrier,
     nonUniqueIndexConstraint,
     qualifyRename,
+    sqliteNullPolicy,
     triggerRef,
  )
 import Occam.Frontend.Semantics.Expr (exprColumns, exprTypeNames)
@@ -328,7 +329,6 @@ addedColumnBindingOps _ = []
 unsupportedDuckAlterDeclaration :: Core.AlterChange -> Bool
 unsupportedDuckAlterDeclaration (Core.AddColumn addition) =
     Core.columnGenerated column
-        || not (null (Core.columnReferences column))
         || any unsupportedConstraint constraints
         || ( Core.columnAdditionIfNotExists addition
                 && (Core.columnNotNull column || any uniqueConstraint constraints)
@@ -336,6 +336,7 @@ unsupportedDuckAlterDeclaration (Core.AddColumn addition) =
     where
         column = Core.columnAdditionDefinition addition
         constraints = Core.columnAdditionConstraints addition
+        unsupportedConstraint Core.ForeignKeyConstraint {} = True
         unsupportedConstraint Core.PrimaryKeyConstraint {} = True
         unsupportedConstraint Core.CheckConstraint {} = True
         unsupportedConstraint _ = False
@@ -491,7 +492,7 @@ alterChange ctx visitor table actionSpan stmt action =
     case action of
         AST.AlterAddColumn ifNotExists cols position ->
             let chs =
-                    [ let (col, cons) = columnDefinition ctx cdef
+                    [ let (col, cons) = columnDefinition ctx Nothing cdef
                           alias
                             | ifNotExists = Nothing
                             | otherwise = AST.columnType cdef >>= alterStoragePeerAlias ctx . locValue
@@ -538,8 +539,8 @@ alterChange ctx visitor table actionSpan stmt action =
             )
         -- Both a rejected duplicate ClickHouse CHECK and a skipped conditional
         -- ADD keep the old constraint; the catalog transition is shared.
-        AST.AlterAddConstraint _ (L _ tc) -> addConstraint tc (constraintFromTable ctx tc)
-        AST.AlterAddNotValid (L _ tc) -> addConstraint tc (constraintFromTable ctx tc >>= notValid)
+        AST.AlterAddConstraint _ (L _ tc) -> addConstraint tc (constraintFromTable ctx Nothing tc)
+        AST.AlterAddNotValid (L _ tc) -> addConstraint tc (constraintFromTable ctx Nothing tc >>= notValid)
         AST.AlterValidateConstraint (L _ name) ->
             ([Core.ValidateConstraint (canonicalIdent ctx IdentOther name)], [], [])
         AST.AlterAddIndex mName keys ->
@@ -569,7 +570,12 @@ alterChange ctx visitor table actionSpan stmt action =
                 effect = case colAct of
                     AST.AlterType (L _ ty) _ ->
                         Core.ReplaceColumnType (declaredColumnStorageFeatures ctx (Just ty)) (alterStoragePeerAlias ctx ty)
-                    AST.AlterSetNotNull -> Core.ChangeColumnNullability Core.SetColumnNotNull
+                    AST.AlterSetNotNull
+                        | ctxDialect ctx == SQLite ->
+                            Core.ChangeColumnNullability (Core.SetSqliteNotNull (Core.RejectNull Core.SqliteAbort))
+                        | otherwise -> Core.ChangeColumnNullability Core.SetColumnNotNull
+                    AST.AlterSetNotNullOnConflict (L _ policy) ->
+                        Core.ChangeColumnNullability (Core.SetSqliteNotNull (sqliteNullPolicy policy))
                     AST.AlterDropNotNull -> Core.ChangeColumnNullability Core.DropColumnNotNull
                     AST.AlterSetStatistics target -> Core.SetColumnStatistics target
                     AST.AlterAddIdentity {} | ctxDialect ctx == PostgreSQL -> Core.AddColumnIdentity
@@ -870,7 +876,7 @@ changeModifyChange ctx colName cdef mPos detail table =
                 detail
                 refs
                 (isJust mPos)
-                (Core.ReplaceColumnDefinition ((fst (columnDefinition ctx cdef)) {Core.columnName = colName}))
+                (Core.ReplaceColumnDefinition ((fst (columnDefinition ctx Nothing cdef)) {Core.columnName = colName}))
         Nothing -> Core.OtherChange detail
 
 changeModifyRefs :: AnalysisContext -> AST.ColumnDef -> Core.NameRef -> Maybe [Core.Ident]

@@ -79,6 +79,7 @@ import Occam.Dependency.Query (
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
     indexRelationKey,
+    lookupForeignKey,
     mayDisambiguateGeneratedName,
     namespaceDeps,
     ownedReleaseDeps,
@@ -503,15 +504,18 @@ dropOne sid mode object = do
 recordDroppedForeignKeys :: StatementId -> Catalog -> Eval -> Eval
 recordDroppedForeignKeys sid before eval
     | Just PostgreSQLPublic <- sessDefaultRelationSchema (evalSession eval)
-    , not (Map.null previous) =
+    , not (Set.null previous) =
         if any disputed removed
             then unknownKeyDrop eval
             else eval {evalCatalog = Foldable.foldl' mark current removed}
     | otherwise = eval
     where
-        previous = catalogForeignKeys before
+        previous = catalogForeignKeyIds before
         current = evalCatalog eval
-        removed = Map.difference previous (catalogForeignKeys current)
+        removed =
+            mapMaybe
+                (lookupForeignKey before)
+                (Set.toList (previous `Set.difference` catalogForeignKeyIds current))
         -- If another unique key could still satisfy the same explicit
         -- reference, matching column sets cannot establish which physical
         -- object PostgreSQL bound. Do not erase a potentially live FK.

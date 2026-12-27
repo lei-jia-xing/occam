@@ -56,7 +56,6 @@ module Occam.Dependency.Resolve (
     resolveStatisticsKeys,
     schemaIndexNames,
     schemaTriggerNames,
-    resolveConstraintKeys,
     resolveObjectKeys,
 ) where
 
@@ -81,8 +80,6 @@ import Occam.Core.Semantics qualified as Core
 import Occam.Core.Types (StatementId (..))
 import Occam.Dependency.State (
     Catalog (..),
-    ConstraintIdentity (..),
-    ConstraintKey (..),
     DomainState (domainStateFallbacks),
     DuckScope (..),
     IndexKey (..),
@@ -990,12 +987,6 @@ schemaTriggerNames catalog =
     | NamedTriggerKey name <- Map.keys (catalogTriggers catalog)
     ]
 
-resolveConstraintKeys :: SessionState -> Catalog -> ConstraintRef -> [ConstraintKey]
-resolveConstraintKeys session catalog (ConstraintRef table name) =
-    [ ConstraintKey relationKey (NamedConstraint name)
-    | relationKey <- resolveRelationKeys session catalog table
-    ]
-
 resolveObjectKeys :: SessionState -> Catalog -> Core.ObjectRef -> [ObjectKey]
 resolveObjectKeys session catalog objectRef =
     case objectRef of
@@ -1011,8 +1002,9 @@ resolveObjectKeys session catalog objectRef =
         Core.ObjectDomain name -> map BarrierDomainKey (resolveDomainKeys session catalog name)
         Core.ObjectStatistics name -> map BarrierStatisticsKey (resolveStatisticsKeys session catalog name)
         Core.ObjectSchema name -> [BarrierSchemaKey (canonicalSchemaName session name)]
-        Core.ObjectConstraint constraintRef ->
-            map BarrierConstraintKey (resolveConstraintKeys session catalog constraintRef)
+        -- Barriers track the symbolic slot even when no declaration exists yet.
+        Core.ObjectConstraint (ConstraintRef table name) ->
+            [BarrierConstraintKey owner name | owner <- resolveRelationKeys session catalog table]
 
 -- Type keys do not have a separate temporary bit. Restore PostgreSQL's
 -- schema prefix; for DuckDB leave only temporary types bare.

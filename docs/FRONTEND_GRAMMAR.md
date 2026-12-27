@@ -427,6 +427,10 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
 - DDL: CREATE/DROP TABLE (`STRICT`, `WITHOUT ROWID`), INDEX (partial),
   VIEW, VIRTUAL TABLE, TRIGGER (body opaque), ALTER TABLE ADD/DROP/RENAME
   COLUMN and RENAME TO, plus ALTER COLUMN SET/DROP NOT NULL (SQLite 3.53).
+  SQLite 3.54 also accepts `ADD [CONSTRAINT name] CHECK (expr)`,
+  `DROP CONSTRAINT name` and `SET NOT NULL ON CONFLICT action`.
+  An ALTER that must validate existing rows can parse successfully and
+  still appear as `unverified-alter` in lint output.
 - Utility: PRAGMA, ATTACH/DETACH, VACUUM (including `INTO`), ANALYZE,
   transactions/savepoints, EXPLAIN.
 - `PRAGMA table_info` and `table_xinfo` emit schema reads for one ordinary

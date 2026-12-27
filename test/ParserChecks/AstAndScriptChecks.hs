@@ -1415,10 +1415,25 @@ sqliteAlterTableTests =
                 , ("ALTER VIEW t RENAME TO u;", "VIEW")
                 ]
             $ \(sql, token) -> reject sql ParseUnexpectedToken token
-        , testCase "native but unmodeled options and other dialects remain distinct" $ do
-            reject "ALTER TABLE t ADD CHECK(v > 0);" ParseUnsupported "CHECK"
-            reject "ALTER TABLE t DROP CONSTRAINT c;" ParseUnsupported "CONSTRAINT"
-            reject "ALTER TABLE t ALTER v SET NOT NULL ON CONFLICT ABORT;" ParseUnsupported "ON"
+        , testCase "SQLite 3.54 constraints and NOT NULL conflict clauses" $ do
+            forM_ ["ROLLBACK", "ABORT", "FAIL", "IGNORE", "REPLACE"] $ \policy ->
+                singleAction ("ALTER TABLE t ALTER v SET NOT NULL ON CONFLICT " <> policy <> ";") >>= \case
+                    L _ (AlterAlterColumn _ (AlterSetNotNullOnConflict _)) -> pure ()
+                    other -> assertFailure (show other)
+            forM_ ["ADD CHECK(v>0)", "ADD CONSTRAINT c CHECK(v>0)", "DROP CONSTRAINT c"] $ \change -> do
+                _ <- singleAction ("ALTER TABLE t " <> change <> ";")
+                pure ()
+            forM_
+                [ ("ADD FOREIGN KEY(v) REFERENCES p(id)", "FOREIGN")
+                , ("ADD UNIQUE(v)", "UNIQUE")
+                , ("ADD CONSTRAINT c FOREIGN KEY(v) REFERENCES p(id)", "FOREIGN")
+                , ("ADD CHECK(v>0) NOT VALID", "NOT")
+                , ("DROP CHECK(v>0)", "CHECK")
+                , ("ADD CONSTRAINT CHECK(v>0)", "CHECK")
+                , ("DROP CONSTRAINT IF EXISTS c", "IF")
+                , ("ALTER v SET NOT NULL ON CONFLICT NOPE", "NOPE")
+                ]
+                $ \(change, token) -> reject ("ALTER TABLE t " <> change <> ";") ParseUnexpectedToken token
             _ <- parseSingle postgresqlProfile "ALTER TABLE IF EXISTS t ALTER v SET DEFAULT 1, ADD w INT;"
             pure ()
         ]

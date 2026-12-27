@@ -67,7 +67,6 @@ import Occam.Dependency.Resolve (
 import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (catalogTypes),
-    ConstraintKey (constraintKeyTable),
     Eval (..),
     IndexKey (..),
     ObjectKey (..),
@@ -108,7 +107,7 @@ possibleCatalogQualifier = \case
         BarrierDomainKey n -> qualified n
         BarrierStatisticsKey n -> qualified n
         BarrierSchemaKey n -> qualified n
-        BarrierConstraintKey k -> qualified (relationKeyName (constraintKeyTable k))
+        BarrierConstraintKey owner _ -> qualified (relationKeyName owner)
     _ -> Nothing
     where
         qualified (Name (q : _ : _)) = Just q

@@ -1,6 +1,7 @@
 -- | Foreign-key bindings and releases shared by the dependency scan and diagnostics.
 module Occam.Dependency.Enforcement (
     allForeignKeys,
+    lookupForeignKey,
     referencedParentColumns,
     foreignKeyParentKeys,
     recordForeignKeyRemovals,
@@ -48,10 +49,17 @@ referencedParentColumns catalog key foreignKey
             , PrimaryKeyConstraint _ keyColumns <- [constraintValue state]
             ]
 
+lookupForeignKey :: Catalog -> ConstraintKey -> Maybe (ConstraintState, ForeignKey)
+lookupForeignKey catalog key = do
+    state <- Map.lookup key (catalogConstraints catalog)
+    ForeignKeyConstraint fk <- pure (constraintValue state)
+    pure (state, fk)
+
 allForeignKeys :: Catalog -> [(ConstraintKey, ConstraintState, ForeignKey)]
 allForeignKeys catalog =
     [ (key, state, foreignKey)
-    | (key, (state, foreignKey)) <- Map.toList (catalogForeignKeys catalog)
+    | key <- Set.toAscList (catalogForeignKeyIds catalog)
+    , Just (state, foreignKey) <- [lookupForeignKey catalog key]
     ]
 
 -- Resolve the same parent for DDL inputs, installation and subsequent
@@ -87,7 +95,7 @@ recordForeignKeyRemovals session sid child before after
             Set.fromList
                 [ (parent, Set.fromList (referencedParentColumns catalog parent fk))
                 | key <- Set.toList (relConstraints relation)
-                , Just (_, fk) <- [Map.lookup key (catalogForeignKeys catalog)]
+                , Just (_, fk) <- [lookupForeignKey catalog key]
                 , parent <- foreignKeyParentKeys session catalog child fk
                 , parent /= child
                 ]
@@ -122,7 +130,7 @@ hasUnresolvedForeignKeyDefinition sid child catalog =
         Just relation -> any unresolved (relConstraints relation)
     where
         unresolved key =
-            case Map.lookup key (catalogForeignKeys catalog) of
+            case lookupForeignKey catalog key of
                 Just (state, fk) ->
                     constraintDefinition state == Just sid
                         && foreignKeyParentBinding fk == UnresolvedBoundParent

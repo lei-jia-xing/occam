@@ -100,7 +100,8 @@ constraintTouches c col = case c of
     Core.IndexConstraint _ cols _ -> col `elem` cols
     Core.ForeignKeyConstraint fk -> col `elem` Core.foreignKeyChildColumns fk
     Core.UsingIndexConstraint {} -> False
-    Core.ColumnConflictConstraint column _ -> col == column
+    Core.ColumnConflictConstraint _ column _ -> col == column
+    Core.NamedColumnConstraint _ column _ -> col == column
     Core.OtherConstraint _ -> False
 
 constraintIsOpaque :: Core.Constraint -> Bool
@@ -249,7 +250,6 @@ columnTarget asm source tbl (unitIdx, tblDef) createArity createDupNames scope (
                         ( Core.columnDefault defined /= Core.NoColumnDefault
                             || Core.columnGenerated defined
                             || any ((col `elem`) . Core.columnValueInputs) (Core.tableColumns tblDef)
-                            || not (null (Core.columnReferences defined))
                             || any (`constraintTouches` col) (Core.tableConstraints tblDef)
                         )
                 , blockDependent

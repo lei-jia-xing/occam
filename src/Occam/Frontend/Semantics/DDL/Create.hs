@@ -11,6 +11,7 @@ module Occam.Frontend.Semantics.DDL.Create (
     nonUniqueIndexConstraint,
     columnDefinition,
     columnDefinitionTypeRefs,
+    sqliteNullPolicy,
     tableDefinition,
     mysqlEngineOption,
     mysqlMergeTableBarrier,
@@ -78,6 +79,7 @@ import Occam.Frontend.Parser.Expr (parseExpr)
 import Occam.Frontend.Parser.Query (parseQueryIn)
 import Occam.Frontend.Parser.Stmt (parseStatement)
 import Occam.Frontend.Semantics.Expr (
+    collectExprColParts,
     exprColumns,
     exprTypeNames,
     hasSyntacticSubquery,
@@ -215,6 +217,7 @@ foreignKey ctx fk childCols = do
         Core.ForeignKey
             { Core.foreignKeyName = Nothing
             , Core.foreignKeyChildColumns = childCols
+            , Core.foreignKeyInline = False
             , Core.foreignKeyParent = parent
             , Core.foreignKeyParentBinding =
                 if ctxDialect ctx `elem` [PostgreSQL, DuckDB, MySQL, MariaDB]
@@ -229,9 +232,48 @@ foreignKey ctx fk childCols = do
                 deferred && deferrable && ctxDialect ctx `elem` [SQLite, PostgreSQL]
             }
 
+sqliteNullPolicy :: AST.ColumnConflictAction -> Core.SqliteNullPolicy
+sqliteNullPolicy = \case
+    AST.ColumnConflictIgnore -> Core.SkipNull
+    AST.ColumnConflictReplace -> Core.ReplaceNull
+    AST.ColumnConflictRollback -> Core.RejectNull Core.SqliteRollback
+    AST.ColumnConflictFail -> Core.RejectNull Core.SqliteFail
+    AST.ColumnConflictAbort -> Core.RejectNull Core.SqliteAbort
+
+-- Bind only complete declaration-local paths. DuckDB consumes a table
+-- qualifier first, then the physical column, then any struct fields.
+data CheckScope = CheckScope !Core.Ident !(Set.Set Core.Ident)
+
+checkConstraint ::
+    AnalysisContext ->
+    Maybe CheckScope ->
+    Maybe Core.Ident ->
+    Maybe Core.Ident ->
+    Located AST.Expr ->
+    Core.Constraint
+checkConstraint ctx scope owner name locatedExpr@(L _ expr) =
+    Core.CheckConstraint name columns Core.ConstraintValid (storedColumnReads ctx locatedExpr) binding
+    where
+        (columns, binding)
+            | Just (CheckScope table declared) <- scope
+            , Just paths <- collectExprColParts ctx expr
+            , Just roots <- traverse (physicalRoot table declared) paths =
+                (dedupPreserve roots, Core.DuckDBBoundCheck)
+            | ctxDialect ctx == SQLite
+            , Just column <- owner =
+                (exprColumns ctx expr, Core.SQLiteColumnCheck column)
+            | otherwise = (exprColumns ctx expr, Core.TableCheck)
+        physicalRoot table declared parts = do
+            let path = map (canonicalIdent ctx IdentColumn) parts
+            root <- case path of
+                qualifier : column : _ | qualifier == table -> Just column
+                _ -> listToMaybe path
+            if Set.member root declared then Just root else Nothing
+
 -- | Convert supported table constraints; unsupported/unresolved forms yield 'Nothing'.
-constraintFromTable :: AnalysisContext -> AST.TableConstraint -> Maybe Core.Constraint
-constraintFromTable ctx = \case
+constraintFromTable ::
+    AnalysisContext -> Maybe CheckScope -> AST.TableConstraint -> Maybe Core.Constraint
+constraintFromTable ctx scope = \case
     AST.TableConstraintPrimaryKey opts keys ->
         Just $
             Core.PrimaryKeyConstraint
@@ -257,14 +299,8 @@ constraintFromTable ctx = \case
         fk <- foreignKey ctx fkRef childCols
         let fk' = fk {Core.foreignKeyName = optName opts}
         Just (Core.ForeignKeyConstraint fk')
-    AST.TableConstraintCheck mName locatedExpr@(L _ expr) ->
-        Just $
-            Core.CheckConstraint
-                (fmap (canonicalIdent ctx IdentOther . locValue) mName)
-                (exprColumns ctx expr)
-                Core.ConstraintValid
-                (storedColumnReads ctx locatedExpr)
-                Nothing
+    AST.TableConstraintCheck mName e ->
+        Just (checkConstraint ctx scope Nothing (fmap (canonicalIdent ctx IdentOther . locValue) mName) e)
     AST.TableConstraintIndex opts keys ->
         Just (nonUniqueIndexConstraint ctx (AST.constraintName opts <|> AST.constraintIndexName opts) keys)
     AST.TableConstraintUsingIndex mName isPrimary (L _ idxPart) ->
@@ -282,13 +318,14 @@ constraintFromTable ctx = \case
             Nothing -> exprColumns ctx (locValue (AST.indexKeyExpr part))
 
 -- | Normalize a column and its inline constraints into catalog schema metadata.
-columnDefinition :: AnalysisContext -> AST.ColumnDef -> (Core.ColumnDef, [Core.Constraint])
-columnDefinition ctx col =
+columnDefinition ::
+    AnalysisContext -> Maybe CheckScope -> AST.ColumnDef -> (Core.ColumnDef, [Core.Constraint])
+columnDefinition ctx scope col =
     let colName = canonicalIdent ctx IdentColumn (locValue (AST.columnName col))
-        (notNull, defaultKind, generated, refs, cons) =
+        (notNull, defaultKind, generated, cons) =
             Foldable.foldl'
                 (step colName Nothing)
-                (False, typeDefault, False, [], [])
+                (False, typeDefault, False, [])
                 (AST.columnConstraints col)
      in ( Core.ColumnDef
             { Core.columnName = colName
@@ -296,7 +333,6 @@ columnDefinition ctx col =
             , Core.columnDefault = defaultKind
             , Core.columnGenerated = generated
             , Core.columnValueInputs = valueInputs
-            , Core.columnReferences = reverse refs
             , Core.columnStorageFeatures = storageFeatures ++ automaticUpdate
             }
         , reverse cons
@@ -353,9 +389,15 @@ columnDefinition ctx col =
         stored timing expr = case storedColumnReads ctx expr of
             effects | not (Set.null effects) -> Core.StoredReadDefault timing effects
             _ -> Core.ValueDefault
-        step colName mConstraintName acc@(nn, hd, gen, refs, cons) (L _ cc) = case cc of
+        step colName mConstraintName acc@(nn, hd, gen, cons) (L _ cc) = case cc of
             AST.ColumnConstraintNamed (L _ namePart) inner ->
                 step colName (Just (canonicalIdent ctx IdentOther namePart)) acc (L (ByteSpan 0 0) inner)
+            AST.ColumnConstraintOnConflict AST.ColumnConstraintNotNull (L _ action) ->
+                ( True
+                , hd
+                , gen
+                , Core.ColumnConflictConstraint mConstraintName colName (Core.OnNull (sqliteNullPolicy action)) : cons
+                )
             AST.ColumnConstraintOnConflict inner (L _ action) ->
                 let keyEffect = case action of
                         AST.ColumnConflictIgnore -> [Core.SkipDuplicate]
@@ -364,66 +406,82 @@ columnDefinition ctx col =
                     effects = case inner of
                         AST.ColumnConstraintPrimaryKey {} -> keyEffect
                         AST.ColumnConstraintUnique -> keyEffect
-                        AST.ColumnConstraintNotNull -> [Core.SkipNull | action == AST.ColumnConflictIgnore]
                         _ -> []
-                    rules = map (Core.ColumnConflictConstraint colName) effects
-                 in step colName mConstraintName (nn, hd, gen, refs, rules ++ cons) (L (ByteSpan 0 0) inner)
-            AST.ColumnConstraintNotNull -> (True, hd, gen, refs, cons)
+                    rules = map (Core.ColumnConflictConstraint Nothing colName) effects
+                 in step colName mConstraintName (nn, hd, gen, rules ++ cons) (L (ByteSpan 0 0) inner)
+            AST.ColumnConstraintNotNull
+                | ctxDialect ctx == SQLite ->
+                    ( True
+                    , hd
+                    , gen
+                    , Core.ColumnConflictConstraint
+                        mConstraintName
+                        colName
+                        (Core.OnNull (Core.RejectNull Core.SqliteAbort))
+                        : cons
+                    )
+                | otherwise -> (True, hd, gen, cons)
             AST.ColumnConstraintAutoIncrement
-                | ctxDialect ctx `elem` [MySQL, MariaDB] -> (nn, Core.AutoIncrementDefault, gen, refs, cons)
+                | ctxDialect ctx `elem` [MySQL, MariaDB] -> (nn, Core.AutoIncrementDefault, gen, cons)
             AST.ColumnConstraintDefault arg@(L _ expr)
                 | ctxDialect ctx == DuckDB
                 , Just (SeqWrite ref) <- sequenceExprEffect ctx expr ->
-                    (nn, Core.BoundSequenceDefault ref, gen, refs, cons)
+                    (nn, Core.BoundSequenceDefault ref, gen, cons)
                 | ctxDialect ctx == MariaDB
                 , Just (SeqMariaNext ref) <- sequenceExprEffect ctx expr ->
-                    (nn, Core.LateMariaSequenceDefault ref, gen, refs, cons)
+                    (nn, Core.LateMariaSequenceDefault ref, gen, cons)
                 | Just (timing, ref) <- pgDefaultSequence ctx expr ->
-                    (nn, Core.PgSequenceDefault timing ref, gen, refs, cons)
-                | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, refs, cons)
+                    (nn, Core.PgSequenceDefault timing ref, gen, cons)
+                | calls@(_ : _) <- defaultMacroCalls ctx arg -> (nn, Core.DuckMacroDefault calls, gen, cons)
                 | let effects = storedColumnReads ctx arg
                 , not (Set.null effects) ->
-                    (nn, Core.StoredReadDefault Core.OnInsert effects, gen, refs, cons)
-                | hd == Core.AutoIncrementDefault -> acc
-                | otherwise -> (nn, Core.ValueDefault, gen, refs, cons)
+                    (nn, Core.StoredReadDefault Core.OnInsert effects, gen, namedColumn Core.DroppableColumnConstraint)
+                | hd == Core.AutoIncrementDefault -> (nn, hd, gen, namedColumn Core.DroppableColumnConstraint)
+                | otherwise -> (nn, Core.ValueDefault, gen, namedColumn Core.DroppableColumnConstraint)
             AST.ColumnConstraintGenerated _ expr
-                | ctxDialect ctx == DuckDB -> (nn, stored Core.OnRead expr, True, refs, cons)
-                | otherwise -> (nn, Core.ValueDefault, True, refs, cons)
-            AST.ColumnConstraintGeneratedRow _ -> (nn, Core.ValueDefault, True, refs, cons)
-            AST.ColumnConstraintIdentity _ _ -> (nn, identityDefault, True, refs, cons)
-            AST.ColumnConstraintEphemeral mDef -> (nn, if isJust mDef then Core.ValueDefault else hd, gen, refs, cons)
-            AST.ColumnConstraintMaterialized expr -> (nn, stored Core.OnInsert expr, True, refs, cons)
-            AST.ColumnConstraintAlias expr -> (nn, stored Core.OnRead expr, True, refs, cons)
+                | ctxDialect ctx == DuckDB -> (nn, stored Core.OnRead expr, True, cons)
+                | otherwise -> (nn, Core.ValueDefault, True, namedColumn Core.DroppableColumnConstraint)
+            AST.ColumnConstraintCollate _ ->
+                (nn, hd, gen, namedColumn Core.DroppableColumnConstraint)
+            AST.ColumnConstraintNull ->
+                (nn, hd, gen, namedColumn Core.FixedColumnConstraint)
+            AST.ColumnConstraintGeneratedRow _ -> (nn, Core.ValueDefault, True, cons)
+            AST.ColumnConstraintIdentity _ _ -> (nn, identityDefault, True, cons)
+            AST.ColumnConstraintEphemeral mDef -> (nn, if isJust mDef then Core.ValueDefault else hd, gen, cons)
+            AST.ColumnConstraintMaterialized expr -> (nn, stored Core.OnInsert expr, True, cons)
+            AST.ColumnConstraintAlias expr -> (nn, stored Core.OnRead expr, True, cons)
             AST.ColumnConstraintPrimaryKey _ ->
                 ( nn || ctxDialect ctx /= SQLite
                 , hd
                 , gen
-                , refs
                 , Core.PrimaryKeyConstraint mConstraintName [colName] : cons
                 )
             AST.ColumnConstraintKey ->
-                (True, hd, gen, refs, Core.PrimaryKeyConstraint mConstraintName [colName] : cons)
+                (True, hd, gen, Core.PrimaryKeyConstraint mConstraintName [colName] : cons)
             AST.ColumnConstraintUnique ->
-                (nn, hd, gen, refs, Core.UniqueConstraint mConstraintName [colName] : cons)
+                (nn, hd, gen, Core.UniqueConstraint mConstraintName [colName] : cons)
             AST.ColumnConstraintReferences (L _ fkRef) ->
                 maybe
                     acc
-                    (\fk -> (nn, hd, gen, fk {Core.foreignKeyName = mConstraintName} : refs, cons))
+                    ( \fk ->
+                        ( nn
+                        , hd
+                        , gen
+                        , Core.ForeignKeyConstraint fk {Core.foreignKeyName = mConstraintName, Core.foreignKeyInline = True}
+                            : cons
+                        )
+                    )
                     (foreignKey ctx fkRef [colName])
-            AST.ColumnConstraintCheck locatedExpr@(L _ expr) ->
-                ( nn
-                , hd
-                , gen
-                , refs
-                , Core.CheckConstraint
-                    mConstraintName
-                    (exprColumns ctx expr)
-                    Core.ConstraintValid
-                    (storedColumnReads ctx locatedExpr)
-                    (if ctxDialect ctx == SQLite then Just colName else Nothing)
-                    : cons
-                )
+            AST.ColumnConstraintCheck e ->
+                (nn, hd, gen, checkConstraint ctx scope (Just colName) mConstraintName e : cons)
             _ -> acc
+            where
+                namedColumn retention =
+                    [ Core.NamedColumnConstraint name colName retention
+                    | ctxDialect ctx == SQLite
+                    , Just name <- [mConstraintName]
+                    ]
+                        ++ cons
 
 -- SQLite makes boolean-looking result names positional in a view or
 -- CTAS. Normalize before the duplicate-name guard: a written column2
@@ -497,18 +555,36 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
         ctasColumns query =
             let peerFeatures = materializedOutputPeerFeatures ctx query
                 names = maybe [] (catalogResultNames ctx) (queryOutputColumns ctx query)
-             in [ Core.ColumnDef name False Core.NoColumnDefault False [] [] (fromMaybe [] (lookup name peerFeatures))
+             in [ Core.ColumnDef name False Core.NoColumnDefault False [] (fromMaybe [] (lookup name peerFeatures))
                 | name <- names
                 ]
         markNotNull required col
             | Set.member (Core.columnName col) required = col {Core.columnNotNull = True}
             | otherwise = col
+        checkScope
+            | ctxDialect ctx == DuckDB
+            , null like
+            , isNothing (AST.createTableAs ct)
+            , Just (_, L _ owner) <- unsnoc (AST.nameParts (locValue (AST.createTableName ct)))
+            , let names = [canonicalIdent ctx IdentColumn (locValue (AST.columnName col)) | col <- physical]
+            , let declared = Set.fromList names
+            , Set.size declared == length names =
+                Just (CheckScope (canonicalIdent ctx IdentRelation owner) declared)
+            | otherwise = Nothing
+        physical =
+            [ col
+            | L _ (AST.TableElementColumn (L _ col)) <- AST.createTableElements ct
+            , not (any (generated . locValue) (AST.columnConstraints col))
+            ]
+        generated (AST.ColumnConstraintNamed _ inner) = generated inner
+        generated AST.ColumnConstraintGenerated {} = True
+        generated _ = False
         stepElem (colsAcc, consAcc) (L _ el) = case el of
             AST.TableElementColumn (L _ cdef) ->
-                let (c, ccons) = columnDefinition ctx cdef
+                let (c, ccons) = columnDefinition ctx checkScope cdef
                  in (c : colsAcc, reverse ccons ++ consAcc)
             AST.TableElementConstraint (L _ tc) ->
-                maybe (colsAcc, consAcc) (\c -> (colsAcc, c : consAcc)) (constraintFromTable ctx tc)
+                maybe (colsAcc, consAcc) (\c -> (colsAcc, c : consAcc)) (constraintFromTable ctx checkScope tc)
             _ -> (colsAcc, consAcc)
 
 {- | SQLite permits NULL in an ordinary rowid table's primary key,
@@ -1036,10 +1112,6 @@ tableForeignKeyReads tbl =
     [ Core.ReadFact (Core.foreignKeyParent fk) Core.ReadSchema (Core.foreignKeyParentColumns fk) False
     | Core.ForeignKeyConstraint fk <- Core.tableConstraints tbl
     ]
-        ++ [ Core.ReadFact (Core.foreignKeyParent fk) Core.ReadSchema (Core.foreignKeyParentColumns fk) False
-           | col <- Core.tableColumns tbl
-           , fk <- Core.columnReferences col
-           ]
 
 -- | Extract view definition/read facts, output lineage, and opaque-body barriers.
 createViewFacts ::

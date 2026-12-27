@@ -2,7 +2,6 @@
 
 -- | Catalog definitions: tables, views, indexes, triggers, sequences, types, schemas.
 module Occam.Dependency.Define (
-    tableConstraintValues,
     installColumnInputs,
     retainBoundDefaultSchemaDeps,
     bindDefaultSequence,
@@ -260,15 +259,6 @@ import Optics.Core ((%~), (&))
 
 -- Shared definition helpers
 
--- | Combine table-level constraints with inline column foreign-key constraints.
-tableConstraintValues :: TableDef -> [Constraint]
-tableConstraintValues definition =
-    tableConstraints definition
-        ++ [ ForeignKeyConstraint foreignKey
-           | column <- tableColumns definition
-           , foreignKey <- columnReferences column
-           ]
-
 {- | A source with candidate names but no live relation is still unresolved.
 Tables and views select different lookup scopes, but share this decision.
 -}
@@ -319,7 +309,7 @@ tableDefinitionDeps ::
 tableDefinitionDeps session catalog key definition existing =
     existingDeps
         `Set.union` createReleaseDeps catalog key
-        `Set.union` constraintIndexDeps session catalog key (tableConstraintValues definition)
+        `Set.union` constraintIndexDeps session catalog key (tableConstraints definition)
         `Set.union` relationObjectDeps session catalog key
         `Set.union` creationSchemaDeps session catalog key (NameRef (tableName definition) (tableTemporary definition))
     where
@@ -707,7 +697,7 @@ installDefinedTable sid frameId session key definition unresolved copies opaqueL
                 session
                 sid
                 key
-                (tableConstraintValues definition ++ extraConstraints ++ copiedChecks)
+                (tableConstraints definition ++ extraConstraints ++ copiedChecks)
                 catalog1
         relation = base {relConstraints = constraintKeys, relIndexes = Map.keysSet indexes}
         installed =
@@ -990,7 +980,7 @@ processDefineTable scan sid definition =
             -- without a data read, just as ALTER TABLE ADD FOREIGN KEY can.
             parents =
                 [ (foreignKey, foreignKeyParentKeys session catalog key foreignKey)
-                | ForeignKeyConstraint foreignKey <- tableConstraintValues definition
+                | ForeignKeyConstraint foreignKey <- tableConstraints definition
                 ]
             parentDeps =
                 foldMap

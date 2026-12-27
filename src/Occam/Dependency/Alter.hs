@@ -25,7 +25,7 @@ import Control.Monad (when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -39,8 +39,11 @@ import Occam.Core.Schema (
     AlterTypeAction (..),
     AlterTypeDef (..),
     CheckAlterPolicy (..),
+    CheckBinding (..),
     ColumnAddition (..),
     ColumnAlteration (..),
+    ColumnConflictEffect (..),
+    ColumnConstraintRetention (..),
     ColumnDef (..),
     ColumnDefault (StoredReadDefault),
     ColumnDefaultTracking (..),
@@ -65,7 +68,7 @@ import Occam.Core.Schema (
     uncertainRowRollback,
  )
 import Occam.Core.Semantics (
-    BarrierReason (UnknownAlterBarrier),
+    BarrierReason (SQLiteAlterValidationBarrier, SQLiteRejectedAlterBarrier, UnknownAlterBarrier),
     BarrierScope (GlobalScope, SessionStateScope),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
@@ -96,6 +99,7 @@ import Occam.Dependency.Query (
     childrenOf,
     constraintColumnsOf,
     constraintIndexDeps,
+    constraintNameIdent,
     detachedKeyDeps,
     domainStateAllDeps,
     duckDBForeignKeyReleaseDeps,
@@ -150,8 +154,7 @@ import Occam.Dependency.Resolve (
 import Occam.Dependency.State (
     AllocationOwner (..),
     Catalog (..),
-    ConstraintIdentity (..),
-    ConstraintKey (..),
+    ConstraintKey,
     ConstraintState (..),
     DefaultSequenceBinding (..),
     DomainState (..),
@@ -210,10 +213,8 @@ introducedForeignKeysOf :: AlterChange -> [ForeignKey]
 introducedForeignKeysOf change =
     case change of
         AddConstraint (ForeignKeyConstraint foreignKey) -> [foreignKey]
-        AddColumn
-            (ColumnAddition {columnAdditionDefinition = column, columnAdditionConstraints = constraints}) ->
-                [foreignKey | ForeignKeyConstraint foreignKey <- constraints]
-                    ++ columnReferences column
+        AddColumn addition ->
+            [fk | ForeignKeyConstraint fk <- columnAdditionConstraints addition]
         _ -> []
 
 -- | Find views dependent on the dropped column via column lineage.
@@ -358,6 +359,13 @@ processAlterTable scan sid alter = do
                             (Just "DuckDB cannot change column attributes or add constraints on a view")
                         )
                     )
+            | Just SQLiteMain <- sessDefaultRelationSchema session
+            , Just barrier <- sqliteConstraintBarrier session catalog key changes ->
+                let retain current
+                        | barrierReason barrier == SQLiteAlterValidationBarrier =
+                            current {evalCatalog = modifyRelation key (\r -> r {relSqliteUnverifiedAlter = True}) catalog}
+                        | otherwise = current
+                 in modify' (addBarrier barrier . retain)
             | Just detail <- sqliteColumnAlterFailure session catalog key changes ->
                 modify'
                     ( addBarrier
@@ -432,6 +440,67 @@ processAlterTable scan sid alter = do
         cascades (DropColumn dropRequest) = columnDropMode dropRequest == DropCascade
         cascades (DropConstraint _ mode _) = mode == DropCascade
         cascades _ = False
+
+-- A constraint can reject the ALTER while scanning old rows, regardless
+-- of the policy requested for future writes. Keep the last proven schema
+-- and the validation history until the table is replaced or rolled back.
+sqliteConstraintBarrier ::
+    SessionState -> Catalog -> RelationKey -> [AlterChange] -> Maybe ScopedBarrier
+sqliteConstraintBarrier session catalog key [change]
+    | not relevant = Nothing
+    | Just owner <- lookupRelation catalog key
+    , relDefinition owner > catalogOpaqueDdlHorizon catalog
+    , relKind owner == ViewRelation || isJust (relSqliteVirtualModule owner) =
+        rejected "SQLite cannot alter constraints on a view or virtual table"
+    | Just owner <- lookupRelation catalog key
+    , Just columns <- sqliteDeclaredColumns owner
+    , relDefinition owner > catalogOpaqueDdlHorizon catalog
+    , not (relSqliteUnverifiedAlter owner) =
+        let named name = constraintValue . snd <$> findConstraint session catalog owner name
+            validate what
+                | Set.null (relDataWrites owner) = Nothing
+                | otherwise = uncertain ("SQLite " <> what <> " depends on validation of existing rows")
+         in case change of
+                AddConstraint (CheckConstraint name inputs _ _ _)
+                    | isJust (name >>= named) -> rejected "SQLite ADD CHECK duplicates a constraint name"
+                    | any (`Set.notMember` columns) inputs -> uncertain "SQLite ADD CHECK has an unresolved input"
+                    | otherwise -> validate "ADD CHECK"
+                DropConstraint name _ _ -> case named name of
+                    Just CheckConstraint {} -> Nothing
+                    Just ForeignKeyConstraint {} -> Nothing
+                    Just (ColumnConflictConstraint _ _ (OnNull _)) -> Nothing
+                    Just (NamedColumnConstraint _ _ DroppableColumnConstraint) -> Nothing
+                    Just (NamedColumnConstraint _ _ FixedColumnConstraint) ->
+                        rejected "SQLite cannot drop a NULL column constraint"
+                    Just OtherConstraint {} -> uncertain "SQLite DROP CONSTRAINT has an unresolved declaration"
+                    Just _ -> rejected "SQLite cannot drop a primary or unique key constraint"
+                    Nothing -> rejected "SQLite DROP CONSTRAINT names no declared constraint"
+                AlterColumn column _ _ _ (ChangeColumnNullability action)
+                    | Set.notMember column columns -> rejected "SQLite ALTER COLUMN names no declared column"
+                    | _ : _ : _ <- sqliteNullRules catalog owner column ->
+                        uncertain "SQLite ALTER COLUMN has multiple NOT NULL declarations"
+                    | SetSqliteNotNull _ <- action -> validate "SET NOT NULL"
+                _ -> Nothing
+    | otherwise = uncertain "SQLite ALTER depends on an unverified table definition"
+    where
+        relevant = case change of
+            AddConstraint CheckConstraint {} -> True
+            DropConstraint {} -> True
+            AlterColumn _ _ _ _ (ChangeColumnNullability _) -> True
+            DropColumn {} -> maybe False relSqliteUnverifiedAlter (lookupRelation catalog key)
+            _ -> False
+        uncertain = Just . ScopedBarrier GlobalScope SQLiteAlterValidationBarrier . Just
+        rejected = Just . ScopedBarrier GlobalScope SQLiteRejectedAlterBarrier . Just
+sqliteConstraintBarrier _ _ _ _ = Nothing
+
+sqliteNullRules :: Catalog -> RelationState -> Ident -> [ConstraintKey]
+sqliteNullRules catalog owner column =
+    [ ck
+    | ck <- Set.toList (relConstraints owner)
+    , Just state <- [Map.lookup ck (catalogConstraints catalog)]
+    , ColumnConflictConstraint _ source (OnNull _) <- [constraintValue state]
+    , source == column
+    ]
 
 -- SQLite cannot append a primary/unique key column or drop a column still
 -- used by a table-owned key, live index, or surviving generated column.
@@ -551,6 +620,8 @@ duckColumnAlterFailure eval key changes
                 | Just columns <- duckDBDeclaredColumns owner
                 , lastOrdinaryColumn owner columns column ->
                     Just "DuckDB cannot drop the last non-generated column"
+                | duckCheckPreventsDrop catalog key owner column ->
+                    Just "DuckDB DROP COLUMN has a multi-column or unresolved CHECK dependency"
                 | hasDeclaredColumn owner column
                 , retainedIndexUses owner column ->
                     Just "DuckDB cannot drop a column still used by a dropped index"
@@ -619,11 +690,15 @@ duckColumnAlterFailure eval key changes
         sameDuckKey PrimaryKeyConstraint {} PrimaryKeyConstraint {} = True
         sameDuckKey (UniqueConstraint _ columns) (UniqueConstraint _ existing) = columns == existing
         sameDuckKey _ _ = False
+        usesCheckInput column (CheckConstraint _ columns _ _ DuckDBBoundCheck) = column `elem` columns
+        usesCheckInput _ constraint = isCheckConstraint constraint
         typeChangeFailure owner column
             | Map.member column (relGeneratedInputs owner) =
                 Just "DuckDB cannot change a generated column's type"
             | survivingGeneratedReads owner column =
                 Just "DuckDB cannot change a column type while a generated column reads it"
+            | tableOwnedConstraintMatches (usesCheckInput column) catalog key owner =
+                Just "DuckDB cannot prove a type change independent of a CHECK input"
             | keyUsesColumn owner column =
                 Just "DuckDB cannot change a column type while a primary or unique key uses it"
             | foreignKeyUsesColumn owner column =
@@ -631,6 +706,16 @@ duckColumnAlterFailure eval key changes
             | retainedIndexUses owner column =
                 Just "DuckDB cannot change the type of a column still used by a dropped index"
             | otherwise = Nothing
+
+-- Only a singleton set of physical roots can disappear with its input.
+-- Unknown bindings cannot justify deleting either the column or the check.
+duckCheckPreventsDrop :: Catalog -> RelationKey -> RelationState -> Ident -> Bool
+duckCheckPreventsDrop catalog key owner column =
+    tableOwnedConstraintMatches blocks catalog key owner
+    where
+        blocks (CheckConstraint _ columns _ _ DuckDBBoundCheck) =
+            column `elem` columns && any (/= column) columns
+        blocks constraint = isCheckConstraint constraint
 
 -- A known duplicate in a single unconditional ADD must not disappear
 -- when slicing to an unrelated later result. Do not recreate its metadata.
@@ -667,14 +752,14 @@ duckConditionalAddValidated session catalog key addition =
 -- Installing NOT VALID skips old rows, not type/operator checks or
 -- enforcement on later writes. Only a standalone validation of a
 -- known valid CHECK or foreign key is a proven no-op.
-uncertainValidation :: Catalog -> RelationKey -> [AlterChange] -> Bool
-uncertainValidation catalog key [ValidateConstraint name] =
+uncertainValidation :: SessionState -> Catalog -> RelationKey -> [AlterChange] -> Bool
+uncertainValidation session catalog key [ValidateConstraint name] =
     case constraintValue
-        <$> Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog) of
+        <$> namedConstraint session catalog key name of
         Just (CheckConstraint _ _ validity _ _) -> validity == ConstraintNotValid
         Just (ForeignKeyConstraint fk) -> foreignKeyNotValid fk
         _ -> True
-uncertainValidation _ _ changes = any pending changes
+uncertainValidation _ _ _ changes = any pending changes
     where
         pending (ValidateConstraint _) = True
         pending (AddConstraint (CheckConstraint _ _ ConstraintNotValid _ _)) = True
@@ -717,9 +802,7 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                 Set.unions
                     [ relationReadDeps session currentCatalog parentKey ReadData [] False
                     | ValidateConstraint name <- changes
-                    , constraintKey <- Set.toList (relConstraints relation)
-                    , constraintKeyIdentity constraintKey == NamedConstraint name
-                    , Just state <- [Map.lookup constraintKey (catalogConstraints currentCatalog)]
+                    , Just state <- [namedConstraint session currentCatalog key name]
                     , ForeignKeyConstraint foreignKey <- [constraintValue state]
                     , parentKey <- foreignKeyParentKeys session currentCatalog key foreignKey
                     ]
@@ -813,7 +896,7 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                     addBarrier
                         (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "unresolved column statistics change"))
                         releasedState
-                | uncertainValidation currentCatalog key changes =
+                | uncertainValidation session currentCatalog key changes =
                     addBarrier
                         ( ScopedBarrier
                             GlobalScope
@@ -868,7 +951,7 @@ schemaChangeDescendants session catalog key only changes
         -- Dropping an owning key or FK can remove partition clones even
         -- under ONLY. CHECK and nullability recursion still honors ONLY.
         propagation (DropConstraint name _ _)
-            | Just st <- namedConstraint catalog key name =
+            | Just st <- namedConstraint session catalog key name =
                 case scope (constraintValue st) of
                     PartitionChange -> PartitionChange
                     effect -> if only then LocalChange else effect
@@ -938,15 +1021,31 @@ uncertainInheritedColumnChange session catalog key relation only descendants = \
         childUsesGenerated col child = maybe False (usesGenerated col) (lookupRelation catalog child)
         usesGenerated col rel = any (Set.member col) (relGeneratedInputs rel)
 
-namedConstraint :: Catalog -> RelationKey -> Ident -> Maybe ConstraintState
-namedConstraint catalog key name = Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog)
+-- SQLite resolves the first surviving declaration. DuckDB assigns its
+-- own names. Look only at the current owner's ordered occurrences.
+findConstraint ::
+    SessionState -> Catalog -> RelationState -> Ident -> Maybe (ConstraintKey, ConstraintState)
+findConstraint session catalog relation name
+    | sessDefaultRelationSchema session == Just DuckDBMain = Nothing
+    | otherwise =
+        listToMaybe
+            [ (ck, st)
+            | ck <- Set.toAscList (relConstraints relation)
+            , Just st <- [Map.lookup ck (catalogConstraints catalog)]
+            , constraintNameIdent (constraintValue st) == Just name
+            ]
+
+namedConstraint :: SessionState -> Catalog -> RelationKey -> Ident -> Maybe ConstraintState
+namedConstraint session catalog key name = do
+    owner <- lookupRelation catalog key
+    snd <$> findConstraint session catalog owner name
 
 -- An unresolved mandatory drop may reject or name an unmodeled
 -- constraint. IF EXISTS can still find an inherited or generated one.
 uncertainConstraintDrop ::
     SessionState -> Catalog -> RelationKey -> RelationState -> AlterChange -> Bool
 uncertainConstraintDrop session catalog key relation (DropConstraint name mode ifExists) =
-    case namedConstraint catalog key name of
+    case namedConstraint session catalog key name of
         Just st ->
             inheritedCheck (constraintValue st)
                 || ( mode == DropRestrict
@@ -958,7 +1057,7 @@ uncertainConstraintDrop session catalog key relation (DropConstraint name mode i
                 || any anonymousKey (relConstraints relation)
     where
         inheritedCheck CheckConstraint {} =
-            any (maybe False isCheck . (\owner -> namedConstraint catalog owner name)) ancestors
+            any (maybe False isCheck . (\owner -> namedConstraint session catalog owner name)) ancestors
         inheritedCheck _ = False
         ancestors = Set.delete key (relationAndAncestors session catalog bothParents key)
         bothParents rel = Set.union (relPartitionParents rel) (relInheritParents rel)
@@ -966,8 +1065,8 @@ uncertainConstraintDrop session catalog key relation (DropConstraint name mode i
             CheckConstraint {} -> True
             _ -> False
         anonymousKey ck
-            | UnnamedConstraint {} <- constraintKeyIdentity ck
-            , Just st <- Map.lookup ck (catalogConstraints catalog)
+            | Just st <- Map.lookup ck (catalogConstraints catalog)
+            , Nothing <- constraintNameIdent (constraintValue st)
             , Just _ <- constraintDropTarget st =
                 True
             | otherwise = False
@@ -1146,11 +1245,24 @@ applyAlterChange session sid key current change =
         DropConstraint name mode _ ->
             applyDropConstraint session key current name (mode == DropCascade)
         RenameConstraint from to ->
-            applyRenameConstraint key current from to
+            updateNamedConstraint session current from (renameConstraintName to)
         ValidateConstraint name ->
-            applyValidateConstraint current name
+            updateNamedConstraint session current name validateConstraintValue
         DropIndexChange name ->
             applyDropIndexChange current name
+        AlterColumn column _ _ _ (ChangeColumnNullability action)
+            | sessDefaultRelationSchema session == Just SQLiteMain ->
+                let (catalog, relation) = current
+                    previous = sqliteNullRules catalog relation column
+                    without =
+                        ( Foldable.foldl' (flip deleteConstraint) catalog previous
+                        , relation {relConstraints = Foldable.foldl' (flip Set.delete) (relConstraints relation) previous}
+                        )
+                 in case action of
+                        SetSqliteNotNull policy ->
+                            applyAddConstraint session sid key without (ColumnConflictConstraint Nothing column (OnNull policy))
+                        DropColumnNotNull -> without
+                        _ -> current
         AlterColumn column _ refs _ effect ->
             applyAlterColumn session key sid current column refs effect
         AlterStorageEngine ->
@@ -1169,10 +1281,7 @@ applyAddColumn session sid key (catalog, relation) addition =
     let column = columnAdditionDefinition addition
         constraints = columnAdditionConstraints addition
         alias = columnAdditionAlias addition
-        allConstraints =
-            constraints
-                ++ [ForeignKeyConstraint foreignKey | foreignKey <- columnReferences column]
-        (catalog1, keys) = installConstraints session sid key allConstraints catalog
+        (catalog1, keys) = installConstraints session sid key constraints catalog
         stored
             | hasDeclaredColumn relation (columnName column) = column
             | otherwise =
@@ -1237,7 +1346,7 @@ dropColumnEffects session catalog key relation column =
             , column `elem` constraintColumnsOf constraint
                 || case constraint of
                     ForeignKeyConstraint foreignKey -> isParentColumn (constraintStateTable state) foreignKey
-                    CheckConstraint _ _ _ _ owner -> owner == Just column
+                    CheckConstraint _ _ _ _ owner -> owner == SQLiteColumnCheck column
                     _ -> False
             ]
         sameTableStatistics =
@@ -1365,12 +1474,9 @@ applyDropColumn session sid key (catalog, relation) column cascade =
             isNothing (sessDefaultRelationSchema session)
                 && not (sessSettingsSurviveRollback session)
                 && (isOnlyDeclaredCol || Set.member column (relKeyColumns relation))
-        -- DuckDB rejects DROP COLUMN when a table-level CHECK constraint depends on it.
         duckCheckBlocked =
             sessDefaultRelationSchema session == Just DuckDBMain
-                && hasBlockingConstraint \case
-                    CheckConstraint {} -> True
-                    _ -> False
+                && duckCheckPreventsDrop catalog key relation column
         -- PostgreSQL rejects DROP COLUMN on a child table for inherited/partition columns.
         pgInheritedColBlocked =
             sessDefaultRelationSchema session == Just PostgreSQLPublic
@@ -1393,8 +1499,8 @@ applyDropColumn session sid key (catalog, relation) column cascade =
                         || hasBlockingConstraint \case
                             PrimaryKeyConstraint {} -> True
                             UniqueConstraint {} -> True
-                            ForeignKeyConstraint {} -> True
-                            CheckConstraint _ _ _ _ owner -> owner /= Just column
+                            ForeignKeyConstraint fk -> not (foreignKeyInline fk) || column `notElem` foreignKeyChildColumns fk
+                            CheckConstraint _ _ _ _ owner -> owner /= SQLiteColumnCheck column
                             _ -> False
                         || any
                             ( \tr ->
@@ -1409,12 +1515,14 @@ applyDropColumn session sid key (catalog, relation) column cascade =
                             )
                             (Map.elems (catalogTriggers catalog))
                    )
-     in if usedByExpression || usedByCheck || (not cascade && dceHasExternalDependents effects)
+     in if usedByExpression
+            || usedByCheck
+            || duckCheckBlocked
+            || sqliteDropBlocked
+            || (not cascade && dceHasExternalDependents effects)
             then (catalog, relation)
             else
-                ( if sqliteDropBlocked
-                    || duckCheckBlocked
-                    || pgInheritedColBlocked
+                ( if pgInheritedColBlocked
                     || mysqlDropBlocked
                     || clickHouseDropBlocked
                     then catalog2
@@ -1433,23 +1541,12 @@ applyAddConstraint session sid key (catalog, relation) constraint
     | Just CheckAlterForbidden <- relCheckAlterPolicy relation
     , isCheckConstraint constraint =
         (catalog, relation)
-    | Just policy <- relCheckAlterPolicy relation
-    , CheckConstraint name@(Just ident) columns validity inputs owner <- constraint
-    , Just state <- Map.lookup (ConstraintKey key (NamedConstraint ident)) (catalogConstraints catalog)
-    , CheckConstraint _ oldColumns _ oldInputs oldOwner <- constraintValue state =
-        -- A duplicate known CHECK is rejected. For an unproven engine the
-        -- old definition could survive a previous DROP, so keep both inputs.
-        if policy == CheckAlterAllowed
-            then (catalog, relation)
-            else
-                install
-                    ( CheckConstraint
-                        name
-                        (Set.toList (Set.fromList (columns ++ oldColumns)))
-                        validity
-                        (Set.union inputs oldInputs)
-                        (if owner == oldOwner then owner else Nothing)
-                    )
+    | Just CheckAlterAllowed <- relCheckAlterPolicy relation
+    , CheckConstraint (Just ident) _ _ _ _ <- constraint
+    , Just (_, state) <- findConstraint session catalog relation ident
+    , CheckConstraint {} <- constraintValue state =
+        (catalog, relation)
+    -- On an unproven engine either CHECK may survive. Keep both inputs.
     | otherwise = install constraint
     where
         install value =
@@ -1487,7 +1584,7 @@ keyReleaseDeps session catalog key relation changes
         affected (DropColumn (ColumnDrop column DropRestrict _)) = columnDeps column
         affected (AlterColumn column _ _ _ (ReplaceColumnType _ _)) = columnDeps column
         affected (DropConstraint name DropRestrict _)
-            | Just state <- Map.lookup (ConstraintKey key (NamedConstraint name)) (catalogConstraints catalog)
+            | Just state <- namedConstraint session catalog key name
             , Just (_, columns) <- constraintDropTarget state =
                 detachedKeyDeps relation (== columns)
         affected _ = Set.empty
@@ -1507,11 +1604,7 @@ foreignKeyDependsOnDrop session catalog key child (primary, targetColumns) forei
 dropConstraintEffects ::
     SessionState -> Catalog -> RelationKey -> RelationState -> Ident -> DropConstraintEffects
 dropConstraintEffects session catalog key relation name =
-    let matching =
-            [ constraintKey
-            | constraintKey <- Set.toList (relConstraints relation)
-            , constraintKeyIdentity constraintKey == NamedConstraint name
-            ]
+    let matching = maybeToList (fst <$> findConstraint session catalog relation name)
         dependent =
             Set.toList . Set.fromList $
                 [ foreignKey
@@ -1553,65 +1646,18 @@ applyDropConstraint session key (catalog, relation) name cascade =
             then (catalog, relation)
             else (catalog1, relation1)
 
-applyRenameConstraint ::
-    RelationKey ->
+updateNamedConstraint ::
+    SessionState ->
     (Catalog, RelationState) ->
     Ident ->
-    Ident ->
+    (Constraint -> Constraint) ->
     (Catalog, RelationState)
-applyRenameConstraint key (catalog, relation) from to =
-    ( Foldable.foldl' renameOne catalog matching
-    , relation
-        { relConstraints =
-            Set.union newKeys (Set.difference (relConstraints relation) (Set.fromList matching))
-        }
-    )
-    where
-        matching =
-            [ constraintKey
-            | constraintKey <- Set.toList (relConstraints relation)
-            , constraintKeyIdentity constraintKey == NamedConstraint from
-            ]
-        newKeys = Set.fromList [ConstraintKey key (NamedConstraint to) | _ <- matching]
-        renameOne catalog' constraintKey
-            | Just state <- Map.lookup constraintKey (catalogConstraints catalog') =
-                let newKey = ConstraintKey key (NamedConstraint to)
-                    newState =
-                        state
-                            { constraintStateTable = key
-                            , constraintValue = renameConstraintName to (constraintValue state)
-                            }
-                    fks' = case constraintValue newState of
-                        ForeignKeyConstraint fk ->
-                            Map.insert newKey (newState, fk) (Map.delete constraintKey (catalogForeignKeys catalog'))
-                        _ -> catalogForeignKeys catalog'
-                 in catalog'
-                        { catalogConstraints =
-                            Map.insert newKey newState (Map.delete constraintKey (catalogConstraints catalog'))
-                        , catalogForeignKeys = fks'
-                        }
-            | otherwise = catalog'
-
-applyValidateConstraint ::
-    (Catalog, RelationState) ->
-    Ident ->
-    (Catalog, RelationState)
-applyValidateConstraint (catalog, relation) name =
-    (Foldable.foldl' validateOne catalog matching, relation)
-    where
-        matching =
-            [ constraintKey
-            | constraintKey <- Set.toList (relConstraints relation)
-            , constraintKeyIdentity constraintKey == NamedConstraint name
-            ]
-        validateState state =
-            state {constraintValue = validateConstraintValue (constraintValue state)}
-        validateFk (st, fk) = (validateState st, fk {foreignKeyNotValid = False})
-        validateOne current constraintKey =
-            current
-                { catalogConstraints = Map.adjust validateState constraintKey (catalogConstraints current)
-                , catalogForeignKeys = Map.adjust validateFk constraintKey (catalogForeignKeys current)
-                }
+updateNamedConstraint session current@(catalog, relation) name change =
+    case findConstraint session catalog relation name of
+        Nothing -> current
+        Just (key, state) ->
+            let updated = state {constraintValue = change (constraintValue state)}
+             in (catalog {catalogConstraints = Map.insert key updated (catalogConstraints catalog)}, relation)
 
 applyDropIndexChange ::
     (Catalog, RelationState) ->
@@ -1783,6 +1829,7 @@ renameConstraintName name constraint =
         UsingIndexConstraint _ index primary placement ->
             UsingIndexConstraint (Just name) index primary placement
         ColumnConflictConstraint {} -> constraint
+        NamedColumnConstraint _ column retention -> NamedColumnConstraint name column retention
         OtherConstraint _ -> OtherConstraint (Just name)
 
 -- | Mark a validated foreign key or check constraint valid.

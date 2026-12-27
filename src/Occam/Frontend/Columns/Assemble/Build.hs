@@ -164,9 +164,7 @@ stepOp unitIdx acc = \case
                         }
     Core.DefineTableOp tbl ->
         let tName = Core.tableName tbl
-            parents =
-                concatMap Core.columnReferences (Core.tableColumns tbl)
-                    ++ [fk | Core.ForeignKeyConstraint fk <- Core.tableConstraints tbl]
+            parents = [fk | Core.ForeignKeyConstraint fk <- Core.tableConstraints tbl]
             acc' =
                 acc
                     { baRelNames = Set.insert tName (baRelNames acc)
@@ -214,14 +212,8 @@ stepOp unitIdx acc = \case
     _ -> acc
     where
         changeParents = \case
-            Core.AddColumn
-                ( Core.ColumnAddition
-                        { Core.columnAdditionDefinition = col
-                        , Core.columnAdditionConstraints = constraints
-                        }
-                    ) ->
-                    Core.columnReferences col
-                        ++ [fk | Core.ForeignKeyConstraint fk <- constraints]
+            Core.AddColumn addition ->
+                [fk | Core.ForeignKeyConstraint fk <- Core.columnAdditionConstraints addition]
             Core.AddConstraint (Core.ForeignKeyConstraint fk) -> [fk]
             _ -> []
         recordParentFk a fk =
@@ -338,8 +330,7 @@ barrierIsGlobalSchemaMutation facts = any check (Core.factBarriers facts)
                 Core.SQLiteExecutionModeBarrier -> True
                 Core.SQLiteSequenceAccessBarrier -> True
                 Core.UnsupportedTransactionBarrier -> True
-                Core.UnknownStatementBarrier ->
-                    Core.barrierDetail b /= Just "unmodeled routine or deferred expression effects"
+                Core.UnknownStatementBarrier -> b /= Core.routineEffectsBarrier
                 Core.UnknownDMLBarrier -> null (Core.factOps facts)
                 Core.UnknownViewBarrier -> null (Core.factOps facts)
                 _ -> False

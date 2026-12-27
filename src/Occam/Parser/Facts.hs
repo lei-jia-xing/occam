@@ -381,6 +381,8 @@ barrierReasonName reason = case reason of
     MariaDBRowsExaminedBarrier -> "MariaDBRowsExaminedBarrier"
     MariaDBAnonymousBlockBarrier -> "MariaDBAnonymousBlockBarrier"
     MySQLMergeTableBarrier -> "MySQLMergeTableBarrier"
+    SQLiteRejectedAlterBarrier -> "SQLiteRejectedAlterBarrier"
+    SQLiteAlterValidationBarrier -> "SQLiteAlterValidationBarrier"
     SQLiteExecutionModeBarrier -> "SQLiteExecutionModeBarrier"
     SQLiteSequenceAccessBarrier -> "SQLiteSequenceAccessBarrier"
     UnmodeledRelationSourceBarrier -> "UnmodeledRelationSourceBarrier"

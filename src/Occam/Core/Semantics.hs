@@ -17,6 +17,7 @@ module Occam.Core.Semantics (
     ObjectRef (..),
     BarrierScope (..),
     ScopedBarrier (..),
+    routineEffectsBarrier,
     possibleSqliteRollbackBarrier,
     userVariableReadBarrier,
     TriggerTiming (..),
@@ -455,6 +456,8 @@ data BarrierReason
     | MariaDBRowsExaminedBarrier
     | MariaDBAnonymousBlockBarrier
     | MySQLMergeTableBarrier
+    | SQLiteRejectedAlterBarrier
+    | SQLiteAlterValidationBarrier
     | SQLiteExecutionModeBarrier
     | SQLiteSequenceAccessBarrier
     | UnmodeledRelationSourceBarrier
@@ -505,6 +508,16 @@ userVariableReadBarrier name =
         (maybe AnyUserVariableScope UserVariableScope name)
         UnsupportedExpressionBarrier
         (Just (maybe "DuckDB session variable lookup" (("user variable " <>) . identText) name))
+
+{- | An expression may have effects even when the surrounding DDL and
+its storage engine are known.
+-}
+routineEffectsBarrier :: ScopedBarrier
+routineEffectsBarrier =
+    ScopedBarrier
+        GlobalScope
+        UnknownStatementBarrier
+        (Just "unmodeled routine or deferred expression effects")
 
 -- | The graph cannot decide whether an explicitly requested transaction rollback ran.
 possibleSqliteRollbackBarrier :: ScopedBarrier

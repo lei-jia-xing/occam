@@ -133,8 +133,7 @@ foldGenerationChange chain implicit change gen = case change of
                             Set.union (fsTouched gen) (Set.fromList (Core.columnName col : Core.columnValueInputs col))
                         , fsAll = fsAll gen || Core.columnGenerated col || implicit
                         }
-                gen2 = Foldable.foldl' (flip (foldConstraint chain)) gen1 constraints
-             in Foldable.foldl' addSelfFk gen2 (Core.columnReferences col)
+             in Foldable.foldl' (flip (foldConstraint chain)) gen1 constraints
     Core.DropColumn dropRequest ->
         gen
             { fsTouched = Set.insert (Core.columnDropName dropRequest) (fsTouched gen)
@@ -150,13 +149,6 @@ foldGenerationChange chain implicit change gen = case change of
             , fsAll = fsAll gen || repositions
             }
     _ -> gen {fsAll = True}
-    where
-        addSelfFk g fk
-            | Core.nameRefName (Core.foreignKeyParent fk) `elem` chain =
-                case Core.foreignKeyParentColumns fk of
-                    [] -> g {fsAll = True}
-                    cols -> g {fsTouched = Set.union (fsTouched g) (Set.fromList cols)}
-            | otherwise = g
 
 foldConstraint :: [Core.Name] -> Core.Constraint -> FenceSet -> FenceSet
 foldConstraint chain c gen = case c of
@@ -173,7 +165,8 @@ foldConstraint chain c gen = case c of
                     pCols -> g1 {fsTouched = Set.union (fsTouched g1) (Set.fromList pCols)}
                 else g1
     Core.UsingIndexConstraint {} -> gen {fsAll = True}
-    Core.ColumnConflictConstraint column _ -> touch [column]
+    Core.ColumnConflictConstraint _ column _ -> touch [column]
+    Core.NamedColumnConstraint _ column _ -> touch [column]
     Core.OtherConstraint _ -> gen {fsAll = True}
     where
         touch cols = gen {fsTouched = Set.union (fsTouched gen) (Set.fromList cols)}

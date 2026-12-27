@@ -66,6 +66,7 @@ import Occam.Core.Schema (
     RelationKind (..),
     SequenceWrite (..),
     SqliteErrorPolicy (..),
+    SqliteNullPolicy (..),
     SqliteVirtualModule (..),
     TruncateBehavior (..),
     TruncateIdentity (..),
@@ -992,7 +993,11 @@ writeRelationWithOutput output sid key kind columns only = do
     when (sessDefaultRelationSchema session == Just SQLiteMain && usesDeclaredConflicts kind) $
         forM_ (lookupRelation catalog key) $ \relation -> do
             let affected column effect = case kind of
-                    InsertWrite _ -> effect /= SkipNull
+                    InsertWrite action
+                        | action `elem` [ConflictTargetlessIgnore, ConflictExplicitUpdate] -> case effect of
+                            OnNull policy -> policy /= SkipNull
+                            _ -> False
+                    InsertWrite _ -> effect /= OnNull SkipNull
                     UpdateWrite _ ->
                         null columns || not (Set.disjoint written (coupledWriteColumns session catalog key [column]))
                     _ -> False
@@ -1001,16 +1006,23 @@ writeRelationWithOutput output sid key kind columns only = do
                     [ (column, effect)
                     | constraint <- Set.toList (relConstraints relation)
                     , Just state <- [Map.lookup constraint (catalogConstraints catalog)]
-                    , ColumnConflictConstraint column effect <- [constraintValue state]
+                    , ColumnConflictConstraint _ column effect <- [constraintValue state]
                     , affected column effect
                     ]
                 -- A skipped UPDATE can expose the pre-assignment values
                 -- even with no WHERE clause. INSERT probes only the keys.
+                needsHistory (OnNull (RejectNull _)) = False
+                needsHistory _ = True
+                sensitive = filter (needsHistory . snd) rules
+                isUpdate = case kind of
+                    UpdateWrite _ -> True
+                    _ -> False
                 inputs =
-                    map fst rules ++ case kind of
-                        UpdateWrite _ -> columns
-                        _ -> []
-            unless (null rules) $
+                    map fst sensitive ++ [c | isUpdate, c <- columns]
+            when
+                (relSqliteUnverifiedAlter relation || any ((== OnNull (RejectNull SqliteRollback)) . snd) rules)
+                $ modify' (\current -> current {evalSqliteMayRollback = True})
+            when (not (null sensitive) || (relSqliteUnverifiedAlter relation && isUpdate)) $
                 modify' (addDeps (relationColumnWriteDeps session catalog key relation inputs))
             when (any ((== ReplaceDuplicate) . snd) rules) $
                 writeRelationFrom (SqlWrite NoDmlOutput) sid key (DeleteWrite DeleteReplaceConflictRows) [] only
@@ -1929,7 +1941,7 @@ applyForeignKeys sid key kind columns = do
     eval <- get
     let catalog = evalCatalog eval
         noReferences =
-            Map.null (catalogForeignKeys catalog)
+            Set.null (catalogForeignKeyIds catalog)
                 && maybe True (Map.null . relDetachedForeignKeys) (lookupRelation catalog key)
     if not (sessForeignKeyChecks (evalSession eval)) || noReferences
         then pure ()
