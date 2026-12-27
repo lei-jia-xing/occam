@@ -1,9 +1,10 @@
 # Occam on the Arch User Repository
 
 `occam-bin` repackages the official x86-64 Linux release without building Occam.
-DuckDB is optional: install Arch's `duckdb` package for the native DuckDB result
-oracle, or set `OCCAM_DUCKDB_LIB` to a compatible shared library. DuckDB parsing
-does not need the library.
+DuckDB and SQLite are optional runtime libraries: install Arch's `duckdb` or
+`sqlite` package for the native result oracles, or set `OCCAM_DUCKDB_LIB` /
+`OCCAM_SQLITE_LIB` to a compatible shared library. Parsing, linting, and static
+slicing do not need either library.
 
 ## Validate on Arch Linux
 

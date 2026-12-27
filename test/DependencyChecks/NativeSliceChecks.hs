@@ -525,6 +525,43 @@ nativeSliceChecks =
                 "SELECT 3 AS a,4 AS b;"
                 [1]
                 []
+        , testCase "SQLite 3.54 constraint and NOT NULL conflict slices match native execution" $ do
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE t(a INT,b INT);"
+                , "INSERT INTO t VALUES(1,10);"
+                , "ALTER TABLE t ALTER COLUMN b SET NOT NULL ON CONFLICT IGNORE;"
+                , "UPDATE t SET b=20;"
+                , "UPDATE t SET b=NULL;"
+                , "SELECT b AS answer FROM t;"
+                ]
+                "SELECT 20 AS answer;"
+                []
+                [(4, "SELECT 10 AS answer;")]
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(x INT);"
+                , "CREATE TABLE t(a INT,b INT DEFAULT 7);"
+                , "ALTER TABLE t ALTER COLUMN b SET NOT NULL ON CONFLICT REPLACE;"
+                , "INSERT INTO t VALUES(1,NULL);"
+                , "SELECT b AS answer FROM t;"
+                ]
+                "SELECT 7 AS answer;"
+                [1]
+                []
+            checkNativeSlice
+                SQLite
+                [ "CREATE TABLE noise(x INT);"
+                , "CREATE TABLE t(a INT,b INT);"
+                , "ALTER TABLE t ADD CONSTRAINT c CHECK(b>0);"
+                , "ALTER TABLE t DROP CONSTRAINT c;"
+                , "ALTER TABLE t DROP COLUMN b;"
+                , "INSERT INTO t VALUES(42);"
+                , "SELECT a AS answer FROM t;"
+                ]
+                "SELECT 42 AS answer;"
+                [1]
+                []
         , testCase "SQLite ALTER TABLE keeps the native error after a qualified source is dropped" $
             forM_
                 [ ("CREATE TABLE t(a INT,b INT);", "main.t")

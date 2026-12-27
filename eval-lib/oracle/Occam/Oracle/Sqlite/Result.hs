@@ -9,7 +9,6 @@ module Occam.Oracle.Sqlite.Result (
     executeSqliteRun,
     executeSqliteRunWithin,
     executeSqliteFootprintRunWithin,
-    sqlDataToValue,
 ) where
 
 import Control.Exception (bracket, mask, onException)
@@ -20,7 +19,7 @@ import Control.Exception.Safe (
     throwIO,
     try,
  )
-import Control.Monad (forM, when)
+import Control.Monad (forM, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
 import Data.Aeson (
@@ -35,6 +34,7 @@ import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder qualified as BB
+import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Unsafe qualified as BSU
 import Data.IORef (readIORef, writeIORef)
@@ -45,23 +45,6 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word64, Word8)
-import Database.SQLite3 (
-    SQLData (..),
-    SQLError (..),
-    Statement,
-    StepResult (..),
-    columnCount,
-    columnName,
-    columns,
-    finalize,
-    interruptibly,
-    step,
- )
-import Database.SQLite3.Bindings (
-    CStatement,
-    c_sqlite3_finalize,
- )
-import Database.SQLite3.Direct qualified as Direct
 import Foreign (
     Ptr,
     alloca,
@@ -79,8 +62,14 @@ import GHC.Float (castDoubleToWord64)
 import Occam.Core (RelationFootprint, ResultTrace (..))
 import Occam.Oracle.Result (ResultSet (..))
 import Occam.Oracle.Sqlite.FFI (
+    CStatement,
+    SqliteAPI (..),
     SqliteConn (..),
+    SqliteDatabase (..),
+    SqliteExecException (..),
     SqliteFootprints,
+    SqliteLoadException (..),
+    SqliteStatement (..),
     c_checkSql,
     c_hasNondetKeyword,
     c_occamSqliteNextResult,
@@ -91,7 +80,11 @@ import Occam.Oracle.Sqlite.FFI (
     dirtyNeedsFresh,
     dirtyNondet,
     dirtyTemp,
+    getSqliteAPI,
     readSqliteFootprints,
+    sqliteErrcode,
+    sqliteErrmsg,
+    sqliteInterruptibly,
     withPooledSqliteConn,
     withSqliteDeadline,
     withSqliteFootprints,
@@ -116,34 +109,51 @@ data SqliteRun = SqliteRun
     , srFootprints :: !(IntMap RelationFootprint)
     }
 
--- | Convert a native @direct-sqlite@ 'SQLData' value to the contract's canonical JSON representation.
-sqlDataToValue :: SQLData -> Value
-sqlDataToValue (SQLInteger n) = Number (fromIntegral n)
-sqlDataToValue (SQLFloat f) = object ["float64_bits" .= castDoubleToWord64 f]
-sqlDataToValue (SQLText t) = String t
-sqlDataToValue (SQLBlob b) = object ["blob" .= BS.unpack b]
-sqlDataToValue SQLNull = Null
+readColumnValue :: SqliteAPI -> Ptr CStatement -> CInt -> IO Value
+readColumnValue api stmtPtr col = do
+    tag <- apiColumnType api stmtPtr col
+    case tag of
+        1 -> Number . fromIntegral <$> apiColumnInt64 api stmtPtr col
+        2 -> (\f -> object ["float64_bits" .= castDoubleToWord64 f]) <$> apiColumnDouble api stmtPtr col
+        3 -> do
+            ptr <- apiColumnText api stmtPtr col
+            len <- fromIntegral <$> apiColumnBytes api stmtPtr col
+            bytes <-
+                if ptr == nullPtr || len <= 0
+                    then pure BS.empty
+                    else BS.packCStringLen (castPtr ptr, len)
+            pure (String (TE.decodeUtf8Lenient bytes))
+        4 -> do
+            ptr <- apiColumnBlob api stmtPtr col
+            len <- fromIntegral <$> apiColumnBytes api stmtPtr col
+            bytes <-
+                if ptr == nullPtr || len <= 0
+                    then pure BS.empty
+                    else BS.packCStringLen (castPtr ptr, len)
+            pure (object ["blob" .= BS.unpack bytes])
+        _ -> pure Null
 
-stepAll :: Statement -> IO [[Value]]
-stepAll stmt = go []
+stepAll :: SqliteAPI -> SqliteDatabase -> SqliteStatement -> CInt -> IO [[Value]]
+stepAll api db (SqliteStatement stmtPtr) colCount = go []
     where
         go acc = do
-            res <- step stmt
-            case res of
-                Row -> do
-                    vals <- map sqlDataToValue <$> columns stmt
+            rc <- apiStep api stmtPtr
+            case rc of
+                100 -> do
+                    vals <- forM [0 .. colCount - 1] (readColumnValue api stmtPtr)
                     go (vals : acc)
-                Done -> pure (reverse acc)
+                101 -> pure (reverse acc)
+                _ -> throwSqliteError api db "step"
 
 classifySqliteException :: SomeException -> SqliteError
-classifySqliteException err =
-    case fromException err of
-        Just sqlErr ->
-            let details = sqlErrorDetails sqlErr
-                context = sqlErrorContext sqlErr
-                message = if T.null details then T.pack (show (sqlError sqlErr)) else details
-             in SqliteExecutionError (if T.null context then message else context <> ": " <> message)
-        Nothing -> SqliteInfrastructureError (T.pack (displayException err))
+classifySqliteException err
+    | Just (SqliteLoadException msg) <- fromException err = SqliteInfrastructureError msg
+    | Just sqlErr <- fromException err =
+        let details = sqliteExecDetails sqlErr
+            context = sqliteExecContext sqlErr
+            message = if T.null details then "SQLite error " <> T.pack (show (sqliteExecCode sqlErr)) else details
+         in SqliteExecutionError (if T.null context then message else context <> ": " <> message)
+    | otherwise = SqliteInfrastructureError (T.pack (displayException err))
 
 -- | Convert a completed 'SqliteRun' and SQL buffer into a 'ResultTrace' summary.
 buildSqliteTrace :: ByteString -> ResultSet -> SqliteRun -> IO ResultTrace
@@ -188,19 +198,30 @@ runCandidateOnConn ::
 runCandidateOnConn collectFootprints micros sql conn = do
     poke (scDirtyPtr conn) 0
     tainted <- readIORef (scDmlTainted conn)
-    let db = scDb conn
+    let api = scApi conn
+        db = scDb conn
         maxOffsets = max 64 (BS.count 59 sql + 16)
         trace action = if collectFootprints then withSqliteFootprints conn action else action nullPtr
     res <-
         try $
             timeout micros $
-                interruptibly db $
+                sqliteInterruptibly api db $
                     trace $ \collector -> evalContT do
                         start <- ContT $ BS.useAsCString sql
                         offsetsPtr <- ContT $ allocaArray maxOffsets
                         liftIO do
                             rows <-
-                                runStatements db collector offsetsPtr maxOffsets start (start `plusPtr` BS.length sql) start 0 []
+                                runStatements
+                                    api
+                                    db
+                                    collector
+                                    offsetsPtr
+                                    maxOffsets
+                                    start
+                                    (start `plusPtr` BS.length sql)
+                                    start
+                                    0
+                                    []
                             footprints <- readSqliteFootprints collector
                             pure (rows, footprints)
     dirty <- peek (scDirtyPtr conn)
@@ -234,8 +255,11 @@ runCandidateOnConn collectFootprints micros sql conn = do
 executeSqliteRun ::
     Int -> ByteString -> IO (Either SqliteError (Maybe SqliteRun))
 executeSqliteRun micros sql =
-    withSqliteDeadline micros (Left SqliteTimeout) $ \remaining ->
-        executeSqliteRunWithin False remaining sql
+    getSqliteAPI >>= \case
+        Left err -> pure (Left (SqliteInfrastructureError err))
+        Right _ ->
+            withSqliteDeadline micros (Left SqliteTimeout) $ \remaining ->
+                executeSqliteRunWithin False remaining sql
 
 -- | Execute SQL inside an existing deadline callback, optionally forcing a fresh connection.
 executeSqliteRunWithin ::
@@ -249,23 +273,27 @@ executeSqliteFootprintRunWithin = executeSqliteRunConfigured True True
 executeSqliteRunConfigured ::
     Bool -> Bool -> IO Int -> ByteString -> IO (Either SqliteError (Maybe SqliteRun))
 executeSqliteRunConfigured collectFootprints fresh remaining sql = do
-    checkStatus <- BSU.unsafeUseAsCStringLen sql $ \(ptr, len) ->
-        c_checkSql (castPtr ptr) (fromIntegral len)
-    case checkStatus of
-        1 -> pure (Left (SqliteExecutionError "SQL contains a NUL byte"))
-        2 ->
-            pure $ case TE.decodeUtf8' sql of
-                Left err -> Left (SqliteInfrastructureError (T.pack (show err)))
-                Right _ -> Left (SqliteInfrastructureError "Invalid UTF-8")
-        _ | fresh -> runFresh
-        _ -> do
-            (retryFresh, outcome) <- withPooledSqliteConn $ \conn -> do
-                micros <- remaining
-                (poolable, needsFresh, outcome) <- runCandidateOnConn collectFootprints micros sql conn
-                pure (poolable, (needsFresh, outcome))
-            if retryFresh
-                then runFresh
-                else pure outcome
+    eApi <- getSqliteAPI
+    case eApi of
+        Left err -> pure (Left (SqliteInfrastructureError err))
+        Right _ -> do
+            checkStatus <- BSU.unsafeUseAsCStringLen sql $ \(ptr, len) ->
+                c_checkSql (castPtr ptr) (fromIntegral len)
+            case checkStatus of
+                1 -> pure (Left (SqliteExecutionError "SQL contains a NUL byte"))
+                2 ->
+                    pure $ case TE.decodeUtf8' sql of
+                        Left err -> Left (SqliteInfrastructureError (T.pack (show err)))
+                        Right _ -> Left (SqliteInfrastructureError "Invalid UTF-8")
+                _ | fresh -> runFresh
+                _ -> do
+                    (retryFresh, outcome) <- withPooledSqliteConn $ \conn -> do
+                        micros <- remaining
+                        (poolable, needsFresh, outcome) <- runCandidateOnConn collectFootprints micros sql conn
+                        pure (poolable, (needsFresh, outcome))
+                    if retryFresh
+                        then runFresh
+                        else pure outcome
     where
         runFresh = bracket createSqliteConn destroySqliteConn $ \conn -> do
             micros <- remaining
@@ -276,7 +304,8 @@ executeSqliteRunConfigured collectFootprints fresh remaining sql = do
 -- multiple statements on one line. Zero-column statements run in C before
 -- returning each result-bearing statement to Haskell.
 runStatements ::
-    Direct.Database ->
+    SqliteAPI ->
+    SqliteDatabase ->
     Ptr SqliteFootprints ->
     Ptr CInt ->
     Int ->
@@ -286,13 +315,14 @@ runStatements ::
     Int ->
     [(Int, ResultSet)] ->
     IO (Int, [(Int, ResultSet)], Maybe [Int])
-runStatements db collector offsetsPtr maxOffsets base end start0 ordinal0 revResults0 =
+runStatements api db collector offsetsPtr maxOffsets base end start0 ordinal0 revResults0 =
     evalContT do
         outTail <- ContT alloca
         outStmt <- ContT alloca
         outOrdinal <- ContT alloca
         liftIO $
             stepSqliteStatements
+                api
                 db
                 collector
                 offsetsPtr
@@ -307,7 +337,8 @@ runStatements db collector offsetsPtr maxOffsets base end start0 ordinal0 revRes
                 revResults0
 
 stepSqliteStatements ::
-    Direct.Database ->
+    SqliteAPI ->
+    SqliteDatabase ->
     Ptr SqliteFootprints ->
     Ptr CInt ->
     Int ->
@@ -320,7 +351,7 @@ stepSqliteStatements ::
     Int ->
     [(Int, ResultSet)] ->
     IO (Int, [(Int, ResultSet)], Maybe [Int])
-stepSqliteStatements db@(Direct.Database handle) collector offsetsPtr maxOffsets base end outTail outStmt outOrdinal = go
+stepSqliteStatements api db@(SqliteDatabase handle) collector offsetsPtr maxOffsets base end outTail outStmt outOrdinal = go
     where
         finish !total revResults = do
             offsets <-
@@ -353,31 +384,32 @@ stepSqliteStatements db@(Direct.Database handle) collector offsetsPtr maxOffsets
                 case rc of
                     0 -> restore (finish nextOrd revResults)
                     1 -> do
-                        let stmt = Direct.Statement stmtPtr
-                        rs <- restore (readSqliteResultSet stmt) `onException` c_sqlite3_finalize stmtPtr
-                        finalize stmt
+                        let stmt = SqliteStatement stmtPtr
+                        rs <- restore (readSqliteResultSet api db stmt) `onException` void (apiFinalize api stmtPtr)
+                        _ <- apiFinalize api stmtPtr
                         restore (go tailPtr (nextOrd + 1) ((nextOrd, rs) : revResults))
-                    -1 -> throwSqliteError db "prepare"
+                    -1 -> throwSqliteError api db "prepare"
                     _ -> do
-                        when (stmtPtr /= nullPtr) $ do
-                            _ <- c_sqlite3_finalize stmtPtr
-                            pure ()
-                        throwSqliteError db "step"
+                        when (stmtPtr /= nullPtr) $
+                            void (apiFinalize api stmtPtr)
+                        throwSqliteError api db "step"
 
-readSqliteResultSet :: Statement -> IO ResultSet
-readSqliteResultSet stmt = do
-    count <- columnCount stmt
+readSqliteResultSet :: SqliteAPI -> SqliteDatabase -> SqliteStatement -> IO ResultSet
+readSqliteResultSet api db stmt@(SqliteStatement stmtPtr) = do
+    count <- apiColumnCount api stmtPtr
     names <- forM [0 .. count - 1] $ \i -> do
-        name <- columnName stmt i
-        maybe (fail "SQLite omitted a result column name") pure name
-    rows <- stepAll stmt
+        cName <- apiColumnName api stmtPtr i
+        if cName == nullPtr
+            then fail "SQLite omitted a result column name"
+            else TE.decodeUtf8Lenient <$> BSC.packCString cName
+    rows <- stepAll api db stmt count
     pure (ResultSet names [] rows)
 
-throwSqliteError :: Direct.Database -> Text -> IO a
-throwSqliteError db phase = do
-    code <- Direct.errcode db
-    Direct.Utf8 message <- Direct.errmsg db
-    throwIO (SQLError code (TE.decodeUtf8 message) phase)
+throwSqliteError :: SqliteAPI -> SqliteDatabase -> Text -> IO a
+throwSqliteError api db phase = do
+    code <- sqliteErrcode api db
+    message <- sqliteErrmsg api db
+    throwIO (SqliteExecException code message phase)
 
 -- | Encode a SQLite ResultSet into the compact binary format for C-side matching.
 encodeSqliteExpected :: ResultSet -> Maybe ByteString

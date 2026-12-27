@@ -1,15 +1,14 @@
 -- | Differential syntax properties and targeted SQL grammar generators.
 module SyntaxAlignmentChecks.Differential (differentialFuzzTests, grammarRegressionTests) where
 
-import Control.Exception (bracket)
 import Control.Monad (forM_, guard)
+import Data.Aeson (Value (String))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Either (isLeft, isRight)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Database.SQLite3 qualified as Sqlite
 import ExtraEngineOracles (
     ExtraOracles (..),
     MysqlServer,
@@ -17,6 +16,8 @@ import ExtraEngineOracles (
     mysqlSyntaxCheckIsolated,
  )
 import Occam.Frontend.Parser (parseScript)
+import Occam.Oracle.Sqlite (executeSqliteCandidate)
+import Occam.Oracle.Sqlite.FFI (execSqlite, withSqliteMemory)
 import Occam.Parser (SQLDialect (..))
 import Occam.Parser.Dialect (
     DialectProfile (dialectId),
@@ -107,19 +108,20 @@ differentialFuzzTests pgAvail extraOracles =
                     "SQLite vs sqlite3_prepare: rejects unsupported Type/Domain/Statistics DDL"
                     (propSqliteDiff genSecondaryDdlSql)
                , testCase "SQLite sqlitePrepareSyntaxCheck catches trailing syntax errors and long DDL prefixes" $
-                    bracket (Sqlite.open ":memory:") Sqlite.close \db -> do
-                        r1 <- sqlitePrepareSyntaxCheck db "ALTER TABLE missing ADD COLUMN x INT; SELECT (((;"
+                    withSqliteMemory \api db -> do
+                        r1 <- sqlitePrepareSyntaxCheck api db "ALTER TABLE missing ADD COLUMN x INT; SELECT (((;"
                         assertBool ("expected trailing syntax error, got " <> show r1) (isLeft r1)
                         assertBool
                             "Occam also rejects"
                             (isLeft (parseScript sqliteProfile "ALTER TABLE missing ADD COLUMN x INT; SELECT (((;"))
                         r2 <-
                             sqlitePrepareSyntaxCheck
+                                api
                                 db
                                 "CREATE TRIGGER tr AFTER INSERT ON missing BEGIN SELECT 1; END; SELECT 2;"
                         assertBool ("trigger body should not fake END syntax error: " <> show r2) (isRight r2)
                         let longCommentDdl = "/* " <> BS.replicate 600 120 <> " */ CREATE TABLE t_long (a INT); SELECT a FROM t_long;"
-                        r3 <- sqlitePrepareSyntaxCheck db longCommentDdl
+                        r3 <- sqlitePrepareSyntaxCheck api db longCommentDdl
                         assertBool ("long comment DDL failed: " <> show r3) (isRight r3)
                ]
             ++ ( case oracleMySQL extraOracles of
@@ -268,17 +270,18 @@ grammarRegressionTests oracles =
                         ++ map (False,) (rejected ++ invalidQueryTails)
                         ++ [(dialectId profile `elem` targets, input) | (targets, input) <- dialectExamples]
                 ]
-        sqliteProbe sql = bracket (Sqlite.open ":memory:") Sqlite.close \db -> do
-            Sqlite.exec db "CREATE TABLE t(a INTEGER PRIMARY KEY,b INT UNIQUE); CREATE INDEX i ON t(b);"
-            sqlitePrepareSyntaxCheck db sql
-        sqliteNumericSeparators = bracket (Sqlite.open ":memory:") Sqlite.close \db -> do
+        sqliteProbe sql = withSqliteMemory \api db -> do
+            execSqlite api db "CREATE TABLE t(a INTEGER PRIMARY KEY,b INT UNIQUE); CREATE INDEX i ON t(b);"
+            sqlitePrepareSyntaxCheck api db sql
+        sqliteNumericSeparators = withSqliteMemory \api db -> do
             let query = "SELECT 1_000 + 2, 0xA_B, 1e1_0"
                 occam = parseScript sqliteProfile query
             assertBool ("Occam result: " <> show occam) (isRight occam)
-            version <- bracket (Sqlite.prepare db "SELECT sqlite_version()") Sqlite.finalize \stmt -> do
-                assertEqual "SQLite version query returns one row" Sqlite.Row =<< Sqlite.step stmt
-                Sqlite.columnText stmt 0
-            native <- sqlitePrepareSyntaxCheck db query
+            version <-
+                executeSqliteCandidate "SELECT sqlite_version();" >>= \case
+                    Right [[String v]] -> pure v
+                    other -> fail ("unexpected sqlite_version() result: " <> show other)
+            native <- sqlitePrepareSyntaxCheck api db query
             case traverse (readMaybe . T.unpack) (T.splitOn "." version) of
                 Just parts -> assertEqual ("engine result: " <> show native) (parts >= [3, 46, 0 :: Int]) (isRight native)
                 Nothing -> assertBool ("unexpected SQLite version: " <> T.unpack version) False

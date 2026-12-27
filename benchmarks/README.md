@@ -11,7 +11,7 @@ Occam benchmark architecture spans four distinct tiers:
 
 ## Tiers 1–3: Native Haskell Benchmarks (`occam-bench`)
 
-All engine microbenchmarks and corpus reduction runs execute natively in Haskell via `tasty-bench` and `direct-sqlite`:
+All engine microbenchmarks and corpus reduction runs execute natively in Haskell via `tasty-bench` and dynamically loaded `libsqlite3`:
 
 ```bash
 # Run all benchmarks (microbenchmarks + full reduction corpus):
@@ -48,7 +48,7 @@ benchmark for timings, and native CPU sampling for SQLite/DuckDB C calls.
 
 ### In-Process SQLite Evaluation (`Occam.Oracle.Sqlite`)
 
-Tiers 2 and 3 evaluate candidate SQL directly against an in-memory SQLite instance via `direct-sqlite`, using SQLite-prepared statement boundaries and a per-probe timeout. It checks the
+Tiers 2 and 3 evaluate candidate SQL directly against an in-memory SQLite instance via dynamically loaded `libsqlite3`, using SQLite-prepared statement boundaries and a per-probe timeout. It checks the
 last result set’s column names and typed rows and requires trailing statements to
 execute successfully.
 

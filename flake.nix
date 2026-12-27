@@ -27,6 +27,7 @@
         {
           inherit occam;
           duckdb-test-engine = pkgs.callPackage ./nix/duckdb-test-engine.nix { };
+          sqlite-test-engine = pkgs.lib.getLib pkgs.sqlite;
           default = occam;
         }
       );
@@ -55,6 +56,7 @@
           baseHook = ''
             export OCCAM_DUCKDB_LIB="${duckdb}/lib/libduckdb${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
             export OCCAM_PG_QUERY_LIB="${pkgs.libpg_query}/lib/libpg_query${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
+            export OCCAM_SQLITE_LIB="${pkgs.lib.getLib pkgs.sqlite}/lib/libsqlite3${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}"
             if [ -d .githooks ]; then
               git config core.hooksPath .githooks
             fi

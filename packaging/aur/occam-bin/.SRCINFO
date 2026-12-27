@@ -8,6 +8,7 @@ pkgbase = occam-bin
 	depends = glibc
 	depends = gmp
 	optdepends = duckdb: native DuckDB result oracle
+	optdepends = sqlite: native SQLite result oracle
 	provides = occam
 	conflicts = occam
 	options = !strip

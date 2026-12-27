@@ -6,7 +6,6 @@
 , bytestring
 , containers
 , cryptohash-sha256
-, direct-sqlite
 , directory
 , duckdb
 , fast-logger
@@ -41,6 +40,7 @@ let
   sharedExt = stdenv.hostPlatform.extensions.sharedLibrary;
   duckdbLibDir = "${lib.getLib duckdb}/lib";
   pgQueryLibDir = "${lib.getLib libpg_query}/lib";
+  sqliteLibDir = "${lib.getLib sqlite}/lib";
 in
 mkDerivation {
   pname = "occam";
@@ -77,7 +77,6 @@ mkDerivation {
     bytestring
     containers
     cryptohash-sha256
-    direct-sqlite
     directory
     fast-logger
     filepath
@@ -117,7 +116,6 @@ mkDerivation {
     base
     bytestring
     containers
-    direct-sqlite
     directory
     filepath
     optparse-applicative
@@ -136,6 +134,7 @@ mkDerivation {
   testSystemDepends = [
     (lib.getLib duckdb)
     (lib.getLib libpg_query)
+    (lib.getLib sqlite)
   ];
   testToolDepends = [
     sqlite
@@ -158,6 +157,7 @@ mkDerivation {
     export OCCAM_HARNESS_BIN="$PWD/dist/build/occam-harness/occam-harness"
     export OCCAM_DUCKDB_LIB="${duckdbLibDir}/libduckdb${sharedExt}"
     export OCCAM_PG_QUERY_LIB="${pgQueryLibDir}/libpg_query${sharedExt}"
+    export OCCAM_SQLITE_LIB="${sqliteLibDir}/libsqlite3${sharedExt}"
   '';
 
   postInstall = ''
@@ -165,9 +165,9 @@ mkDerivation {
       --bash completions/occam.bash \
       --zsh completions/_occam \
       --fish completions/occam.fish
-  '' + lib.optionalString enableDuckDB ''
     wrapProgram "$out/bin/occam" \
-      --set-default OCCAM_DUCKDB_LIB "${duckdbLibDir}/libduckdb${sharedExt}"
+      --set-default OCCAM_SQLITE_LIB "${sqliteLibDir}/libsqlite3${sharedExt}"${lib.optionalString enableDuckDB '' \
+      --set-default OCCAM_DUCKDB_LIB "${duckdbLibDir}/libduckdb${sharedExt}"''}
   '';
 
   homepage = "https://github.com/lei-jia-xing/occam";

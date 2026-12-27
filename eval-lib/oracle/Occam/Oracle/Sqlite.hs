@@ -21,7 +21,6 @@ module Occam.Oracle.Sqlite (
     prepareSqliteContractObserverWithEvidence,
     prepareFreshSqliteContractObserver,
     splitStatements,
-    sqlDataToValue,
 ) where
 
 import Control.Monad (when)
@@ -43,6 +42,7 @@ import Occam.Core (Oracle, ResultStatement (..), ResultTrace (..), traceResultSt
 import Occam.Oracle (OracleObservation (..), observationOutcome)
 import Occam.Oracle.Result (ResultSet (..))
 import Occam.Oracle.Sqlite.FFI (
+    getSqliteAPI,
     splitStatements,
     withPooledSqliteConn,
     withSqliteDeadline,
@@ -59,7 +59,6 @@ import Occam.Oracle.Sqlite.Result (
     executeSqliteFootprintRunWithin,
     executeSqliteRun,
     executeSqliteRunWithin,
-    sqlDataToValue,
  )
 
 -- | Serializable oracle contract capturing expected SQLite result rows and columns.
@@ -136,29 +135,32 @@ generateContractWithRun ::
     ByteString ->
     IO (Either Text (SqliteContract, ResultTrace))
 generateContractWithRun runWithin micros sql =
-    withSqliteDeadline micros (Left "timeout") $ \remaining -> do
-        res <- runWithin remaining sql
-        case res of
-            Left SqliteTimeout -> pure (Left "timeout")
-            Left (SqliteExecutionError err) -> pure (Left err)
-            Left (SqliteInfrastructureError err) -> pure (Left err)
-            Right Nothing -> pure (Left "Input must produce a result set")
-            Right (Just run) -> do
-                let result = srLastResult run
-                trace <- buildSqliteTrace sql result run
-                when (traceDeterministic trace && traceStatementCount trace >= 8) $
-                    for_ (encodeSqliteExpected result) \expBytes ->
-                        withPooledSqliteConn $ \conn -> do
-                            ok <- buildSqliteCheckpoints remaining expBytes sql (traceStatementCount trace) conn
-                            pure (ok, ())
-                pure $
-                    Right
-                        ( SqliteContract
-                            { contractExpectedRows = resultRows result
-                            , contractExpectedColumns = resultColumns result
-                            }
-                        , trace
-                        )
+    getSqliteAPI >>= \case
+        Left err -> pure (Left err)
+        Right _ ->
+            withSqliteDeadline micros (Left "timeout") $ \remaining -> do
+                res <- runWithin remaining sql
+                case res of
+                    Left SqliteTimeout -> pure (Left "timeout")
+                    Left (SqliteExecutionError err) -> pure (Left err)
+                    Left (SqliteInfrastructureError err) -> pure (Left err)
+                    Right Nothing -> pure (Left "Input must produce a result set")
+                    Right (Just run) -> do
+                        let result = srLastResult run
+                        trace <- buildSqliteTrace sql result run
+                        when (traceDeterministic trace && traceStatementCount trace >= 8) $
+                            for_ (encodeSqliteExpected result) \expBytes ->
+                                withPooledSqliteConn $ \conn -> do
+                                    ok <- buildSqliteCheckpoints remaining expBytes sql (traceStatementCount trace) conn
+                                    pure (ok, ())
+                        pure $
+                            Right
+                                ( SqliteContract
+                                    { contractExpectedRows = resultRows result
+                                    , contractExpectedColumns = resultColumns result
+                                    }
+                                , trace
+                                )
 
 {- | Prepare a reusable fast SQLite contract observer that pre-encodes expected
 results once into binary form for zero-allocation C-side matching and

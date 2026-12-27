@@ -11,7 +11,7 @@ buck2-gen:
 	cabal buck2 --enable-tests --enable-benchmarks --with-gcc="$$(command -v gcc)"
 
 buck2-test:
-	buck2 test //:occam-test -- --env "PATH=$$PATH" --env "OCCAM_DUCKDB_LIB=$$OCCAM_DUCKDB_LIB" --env "OCCAM_PG_QUERY_LIB=$$OCCAM_PG_QUERY_LIB"
+	buck2 test //:occam-test -- --env "PATH=$$PATH" --env "OCCAM_DUCKDB_LIB=$$OCCAM_DUCKDB_LIB" --env "OCCAM_PG_QUERY_LIB=$$OCCAM_PG_QUERY_LIB" --env "OCCAM_SQLITE_LIB=$$OCCAM_SQLITE_LIB"
 
 build-check:
 	cabal build all --enable-tests --enable-benchmarks

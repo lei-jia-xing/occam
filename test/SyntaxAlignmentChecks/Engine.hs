@@ -8,7 +8,7 @@ module SyntaxAlignmentChecks.Engine (
 ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Exception (bracket, try)
+import Control.Exception (bracket)
 import Control.Monad (void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -16,12 +16,7 @@ import Data.ByteString.Char8 qualified as BSC
 import Data.Char (toUpper)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
-import Database.SQLite3 qualified as Sqlite
-import Database.SQLite3.Bindings qualified as SqliteBindings
-import Database.SQLite3.Bindings.Types qualified as SqliteTypes
-import Database.SQLite3.Direct qualified as SqliteDirect
 import Foreign.C.String (peekCString)
 import Foreign.C.Types (CChar)
 import Foreign.Marshal.Alloc (alloca)
@@ -36,6 +31,14 @@ import Occam.Oracle.DuckDB.FFI (
     closeDatabase,
     getDuckDBAPI,
     openFreshDatabase,
+ )
+import Occam.Oracle.Sqlite.FFI (
+    SqliteAPI (..),
+    SqliteDatabase (..),
+    execSqlite,
+    openSqliteMemory,
+    requireSqliteAPI,
+    sqliteErrmsg,
  )
 import Occam.Parser.Dialect (DialectProfile)
 import System.IO.Unsafe (unsafePerformIO)
@@ -92,39 +95,43 @@ duckdbExtractOne sql =
         duckdbExtractOnConn api conn sql
 
 {-# NOINLINE sharedSqliteLock #-}
-sharedSqliteLock :: MVar Sqlite.Database
+sharedSqliteLock :: MVar (SqliteAPI, SqliteDatabase)
 sharedSqliteLock = unsafePerformIO do
-    db <- Sqlite.open ":memory:"
-    Sqlite.exec
+    api <- requireSqliteAPI
+    db <- openSqliteMemory api
+    execSqlite
+        api
         db
         "CREATE TABLE t (a INT PRIMARY KEY, b INT); CREATE TABLE u (a INT PRIMARY KEY, b INT);"
-    newMVar db
+    newMVar (api, db)
 
 sqliteSyntaxCheckWithSchema :: ByteString -> IO (Either Text ())
 sqliteSyntaxCheckWithSchema sql =
-    withMVar sharedSqliteLock \db -> do
-        res <-
-            try
-                ( bracket (Sqlite.prepare db (TE.decodeUtf8 sql)) Sqlite.finalize \_ ->
-                    pure ()
-                ) ::
-                IO (Either Sqlite.SQLError ())
-        pure $ case res of
-            Right () -> Right ()
-            Left err ->
-                let details = Sqlite.sqlErrorDetails err
-                    lower = T.toLower details
-                    isCatalogOnly =
-                        any
-                            (`T.isInfixOf` lower)
-                            [ "no such column"
-                            , "no such function"
-                            , "no such table"
-                            ]
-                 in if isCatalogOnly then Right () else Left details
+    withMVar sharedSqliteLock \(api, db@(SqliteDatabase pdb)) ->
+        BS.useAsCStringLen sql \(sqlPtr, sqlLen) ->
+            alloca \ppStmt ->
+                alloca \ppTail -> do
+                    poke ppStmt nullPtr
+                    poke ppTail nullPtr
+                    rc <- apiPrepareV2 api pdb sqlPtr (fromIntegral sqlLen) ppStmt ppTail
+                    stmtPtr <- peek ppStmt
+                    when (stmtPtr /= nullPtr) (void (apiFinalize api stmtPtr))
+                    if rc == 0
+                        then pure (Right ())
+                        else do
+                            details <- sqliteErrmsg api db
+                            let lower = T.toLower details
+                                isCatalogOnly =
+                                    any
+                                        (`T.isInfixOf` lower)
+                                        [ "no such column"
+                                        , "no such function"
+                                        , "no such table"
+                                        ]
+                            pure (if isCatalogOnly then Right () else Left details)
 
-sqlitePrepareSyntaxCheck :: Sqlite.Database -> ByteString -> IO (Either Text ())
-sqlitePrepareSyntaxCheck (SqliteDirect.Database pdb) rawSql
+sqlitePrepareSyntaxCheck :: SqliteAPI -> SqliteDatabase -> ByteString -> IO (Either Text ())
+sqlitePrepareSyntaxCheck api db@(SqliteDatabase pdb) rawSql
     | BS.elem 0 rawSql = pure (Left "NUL byte in SQL input")
     | BS.null rawSql = pure (Right ())
     | otherwise =
@@ -139,21 +146,21 @@ sqlitePrepareSyntaxCheck (SqliteDirect.Database pdb) rawSql
                 poke ppStmt nullPtr
                 poke ppTail nullPtr
                 let remaining = fromIntegral (endPtr `minusPtr` curPtr)
-                rc <- SqliteBindings.c_sqlite3_prepare_v2 pdb curPtr remaining ppStmt ppTail
+                rc <- apiPrepareV2 api pdb curPtr remaining ppStmt ppTail
                 stmtPtr <- peek ppStmt
                 tailPtr <- peek ppTail
                 ddl <- isDdlPrefix curPtr endPtr
-                when (rc == SqliteTypes.CError 0 && stmtPtr /= nullPtr && ddl) $
-                    void (SqliteBindings.c_sqlite3_step stmtPtr)
+                when (rc == 0 && stmtPtr /= nullPtr && ddl) $
+                    void (apiStep api stmtPtr)
                 when (stmtPtr /= nullPtr) $
-                    void (SqliteBindings.c_sqlite3_finalize stmtPtr)
+                    void (apiFinalize api stmtPtr)
                 case rc of
-                    SqliteTypes.CError 0 ->
+                    0 ->
                         if tailPtr == nullPtr || tailPtr <= curPtr
                             then pure (Right ())
                             else go endPtr ppStmt ppTail tailPtr
                     _ -> do
-                        details <- T.pack <$> (peekCString =<< SqliteBindings.c_sqlite3_errmsg pdb)
+                        details <- sqliteErrmsg api db
                         let lower = T.toLower details
                             isSyntax =
                                 any
