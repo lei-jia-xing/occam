@@ -9,6 +9,7 @@ module Occam.Dependency.Transaction (
     settleAutocommit,
     applyTxEffects,
     preserveDeferredChecks,
+    preserveSetConstraints,
     preserveTransactionBoundaries,
     applyTxEffect,
     savepoint,
@@ -52,10 +53,13 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Occam.Core.Schema (
     DropMode (..),
+    ForeignKey (..),
     Ident,
     Name (..),
+    NameRef (..),
     OnCommitAction (..),
     TableRollbackPolicy (..),
  )
@@ -74,11 +78,13 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Drop (removeRelationCascade)
+import Occam.Dependency.Enforcement (allForeignKeys)
 import Occam.Dependency.State (
     BarrierKey (RelationBarrierKey, SqliteFailedVacuumKey),
     Catalog (..),
     ConstraintKey,
     ConstraintState (..),
+    ConstraintTimingOverrides (..),
     DefinitionState (..),
     DomainState (..),
     DuckMacroState (..),
@@ -225,6 +231,7 @@ applyTxEffects sid effects state = foldl' step (state, Set.empty) effects
                 TxRollbackTo name -> saved name
                 TxReleaseSavepoint name -> saved name
                 TxSavepoint _ -> opener
+                TxSetConstraints {} -> opener
                 _ -> Nothing
 
 -- An explicit close also splits a PostgreSQL simple-query batch
@@ -247,6 +254,64 @@ applyTxEffect _ state (TxSetReadOnly value) =
     where
         session = scanSession state
         txVars' = Map.insert "transaction_read_only" (SessionBool value) (sessTxVariables session)
+applyTxEffect sid state (TxSetConstraints mRefs deferred)
+    | not (transactionActive state) = state
+    | otherwise = case mRefs of
+        Nothing ->
+            let session = scanSession state
+                overrides =
+                    ConstraintTimingOverrides
+                        { ctoDefaultDeferred = Just (deferred, sid)
+                        , ctoNamedOverrides = Map.empty
+                        }
+             in state {scanSession = session {sessTxConstraintModes = overrides}}
+        Just refs ->
+            let resolved = map (resolveConstraintTarget (scanCatalog state)) refs
+             in case sequence resolved of
+                    Right keys ->
+                        let session = scanSession state
+                            overrides = sessTxConstraintModes session
+                            named' =
+                                foldl' (\acc key -> Map.insert key (deferred, sid) acc) (ctoNamedOverrides overrides) keys
+                            overrides' = overrides {ctoNamedOverrides = named'}
+                         in state {scanSession = session {sessTxConstraintModes = overrides'}}
+                    Left _
+                        | deferred ->
+                            state
+                                { scanTransactions = case scanTransactions state of
+                                    frame : rest -> frame {frameDeferredCheck = True} : rest
+                                    frames -> frames
+                                }
+                        | otherwise -> state
+
+resolveConstraintTarget :: Catalog -> NameRef -> Either Text ConstraintKey
+resolveConstraintTarget catalog (NameRef (Name parts) _temp) =
+    case parts of
+        [cname] ->
+            pick
+                [ (key, fk)
+                | (key, _, fk) <- allForeignKeys catalog
+                , foreignKeyName fk == Just cname
+                ]
+                "constraint"
+        [sname, cname] ->
+            pick
+                [ (key, fk)
+                | (key, st, fk) <- allForeignKeys catalog
+                , foreignKeyName fk == Just cname
+                , relationSchema (constraintStateTable st) == Just sname
+                ]
+                "qualified constraint"
+        _ -> Left "unresolvable SET CONSTRAINTS target"
+    where
+        relationSchema (RelationKey _ (Name relParts)) = case relParts of
+            [schema, _] -> Just schema
+            _ -> Nothing
+        pick [(key, fk)] _
+            | foreignKeyDeferrable fk = Right key
+            | otherwise = Left "SET CONSTRAINTS target is not deferrable"
+        pick [] label = Left ("unknown " <> label <> " in SET CONSTRAINTS")
+        pick _ label = Left ("ambiguous " <> label <> " in SET CONSTRAINTS")
 
 applyTxBegin :: StatementId -> BeginPolicy -> ScanState -> ScanState
 applyTxBegin sid policy state = case scanTransactions state of
@@ -317,6 +382,7 @@ restoreSettings current saved
             , sessTxSessionUser = sessTxSessionUser saved
             , sessTxCurrentUser = sessTxCurrentUser saved
             , sessTxVariables = sessTxVariables saved
+            , sessTxConstraintModes = sessTxConstraintModes saved
             }
     | otherwise = saved
 
@@ -369,6 +435,55 @@ preserveDeferredChecks before after eval
                 (ScopedBarrier TransactionStateScope DeferredForeignKeyBarrier Nothing)
                 (addDeps (Set.insert opener changes) eval)
     | otherwise = eval
+
+{- | Apply conservative barriers and retroactive checks for PostgreSQL
+@SET CONSTRAINTS@ statements. Outside an explicit transaction, keep an
+implicit-batch barrier. Inside one, fence unknown/ambiguous/non-deferrable
+targets and trigger a retroactive check when switching to @IMMEDIATE@ with
+pending deferred writes.
+-}
+preserveSetConstraints :: StatementId -> ScanState -> ScanState -> [TxEffect] -> Eval -> Eval
+preserveSetConstraints _ before _ effects initial =
+    foldl' step initial effects
+    where
+        step eval (TxSetConstraints mRefs deferred)
+            | not (transactionActive before) =
+                addBarrier
+                    ( ScopedBarrier
+                        GlobalScope
+                        DeferredForeignKeyBarrier
+                        (Just "implicit SET CONSTRAINTS transaction boundary")
+                    )
+                    eval
+            | otherwise =
+                let withTargetBarriers = case mRefs of
+                        Nothing -> eval
+                        Just refs ->
+                            foldl'
+                                ( \e ref -> case resolveConstraintTarget (scanCatalog before) ref of
+                                    Right _ -> e
+                                    Left reason ->
+                                        addBarrier
+                                            (ScopedBarrier TransactionStateScope DeferredForeignKeyBarrier (Just reason))
+                                            e
+                                )
+                                eval
+                                refs
+                 in if not deferred
+                        then case (scanTransactions before, transactionOpener before) of
+                            (frame : _, Just opener)
+                                | frameDeferredCheck frame ->
+                                    let changes = snd (Set.split opener (scanCatalogChanges before))
+                                     in addBarrier
+                                            ( ScopedBarrier
+                                                TransactionStateScope
+                                                DeferredForeignKeyBarrier
+                                                (Just "retroactive SET CONSTRAINTS IMMEDIATE check")
+                                            )
+                                            (addDeps (Set.insert opener changes) withTargetBarriers)
+                            _ -> withTargetBarriers
+                        else withTargetBarriers
+        step eval _ = eval
 
 {- | Preserve a known DuckDB error or the boundary needed by a PostgreSQL
 ON COMMIT table. Such a table must stay within its transaction even

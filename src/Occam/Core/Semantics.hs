@@ -433,6 +433,8 @@ data TxEffect
     | TxSavepoint !Ident
     | TxReleaseSavepoint !Ident
     | TxSetReadOnly !Bool
+    | -- | @Nothing@ for @ALL@, @Just names@ for named constraints; @Bool@ is @True@ for @DEFERRED@.
+      TxSetConstraints !(Maybe [NameRef]) !Bool
     deriving (Eq, Show)
 
 -- | Diagnostic reason categorizing why a statement introduced an ordering barrier.

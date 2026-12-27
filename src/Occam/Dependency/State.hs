@@ -73,6 +73,8 @@ module Occam.Dependency.State (
     duckDBDeclaredColumns,
     -- Session and transaction state
     DuckScope (..),
+    ConstraintTimingOverrides (..),
+    emptyConstraintTimingOverrides,
     SessionState (..),
     sessionFromInit,
     effectiveNamespacePrefix,
@@ -214,6 +216,8 @@ data SessionState = SessionState
     -- ^ Outer Nothing inherits; Just Nothing explicitly clears.
     , sessTxVariables :: !(Map Text SessionValue)
     -- ^ Transaction-local setting overrides.
+    , sessTxConstraintModes :: !ConstraintTimingOverrides
+    -- ^ Transaction-local PostgreSQL @SET CONSTRAINTS@ timing overrides.
     , sessTempSchema :: !(Maybe Ident)
     , sessTempInNamespace :: !Bool
     , sessSequenceTables :: !Bool
@@ -235,6 +239,23 @@ data SessionState = SessionState
     , sessDetachedBy :: !(Map Ident StatementId)
     }
     deriving (Eq, Show)
+
+-- | Transaction-local constraint timing overrides from PostgreSQL @SET CONSTRAINTS@.
+data ConstraintTimingOverrides = ConstraintTimingOverrides
+    { ctoDefaultDeferred :: !(Maybe (Bool, StatementId))
+    -- ^ Override from @SET CONSTRAINTS ALL {DEFERRED|IMMEDIATE}@ and its setter statement.
+    , ctoNamedOverrides :: !(Map ConstraintKey (Bool, StatementId))
+    -- ^ Override from @SET CONSTRAINTS name {DEFERRED|IMMEDIATE}@ and its setter statement.
+    }
+    deriving (Eq, Show)
+
+-- | Empty constraint timing override set.
+emptyConstraintTimingOverrides :: ConstraintTimingOverrides
+emptyConstraintTimingOverrides =
+    ConstraintTimingOverrides
+        { ctoDefaultDeferred = Nothing
+        , ctoNamedOverrides = Map.empty
+        }
 
 -- | Initialize session state and its authenticated/session user from initialization options.
 sessionFromInit :: SessionInit -> SessionState
@@ -263,6 +284,7 @@ sessionFromInit SessionInit {..} =
         , sessTxSessionUser = Nothing
         , sessTxCurrentUser = Nothing
         , sessTxVariables = Map.empty
+        , sessTxConstraintModes = emptyConstraintTimingOverrides
         , sessTempSchema = sessionTempSchema
         , sessTempInNamespace = sessionTempInNamespace
         , sessSequenceTables = sessionSequenceTables
@@ -330,6 +352,7 @@ clearTransactionSession state =
         , sessTxSessionUser = Nothing
         , sessTxCurrentUser = Nothing
         , sessTxVariables = Map.empty
+        , sessTxConstraintModes = emptyConstraintTimingOverrides
         }
 
 -- | Catalog and session snapshots made when a savepoint is created.

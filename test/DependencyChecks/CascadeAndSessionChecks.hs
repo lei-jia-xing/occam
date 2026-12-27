@@ -4,6 +4,7 @@ import Control.Monad (forM_)
 import Data.ByteString.Char8 qualified as BSC
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import DependencyChecks.Support (
     analyze,
@@ -22,16 +23,18 @@ import Occam.Core (
     ScopedBarrier (..),
     SemanticFacts (..),
     StatementId (..),
+    TxEffect (TxSetConstraints),
     UpdateScope (..),
     WriteKind (..),
     nameText,
  )
-import Occam.Dependency (cascadeWrites, graphHasGlobalBarrier)
+import Occam.Dependency (cascadeWrites, graphBarrierActions, graphHasGlobalBarrier)
 import Occam.Parser (
     ParseOptions (..),
     ParsedSQL (..),
     SQLDialect (..),
     ServerConfig (..),
+    StatementUnit (unitParseError),
     defaultParseOptions,
     parseSQL,
  )
@@ -1528,6 +1531,135 @@ checks =
                             ]
                 assertBool (show dialect) (IntSet.notMember 6 (backwardSliceFast 8 graph))
         mapM_ check [SQLite, PostgreSQL]
+    , testCase "PostgreSQL SET CONSTRAINTS ALL DEFERRED retains opener, setter, and repair at COMMIT" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                    , "CREATE TABLE c(k INT REFERENCES p(k) DEFERRABLE INITIALLY IMMEDIATE);"
+                    , "CREATE TABLE spare(x INT);"
+                    , "BEGIN;"
+                    , "SET CONSTRAINTS ALL DEFERRED;"
+                    , "INSERT INTO c VALUES(1);"
+                    , "INSERT INTO p VALUES(1);"
+                    , "COMMIT;"
+                    , "SELECT COUNT(*) FROM c;"
+                    ]
+        let commitKept = backwardSliceFast 8 graph
+            insertKept = backwardSliceFast 6 graph
+        assertBool ("insert deps: " <> show insertKept) (all (`IntSet.member` insertKept) [4, 5])
+        assertBool
+            ("commit deps: " <> show commitKept)
+            (all (`IntSet.member` commitKept) [4, 5, 6, 7] && IntSet.notMember 3 commitKept)
+    , testCase "PostgreSQL SET CONSTRAINTS ALL IMMEDIATE triggers retroactive check before ROLLBACK" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                    , "CREATE TABLE c(k INT REFERENCES p(k) DEFERRABLE INITIALLY IMMEDIATE);"
+                    , "BEGIN;"
+                    , "SET CONSTRAINTS ALL DEFERRED;"
+                    , "INSERT INTO c VALUES(1);"
+                    , "SET CONSTRAINTS ALL IMMEDIATE;"
+                    , "ROLLBACK;"
+                    , "SELECT COUNT(*) FROM c;"
+                    ]
+        let immediateKept = backwardSliceFast 6 graph
+            immediateFacts = factsFor (StatementId 6) graph
+        assertBool
+            ("immediate deps: " <> show immediateKept)
+            (all (`IntSet.member` immediateKept) [3, 4, 5])
+        assertBool
+            ("expected TxSetConstraints IMMEDIATE on statement 6, got " <> show immediateFacts)
+            (TxSetConstraints Nothing False `elem` factPostTx immediateFacts)
+        assertBool "graph should have barrier actions" (graphBarrierActions graph > 0)
+    , testCase
+        "PostgreSQL named SET CONSTRAINTS tracks deferrable key and fences ambiguous or unknown names"
+        $ do
+            namedGraph <-
+                analyzeParsed PostgreSQL $
+                    BSC.unlines
+                        [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                        , "CREATE TABLE c(k INT, CONSTRAINT fk_ck FOREIGN KEY(k) REFERENCES p(k) DEFERRABLE INITIALLY IMMEDIATE);"
+                        , "BEGIN;"
+                        , "SET CONSTRAINTS fk_ck DEFERRED;"
+                        , "INSERT INTO c VALUES(1);"
+                        , "INSERT INTO p VALUES(1);"
+                        , "COMMIT;"
+                        , "SELECT COUNT(*) FROM c;"
+                        ]
+            let namedCommit = backwardSliceFast 7 namedGraph
+                namedInsert = backwardSliceFast 5 namedGraph
+            assertBool ("named insert deps: " <> show namedInsert) (all (`IntSet.member` namedInsert) [3, 4])
+            assertBool
+                ("named commit deps: " <> show namedCommit)
+                (all (`IntSet.member` namedCommit) [3, 4, 5, 6])
+            -- Duplicate/ambiguous constraint name across two tables falls back conservatively
+            dupGraph <-
+                analyzeParsed PostgreSQL $
+                    BSC.unlines
+                        [ "CREATE TABLE p1(k INT PRIMARY KEY);"
+                        , "CREATE TABLE p2(k INT PRIMARY KEY);"
+                        , "CREATE TABLE c1(k INT, CONSTRAINT fk_dup FOREIGN KEY(k) REFERENCES p1(k) DEFERRABLE INITIALLY IMMEDIATE);"
+                        , "CREATE TABLE c2(k INT, CONSTRAINT fk_dup FOREIGN KEY(k) REFERENCES p2(k) DEFERRABLE INITIALLY IMMEDIATE);"
+                        , "BEGIN;"
+                        , "SET CONSTRAINTS fk_dup DEFERRED;"
+                        , "INSERT INTO c1 VALUES(1);"
+                        , "COMMIT;"
+                        ]
+            let dupCommit = backwardSliceFast 8 dupGraph
+            assertBool ("ambiguous commit deps: " <> show dupCommit) (all (`IntSet.member` dupCommit) [5, 6, 7])
+            assertBool "ambiguous SET CONSTRAINTS should emit barrier" (graphBarrierActions dupGraph > 0)
+            -- Unknown constraint name also falls back conservatively
+            unkGraph <-
+                analyzeParsed PostgreSQL $
+                    BSC.unlines
+                        [ "BEGIN;"
+                        , "SET CONSTRAINTS no_such_fk DEFERRED;"
+                        , "SELECT 1;"
+                        , "COMMIT;"
+                        ]
+            assertBool "unknown SET CONSTRAINTS should emit barrier" (graphBarrierActions unkGraph > 0)
+    , testCase "PostgreSQL SAVEPOINT rollback restores prior SET CONSTRAINTS mode" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE p(k INT PRIMARY KEY);"
+                    , "CREATE TABLE c(k INT REFERENCES p(k) DEFERRABLE INITIALLY IMMEDIATE);"
+                    , "BEGIN;"
+                    , "SET CONSTRAINTS ALL DEFERRED;"
+                    , "SAVEPOINT sp;"
+                    , "SET CONSTRAINTS ALL IMMEDIATE;"
+                    , "ROLLBACK TO SAVEPOINT sp;"
+                    , "INSERT INTO c VALUES(1);"
+                    , "INSERT INTO p VALUES(1);"
+                    , "COMMIT;"
+                    ]
+        let insertKept = backwardSliceFast 8 graph
+            commitKept = backwardSliceFast 10 graph
+        assertBool
+            ("insert should keep outer DEFERRED setter: " <> show insertKept)
+            (IntSet.member 4 insertKept)
+        assertBool
+            ("commit should keep repair after rollback to sp: " <> show commitKept)
+            (all (`IntSet.member` commitKept) [3, 4, 8, 9])
+    , testCase "SET CONSTRAINTS is rejected in non-PostgreSQL dialects" $ do
+        let rejected dialect = do
+                res <- parseSQL (defaultParseOptions dialect) "SET CONSTRAINTS ALL DEFERRED;"
+                case res of
+                    Left _ -> pure ()
+                    Right parsed ->
+                        assertBool
+                            (show dialect <> " should reject SET CONSTRAINTS")
+                            (any (isJust . unitParseError) (parsedUnits parsed))
+        mapM_ rejected [MySQL, MariaDB, SQLite, DuckDB, ClickHouse]
+        pgRes <- parseSQL (defaultParseOptions PostgreSQL) "SET SESSION CONSTRAINTS ALL DEFERRED;"
+        case pgRes of
+            Left _ -> pure ()
+            Right parsed ->
+                assertBool
+                    "PostgreSQL should reject scoped SET CONSTRAINTS"
+                    (any (isJust . unitParseError) (parsedUnits parsed))
     , testCase "InnoDB empty child REFERENCES can retain the first parent declaration" $ do
         let check dialect = do
                 graph <-

@@ -247,6 +247,7 @@ import Occam.Dependency.Transaction (
     ensureFrameForOps,
     finishStatement,
     preserveDeferredChecks,
+    preserveSetConstraints,
     preserveTransactionBoundaries,
     settleAutocommit,
  )
@@ -639,11 +640,12 @@ scanStatement capture priorState details (sid, facts) =
         state5 = settleAutocommit sid state3 state4
         (state6, postTxDeps) = applyTxEffects sid (factPostTx facts) state5
         eval3 =
-            preserveDeferredChecks state5 state6 $
-                (addDeps (Set.union preTxDeps postTxDeps) eval2)
-                    { evalCatalog = scanCatalog state6
-                    , evalSession = scanSession state6
-                    }
+            preserveSetConstraints sid state5 state6 (factPostTx facts) $
+                preserveDeferredChecks state5 state6 $
+                    (addDeps (Set.union preTxDeps postTxDeps) eval2)
+                        { evalCatalog = scanCatalog state6
+                        , evalSession = scanSession state6
+                        }
         -- ROLLBACK TO can undo a SET and COMMIT can remove a SET LOCAL.
         -- A later lookup needs this restoring statement, not only the SET.
         restoredSettings = not (null (factPostTx facts)) && scanSession state5 /= scanSession state6

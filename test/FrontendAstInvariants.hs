@@ -245,6 +245,9 @@ deriving instance Data GenericOption
 deriving instance Data PragmaStmt
 deriving instance Data PragmaValue
 deriving instance Data SetStmt
+deriving instance Data SetConstraintsStmt
+deriving instance Data SetConstraintsTarget
+deriving instance Data SetConstraintsMode
 deriving instance Data SetScope
 deriving instance Data SetItem
 deriving instance Data SetTarget

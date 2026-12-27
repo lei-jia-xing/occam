@@ -606,6 +606,7 @@ type SetEffectLists = ([Core.SessionEffect], [Core.ScopedBarrier], [Core.TxEffec
 
 setStatementEffects :: AnalysisContext -> AST.SetStmt -> SetEffectLists
 setStatementEffects ctx stmt
+    | Just (L _ sc) <- AST.setConstraints stmt = setConstraintsEffects ctx sc
     | not (null modes) = Foldable.foldMap (transactionModeEffects isSession) modes
     | otherwise = Foldable.foldMap (setItemStatementEffects ctx setScope) items
     where
@@ -613,6 +614,16 @@ setStatementEffects ctx stmt
         items = AST.setItems stmt
         setScope = AST.setScope stmt
         isSession = setScope == AST.SetScopeSession
+
+setConstraintsEffects :: AnalysisContext -> AST.SetConstraintsStmt -> SetEffectLists
+setConstraintsEffects ctx sc =
+    let deferred = AST.setConstraintsMode sc == AST.SetConstraintsDeferred
+     in case AST.setConstraintsTarget sc of
+            AST.SetConstraintsAll -> ([], [], [Core.TxSetConstraints Nothing deferred])
+            AST.SetConstraintsNames names ->
+                case traverse (fmap (`Core.NameRef` False) . nameFromAST ctx IdentOther . locValue) names of
+                    Just refs -> ([], [], [Core.TxSetConstraints (Just refs) deferred])
+                    Nothing -> ([], [unsupportedTransactionBarrier (Just "SET CONSTRAINTS")], [])
 
 transactionModeEffects :: Bool -> Located ByteString -> SetEffectLists
 transactionModeEffects isSession (L _ modeBS)

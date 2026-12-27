@@ -164,25 +164,46 @@ parseSet = withLocated do
     case transactionModes of
         Just modes -> do
             when (null modes) (unexpectedHere "expected a transaction mode after SET TRANSACTION")
-            pure (SetStmt scope [] modes)
+            pure (SetStmt scope [] modes Nothing)
         Nothing -> do
-            variable <- variableStatementAhead
-            genericTo <- wordIsAt 1 "TO"
-            items <-
-                if variable && not genericTo
-                    then do
-                        when (scope /= SetScopeNone) (unexpectedHere "SET VARIABLE cannot take a scope prefix")
-                        item <- withLocated do
-                            varName <- parseDuckVariableTarget
-                            isTo <- evalContT do
-                                onTok TokEq (pure False)
-                                onWord "TO" (pure True)
-                                lift (unexpectedHere "expected '=' or TO in SET VARIABLE")
-                            value <- parseSetValue
-                            pure (SetItem varName [value] isTo)
-                        pure [item]
-                    else parseSetItems (scope /= SetScopeNone)
-            pure (SetStmt scope items [])
+            constraintsAhead <- do
+                isConstraints <- wordIsCurrent "CONSTRAINTS"
+                isAssign <- (||) <$> wordIsAt 1 "TO" <*> ((== Just TokEq) . fmap locValue <$> peekTokAt 1)
+                pure (isConstraints && not isAssign)
+            if constraintsAhead
+                then do
+                    cTok <- expectWordCI "CONSTRAINTS"
+                    when (scope /= SetScopeNone) $
+                        throwParse ParseUnexpectedToken (locSpan cTok) "SET CONSTRAINTS cannot take a scope prefix"
+                    _ <- requireSupport (sessSetConstraints . gramSession) (locSpan cTok) "SET CONSTRAINTS"
+                    sc <- withLocated do
+                        target <- evalContT do
+                            onWord "ALL" (pure SetConstraintsAll)
+                            lift (SetConstraintsNames <$> parseCommaSeparated parseName)
+                        mode <- evalContT do
+                            onWord "DEFERRED" (pure SetConstraintsDeferred)
+                            onWord "IMMEDIATE" (pure SetConstraintsImmediate)
+                            lift (unexpectedHere "expected DEFERRED or IMMEDIATE in SET CONSTRAINTS")
+                        pure (SetConstraintsStmt target mode)
+                    pure (SetStmt SetScopeNone [] [] (Just sc))
+                else do
+                    variable <- variableStatementAhead
+                    genericTo <- wordIsAt 1 "TO"
+                    items <-
+                        if variable && not genericTo
+                            then do
+                                when (scope /= SetScopeNone) (unexpectedHere "SET VARIABLE cannot take a scope prefix")
+                                item <- withLocated do
+                                    varName <- parseDuckVariableTarget
+                                    isTo <- evalContT do
+                                        onTok TokEq (pure False)
+                                        onWord "TO" (pure True)
+                                        lift (unexpectedHere "expected '=' or TO in SET VARIABLE")
+                                    value <- parseSetValue
+                                    pure (SetItem varName [value] isTo)
+                                pure [item]
+                            else parseSetItems (scope /= SetScopeNone)
+                    pure (SetStmt scope items [] Nothing)
 
 -- Upstream: https://duckdb.org/docs/stable/sql/statements/set_variable
 -- Bare VARIABLE remains an ordinary setting target without a following name.

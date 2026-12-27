@@ -438,6 +438,7 @@ txEffectName (TxRollbackTo _) = "TxRollbackTo"
 txEffectName (TxSavepoint _) = "TxSavepoint"
 txEffectName (TxReleaseSavepoint _) = "TxReleaseSavepoint"
 txEffectName (TxSetReadOnly _) = "TxSetReadOnly"
+txEffectName (TxSetConstraints _ _) = "TxSetConstraints"
 
 -- | Trigger body and WHEN-clause effects JSON.
 triggerEffectsJson :: [CatalogOp] -> Value

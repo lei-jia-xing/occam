@@ -883,6 +883,7 @@ data SessionGrammar = SessionGrammar
     , sessSetBareKeywords :: !(Set ByteString)
     , sessSetValueRule :: !SetValueRule
     , sessSetTransaction :: !Support
+    , sessSetConstraints :: !Support
     , sessSetGlobalTransaction :: !Support
     , sessSetSessionCharacteristics :: !Support
     , sessSetTxSnapshot :: !Support
@@ -1448,6 +1449,7 @@ defaultBaseGrammar =
                 , sessSetBareKeywords = Set.empty
                 , sessSetValueRule = SetValueExpr
                 , sessSetTransaction = Unsupported
+                , sessSetConstraints = Unsupported
                 , sessSetGlobalTransaction = Unsupported
                 , sessSetSessionCharacteristics = Unsupported
                 , sessSetTxSnapshot = Unsupported
