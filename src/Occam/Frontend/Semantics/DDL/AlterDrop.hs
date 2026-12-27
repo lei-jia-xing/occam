@@ -491,7 +491,7 @@ alterChange ctx visitor table actionSpan stmt action =
     case action of
         AST.AlterAddColumn ifNotExists cols position ->
             let chs =
-                    [ let (col, cons) = columnDefinition ctx cdef
+                    [ let (col, cons) = columnDefinition ctx Nothing cdef
                           alias
                             | ifNotExists = Nothing
                             | otherwise = AST.columnType cdef >>= alterStoragePeerAlias ctx . locValue
@@ -538,8 +538,8 @@ alterChange ctx visitor table actionSpan stmt action =
             )
         -- Both a rejected duplicate ClickHouse CHECK and a skipped conditional
         -- ADD keep the old constraint; the catalog transition is shared.
-        AST.AlterAddConstraint _ (L _ tc) -> addConstraint tc (constraintFromTable ctx tc)
-        AST.AlterAddNotValid (L _ tc) -> addConstraint tc (constraintFromTable ctx tc >>= notValid)
+        AST.AlterAddConstraint _ (L _ tc) -> addConstraint tc (constraintFromTable ctx Nothing tc)
+        AST.AlterAddNotValid (L _ tc) -> addConstraint tc (constraintFromTable ctx Nothing tc >>= notValid)
         AST.AlterValidateConstraint (L _ name) ->
             ([Core.ValidateConstraint (canonicalIdent ctx IdentOther name)], [], [])
         AST.AlterAddIndex mName keys ->
@@ -870,7 +870,7 @@ changeModifyChange ctx colName cdef mPos detail table =
                 detail
                 refs
                 (isJust mPos)
-                (Core.ReplaceColumnDefinition ((fst (columnDefinition ctx cdef)) {Core.columnName = colName}))
+                (Core.ReplaceColumnDefinition ((fst (columnDefinition ctx Nothing cdef)) {Core.columnName = colName}))
         Nothing -> Core.OtherChange detail
 
 changeModifyRefs :: AnalysisContext -> AST.ColumnDef -> Core.NameRef -> Maybe [Core.Ident]

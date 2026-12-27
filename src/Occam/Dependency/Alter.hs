@@ -39,6 +39,7 @@ import Occam.Core.Schema (
     AlterTypeAction (..),
     AlterTypeDef (..),
     CheckAlterPolicy (..),
+    CheckBinding (..),
     ColumnAddition (..),
     ColumnAlteration (..),
     ColumnDef (..),
@@ -549,6 +550,8 @@ duckColumnAlterFailure eval key changes
                 | Just columns <- duckDBDeclaredColumns owner
                 , lastOrdinaryColumn owner columns column ->
                     Just "DuckDB cannot drop the last non-generated column"
+                | duckCheckPreventsDrop catalog key owner column ->
+                    Just "DuckDB DROP COLUMN has a multi-column or unresolved CHECK dependency"
                 | hasDeclaredColumn owner column
                 , retainedIndexUses owner column ->
                     Just "DuckDB cannot drop a column still used by a dropped index"
@@ -617,11 +620,15 @@ duckColumnAlterFailure eval key changes
         sameDuckKey PrimaryKeyConstraint {} PrimaryKeyConstraint {} = True
         sameDuckKey (UniqueConstraint _ columns) (UniqueConstraint _ existing) = columns == existing
         sameDuckKey _ _ = False
+        usesCheckInput column (CheckConstraint _ columns _ _ DuckDBBoundCheck) = column `elem` columns
+        usesCheckInput _ constraint = isCheckConstraint constraint
         typeChangeFailure owner column
             | Map.member column (relGeneratedInputs owner) =
                 Just "DuckDB cannot change a generated column's type"
             | survivingGeneratedReads owner column =
                 Just "DuckDB cannot change a column type while a generated column reads it"
+            | tableOwnedConstraintMatches (usesCheckInput column) catalog key owner =
+                Just "DuckDB cannot prove a type change independent of a CHECK input"
             | keyUsesColumn owner column =
                 Just "DuckDB cannot change a column type while a primary or unique key uses it"
             | foreignKeyUsesColumn owner column =
@@ -629,6 +636,16 @@ duckColumnAlterFailure eval key changes
             | retainedIndexUses owner column =
                 Just "DuckDB cannot change the type of a column still used by a dropped index"
             | otherwise = Nothing
+
+-- Only a singleton set of physical roots can disappear with its input.
+-- Unknown bindings cannot justify deleting either the column or the check.
+duckCheckPreventsDrop :: Catalog -> RelationKey -> RelationState -> Ident -> Bool
+duckCheckPreventsDrop catalog key owner column =
+    tableOwnedConstraintMatches blocks catalog key owner
+    where
+        blocks (CheckConstraint _ columns _ _ DuckDBBoundCheck) =
+            column `elem` columns && any (/= column) columns
+        blocks constraint = isCheckConstraint constraint
 
 -- A known duplicate in a single unconditional ADD must not disappear
 -- when slicing to an unrelated later result. Do not recreate its metadata.
@@ -1246,7 +1263,7 @@ dropColumnEffects session catalog key relation column =
             , column `elem` constraintColumnsOf constraint
                 || case constraint of
                     ForeignKeyConstraint foreignKey -> isParentColumn (constraintStateTable state) foreignKey
-                    CheckConstraint _ _ _ _ owner -> owner == Just column
+                    CheckConstraint _ _ _ _ owner -> owner == SQLiteColumnCheck column
                     _ -> False
             ]
         sameTableStatistics =
@@ -1374,12 +1391,9 @@ applyDropColumn session sid key (catalog, relation) column cascade =
             isNothing (sessDefaultRelationSchema session)
                 && not (sessSettingsSurviveRollback session)
                 && (isOnlyDeclaredCol || Set.member column (relKeyColumns relation))
-        -- DuckDB rejects DROP COLUMN when a table-level CHECK constraint depends on it.
         duckCheckBlocked =
             sessDefaultRelationSchema session == Just DuckDBMain
-                && hasBlockingConstraint \case
-                    CheckConstraint {} -> True
-                    _ -> False
+                && duckCheckPreventsDrop catalog key relation column
         -- PostgreSQL rejects DROP COLUMN on a child table for inherited/partition columns.
         pgInheritedColBlocked =
             sessDefaultRelationSchema session == Just PostgreSQLPublic
@@ -1403,7 +1417,7 @@ applyDropColumn session sid key (catalog, relation) column cascade =
                             PrimaryKeyConstraint {} -> True
                             UniqueConstraint {} -> True
                             ForeignKeyConstraint {} -> True
-                            CheckConstraint _ _ _ _ owner -> owner /= Just column
+                            CheckConstraint _ _ _ _ owner -> owner /= SQLiteColumnCheck column
                             _ -> False
                         || any
                             ( \tr ->
@@ -1418,11 +1432,13 @@ applyDropColumn session sid key (catalog, relation) column cascade =
                             )
                             (Map.elems (catalogTriggers catalog))
                    )
-     in if usedByExpression || usedByCheck || (not cascade && dceHasExternalDependents effects)
+     in if usedByExpression
+            || usedByCheck
+            || duckCheckBlocked
+            || (not cascade && dceHasExternalDependents effects)
             then (catalog, relation)
             else
                 ( if sqliteDropBlocked
-                    || duckCheckBlocked
                     || pgInheritedColBlocked
                     || mysqlDropBlocked
                     || clickHouseDropBlocked

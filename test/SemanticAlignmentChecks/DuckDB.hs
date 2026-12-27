@@ -5,19 +5,68 @@ import Control.Monad (forM_)
 import Data.Aeson (Value (..))
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BSC
+import Data.Either (isLeft)
 import Data.IntSet qualified as IntSet
-import Occam.Dependency (DependencyGraph (graphHasGlobalBarrier))
+import Occam.Dependency (DependencyGraph (graphHasGlobalBarrier), analyzeStatementsForLintDetailed)
 import Occam.Facts (StatementUnit (unitParseError))
-import Occam.Parser (ParsedSQL (parsedUnits), SQLDialect (DuckDB))
+import Occam.Parser (ParsedSQL (parsedInitialSession, parsedUnits), SQLDialect (DuckDB))
+import Occam.StaticAnalysis (
+    LintReport (lintFindings),
+    StaticFinding (findingCode),
+    analyzeStaticRisksDetailed,
+ )
 import SemanticAlignmentChecks.SliceAssertions (parseAndSlice, relaxedBackwardSlice)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertEqual, testCase)
+import TestSupport (executeDuckDBFixture)
 
 duckdbSliceTests :: Maybe (ByteString -> IO [[Value]]) -> TestTree
 duckdbSliceTests replay =
     testGroup
         "DuckDB static slice replay"
-        [ testCase "DuckDB sequence defaults retain owner bindings for reads and advances" do
+        [ testCase "CHECK dependencies use distinct physical roots and survive rejected changes" do
+            let check body actions removed = do
+                    let rows = ("CREATE TABLE t(" <> body <> ");") : ["ALTER TABLE t " <> a <> ";" | a <- actions]
+                        ddl = BSC.unlines rows
+                        sql = ddl <> "SELECT " <> removed <> " FROM t;"
+                    (parsed, _, _, _) <- parseAndSlice DuckDB sql (length rows + 1)
+                    let units = parsedUnits parsed
+                        session = parsedInitialSession parsed
+                        (graph, barriers, details) = analyzeStatementsForLintDetailed session units
+                        report = analyzeStaticRisksDetailed DuckDB session sql units graph details
+                    assertEqual (BSC.unpack sql) (replicate (length rows + 1) Nothing) (map unitParseError units)
+                    pure (ddl, barriers, "dropped-object-reference" `elem` map findingCode (lintFindings report))
+            forM_
+                [ ("a INT,b INT CHECK(abs(b)>0)", ["DROP b"], "b")
+                , ("a INT CHECK(b>0),b INT", ["DROP b"], "b")
+                , ("a INT,b INT,CHECK(b+b>0)", ["DROP b"], "b")
+                , ("a INT,b INT,CHECK(b>0)", ["RENAME COLUMN b TO k", "DROP k"], "k")
+                , ("a INT,s STRUCT(x INT,y INT),CHECK(s.x>s.y)", ["DROP s"], "s")
+                , ("a INT,t STRUCT(a INT),CHECK(t.a>0)", ["DROP a"], "a")
+                , ("a INT,b INT,c INT,CHECK(b>a)", ["ALTER c TYPE BIGINT", "DROP c"], "c")
+                ]
+                $ \(body, actions, target) -> do
+                    (ddl, barriers, dropped) <- check body actions target
+                    assertBool (BSC.unpack ddl) (dropped && null barriers)
+                    forM_ replay $ \execute -> assertEqual (BSC.unpack ddl) [[Number 0]] =<< execute (ddl <> "SELECT count(*) FROM t;")
+            forM_
+                [ ("a INT,s STRUCT(a INT),CHECK(s.a>a)", ["DROP a", "DROP s"], "s")
+                , ("a INT,b INT,CONSTRAINT x CHECK(b>a),CONSTRAINT x CHECK(b>0)", ["DROP b", "DROP a"], "a")
+                , ("a INT,b INT,c INT,CHECK(b>a)", ["DROP b", "RENAME COLUMN b TO k", "DROP k"], "k")
+                , ("a INT,s STRUCT(x INT),CHECK(s.x>0)", ["ALTER s TYPE STRUCT(x BIGINT)"], "s")
+                ]
+                $ \(body, actions, target) -> do
+                    (ddl, barriers, dropped) <- check body actions target
+                    assertBool (BSC.unpack ddl) (not dropped && not (null barriers))
+                    forM_ replay $ \_ -> do
+                        result <- executeDuckDBFixture (ddl <> "SELECT count(*) FROM t;")
+                        assertBool (BSC.unpack ddl) (isLeft result)
+            -- Neither a qualifier without a matching physical root nor a
+            -- generated column makes a proof about an unrelated DROP.
+            forM_ ["a INT,t STRUCT(x INT),CHECK(t.x>0)", "a INT,b INT,g INT AS (b+1),CHECK(g>0)"] $ \body -> do
+                (_, barriers, dropped) <- check body ["DROP a"] "a"
+                assertBool (BSC.unpack body) (not dropped && not (null barriers))
+        , testCase "DuckDB sequence defaults retain owner bindings for reads and advances" do
             let schemaSetup =
                     [ "CREATE SCHEMA a;"
                     , "CREATE SCHEMA b;"

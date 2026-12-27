@@ -637,6 +637,12 @@ Recognized AST paths share named table/view/index/trigger/sequence/type/schema d
   missing-source and occupied-destination RENAME COLUMN errors; a
   spelling-only rename remains legal. SQLite cannot rename columns of a
   known view through ALTER TABLE.
+- **DuckDB CHECK dependencies** use the physical columns of the
+  declaration. A table qualifier precedes the column. Fields such as
+  `s.x` and `s.y` both depend on `s`. Dropping the only input removes
+  the check, even when it was declared on another column. A check with
+  multiple inputs blocks dropping any of them. A type change on a bound
+  input is also blocked. Incomplete bindings keep the old definition.
 - **DuckDB column names**: With a complete declared column list on the
   resolved table, retain missing-column errors for ALTER COLUMN type,
   default and nullability actions. Also retain native rejection of

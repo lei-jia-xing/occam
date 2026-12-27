@@ -78,6 +78,7 @@ import Occam.Frontend.Parser.Expr (parseExpr)
 import Occam.Frontend.Parser.Query (parseQueryIn)
 import Occam.Frontend.Parser.Stmt (parseStatement)
 import Occam.Frontend.Semantics.Expr (
+    collectExprColParts,
     exprColumns,
     exprTypeNames,
     hasSyntacticSubquery,
@@ -229,9 +230,40 @@ foreignKey ctx fk childCols = do
                 deferred && deferrable && ctxDialect ctx `elem` [SQLite, PostgreSQL]
             }
 
+-- Bind only complete declaration-local paths. DuckDB consumes a table
+-- qualifier first, then the physical column, then any struct fields.
+data CheckScope = CheckScope !Core.Ident !(Set.Set Core.Ident)
+
+checkConstraint ::
+    AnalysisContext ->
+    Maybe CheckScope ->
+    Maybe Core.Ident ->
+    Maybe Core.Ident ->
+    Located AST.Expr ->
+    Core.Constraint
+checkConstraint ctx scope owner name locatedExpr@(L _ expr) =
+    Core.CheckConstraint name columns Core.ConstraintValid (storedColumnReads ctx locatedExpr) binding
+    where
+        (columns, binding)
+            | Just (CheckScope table declared) <- scope
+            , Just paths <- collectExprColParts ctx expr
+            , Just roots <- traverse (physicalRoot table declared) paths =
+                (dedupPreserve roots, Core.DuckDBBoundCheck)
+            | ctxDialect ctx == SQLite
+            , Just column <- owner =
+                (exprColumns ctx expr, Core.SQLiteColumnCheck column)
+            | otherwise = (exprColumns ctx expr, Core.TableCheck)
+        physicalRoot table declared parts = do
+            let path = map (canonicalIdent ctx IdentColumn) parts
+            root <- case path of
+                qualifier : column : _ | qualifier == table -> Just column
+                _ -> listToMaybe path
+            if Set.member root declared then Just root else Nothing
+
 -- | Convert supported table constraints; unsupported/unresolved forms yield 'Nothing'.
-constraintFromTable :: AnalysisContext -> AST.TableConstraint -> Maybe Core.Constraint
-constraintFromTable ctx = \case
+constraintFromTable ::
+    AnalysisContext -> Maybe CheckScope -> AST.TableConstraint -> Maybe Core.Constraint
+constraintFromTable ctx scope = \case
     AST.TableConstraintPrimaryKey opts keys ->
         Just $
             Core.PrimaryKeyConstraint
@@ -257,14 +289,8 @@ constraintFromTable ctx = \case
         fk <- foreignKey ctx fkRef childCols
         let fk' = fk {Core.foreignKeyName = optName opts}
         Just (Core.ForeignKeyConstraint fk')
-    AST.TableConstraintCheck mName locatedExpr@(L _ expr) ->
-        Just $
-            Core.CheckConstraint
-                (fmap (canonicalIdent ctx IdentOther . locValue) mName)
-                (exprColumns ctx expr)
-                Core.ConstraintValid
-                (storedColumnReads ctx locatedExpr)
-                Nothing
+    AST.TableConstraintCheck mName e ->
+        Just (checkConstraint ctx scope Nothing (fmap (canonicalIdent ctx IdentOther . locValue) mName) e)
     AST.TableConstraintIndex opts keys ->
         Just (nonUniqueIndexConstraint ctx (AST.constraintName opts <|> AST.constraintIndexName opts) keys)
     AST.TableConstraintUsingIndex mName isPrimary (L _ idxPart) ->
@@ -282,8 +308,9 @@ constraintFromTable ctx = \case
             Nothing -> exprColumns ctx (locValue (AST.indexKeyExpr part))
 
 -- | Normalize a column and its inline constraints into catalog schema metadata.
-columnDefinition :: AnalysisContext -> AST.ColumnDef -> (Core.ColumnDef, [Core.Constraint])
-columnDefinition ctx col =
+columnDefinition ::
+    AnalysisContext -> Maybe CheckScope -> AST.ColumnDef -> (Core.ColumnDef, [Core.Constraint])
+columnDefinition ctx scope col =
     let colName = canonicalIdent ctx IdentColumn (locValue (AST.columnName col))
         (notNull, defaultKind, generated, cons) =
             Foldable.foldl'
@@ -408,18 +435,8 @@ columnDefinition ctx col =
                     acc
                     (\fk -> (nn, hd, gen, Core.ForeignKeyConstraint fk {Core.foreignKeyName = mConstraintName} : cons))
                     (foreignKey ctx fkRef [colName])
-            AST.ColumnConstraintCheck locatedExpr@(L _ expr) ->
-                ( nn
-                , hd
-                , gen
-                , Core.CheckConstraint
-                    mConstraintName
-                    (exprColumns ctx expr)
-                    Core.ConstraintValid
-                    (storedColumnReads ctx locatedExpr)
-                    (if ctxDialect ctx == SQLite then Just colName else Nothing)
-                    : cons
-                )
+            AST.ColumnConstraintCheck e ->
+                (nn, hd, gen, checkConstraint ctx scope (Just colName) mConstraintName e : cons)
             _ -> acc
 
 -- SQLite makes boolean-looking result names positional in a view or
@@ -500,12 +517,30 @@ tableDefinition ctx createStmt ct sources like partitionParent inheritParents = 
         markNotNull required col
             | Set.member (Core.columnName col) required = col {Core.columnNotNull = True}
             | otherwise = col
+        checkScope
+            | ctxDialect ctx == DuckDB
+            , null like
+            , isNothing (AST.createTableAs ct)
+            , Just (_, L _ owner) <- unsnoc (AST.nameParts (locValue (AST.createTableName ct)))
+            , let names = [canonicalIdent ctx IdentColumn (locValue (AST.columnName col)) | col <- physical]
+            , let declared = Set.fromList names
+            , Set.size declared == length names =
+                Just (CheckScope (canonicalIdent ctx IdentRelation owner) declared)
+            | otherwise = Nothing
+        physical =
+            [ col
+            | L _ (AST.TableElementColumn (L _ col)) <- AST.createTableElements ct
+            , not (any (generated . locValue) (AST.columnConstraints col))
+            ]
+        generated (AST.ColumnConstraintNamed _ inner) = generated inner
+        generated AST.ColumnConstraintGenerated {} = True
+        generated _ = False
         stepElem (colsAcc, consAcc) (L _ el) = case el of
             AST.TableElementColumn (L _ cdef) ->
-                let (c, ccons) = columnDefinition ctx cdef
+                let (c, ccons) = columnDefinition ctx checkScope cdef
                  in (c : colsAcc, reverse ccons ++ consAcc)
             AST.TableElementConstraint (L _ tc) ->
-                maybe (colsAcc, consAcc) (\c -> (colsAcc, c : consAcc)) (constraintFromTable ctx tc)
+                maybe (colsAcc, consAcc) (\c -> (colsAcc, c : consAcc)) (constraintFromTable ctx checkScope tc)
             _ -> (colsAcc, consAcc)
 
 {- | SQLite permits NULL in an ordinary rowid table's primary key,

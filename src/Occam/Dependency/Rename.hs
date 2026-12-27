@@ -22,6 +22,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
+    CheckBinding (..),
     ColumnReadInput (..),
     Constraint (..),
     DmlEvent (..),
@@ -169,7 +170,10 @@ renameConstraintChildColumns rename constraint =
                 (map rename columns)
                 notValid
                 (Set.map (renameReadInput rename) inputs)
-                (fmap rename owner)
+                ( case owner of
+                    SQLiteColumnCheck column -> SQLiteColumnCheck (rename column)
+                    _ -> owner
+                )
         IndexConstraint name columns unique ->
             IndexConstraint name (map rename columns) unique
         UsingIndexConstraint name index primary placement ->

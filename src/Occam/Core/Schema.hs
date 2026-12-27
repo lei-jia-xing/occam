@@ -15,6 +15,7 @@ module Occam.Core.Schema (
     ReadFact (..),
     RelationKind (..),
     ConstraintValidity (..),
+    CheckBinding (..),
     InlineIndexKind (..),
     IndexRole (..),
     IndexSchemaPlacement (..),
@@ -244,12 +245,18 @@ data IndexRole = SecondaryIndex | PrimaryIndex
 data IndexSchemaPlacement = IndexTableSchema | IndexCurrentSchema
     deriving (Eq, Ord, Show)
 
+{- | SQLite discards inline checks with the declaring column. DuckDB
+instead uses the complete set of bound physical input columns.
+-}
+data CheckBinding = TableCheck | SQLiteColumnCheck !Ident | DuckDBBoundCheck
+    deriving (Eq, Show)
+
 -- | A table constraint definition modeled for column and foreign-key coupling.
 data Constraint
     = PrimaryKeyConstraint !(Maybe Ident) ![Ident]
     | UniqueConstraint !(Maybe Ident) ![Ident]
     | ForeignKeyConstraint !ForeignKey
-    | CheckConstraint !(Maybe Ident) ![Ident] !ConstraintValidity !(Set ColumnReadInput) !(Maybe Ident)
+    | CheckConstraint !(Maybe Ident) ![Ident] !ConstraintValidity !(Set ColumnReadInput) !CheckBinding
     | IndexConstraint !(Maybe Ident) ![Ident] !InlineIndexKind
     | UsingIndexConstraint !(Maybe Ident) !Ident !IndexRole !IndexSchemaPlacement
     | -- | An independent non-error effect of a SQLite column constraint.
