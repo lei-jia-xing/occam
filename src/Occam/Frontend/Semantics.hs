@@ -275,10 +275,7 @@ analyzeStatement ctx stmt
                 _ -> False
             deferredFn = vsHasFunction visitor && not allowsDeferredCall
             fnBarriers =
-                [ Core.ScopedBarrier
-                    Core.GlobalScope
-                    Core.UnknownStatementBarrier
-                    (Just "unmodeled routine or deferred expression effects")
+                [ Core.routineEffectsBarrier
                 | seqUnknown seqState
                     || deferredFn
                     || ( mariaStoredView

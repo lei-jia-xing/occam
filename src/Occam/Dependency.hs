@@ -576,8 +576,10 @@ scanStatement capture priorState details (sid, facts) =
                 ++ [SyntaxErrorBarrier, ExecutableCommentBarrier, MariaDBAnonymousBlockBarrier]
         expireStorageEvidence current =
             let barriers = suppressed ++ evalBarriers current
+                -- Deferred function calls do not rebind ClickHouse engines.
+                changesStorage b = b /= routineEffectsBarrier && barrierReason b `elem` opaqueRelationBarriers
                 cat0 =
-                    if any ((`elem` opaqueRelationBarriers) . barrierReason) barriers
+                    if any changesStorage barriers
                         then expireStorageProofs sid (evalCatalog current)
                         else evalCatalog current
                 hasGlobalOpaque =
