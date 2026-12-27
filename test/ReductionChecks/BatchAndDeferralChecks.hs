@@ -951,6 +951,28 @@ checks =
                 checkAnon result
                 assertEqual "native result contract is preserved" OracleAccepted
                     =<< duckdbContractOracleTimeout timeoutMicros contract anon
+    , testCase "Anonymize retains partition intervals even when a stored expression uses the same literal" $ do
+        let definition n =
+                "CREATE TABLE t(d DATE, x INT DEFAULT "
+                    <> n
+                    <> ", y INT AS (x + "
+                    <> n
+                    <> "), CHECK(x <= "
+                    <> n
+                    <> ")) PARTITION BY RANGE COLUMNS(d) "
+                    <> "INTERVAL 123 DAY (PARTITION p0 VALUES LESS THAN ('2026-12-24'));"
+            sql = definition "123"
+            replacements = concatMap abReplacements (planAnonymizePhase MariaDB AnonNumber sql)
+        assertEqual
+            "only default, generated expression and check change"
+            (Just (definition "10"))
+            (applySpanReplacements sql replacements)
+        assertEqual "physical partition bound stays intact" [] (planAnonymizePhase MariaDB AnonString sql)
+        let columns = concatMap abReplacements (planAnonymizePhase MariaDB AnonColumn sql)
+        renamed <- maybe (assertFailure "overlapping column edits") pure (applySpanReplacements sql columns)
+        assertBool
+            "the partition key follows the declaration"
+            ("c0 DATE" `BSC.isInfixOf` renamed && "COLUMNS(c0) INTERVAL 123 DAY" `BSC.isInfixOf` renamed)
     , testCase "Anonymize traverses parsed macro defaults and bodies without renaming identifiers" $ do
         let cases =
                 [

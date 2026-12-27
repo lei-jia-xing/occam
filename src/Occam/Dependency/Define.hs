@@ -103,6 +103,7 @@ import Occam.Core.Semantics (
     dmlEventTarget,
     mapDmlTarget,
     mapTriggerBody,
+    mapTriggerColumnSource,
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
@@ -1734,6 +1735,8 @@ scopeTrigger session catalog def
             let onRead fact = fact {readSource = qualify schema (readSource fact)}
              in trigger
                     { triggerWhenReads = map onRead (triggerWhenReads trigger)
+                    , triggerOwnerColumnRefs =
+                        Set.map (mapTriggerColumnSource (qualify schema)) <$> triggerOwnerColumnRefs trigger
                     , triggerBody =
                         mapTriggerBody onRead (mapDmlTarget (qualify schema)) (qualify schema) (triggerBody trigger)
                     }

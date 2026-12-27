@@ -142,7 +142,7 @@ nextFactor = do
             pure factor
 
 recordAlias :: AST.Alias -> Maybe [Text] -> VisitM ()
-recordAlias alias = recordAliasTarget alias . maybe AliasOpaque AliasRelation
+recordAlias alias = recordAliasTarget alias . maybe (AliasLocal []) AliasRelation
 
 recordAliasTarget :: AST.Alias -> AliasTarget -> VisitM ()
 recordAliasTarget alias target = do
@@ -150,7 +150,7 @@ recordAliasTarget alias target = do
     installAliasName (canonicalIdentText ctx IdentRelation (locValue (AST.aliasName alias))) target
 
 recordOpaqueNamedAlias :: Text -> VisitM ()
-recordOpaqueNamedAlias name = installAliasName name AliasOpaque
+recordOpaqueNamedAlias name = installAliasName name (AliasLocal [])
 
 installAliasName :: Text -> AliasTarget -> VisitM ()
 installAliasName name target = do

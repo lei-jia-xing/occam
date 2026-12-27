@@ -13,16 +13,6 @@ module Occam.Oracle.DuckDB.Execution (
     ignoreStatementFailure,
 ) where
 
-import Control.Concurrent (
-    forkIO,
-    forkIOWithUnmask,
-    killThread,
-    newEmptyMVar,
-    putMVar,
-    readMVar,
-    threadDelay,
-    tryReadMVar,
- )
 import Control.Exception qualified as Exception
 import Control.Exception.Safe (SomeException, bracket, displayException, try)
 import Control.Monad (forM, forM_, when)
@@ -74,6 +64,7 @@ import Occam.Oracle.DuckDB.FFI (
     resultSize,
  )
 import Occam.Oracle.DuckDB.Result (observeRows)
+import Occam.Oracle.Interrupt (runInterruptibly)
 import Occam.Oracle.Result (ResultSet (..))
 import Occam.Parser (
     ParsedSQL (..),
@@ -183,7 +174,7 @@ executeWithPlanCapture statements matchesExpected api observe existing onFailure
             conPtr <- ContT alloca
             con <- ContT $ bracket (connectDb db conPtr) (\_ -> apiDisconnect api conPtr)
             liftIO do
-                mRes <- executeInterruptibly micros (apiInterrupt api con) do
+                mRes <- timeout micros $ runInterruptibly (apiInterrupt api con) do
                     let needsConfigure = configureDb && isNothing (apiConfigOpen api)
                     when needsConfigure (configureDuckDBConnection api con)
                     runDuckDBStatements statements matchesExpected api observe onFailure con sql
@@ -477,30 +468,3 @@ observeRetainedResult api observe retained n firstResult (Just index) resultIndi
                 , traceRelationFootprints = IntMap.empty
                 }
     pure (fmap (\rows -> Just (rows, trace)) result)
-
--- NOTE: Native interruption is cooperative. Keep the connection alive until
--- the worker leaves DuckDB, including when the shared budget cancels a probe.
-executeInterruptibly :: Int -> IO () -> IO a -> IO (Maybe a)
-executeInterruptibly micros interrupt work =
-    bracket start terminate $ \(_, done) ->
-        timeout micros (readMVar done >>= either Exception.throwIO pure)
-    where
-        start = do
-            done <- newEmptyMVar
-            worker <- forkIOWithUnmask $ \unmask ->
-                Exception.try @SomeException (unmask work) >>= putMVar done
-            pure (worker, done)
-        terminate (worker, done) = Exception.uninterruptibleMask_ $ do
-            pending <- tryReadMVar done
-            case pending of
-                Just _ -> pure ()
-                Nothing -> do
-                    _ <- forkIO (killThread worker)
-                    drain done
-        drain done = do
-            interrupt
-            threadDelay 1000
-            result <- tryReadMVar done
-            case result of
-                Nothing -> drain done
-                Just _ -> pure ()

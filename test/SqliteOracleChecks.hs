@@ -1,9 +1,17 @@
 module SqliteOracleChecks (tests) where
 
-import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (SomeException, try)
+import Control.Concurrent (
+    forkFinally,
+    forkIO,
+    killThread,
+    newEmptyMVar,
+    putMVar,
+    takeMVar,
+    tryReadMVar,
+ )
+import Control.Exception (AsyncException (ThreadKilled), SomeException, finally, fromException, try)
 import Control.Monad (forM, forM_)
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), eitherDecode, encode)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -36,10 +44,12 @@ import Occam.Oracle.Sqlite (
     sqliteContractOracle,
     sqliteContractOracleTimeout,
  )
+import Occam.Oracle.Sqlite.FFI (execSqlite, sqliteInterruptibly, withSqliteMemory)
 import Occam.Parser (SQLDialect (..))
 import Occam.Pool (withPredicatePool)
 import Occam.Reducer (statementAudit)
 import System.Exit (ExitCode (..))
+import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
@@ -201,6 +211,44 @@ tests =
                 Right contract -> do
                     changed <- sqliteContractOracle contract "SELECT x'ff' AS blob_value, 1 AS float_value;"
                     assertEqual "REAL and INTEGER remain different" OracleRejected changed
+        , testCase "SQLite contracts retain malformed TEXT bytes across JSON and native matching" $ do
+            let sql = "SELECT CAST(X'80' AS TEXT) AS x;"
+            contract <- generateSqliteContract sql >>= either (assertFailure . T.unpack) pure
+            restored <- either assertFailure pure (eitherDecode (encode contract))
+            assertEqual "same bytes and storage class" OracleAccepted =<< sqliteContractOracle restored sql
+            forM_ ["CAST(X'EFBFBD' AS TEXT)", "CAST(X'81' AS TEXT)", "X'80'"] $ \value ->
+                assertEqual "different text or blob" OracleRejected
+                    =<< sqliteContractOracle restored ("SELECT " <> value <> " AS x;")
+        , testCase "SQLite cancels a worker between statements and joins its cleanup" $
+            withSqliteMemory $ \api db -> do
+                between <- newEmptyMVar
+                resume <- newEmptyMVar
+                finished <- newEmptyMVar
+                done <- newEmptyMVar
+                let work = do
+                        execSqlite api db "CREATE TABLE t(x);"
+                        putMVar between ()
+                        _ <- timeout 1000000 (takeMVar resume)
+                        execSqlite api db "DROP TABLE t;"
+                caller <-
+                    forkFinally
+                        (sqliteInterruptibly api db (work `finally` putMVar finished ()))
+                        (putMVar done)
+                takeMVar between
+                killThread caller
+                outcome <- takeMVar done
+                assertEqual
+                    "original cancellation"
+                    (Just ThreadKilled)
+                    (either fromException (const Nothing) outcome)
+                assertEqual "worker finished" (Just ()) =<< tryReadMVar finished
+                execSqlite api db "INSERT INTO t VALUES(1);"
+        , testCase "SQLite interrupts native preflight and releases the connection" $ do
+            let slow =
+                    "WITH RECURSIVE t(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM t WHERE i<100000000) SELECT sum(i) FROM t;"
+            assertEqual "native step timed out" (Just (Left "timeout"))
+                =<< timeout 2000000 (executeSqliteCandidateTimeout 20000 slow)
+            assertEqual "fresh execution" (Right [[Number 1]]) =<< executeSqliteCandidate "SELECT 1;"
         , testCase "SQLite interrupts a long-running inline query" $ do
             result <- generateSqliteContract "SELECT 1 AS a;"
             case result of

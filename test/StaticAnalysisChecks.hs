@@ -3610,8 +3610,39 @@ tests =
                 "SARIF includes builtin unverified-alter rule description"
                 ("ALTER TABLE depends on runtime row validation" `T.isInfixOf` sarifText)
         , testCase "SQLite DROP COLUMN lint tracks surviving declarations rather than trigger tokens" $ do
-            let cases =
-                    [
+            let shadow source eventName body changes column =
+                    BSC.unlines
+                        [ "CREATE TABLE t(a INT,b INT); CREATE TABLE u(" <> source <> ");"
+                        , "CREATE TRIGGER tr AFTER " <> eventName <> " ON t BEGIN " <> body <> "; END;"
+                        , changes
+                        , "ALTER TABLE t DROP COLUMN " <> column <> "; SELECT " <> column <> " FROM t;"
+                        ]
+                local = shadow "b INT" "INSERT"
+                qualified = "SELECT new.b FROM u AS new"
+                added = shadow "a INT" "INSERT" qualified "ALTER TABLE u ADD b INT;" "b"
+                cases =
+                    [ (local qualified "" "b", True)
+                    , (shadow "a INT" "INSERT" qualified "" "b", False)
+                    , (shadow "b INT" "DELETE" "SELECT old.b FROM u AS old" "" "b", True)
+                    , (local "SELECT new.b FROM (SELECT 1 AS b) AS new" "" "b", True)
+                    , (local "SELECT new.b FROM (SELECT 1 AS a) AS new" "" "b", False)
+                    , (local "SELECT (SELECT new.b) FROM u AS new" "" "b", True)
+                    , (local "SELECT 1 FROM u AS new JOIN (SELECT new.b) AS s" "" "b", False)
+                    , (local (qualified <> " UNION SELECT new.b") "" "b", False)
+                    , (local qualified "ALTER TABLE u RENAME TO v;" "b", True)
+                    , (local qualified "ALTER TABLE t RENAME COLUMN b TO c;" "c", True)
+                    , (shadow "a INT" "INSERT" qualified "ALTER TABLE t RENAME COLUMN b TO c;" "c", False)
+                    ,
+                        ( local qualified "ALTER TABLE u RENAME COLUMN b TO c; ALTER TABLE t RENAME COLUMN b TO c;" "c"
+                        , True
+                        )
+                    , (local qualified "DROP TABLE u; CREATE TABLE u(a INT);" "b", False)
+                    ,
+                        ( local qualified "ALTER TABLE t RENAME COLUMN b TO c; DROP TABLE u; CREATE TABLE u(c INT);" "c"
+                        , False
+                        )
+                    , (added, True)
+                    ,
                         ( "CREATE TABLE t(a INT,b INT); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT NEW.a; END; ALTER TABLE t DROP COLUMN b; SELECT b FROM t;"
                         , True
                         )
@@ -3648,6 +3679,11 @@ tests =
                         , True
                         )
                     ]
+            late <- parseOrFail SQLite added
+            let (g, _, _, _) = analyzeStatementsForLint (parsedInitialSession late) (parsedUnits late)
+            assertBool
+                "DROP needs the new shadowing column"
+                (Set.member (StatementId 4) (backwardSlice (StatementId 5) g))
             forM_ cases $ \(sql, expected) -> do
                 parsed <- parseOrFail SQLite sql
                 let refs =

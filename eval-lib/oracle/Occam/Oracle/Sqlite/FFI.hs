@@ -46,8 +46,7 @@ module Occam.Oracle.Sqlite.FFI (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent (forkIO)
-import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (
     Exception,
     bracket,
@@ -57,7 +56,6 @@ import Control.Exception (
     throwIO,
     uninterruptibleMask_,
  )
-import Control.Exception qualified as CE
 import Control.Exception.Safe (SomeException, displayException, try)
 import Control.Monad (filterM, guard, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -94,9 +92,10 @@ import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CInt (..), CSize (..))
 import GHC.Clock (getMonotonicTimeNSec)
 import Occam.Core (Ident (..), Name (..), NameRef (..), RelationFootprint (..))
+import Occam.Oracle.Interrupt (runInterruptibly)
 import System.Directory (doesDirectoryExist, doesFileExist, findExecutable, listDirectory)
 import System.Environment (lookupEnv)
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO.Unsafe (unsafePerformIO)
 
 #if defined(mingw32_HOST_OS)
@@ -331,7 +330,7 @@ findSystemSqliteLib =
                 Left _ -> pure Nothing
         findByExecutable = do
             exePath <- MaybeT (findExecutable "sqlite3")
-            let candidate = exePath </> ".." </> ".." </> "lib" </> "libsqlite3.so"
+            let candidate = takeDirectory exePath </> ".." </> "lib" </> "libsqlite3.so"
             guard =<< liftIO (doesFileExist candidate)
             pure candidate
         findInNixStore = do
@@ -625,17 +624,7 @@ sqliteErrcode api (SqliteDatabase dbPtr) = apiErrcode api dbPtr
 the native call to unwind before the connection can be reused or closed.
 -}
 sqliteInterruptibly :: SqliteAPI -> SqliteDatabase -> IO a -> IO a
-sqliteInterruptibly api (SqliteDatabase dbPtr) action = do
-    resultVar <- newEmptyMVar
-    mask $ \restore -> do
-        _ <- forkIO $ do
-            res <- CE.try @SomeException (restore action)
-            putMVar resultVar res
-        let wait =
-                takeMVar resultVar `onException` do
-                    apiInterrupt api dbPtr
-                    uninterruptibleMask_ (void (takeMVar resultVar))
-        wait >>= either throwIO pure
+sqliteInterruptibly api (SqliteDatabase dbPtr) = runInterruptibly (apiInterrupt api dbPtr)
 
 -- | Bracket a fresh in-memory SQLite database handle using the dynamically loaded API.
 withSqliteMemory :: (SqliteAPI -> SqliteDatabase -> IO a) -> IO a

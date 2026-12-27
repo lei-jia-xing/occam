@@ -51,7 +51,8 @@ data AliasTarget
     = AliasRelation ![Text]
     | AliasReturning !ByteSpan
     | AliasGroup !ByteSpan
-    | AliasOpaque
+    | -- | An independent source and any explicit, rename-stable output names.
+      AliasLocal ![Core.Ident]
     deriving (Eq, Show)
 
 -- | One lexical query scope for table aliases and @LATERAL@ sibling limits.

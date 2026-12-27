@@ -3986,6 +3986,10 @@ dialectAstTests =
                     let sql = prefix <> clause <> suffix
                     table <- expectCreateTable =<< parseSingle mariadbProfile sql
                     assertBool "typed partition interval" (isJust (createTablePartitionInterval table))
+                    assertEqual
+                        "walk the interval exactly once with its own role"
+                        [createTablePartitionInterval table]
+                        [Just e | TableExpression PartitionIntervalExpr e <- createTableValues table]
                     assertRejected mysqlProfile sql
             ordinary <- expectCreateTable =<< parseSingle mariadbProfile (prefix <> suffix)
             assertEqual

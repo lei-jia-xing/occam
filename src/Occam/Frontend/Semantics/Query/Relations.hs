@@ -126,7 +126,7 @@ relationQualifierMatches relation usage qualifier colScope aliases = case qualif
         -- old or new without an explicit alias. Keep that read too.
         Just (_, AliasReturning target) -> relSpan usage == target || unaliased single
         Just (aliasScope, AliasGroup groupSpan) -> relationInGroup aliasScope groupSpan usage
-        Just (_, AliasOpaque) -> False
+        Just (_, AliasLocal _) -> False
         Nothing -> unaliased single
     _ ->
         isNothing (relAlias usage)
@@ -162,7 +162,7 @@ relationWholeRow relation usage wholeRows aliases = any matches wholeRows
                         [q] -> case resolveAlias q scope aliases of
                             -- Without a bound source, keep the existing
                             -- conservative composite read of this scope.
-                            Just (aliasScope, AliasOpaque) -> relScope usage == aliasScope
+                            Just (aliasScope, AliasLocal _) -> relScope usage == aliasScope
                             _ -> False
                         _ ->
                             -- Search-path binding can resolve FROM t to
@@ -423,7 +423,7 @@ visitorExactColumnRefs st excluded selectAliases
                              in any (isOpaqueTarget . snd) visibleAliases
                                     || go (asParent entry) (asParentAliasLimit entry)
 
-        isOpaqueTarget AliasOpaque = True
+        isOpaqueTarget (AliasLocal _) = True
         isOpaqueTarget (AliasGroup _) = True
         isOpaqueTarget _ = False
 
@@ -484,7 +484,7 @@ visitorExactColumnRefs st excluded selectAliases
                         _ -> []
             [single] ->
                 case resolveAlias single colScope aliases of
-                    Just (_, AliasOpaque) -> []
+                    Just (_, AliasLocal _) -> []
                     Just (_, AliasGroup _) -> []
                     Just (asc, _)
                         | Set.member (asc, single) colAliasedNames

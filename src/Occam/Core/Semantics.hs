@@ -25,6 +25,8 @@ module Occam.Core.Semantics (
     TriggerBody (..),
     TriggerEffect (..),
     TriggerCreateMode (..),
+    TriggerColumnRef (..),
+    mapTriggerColumnSource,
     RuleMutation (..),
     RuleAction (..),
     TriggerDef (..),
@@ -215,6 +217,13 @@ data TriggerCreateMode
     | SkipTriggerOnSameTable
     deriving (Eq, Show)
 
+-- | An OLD/NEW column and the local source that may shadow the row image.
+data TriggerColumnRef = TriggerColumnRef !Ident !(Maybe NameRef)
+    deriving (Eq, Ord, Show)
+
+mapTriggerColumnSource :: (NameRef -> NameRef) -> TriggerColumnRef -> TriggerColumnRef
+mapTriggerColumnSource f (TriggerColumnRef column source) = TriggerColumnRef column (f <$> source)
+
 -- | Full metadata for a trigger definition extracted from @CREATE TRIGGER@.
 data TriggerDef = TriggerDef
     { triggerRef :: !TriggerRef
@@ -227,7 +236,7 @@ data TriggerDef = TriggerDef
     , triggerReferencedTable :: !(Maybe NameRef)
     , triggerTemporary :: !Bool
     , triggerCreateMode :: !TriggerCreateMode
-    , triggerOwnerColumnRefs :: !(Maybe (Set Ident))
+    , triggerOwnerColumnRefs :: !(Maybe (Set TriggerColumnRef))
     }
     deriving (Eq, Show)
 
