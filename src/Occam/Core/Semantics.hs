@@ -8,6 +8,7 @@ module Occam.Core.Semantics (
     postgresHistoryColumns,
     ViewSourceBinding (..),
     SessionInit (..),
+    AlterColumnPhasePolicy (..),
     SessionScope (..),
     SessionValue (..),
     SessionEffect (..),
@@ -123,6 +124,15 @@ data ViewSourceBinding
       KeepViewNames
     deriving (Eq, Show)
 
+-- | Column-alter planning policy for MySQL-family @ALTER TABLE@ statements.
+data AlterColumnPhasePolicy
+    = AlterColumnPhasesNone
+    | -- | MariaDB verified phase ordering (DROP -> CHANGE\/RENAME -> ADD\/MODIFY).
+      AlterColumnPhasesMariaDB
+    | -- | MySQL conservative anchor checks without assuming MariaDB phase ordering.
+      AlterColumnPhasesMySQLConservative
+    deriving (Eq, Show)
+
 -- | Initial session configuration captured before analyzing statements in a SQL seed.
 data SessionInit = SessionInit
     { sessionNamespacePrefix :: ![Ident]
@@ -143,6 +153,7 @@ data SessionInit = SessionInit
     , sessionPermViewIgnoresTemp :: !Bool
     , sessionViewSourceBinding :: !ViewSourceBinding
     , sessionForeignKeyActionsFireTriggers :: !Bool
+    , sessionAlterColumnPhases :: !AlterColumnPhasePolicy
     }
     deriving (Eq, Show)
 
@@ -466,6 +477,7 @@ data BarrierReason
     | MariaDBAnonymousBlockBarrier
     | MySQLMergeTableBarrier
     | SQLiteRejectedAlterBarrier
+    | MySQLFamilyRejectedAlterBarrier
     | SQLiteAlterValidationBarrier
     | SQLiteExecutionModeBarrier
     | SQLiteSequenceAccessBarrier

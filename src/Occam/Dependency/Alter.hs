@@ -7,6 +7,11 @@ module Occam.Dependency.Alter (
     dropConstraintEffects,
     viewDependsOnColumn,
     processAlterTable,
+    MySQLAlterPlan (..),
+    PlannedMariaDBAlter (..),
+    planMySQLFamilyAlter,
+    applyPlannedAlterChanges,
+    setPlannedColumnOrder,
     processAttachPartition,
     processDetachPartition,
     processAttachInherit,
@@ -25,12 +30,13 @@ import Control.Monad (when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
     AlterChange (..),
+    AlterColumnStep (..),
     AlterDomainAction (..),
     AlterDomainDef (..),
     AlterStatisticsAction (..),
@@ -49,6 +55,7 @@ import Occam.Core.Schema (
     ColumnDefaultTracking (..),
     ColumnDrop (..),
     ColumnNullabilityChange (..),
+    ColumnPosition (..),
     ColumnReadInput (..),
     ColumnReadTiming (..),
     ColumnStorageFeature (SortPeersCanDifferInResult),
@@ -68,6 +75,7 @@ import Occam.Core.Schema (
     uncertainRowRollback,
  )
 import Occam.Core.Semantics (
+    AlterColumnPhasePolicy (..),
     BarrierReason (SQLiteAlterValidationBarrier, SQLiteRejectedAlterBarrier, UnknownAlterBarrier),
     BarrierScope (GlobalScope, SessionStateScope),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
@@ -170,7 +178,7 @@ import Occam.Dependency.State (
     RemovalInfo (..),
     RemovalKind (..),
     ScanState,
-    SessionState (sessDefaultRelationSchema, sessSettingsSurviveRollback),
+    SessionState (sessAlterColumnPhases, sessDefaultRelationSchema, sessSettingsSurviveRollback),
     StatisticsState (..),
     TriggerState (triggerStateOwnerColumnRefs, triggerStateTable),
     TypeState (..),
@@ -180,6 +188,8 @@ import Occam.Dependency.State (
     ambiguousMutation,
     appendShapeColumn,
     clearRemovedColumn,
+    declaredColumnOrder,
+    declaredShape,
     definedRelationKind,
     deleteConstraint,
     deleteIndex,
@@ -272,6 +282,361 @@ viewTransitiveDependsOn session catalog visited tableKey column currentKey reque
                     Just cols -> Set.member column cols
             | otherwise =
                 viewTransitiveDependsOn session catalog visited' tableKey column sourceKey neededCols
+
+-- | Result of planning a MySQL-family @ALTER TABLE@ statement before mutating the catalog.
+data PlannedMariaDBAlter = PlannedMariaDBAlter
+    { plannedFinalOrder :: ![Ident]
+    , plannedOriginalColumns :: !(Set Text)
+    -- ^ Lowercased original column names for @IF NOT EXISTS@ evaluation.
+    }
+    deriving (Eq, Show)
+
+data MySQLAlterPlan
+    = MySQLAlterRejected !Text
+    | MySQLAlterPlanned !PlannedMariaDBAlter
+    | MySQLAlterUnplanned
+    deriving (Eq, Show)
+
+data FieldEntry = FieldEntry
+    { feId :: !Int
+    , feOrigName :: !(Maybe Ident)
+    , feName :: !Ident
+    , feAdded :: !Bool
+    }
+    deriving (Eq, Show)
+
+{- | Plan a MySQL-family @ALTER TABLE@ on a single unambiguously resolved plain table.
+MariaDB uses the verified @sql_table.cc@ phase ordering (DROP -> CHANGE\/RENAME -> ADD\/MODIFY).
+MySQL uses conservative anchor checks only and does not assume MariaDB multi-action phase rules.
+-}
+planMySQLFamilyAlter :: SessionState -> Catalog -> AlterTable -> MySQLAlterPlan
+planMySQLFamilyAlter session catalog alter =
+    case sessAlterColumnPhases session of
+        AlterColumnPhasesNone -> MySQLAlterUnplanned
+        policy
+            | isJust (alterTableRequiredKind alter) -> MySQLAlterUnplanned
+            | null (alterTableColumnPlan alter) -> MySQLAlterUnplanned
+            | AlterStepOther `elem` alterTableColumnPlan alter -> MySQLAlterUnplanned
+            | any isOtherChange (alterTableChanges alter) -> MySQLAlterUnplanned
+            | [key] <- resolveRelationKeys session catalog (alterTableTarget alter)
+            , Just relation <- lookupRelation catalog key
+            , Just _ <- relDefinition relation
+            , relKind relation == TableRelation
+            , not (relFromQuery relation)
+            , not (relOpaqueLike relation)
+            , Set.null (relCreationFallbacks relation)
+            , Set.null (relPartitionParents relation)
+            , Set.null (relInheritParents relation)
+            , Just initialOrder <- declaredColumnOrder relation
+            , uniqueLowerNames initialOrder ->
+                case policy of
+                    AlterColumnPhasesMariaDB ->
+                        planMariaDBAlter session catalog key relation initialOrder (alterTableColumnPlan alter)
+                    AlterColumnPhasesMySQLConservative ->
+                        planMySQLConservative initialOrder (alterTableColumnPlan alter)
+            | otherwise -> MySQLAlterUnplanned
+    where
+        isOtherChange OtherChange {} = True
+        isOtherChange _ = False
+        uniqueLowerNames names = Set.size (Set.fromList (map lowerIdent names)) == length names
+
+-- MySQL 8.4 multi-action phase ordering is not natively verified here, so only
+-- reject placement anchors that cannot exist under any phase ordering.
+planMySQLConservative :: [Ident] -> [AlterColumnStep] -> MySQLAlterPlan
+planMySQLConservative initialOrder steps =
+    let origLower = Set.fromList (map lowerIdent initialOrder)
+        introduced =
+            Set.fromList
+                [ lowerIdent nm
+                | step <- steps
+                , nm <- case step of
+                    AlterStepAdd n _ _ -> [n]
+                    AlterStepChange _ new _ -> [new]
+                    AlterStepRename _ new -> [new]
+                    _ -> []
+                ]
+        available = Set.union origLower introduced
+        checkStep = \case
+            AlterStepAdd name (Just (ColumnAfter anchor)) ifNotExists
+                | not (ifNotExists && Set.member (lowerIdent name) origLower) ->
+                    checkSelfOrMissing name [name] anchor available
+            AlterStepModify name (Just (ColumnAfter anchor)) ->
+                checkSelfOrMissing name [name] anchor available
+            AlterStepChange oldName newName (Just (ColumnAfter anchor)) ->
+                checkSelfOrMissing oldName [oldName, newName] anchor available
+            _ -> Nothing
+     in maybe MySQLAlterUnplanned MySQLAlterRejected (listToMaybe (mapMaybe checkStep steps))
+    where
+        checkSelfOrMissing label selfNames anchor available
+            | lowerIdent anchor `elem` map lowerIdent selfNames =
+                Just ("ER1054: column '" <> identText label <> "' cannot be positioned after itself")
+            | Set.notMember (lowerIdent anchor) available =
+                Just ("ER1054: unknown column '" <> identText anchor <> "' in position clause")
+            | otherwise = Nothing
+
+planMariaDBAlter ::
+    SessionState ->
+    Catalog ->
+    RelationKey ->
+    RelationState ->
+    [Ident] ->
+    [AlterColumnStep] ->
+    MySQLAlterPlan
+planMariaDBAlter session catalog key relation initialOrder steps
+    | any blockedDrop steps = MySQLAlterUnplanned
+    | otherwise =
+        case runMariaDBPhases initialOrder steps of
+            Left detail -> MySQLAlterRejected detail
+            Right Nothing -> MySQLAlterUnplanned
+            Right (Just finalOrder)
+                | hasOverlappingRenames steps -> MySQLAlterUnplanned
+                | otherwise ->
+                    MySQLAlterPlanned
+                        PlannedMariaDBAlter
+                            { plannedFinalOrder = finalOrder
+                            , plannedOriginalColumns = origLower
+                            }
+    where
+        origLower = Set.fromList (map lowerIdent initialOrder)
+        blockedDrop (AlterStepDrop col _)
+            | Set.member (lowerIdent col) origLower =
+                dropBlockedForPlan session catalog key relation col
+        blockedDrop _ = False
+        hasOverlappingRenames stps =
+            let pairs =
+                    [ (lowerIdent old, lowerIdent new)
+                    | s <- stps
+                    , (old, new) <- case s of
+                        AlterStepChange o n _ | lowerIdent o /= lowerIdent n -> [(o, n)]
+                        AlterStepRename o n | lowerIdent o /= lowerIdent n -> [(o, n)]
+                        _ -> []
+                    ]
+                srcs = Set.fromList (map fst pairs)
+                dsts = Set.fromList (map snd pairs)
+             in not (Set.disjoint srcs dsts)
+
+dropBlockedForPlan :: SessionState -> Catalog -> RelationKey -> RelationState -> Ident -> Bool
+dropBlockedForPlan session catalog key relation column =
+    let effects = dropColumnEffects session catalog key relation column
+        usedByExpression =
+            any
+                (any (Set.member column) . Map.delete column)
+                [relGeneratedInputs relation, relDefaultInputs relation]
+                || any (any ((== LocalColumn column) . snd)) (Map.delete column (relColumnReadEffects relation))
+        usedByCheck =
+            isJust (relCheckAlterPolicy relation)
+                && tableOwnedConstraintUsesColumn isCheckConstraint catalog key relation column
+        hasBlockingConstraint =
+            any
+                ( maybe
+                    False
+                    ( \st -> case constraintValue st of
+                        ForeignKeyConstraint {} -> True
+                        CheckConstraint {} -> True
+                        _ -> False
+                    )
+                    . (`Map.lookup` catalogConstraints catalog)
+                )
+                (dceSameTableConstraints effects)
+     in usedByExpression
+            || usedByCheck
+            || hasBlockingConstraint
+            || dceHasExternalDependents effects
+
+runMariaDBPhases :: [Ident] -> [AlterColumnStep] -> Either Text (Maybe [Ident])
+runMariaDBPhases initialOrder steps = do
+    let origLower = Set.fromList (map lowerIdent initialOrder)
+        initFields =
+            [ FieldEntry i (Just col) col False
+            | (i, col) <- zip [0 ..] initialOrder
+            ]
+        nextId0 = length initialOrder
+    -- Phase 1: DROP against original fields.
+    fields1 <- Foldable.foldlM applyDrop initFields steps
+    -- Phase 2a: CHANGE and RENAME name updates against surviving original fields.
+    mPhase2a <- Foldable.foldlM applyRenameUpdate (Just (fields1, Set.empty, [])) steps
+    case mPhase2a of
+        Nothing -> Right Nothing
+        Just (fields2a, changedIds, pendingMovesRev) -> do
+            -- Phase 2b: CHANGE placement moves in statement order.
+            mFields2b <- Foldable.foldlM applyChangeMove (Just fields2a) (reverse pendingMovesRev)
+            case mFields2b of
+                Nothing -> Right Nothing
+                Just fields2b -> do
+                    -- Phase 3: ADD and MODIFY in statement order.
+                    mFields3 <- Foldable.foldlM (applyAddOrModify origLower changedIds) (Just (fields2b, nextId0)) steps
+                    case mFields3 of
+                        Nothing -> Right Nothing
+                        Just (fields3, _)
+                            | null fields3 ->
+                                Left "ER1090: cannot delete all columns with ALTER TABLE"
+                            | hasDuplicateNames fields3 ->
+                                Left "ER1060: duplicate column name"
+                            | otherwise ->
+                                Right (Just (map feName fields3))
+    where
+        hasDuplicateNames fs =
+            let names = map (lowerIdent . feName) fs
+             in Set.size (Set.fromList names) /= length names
+        findByOrig target = Foldable.find ((== Just (lowerIdent target)) . fmap lowerIdent . feOrigName)
+        findByCurrent target = Foldable.find ((== lowerIdent target) . lowerIdent . feName)
+        findForModify target =
+            Foldable.find
+                ( \e ->
+                    fmap lowerIdent (feOrigName e) == Just (lowerIdent target)
+                        || (feAdded e && lowerIdent (feName e) == lowerIdent target)
+                )
+        removeById fid = filter ((/= fid) . feId)
+        insertAfterId fid entry anchor fields =
+            case break ((== fid) . feId) fields of
+                (_, []) -> Nothing
+                _ ->
+                    let rest = removeById fid fields
+                     in insertAfterAnchor entry anchor rest
+        insertAfterAnchor entry anchor fields =
+            case break ((== lowerIdent anchor) . lowerIdent . feName) fields of
+                (_, []) -> Nothing
+                (before, matched : after) -> Just (before ++ [matched, entry] ++ after)
+        updateEntryName fid newName =
+            map (\e -> if feId e == fid then e {feName = newName} else e)
+        applyDrop fields (AlterStepDrop col ifExists) =
+            case findByOrig col fields of
+                Nothing
+                    | ifExists -> Right fields
+                    | otherwise -> Left ("ER1091: cannot drop column '" <> identText col <> "'")
+                Just entry -> Right (removeById (feId entry) fields)
+        applyDrop fields _ = Right fields
+        applyRenameUpdate Nothing _ = Right Nothing
+        applyRenameUpdate (Just (fields, changedIds, moves)) step = case step of
+            AlterStepChange oldName newName mPos ->
+                case findByOrig oldName fields of
+                    Nothing -> Left ("ER1054: unknown column '" <> identText oldName <> "'")
+                    Just entry
+                        | Set.member (feId entry) changedIds -> Right Nothing
+                        | otherwise ->
+                            let fields' = updateEntryName (feId entry) newName fields
+                                moves' = case mPos of
+                                    Just pos -> (feId entry, oldName, newName, pos) : moves
+                                    Nothing -> moves
+                             in Right (Just (fields', Set.insert (feId entry) changedIds, moves'))
+            AlterStepRename oldName newName ->
+                case findByOrig oldName fields of
+                    Nothing -> Left ("ER1054: unknown column '" <> identText oldName <> "'")
+                    Just entry
+                        | Set.member (feId entry) changedIds -> Right Nothing
+                        | otherwise ->
+                            Right
+                                (Just (updateEntryName (feId entry) newName fields, Set.insert (feId entry) changedIds, moves))
+            _ -> Right (Just (fields, changedIds, moves))
+        applyChangeMove Nothing _ = Right Nothing
+        applyChangeMove (Just fields) (fid, oldName, newName, pos) =
+            case Foldable.find ((== fid) . feId) fields of
+                Nothing -> Left ("ER1054: unknown column '" <> identText oldName <> "'")
+                Just entry -> case pos of
+                    ColumnFirst -> Right (Just (entry : removeById fid fields))
+                    ColumnAfter anchor
+                        | lowerIdent anchor == lowerIdent oldName || lowerIdent anchor == lowerIdent newName ->
+                            Left ("ER1054: column '" <> identText oldName <> "' cannot be positioned after itself")
+                        | otherwise ->
+                            case insertAfterId fid entry anchor fields of
+                                Just fields' -> Right (Just fields')
+                                Nothing
+                                    -- Cross-rename CHANGE anchor (old vs new name) is left conservative.
+                                    | any
+                                        ( \e ->
+                                            feId e /= fid
+                                                && fmap lowerIdent (feOrigName e) == Just (lowerIdent anchor)
+                                                && lowerIdent (feName e) /= lowerIdent anchor
+                                        )
+                                        fields ->
+                                        Right Nothing
+                                    | otherwise ->
+                                        Left ("ER1054: unknown column '" <> identText anchor <> "' in position clause")
+        applyAddOrModify _ _ Nothing _ = Right Nothing
+        applyAddOrModify origLower changedIds (Just (fields, nextId)) step = case step of
+            AlterStepAdd name mPos ifNotExists
+                | ifNotExists && Set.member (lowerIdent name) origLower ->
+                    Right (Just (fields, nextId))
+                | isJust (findByCurrent name fields) ->
+                    Left ("ER1060: duplicate column name '" <> identText name <> "'")
+                | otherwise ->
+                    let entry = FieldEntry nextId Nothing name True
+                     in case mPos of
+                            Nothing -> Right (Just (fields ++ [entry], nextId + 1))
+                            Just ColumnFirst -> Right (Just (entry : fields, nextId + 1))
+                            Just (ColumnAfter anchor)
+                                | lowerIdent anchor == lowerIdent name ->
+                                    Left ("ER1054: column '" <> identText name <> "' cannot be positioned after itself")
+                                | Just fields' <- insertAfterAnchor entry anchor fields ->
+                                    Right (Just (fields', nextId + 1))
+                                | otherwise ->
+                                    Left ("ER1054: unknown column '" <> identText anchor <> "' in position clause")
+            AlterStepModify name mPos ->
+                case findForModify name fields of
+                    Nothing -> Left ("ER1054: unknown column '" <> identText name <> "'")
+                    Just entry
+                        | not (feAdded entry) && Set.member (feId entry) changedIds ->
+                            Right Nothing
+                        | otherwise -> case mPos of
+                            Nothing -> Right (Just (fields, nextId))
+                            Just ColumnFirst -> Right (Just (entry : removeById (feId entry) fields, nextId))
+                            Just (ColumnAfter anchor)
+                                | lowerIdent anchor == lowerIdent name
+                                    || lowerIdent anchor == lowerIdent (feName entry) ->
+                                    Left ("ER1054: column '" <> identText name <> "' cannot be positioned after itself")
+                                | Just fields' <- insertAfterId (feId entry) entry anchor fields ->
+                                    Right (Just (fields', nextId))
+                                | otherwise ->
+                                    Left ("ER1054: unknown column '" <> identText anchor <> "' in position clause")
+            _ -> Right (Just (fields, nextId))
+
+-- | Apply a subset of changes from a planned @ALTER TABLE@ statement in phase order.
+applyPlannedAlterChanges :: ScanState -> StatementId -> AlterTable -> [AlterChange] -> State Eval ()
+applyPlannedAlterChanges _ _ _ [] = pure ()
+applyPlannedAlterChanges _ sid alter changes = do
+    eval <- get
+    let session = evalSession eval
+        catalog = evalCatalog eval
+        introducedForeignKeys = concatMap introducedForeignKeysOf changes
+        foreignKeyDeps child =
+            Set.unions
+                [ relationReadDeps
+                    session
+                    catalog
+                    parentKey
+                    (if foreignKeyNotValid foreignKey then ReadSchema else ReadData)
+                    []
+                    False
+                | foreignKey <- introducedForeignKeys
+                , parentKey <- foreignKeyParentKeys session catalog child foreignKey
+                ]
+    case resolveRelationKeys session catalog (alterTableTarget alter) of
+        [key] -> do
+            modify' (addDeps (relationTargetDeps session catalog key (alterTableTarget alter)))
+            alterRelationKey session sid (alterTableOnly alter) changes (foreignKeyDeps key) key
+            when (any isCascade changes) do
+                modify' (recordDroppedForeignKeys sid catalog)
+                modify' (recordDroppedViewBindings sid catalog)
+        _ -> pure ()
+    where
+        isCascade (DropColumn dropRequest) = columnDropMode dropRequest == DropCascade
+        isCascade (DropConstraint _ mode _) = mode == DropCascade
+        isCascade _ = False
+
+-- | Install the planned column order on a proven MariaDB plain table.
+setPlannedColumnOrder :: SessionState -> AlterTable -> [Ident] -> State Eval ()
+setPlannedColumnOrder session alter finalOrder =
+    modify' $ \current ->
+        case resolveRelationKeys session (evalCatalog current) (alterTableTarget alter) of
+            [key] ->
+                current
+                    { evalCatalog =
+                        modifyRelation
+                            key
+                            (\rel -> rel {relColumnShape = declaredShape finalOrder})
+                            (evalCatalog current)
+                    }
+            _ -> current
 
 -- | Apply ALTER TABLE changes to each unambiguous target and record dependencies.
 processAlterTable :: ScanState -> StatementId -> AlterTable -> State Eval ()

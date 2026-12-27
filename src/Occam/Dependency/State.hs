@@ -163,6 +163,7 @@ import Occam.Core.Schema (
     ReadMode,
  )
 import Occam.Core.Semantics (
+    AlterColumnPhasePolicy,
     BarrierReason (..),
     BarrierScope (..),
     DefaultRelationSchema (DuckDBMain),
@@ -219,6 +220,7 @@ data SessionState = SessionState
     , sessPermViewIgnoresTemp :: !Bool
     , sessViewSourceBinding :: !ViewSourceBinding
     , sessForeignKeyActionsFireTriggers :: !Bool
+    , sessAlterColumnPhases :: !AlterColumnPhasePolicy
     , sessAttachedSchemas :: ![Ident]
     -- ^ SQLite attached database names in attachment order (after temp and main).
     , sessDuckPrepared :: !(Map Ident (EventHistory SemanticFacts))
@@ -267,6 +269,7 @@ sessionFromInit SessionInit {..} =
         , sessPermViewIgnoresTemp = sessionPermViewIgnoresTemp
         , sessViewSourceBinding = sessionViewSourceBinding
         , sessForeignKeyActionsFireTriggers = sessionForeignKeyActionsFireTriggers
+        , sessAlterColumnPhases = sessionAlterColumnPhases
         , sessAttachedSchemas = []
         , sessDuckPrepared = Map.empty
         , sessDuckCatalogChoice = Nothing

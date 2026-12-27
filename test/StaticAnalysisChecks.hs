@@ -4429,4 +4429,249 @@ tests =
                 "ALTER TABLE IF EXISTS catches dropped column on existing table (#3)"
                 [3]
                 (map (locStatement . findingLocation) altIfERefs)
+        , testCase
+            "MySQL-family ALTER TABLE column-position anchor rejection and MariaDB 13.1.2 phases (#712)"
+            $ do
+                let check dialect rows expectedRejected expectedDropped = do
+                        let sql = BSC.unlines rows
+                        parsed <- parseOrFail dialect sql
+                        let units = parsedUnits parsed
+                            session = parsedInitialSession parsed
+                            (graph, barriers, details) = analyzeStatementsForLintDetailed session units
+                            report = analyzeStaticRisksDetailed dialect session sql units graph details
+                            rejected =
+                                [ unStatementId sid
+                                | (sid, bs) <- Map.toList barriers
+                                , any ((== MySQLFamilyRejectedAlterBarrier) . barrierReason) bs
+                                ]
+                            dropped =
+                                [ locStatement (findingLocation finding)
+                                | finding <- lintFindings report
+                                , findingCode finding == "dropped-object-reference"
+                                ]
+                            label = show dialect <> ": " <> BSC.unpack sql
+                        assertEqual label (replicate (length rows) Nothing) (map unitParseError units)
+                        assertEqual (label <> " rejected") expectedRejected rejected
+                        assertEqual (label <> " dropped-refs") expectedDropped dropped
+                    tbl2 = "CREATE TABLE t(a INT,b INT);"
+                    tbl3 = "CREATE TABLE t(a INT,b INT,x INT);"
+                -- Issue repro: CHANGE after dropped anchor fails atomically; SELECT a remains valid.
+                forM_ [MariaDB, MySQL] $ \dialect -> do
+                    check
+                        dialect
+                        [ tbl3
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "ALTER TABLE t CHANGE COLUMN a c BIGINT AFTER b;"
+                        , "SELECT a FROM t;"
+                        ]
+                        [3]
+                        [3]
+                    check
+                        dialect
+                        [ tbl3
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "ALTER TABLE t ADD COLUMN c INT AFTER b;"
+                        , "SELECT c FROM t;"
+                        ]
+                        [3]
+                        [3]
+                    check
+                        dialect
+                        [ tbl3
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "ALTER TABLE t MODIFY COLUMN a BIGINT AFTER b;"
+                        , "SELECT a FROM t;"
+                        ]
+                        [3]
+                        [3]
+                    -- Failed ADD b AFTER x (both dropped) preserves b's removed state.
+                    check
+                        dialect
+                        [ tbl3
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "ALTER TABLE t DROP COLUMN x;"
+                        , "ALTER TABLE t ADD COLUMN b INT AFTER x;"
+                        , "SELECT b FROM t;"
+                        ]
+                        [4]
+                        [4, 5]
+                -- MariaDB 13.1.2 phase matrix (verified against sql_table.cc#L8648-L9153 in #712).
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT AFTER d, ADD COLUMN d INT;", "SELECT c FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN d INT, ADD COLUMN c INT AFTER d;", "SELECT d, c FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t DROP COLUMN b, ADD COLUMN c INT AFTER b;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT AFTER b, DROP COLUMN b;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT, ADD COLUMN c INT AFTER d;", "SELECT d, c FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT AFTER d, CHANGE COLUMN b d INT;", "SELECT d, c FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT, MODIFY COLUMN d INT FIRST;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t RENAME COLUMN b TO d, ADD COLUMN c INT AFTER d;", "SELECT d, c FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [ tbl2
+                    , "ALTER TABLE t ADD COLUMN IF NOT EXISTS a INT AFTER missing, ADD COLUMN c INT;"
+                    , "SELECT a, b, c FROM t;"
+                    ]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t DROP COLUMN b, ADD COLUMN IF NOT EXISTS b INT;", "SELECT b FROM t;"]
+                    []
+                    [3]
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT, ADD COLUMN IF NOT EXISTS b INT;", "SELECT b FROM t;"]
+                    []
+                    [3]
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT, DROP COLUMN c;", "SELECT a, b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t DROP COLUMN b, ADD COLUMN b INT;", "SELECT b FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN b INT, DROP COLUMN b;", "SELECT b FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT, ADD COLUMN b INT;", "SELECT b, d FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN b INT, CHANGE COLUMN b d INT;", "SELECT b, d FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t DROP COLUMN b, MODIFY COLUMN b INT;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t MODIFY COLUMN b INT, DROP COLUMN b;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT, MODIFY COLUMN c BIGINT;", "SELECT c FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT, CHANGE COLUMN c d INT;", "SELECT a, b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t RENAME COLUMN b TO d, CHANGE COLUMN d e INT;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT AFTER b;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT AFTER d;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                -- Pre-ALTER implicit commit remains separate from atomic catalog rejection.
+                let txSQL =
+                        BSC.unlines
+                            [ tbl3
+                            , "ALTER TABLE t DROP COLUMN b;"
+                            , "BEGIN;"
+                            , "ALTER TABLE t CHANGE COLUMN a c BIGINT AFTER b;"
+                            , "SELECT a FROM t;"
+                            ]
+                pTx <- parseOrFail MariaDB txSQL
+                let (txGraph, txBarriers, txDetails) =
+                        analyzeStatementsForLintDetailed (parsedInitialSession pTx) (parsedUnits pTx)
+                    txReport =
+                        analyzeStaticRisksDetailed
+                            MariaDB
+                            (parsedInitialSession pTx)
+                            txSQL
+                            (parsedUnits pTx)
+                            txGraph
+                            txDetails
+                assertEqual
+                    "failed ALTER inside tx still records rejection barrier"
+                    [4]
+                    [ unStatementId sid
+                    | (sid, bs) <- Map.toList txBarriers
+                    , any ((== MySQLFamilyRejectedAlterBarrier) . barrierReason) bs
+                    ]
+                assertEqual
+                    "pre-ALTER implicit commit is still reported"
+                    [4]
+                    [ locStatement (findingLocation f)
+                    | f <- lintFindings txReport
+                    , findingCode f == "implicit-ddl-commit"
+                    ]
+                assertEqual
+                    "SELECT a stays clean after failed ALTER inside tx"
+                    [4]
+                    [ locStatement (findingLocation f)
+                    | f <- lintFindings txReport
+                    , findingCode f == "dropped-object-reference"
+                    ]
+                -- Conservative fallback on opaque LIKE and ALGORITHM=INPLACE; MySQL multi-action stays conservative.
+                check
+                    MariaDB
+                    [ "CREATE TABLE src(a INT);"
+                    , "CREATE TABLE t LIKE src;"
+                    , "ALTER TABLE t CHANGE COLUMN a c INT AFTER missing;"
+                    ]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN a c INT AFTER missing, ALGORITHM=INPLACE;"]
+                    []
+                    []
+                check
+                    MySQL
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT, MODIFY COLUMN d INT FIRST;"]
+                    []
+                    []
         ]

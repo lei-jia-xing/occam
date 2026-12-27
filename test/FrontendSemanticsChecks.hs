@@ -770,7 +770,7 @@ mysqlAndMariaDbTests =
             assertEqual "no barriers" [] (factBarriers facts)
             case factOps facts of
                 [ AlterTableOp
-                        (AlterTable _ Nothing _ _ [AlterColumn (Ident "a") _ [] False (ReplaceColumnDefinition def)])
+                        (AlterTable _ Nothing _ _ [AlterColumn (Ident "a") _ [] Nothing (ReplaceColumnDefinition def)] _)
                     ] ->
                         assertEqual "counter" AutoIncrementDefault (columnDefault def)
                 other -> assertFailure (show other)

@@ -268,9 +268,13 @@ alterRelationFacts ctx visitor stmt baseFacts = case relationRef ctx (locValue (
             (changes, ops, barriers) = Foldable.foldl' (stepAction table) ([], [], route) (AST.alterActions stmt)
             alterOp =
                 [ Core.AlterTableOp
-                    (Core.AlterTable table requiredKind (AST.alterOnly stmt) (AST.alterIfExists stmt) changes)
+                    (Core.AlterTable table requiredKind (AST.alterOnly stmt) (AST.alterIfExists stmt) changes columnPlan)
                 | not (null changes)
                 ]
+            columnPlan
+                | ctxDialect ctx `elem` [MySQL, MariaDB] =
+                    concatMap (alterColumnSteps ctx . locValue) (AST.alterActions stmt)
+                | otherwise = []
             hasMutation = any (isMutation . locValue) (AST.alterActions stmt)
             finalFacts
                 | hasMutation =
@@ -491,7 +495,8 @@ alterChange ::
 alterChange ctx visitor table actionSpan stmt action =
     case action of
         AST.AlterAddColumn ifNotExists cols position ->
-            let chs =
+            let mPos = coreColumnPosition ctx . locValue <$> position
+                chs =
                     [ let (col, cons) = columnDefinition ctx Nothing cdef
                           alias
                             | ifNotExists = Nothing
@@ -502,6 +507,7 @@ alterChange ctx visitor table actionSpan stmt action =
                                 , Core.columnAdditionConstraints = cons
                                 , Core.columnAdditionAlias = alias
                                 , Core.columnAdditionIfNotExists = ifNotExists
+                                , Core.columnAdditionPosition = mPos
                                 , Core.columnAdditionDuckSkipCheck =
                                     if ifNotExists && isNothing position then duckColumnAddTypeCheck ctx cdef else Nothing
                                 }
@@ -607,7 +613,7 @@ alterChange ctx visitor table actionSpan stmt action =
                 opDetail =
                     let sliced = T.strip (TE.decodeUtf8 (unsafeSliceSource ctx (ByteSpan (spanEnd colSp) (spanEnd actionSpan))))
                      in if T.null sliced then detail else sliced
-             in ([Core.AlterColumn col opDetail refs False effect], typeOps, [])
+             in ([Core.AlterColumn col opDetail refs Nothing effect], typeOps, [])
         AST.AlterChangeColumn (L _ oldPart) (L _ cdef) mPos ->
             let oldName = canonicalIdent ctx IdentColumn oldPart
                 newName = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
@@ -860,6 +866,47 @@ partitionBoundTypeOps ctx = \case
     AST.PartitionBoundFromTo es1 es2 -> concatMap (exprTypeNames ctx . locValue) (es1 ++ es2)
     AST.PartitionBoundWith kvs -> concatMap (exprTypeNames ctx . locValue . snd) kvs
 
+coreColumnPosition :: AnalysisContext -> AST.ColumnPosition -> Core.ColumnPosition
+coreColumnPosition _ AST.ColumnPositionFirst = Core.ColumnFirst
+coreColumnPosition ctx (AST.ColumnPositionAfter (L _ part)) =
+    Core.ColumnAfter (canonicalIdent ctx IdentColumn part)
+
+alterColumnSteps :: AnalysisContext -> AST.AlterAction -> [Core.AlterColumnStep]
+alterColumnSteps ctx = \case
+    AST.AlterAddColumn ifNotExists cols mPos ->
+        let pos = coreColumnPosition ctx . locValue <$> mPos
+         in [ Core.AlterStepAdd
+                (canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef)))
+                pos
+                ifNotExists
+            | L _ cdef <- cols
+            ]
+    AST.AlterDropColumn ifExists (L _ part) _ ->
+        [Core.AlterStepDrop (canonicalIdent ctx IdentColumn part) ifExists]
+    AST.AlterModifyColumn cols mPos ->
+        let pos = coreColumnPosition ctx . locValue <$> mPos
+         in [ Core.AlterStepModify
+                (canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef)))
+                pos
+            | L _ cdef <- cols
+            ]
+    AST.AlterChangeColumn (L _ oldPart) (L _ cdef) mPos ->
+        let oldName = canonicalIdent ctx IdentColumn oldPart
+            newName = canonicalIdent ctx IdentColumn (locValue (AST.columnName cdef))
+            pos = coreColumnPosition ctx . locValue <$> mPos
+         in [Core.AlterStepChange oldName newName pos]
+    AST.AlterRenameColumn (L _ oldPart) (L _ newPart) ->
+        [ Core.AlterStepRename
+            (canonicalIdent ctx IdentColumn oldPart)
+            (canonicalIdent ctx IdentColumn newPart)
+        ]
+    AST.AlterAddConstraint {} -> []
+    AST.AlterAddNotValid {} -> []
+    AST.AlterAddIndex {} -> []
+    AST.AlterDropConstraint {} -> []
+    AST.AlterDropIndex {} -> []
+    _ -> [Core.AlterStepOther]
+
 changeModifyChange ::
     AnalysisContext ->
     Core.Ident ->
@@ -875,7 +922,7 @@ changeModifyChange ctx colName cdef mPos detail table =
                 colName
                 detail
                 refs
-                (isJust mPos)
+                (coreColumnPosition ctx . locValue <$> mPos)
                 (Core.ReplaceColumnDefinition ((fst (columnDefinition ctx Nothing cdef)) {Core.columnName = colName}))
         Nothing -> Core.OtherChange detail
 

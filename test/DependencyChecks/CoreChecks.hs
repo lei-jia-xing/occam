@@ -68,7 +68,8 @@ import Occam.Core (
     TxEffect (..),
     WriteKind (..),
  )
-import Occam.Dependency (DependencyGraph (..), analyzeStatements, buildGraph)
+import Occam.Dependency (DependencyGraph (..), analyzeStatements, buildGraph, planMySQLAlterColumns)
+import Occam.Facts (StatementFacts (factSemantics))
 import Occam.Parser (
     ParseOptions (..),
     ParsedSQL (..),
@@ -4358,7 +4359,7 @@ checks =
                     [SetColumnStatistics target]
                     [ effect
                     | AlterTableOp op <- opsFor (StatementId 3) graph
-                    , AlterColumn (Ident "k") _ [] False effect <- alterTableChanges op
+                    , AlterColumn (Ident "k") _ [] Nothing effect <- alterTableChanges op
                     ]
     , testCase "PostgreSQL invalid column statistics retain the failing ALTER" $ do
         forM_
@@ -4583,6 +4584,96 @@ checks =
                 , "SELECT next_not_cached_value FROM b.u;"
                 )
             ]
+    , testCase "MariaDB ALTER TABLE planner preserves exact column order across phase rules (#712)" $ do
+        let planSQL dialect initCols alterSQL = do
+                parsed <- parseSQL (defaultParseOptions dialect) alterSQL >>= either (assertFailure . show) pure
+                let alterOps =
+                        [ a
+                        | unit <- parsedUnits parsed
+                        , Just fs <- [unitFacts unit]
+                        , AlterTableOp a <- factOps (factSemantics fs)
+                        ]
+                case alterOps of
+                    [alter] -> pure (planMySQLAlterColumns (parsedInitialSession parsed) (map Ident initCols) alter)
+                    other -> assertFailure ("expected 1 AlterTableOp, got " <> show other)
+            expectOrder label initCols alterSQL expected = do
+                res <- planSQL MariaDB initCols alterSQL
+                assertEqual label (Right (Just (map Ident expected))) res
+            expectReject dialect label initCols alterSQL = do
+                res <- planSQL dialect initCols alterSQL
+                case res of
+                    Left _ -> pure ()
+                    other -> assertFailure (label <> ": expected rejection, got " <> show other)
+        expectOrder
+            "ADD d, ADD c AFTER d"
+            ["a", "b"]
+            "ALTER TABLE t ADD COLUMN d INT, ADD COLUMN c INT AFTER d;"
+            ["a", "b", "d", "c"]
+        expectOrder
+            "CHANGE b d, ADD c AFTER d"
+            ["a", "b"]
+            "ALTER TABLE t CHANGE COLUMN b d INT, ADD COLUMN c INT AFTER d;"
+            ["a", "d", "c"]
+        expectOrder
+            "ADD c AFTER d, CHANGE b d"
+            ["a", "b"]
+            "ALTER TABLE t ADD COLUMN c INT AFTER d, CHANGE COLUMN b d INT;"
+            ["a", "d", "c"]
+        expectOrder
+            "RENAME b d, ADD c AFTER d"
+            ["a", "b"]
+            "ALTER TABLE t RENAME COLUMN b TO d, ADD COLUMN c INT AFTER d;"
+            ["a", "d", "c"]
+        expectOrder
+            "ADD IF NOT EXISTS a AFTER missing, ADD c"
+            ["a", "b"]
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS a INT AFTER missing, ADD COLUMN c INT;"
+            ["a", "b", "c"]
+        expectOrder
+            "DROP b, ADD IF NOT EXISTS b"
+            ["a", "b"]
+            "ALTER TABLE t DROP COLUMN b, ADD COLUMN IF NOT EXISTS b INT;"
+            ["a"]
+        expectOrder
+            "CHANGE b d, ADD IF NOT EXISTS b"
+            ["a", "b"]
+            "ALTER TABLE t CHANGE COLUMN b d INT, ADD COLUMN IF NOT EXISTS b INT;"
+            ["a", "d"]
+        expectOrder
+            "two ADD FIRST place second first"
+            ["a", "b"]
+            "ALTER TABLE t ADD COLUMN c INT FIRST, ADD COLUMN d INT FIRST;"
+            ["d", "c", "a", "b"]
+        expectOrder
+            "mutual moves use stable field identity"
+            ["a", "b", "c"]
+            "ALTER TABLE t CHANGE COLUMN a a INT AFTER b, CHANGE COLUMN b b INT AFTER a;"
+            ["a", "b", "c"]
+        expectReject
+            MariaDB
+            "forward ADD anchor"
+            ["a", "b"]
+            "ALTER TABLE t ADD COLUMN c INT AFTER d, ADD COLUMN d INT;"
+        expectReject
+            MariaDB
+            "CHANGE after self (old)"
+            ["a", "b"]
+            "ALTER TABLE t CHANGE COLUMN b d INT AFTER b;"
+        expectReject
+            MariaDB
+            "CHANGE after self (new)"
+            ["a", "b"]
+            "ALTER TABLE t CHANGE COLUMN b d INT AFTER d;"
+        expectReject
+            MySQL
+            "MySQL single-action AFTER missing"
+            ["a", "x"]
+            "ALTER TABLE t CHANGE COLUMN a c BIGINT AFTER b;"
+        expectReject
+            MySQL
+            "MySQL single-action AFTER self"
+            ["a", "b"]
+            "ALTER TABLE t MODIFY COLUMN b INT AFTER b;"
     , testCase "SQLite ALTER TABLE RENAME TO rejects the resolved view, not an unbound namesake" $ do
         let check setup alter raises = do
                 let stmts = setup ++ [alter, "SELECT 42;"]
