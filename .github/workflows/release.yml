@@ -78,7 +78,7 @@ jobs:
       - name: Set up GHC and Cabal
         uses: haskell-actions/setup@v2
         with:
-          ghc-version: '9.10'
+          ghc-version: '9.12'
           cabal-version: 'latest'
 
       - name: Cache Cabal
@@ -88,10 +88,10 @@ jobs:
             ~/.cabal/packages
             ~/.cabal/store
             dist-newstyle
-          key: ${{ runner.os }}-cabal-release-${{ hashFiles('**/*.cabal', 'cabal.project') }}
+          key: ${{ runner.os }}-ghc-9.12-cabal-release-${{ hashFiles('**/*.cabal', 'cabal.project') }}
           restore-keys: |
-            ${{ runner.os }}-cabal-release-
-            ${{ runner.os }}-cabal-
+            ${{ runner.os }}-ghc-9.12-cabal-release-
+            ${{ runner.os }}-ghc-9.12-cabal-
 
       - name: Update Cabal package list
         run: cabal update

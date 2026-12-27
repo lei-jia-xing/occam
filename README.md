@@ -173,7 +173,7 @@ source recipe is no longer maintained.
 
 ### Cabal or Stack
 
-Occam uses GHC2024. Use GHC **9.10.1 or newer** (`base >= 4.20`) and
+Occam uses GHC2024. Use GHC **9.12.1 or newer** (`base >= 4.21`) and
 `cabal-install` **3.12.1.0 or newer** for the Cabal commands, or use the Stack
 resolver checked into the repository. Run from the cloned checkout:
 
