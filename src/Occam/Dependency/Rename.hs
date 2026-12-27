@@ -47,12 +47,14 @@ import Occam.Core.Semantics (
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
     TriggerBody (..),
+    TriggerColumnRef (..),
     TriggerEffect (..),
     TriggerEvent (..),
     ViewSourceBinding (KeepViewNames),
     dmlEventTarget,
     mapDmlTarget,
     mapTriggerBody,
+    mapTriggerColumnSource,
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Alter (renameTypeReferences)
@@ -83,6 +85,7 @@ import Occam.Dependency.Query (
     schemaPrefixDeps,
     sequenceAccessDeps,
     sqliteExactRelationSlotHasIndex,
+    sqliteTriggerColumnTarget,
     storedViewSourceKeys,
     viewSourcesBound,
  )
@@ -945,15 +948,17 @@ renameTriggerColumns ::
 renameTriggerColumns session catalog group rename state =
     renameTriggerReadsAndBody renameRead renameEvent id stateWithEvents
     where
-        stateWithEvents
-            | maybe False (`Set.member` group) (triggerStateTable state) =
-                state
-                    { triggerStateEvents = map renameHeader (triggerStateEvents state)
-                    , triggerStateOwnerColumnRefs =
-                        fmap (Set.map rename) (triggerStateOwnerColumnRefs state)
-                    }
-            | otherwise = state
-        renameHeader (TriggerUpdate columns) = TriggerUpdate (map rename columns)
+        stateWithEvents =
+            state
+                { triggerStateEvents = map renameHeader (triggerStateEvents state)
+                , triggerStateOwnerColumnRefs = Set.map renameRef <$> triggerStateOwnerColumnRefs state
+                }
+        renameRef ref@(TriggerColumnRef column source)
+            | maybe False (`Set.member` group) (sqliteTriggerColumnTarget session catalog state ref) =
+                TriggerColumnRef (rename column) source
+            | otherwise = ref
+        renameHeader (TriggerUpdate columns)
+            | maybe False (`Set.member` group) (triggerStateTable state) = TriggerUpdate (map rename columns)
         renameHeader other = other
         resolvesToKey reference = case resolveRelationKeys session catalog reference of
             [key] -> Set.member key group
@@ -987,7 +992,15 @@ renameTriggerRelations session resolutionCatalog oldKey newKey state
     , TriggerInline effects <- triggerStateBody state
     , any shadowedTarget effects =
         state {triggerStateBody = TriggerOpaque}
-    | otherwise = renameTriggerReadsAndBody renameRead (mapDmlTarget renameTarget) renameTarget state
+    | otherwise =
+        renameTriggerReadsAndBody
+            renameRead
+            (mapDmlTarget renameTarget)
+            renameTarget
+            state
+                { triggerStateOwnerColumnRefs =
+                    Set.map (mapTriggerColumnSource renameTarget) <$> triggerStateOwnerColumnRefs state
+                }
     where
         sqlite = sessDefaultRelationSchema session == Just SQLiteMain
         resolvesToOld ref = resolveRelationKeys session resolutionCatalog ref == [oldKey]

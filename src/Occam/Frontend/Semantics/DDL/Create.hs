@@ -127,8 +127,16 @@ import Occam.Frontend.Semantics.Query.Columns (
     materializedOutputPeerFeatures,
     queryInsertProjection,
  )
-import Occam.Frontend.Semantics.Query.Relations (relationVisible)
-import Occam.Frontend.Semantics.Query.Types (RelationUse (relFactor, relScope))
+import Occam.Frontend.Semantics.Query.Relations (
+    relationQualifierMatches,
+    relationVisible,
+    resolveAlias,
+    visitorRelations,
+ )
+import Occam.Frontend.Semantics.Query.Types (
+    AliasTarget (AliasLocal),
+    RelationUse (relFactor, relScope),
+ )
 import Occam.Frontend.Semantics.Sequence (
     SequenceEffect (SeqMariaNext, SeqWrite),
     SequenceState (..),
@@ -1430,22 +1438,31 @@ triggerDefinition analyzeStmt ctx createStmt tr = do
             | ctxDialect ctx == MySQL = Core.SkipTriggerOnSameTable
             | otherwise = Core.SkipNamedTrigger
 
-{- | SQLite OLD/NEW references are owner-row reads. Ordinary relation reads
-are tracked by the trigger validation visitor, not guessed from identifier
-tokens. An unbound expression with no visible source is uncertain.
+{- | SQLite resolves OLD/NEW against visible query sources before the
+trigger row. A physical source needs a catalog check at ALTER time.
+An unbound expression with no visible source is uncertain.
 -}
-sqliteTriggerOwnerRefs :: AnalysisContext -> [AST.Statement] -> Maybe (Set.Set Core.Ident)
+sqliteTriggerOwnerRefs ::
+    AnalysisContext -> [AST.Statement] -> Maybe (Set.Set Core.TriggerColumnRef)
 sqliteTriggerOwnerRefs ctx statements
     | ctxDialect ctx /= SQLite = Nothing
     | otherwise = Set.unions <$> traverse collect statements
     where
         collect stmt =
-            let visitor = runAnalysisVisitor ctx True [] [] Nothing stmt
+            let visitor = runAnalysisVisitor ctx {ctxSqliteValidationReads = True} True [] [] Nothing stmt
                 -- A bare TRUE/FALSE can fall back to a literal without a source;
                 -- retain any identical quoted occurrence as a separate read.
                 columns = vsColumns visitor \\ vsSqliteBooleanColumns visitor
                 relations = vsRelations visitor
                 aliases = vsAliases visitor
+                physical = visitorRelations visitor []
+                alternative qualifier scope =
+                    case [ref | (ref, use) <- physical, relationQualifierMatches ref use [qualifier] scope aliases] of
+                        [ref] -> Just ref
+                        _ -> Nothing
+                derived qualifier scope column = case resolveAlias qualifier scope aliases of
+                    Just (_, AliasLocal outputs) -> column `elem` outputs
+                    _ -> False
                 visible scope = any (\u -> relationVisible (relScope u) (relFactor u) scope aliases) relations
                 unknown =
                     any
@@ -1459,9 +1476,11 @@ sqliteTriggerOwnerRefs ctx statements
                     else
                         Just $
                             Set.fromList
-                                [ Core.Ident column
-                                | ([qualifier, column], _) <- columns
+                                [ Core.TriggerColumnRef column (alternative qualifier scope)
+                                | ([qualifier, name], scope) <- columns
                                 , qualifier `elem` ["old", "new"]
+                                , let column = Core.Ident name
+                                , not (derived qualifier scope column)
                                 ]
 
 triggerTiming :: AST.CreateTrigger -> Core.TriggerTiming
@@ -1545,7 +1564,7 @@ triggerBody ::
     (AnalysisContext -> AST.Statement -> Core.SemanticFacts) ->
     AnalysisContext ->
     AST.CreateTrigger ->
-    (Core.TriggerBody, Maybe (Set.Set Core.Ident))
+    (Core.TriggerBody, Maybe (Set.Set Core.TriggerColumnRef))
 triggerBody _ _ tr
     | hasTriggerOrder tr =
         -- The body boundary is known; the evaluation order relative to other

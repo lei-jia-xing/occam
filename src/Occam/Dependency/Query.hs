@@ -63,6 +63,7 @@ module Occam.Dependency.Query (
     domainStateAllDeps,
     relationTriggerDeps,
     sqliteTriggerValidationSources,
+    sqliteTriggerColumnTarget,
     sqliteTriggerColumnValidationDeps,
     sqliteValidationDepsAfterReleases,
     sqliteDropColumnDanglingViewDeps,
@@ -141,6 +142,7 @@ import Occam.Core.Semantics (
     SqliteHeaderDatabase (..),
     SqliteHeaderField,
     TriggerBody (TriggerInline),
+    TriggerColumnRef (..),
     TriggerEffect (TriggerRead),
     ViewSourceBinding (BindViewRelations),
     sqliteHeaderField,
@@ -221,6 +223,7 @@ import Occam.Dependency.State (
     recordOwnedRelease,
     recordRelationNameEvent,
     relColumns,
+    sqliteDeclaredColumns,
  )
 import Occam.Dependency.State.Catalog (
     definitionStateDeps,
@@ -1247,6 +1250,22 @@ triggerStateDeps trigger =
     triggerRewrites trigger
         `Set.union` triggerOrigins trigger
 
+{- | Resolve again after schema changes. A visible alias alone cannot
+displace OLD/NEW when its source lacks the requested column.
+-}
+sqliteTriggerColumnTarget ::
+    SessionState -> Catalog -> TriggerState -> TriggerColumnRef -> Maybe RelationKey
+sqliteTriggerColumnTarget session catalog trigger (TriggerColumnRef column source)
+    | Just ref <- source
+    , [key] <- resolveRelationKeys session catalog ref
+    , Just relation <- lookupRelation catalog key
+    , relDefinition relation > catalogOpaqueDdlHorizon catalog
+    , not (relSqliteUnverifiedAlter relation)
+    , Just columns <- sqliteDeclaredColumns relation
+    , Set.member column columns =
+        Just key
+    | otherwise = triggerStateTable trigger
+
 {- | Sources that SQLite validates when altering a table. A DML target
 list is not a read, and a star names no particular source column.
 -}
@@ -1265,13 +1284,23 @@ sqliteTriggerColumnValidationDeps ::
     SessionState -> Catalog -> RelationKey -> Set Ident -> Set StatementId
 sqliteTriggerColumnValidationDeps session catalog target columns
     | sessDefaultRelationSchema session /= Just SQLiteMain || Set.null columns = Set.empty
-    | otherwise =
-        Set.unions
-            [ triggerStateDeps trigger
-            | trigger <- Map.elems (catalogTriggers catalog)
-            , Just inputs <- [Map.lookup target (sqliteTriggerValidationSources session catalog trigger)]
-            , not (Set.disjoint columns inputs)
-            ]
+    | otherwise = foldMap validationDeps (catalogTriggers catalog)
+    where
+        validationDeps trigger =
+            let direct = Map.findWithDefault Set.empty target (sqliteTriggerValidationSources session catalog trigger)
+                -- The declaration that masks an owner column can have
+                -- been added after CREATE TRIGGER.
+                alternatives =
+                    [ relationDefinitionDeps catalog key
+                    | triggerStateTable trigger == Just target
+                    , Just refs <- [triggerStateOwnerColumnRefs trigger]
+                    , TriggerColumnRef column (Just source) <- Set.toList refs
+                    , Set.member column columns
+                    , key <- resolveRelationKeys session catalog source
+                    ]
+             in if Set.disjoint columns direct && null alternatives
+                    then Set.empty
+                    else Set.unions (triggerStateDeps trigger : alternatives)
 
 -- | Partition and inheritance children of a parent relation.
 childrenOf :: SessionState -> Catalog -> RelationKey -> [RelationKey]

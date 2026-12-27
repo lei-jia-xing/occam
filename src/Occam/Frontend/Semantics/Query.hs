@@ -1731,13 +1731,25 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
         AST.TableSourceSubquery (L _ q) -> do
             scopeIdx <- currentAliasScope
             aliases <- gets vsAliases
-            let aliasLimit = maybe 0 (length . asAliases) (Seq.lookup scopeIdx aliases)
+            let aliasLimit
+                    | ctxDialect ctx == SQLite = 0
+                    | otherwise = maybe 0 (length . asAliases) (Seq.lookup scopeIdx aliases)
                 -- DuckDB permits correlation to preceding FROM items without LATERAL.
                 factorLimit = if lateral || ctxDialect ctx == DuckDB then factorIdx else 0
                 bodySpan = locSpan (AST.queryBody q)
+                -- An implicit result name can change when SQLite rewrites
+                -- the input column of a stored query during a rename.
+                outputs
+                    | ctxSqliteValidationReads ctx
+                    , AST.QueryBodySelect sc <- locValue (AST.queryBody q) =
+                        [ canonicalIdent ctx IdentColumn (locValue (AST.aliasName name))
+                        | L _ item <- AST.selectItems sc
+                        , Just (L _ name) <- [AST.selectItemAlias item]
+                        ]
+                    | otherwise = []
             modify' (\s -> s {vsPendingDerivedLimits = Just (bodySpan, aliasLimit, factorLimit)})
             markUnnamedOpaque
-            recordAliasOpt mAlias Nothing
+            forM_ mAlias (\(L _ alias) -> recordAliasTarget alias (AliasLocal outputs))
             visitQuery q
             modify' (\s -> s {vsPendingDerivedLimits = Nothing})
         AST.TableSourceValues rows -> do
@@ -1748,7 +1760,7 @@ visitTableSource lateral factorIdx onlyFlag mAlias (L srcSpan src) = do
             let target =
                     if ordinaryJoinDialect (ctxDialect ctx)
                         then AliasGroup srcSpan
-                        else AliasOpaque
+                        else AliasLocal []
             forM_ mAlias (\(L _ alias) -> recordAliasTarget alias target)
             visitFromClause fc
 

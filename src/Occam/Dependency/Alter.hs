@@ -72,6 +72,7 @@ import Occam.Core.Semantics (
     BarrierScope (GlobalScope, SessionStateScope),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
     ScopedBarrier (..),
+    TriggerColumnRef (..),
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (domainTouchKeys, relationTouchKeys, statsTouchKeys, typeTouchKeys)
@@ -131,6 +132,7 @@ import Occam.Dependency.Query (
     schemaPrefixDeps,
     sqliteDropColumnDanglingViewDeps,
     sqliteExactRelationSlotHasIndex,
+    sqliteTriggerColumnTarget,
     sqliteTriggerColumnValidationDeps,
     sqliteTriggerValidationSources,
     sqliteValidationDepsAfterReleases,
@@ -1491,6 +1493,11 @@ applyDropColumn session sid key (catalog, relation) column cascade =
                             key
                         )
                     )
+        -- If a local binding disappeared and even the row image lacks the
+        -- name, the stored query cannot validate either.
+        readsOwnerColumn tr ref@(TriggerColumnRef name source) =
+            (name == column || (isJust source && not (hasDeclaredColumn relation name)))
+                && sqliteTriggerColumnTarget session catalog tr ref == Just key
         -- SQLite rejects DROP COLUMN on PRIMARY KEY, UNIQUE, indexed,
         -- table-level FOREIGN KEY, CHECK, or trigger-referenced columns.
         sqliteDropBlocked =
@@ -1505,7 +1512,7 @@ applyDropColumn session sid key (catalog, relation) column cascade =
                         || any
                             ( \tr ->
                                 triggerStateTable tr == Just key
-                                    && maybe True (Set.member column) (triggerStateOwnerColumnRefs tr)
+                                    && maybe True (any (readsOwnerColumn tr)) (triggerStateOwnerColumnRefs tr)
                             )
                             (Map.elems (catalogTriggers catalog))
                         || any

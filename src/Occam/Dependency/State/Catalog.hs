@@ -135,6 +135,7 @@ import Occam.Core.Semantics (
     SqliteHeaderDatabase,
     SqliteHeaderField,
     TriggerBody,
+    TriggerColumnRef,
     TriggerEvent,
     TriggerTiming,
  )
@@ -527,7 +528,7 @@ data TriggerState = TriggerState
     , triggerViewSourceReleases :: !(Set StatementId)
     -- ^ Releases of SQLite views bound by this trigger's stored reads.
     , triggerRestoredBy :: !(Maybe StatementId)
-    , triggerStateOwnerColumnRefs :: !(Maybe (Set Ident))
+    , triggerStateOwnerColumnRefs :: !(Maybe (Set TriggerColumnRef))
     }
     deriving (Eq, Show)
 
