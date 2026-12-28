@@ -1504,6 +1504,61 @@ tests =
                 ]
                 9
                 [1 .. 9]
+            checkExact
+                "named direct key backing slots move with the explicit sequence"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "CREATE TABLE source.t(id INT, n INT, CONSTRAINT pk PRIMARY KEY(id), CONSTRAINT uq UNIQUE(n));"
+                , "CREATE INDEX ix ON source.t(n);"
+                , "CREATE SEQUENCE source.seq START 10 OWNED BY source.t.id;"
+                , "CREATE TABLE noise(x INT);"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                , "SELECT pg_catalog.nextval('destination.seq') AS result;"
+                ]
+                8
+                [1, 2, 3, 4, 5, 7, 8]
+            checkExact
+                "a moved key's old slot can be reused"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "CREATE TABLE source.t(id INT, CONSTRAINT pk PRIMARY KEY(id));"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                , "CREATE TABLE source.pk(n INT);"
+                , "INSERT INTO source.pk VALUES(42);"
+                , "SELECT n FROM source.pk;"
+                ]
+                7
+                [1 .. 7]
+            checkExact
+                "dropping a moved named key releases its backing slot"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "CREATE TABLE source.t(id INT, CONSTRAINT pk PRIMARY KEY(id));"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                , "ALTER TABLE destination.t DROP CONSTRAINT pk;"
+                , "CREATE INDEX pk ON destination.t(id);"
+                ]
+                6
+                [1 .. 6]
+            checkFenced
+                "a directly named destination key reserves its implicit backing slot"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "CREATE TABLE source.t(id INT, CONSTRAINT pk PRIMARY KEY(id));"
+                , "CREATE TABLE destination.other(id INT, CONSTRAINT pk PRIMARY KEY(id));"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                ]
+                5
+            checkFenced
+                "USING INDEX name does not prove attachment identity"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "CREATE TABLE source.t(id INT);"
+                , "CREATE UNIQUE INDEX ix ON source.t(id);"
+                , "ALTER TABLE source.t ADD CONSTRAINT uq UNIQUE USING INDEX ix;"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                ]
+                6
             checkFenced
                 "unresolved implicit ownership fences a schema move"
                 [ "CREATE SCHEMA source;"

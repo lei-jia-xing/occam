@@ -56,6 +56,7 @@ module Occam.Dependency.State (
     SequenceState (..),
     -- | State for a relation-owned constraint and its normalized definition.
     ConstraintState (..),
+    PgConstraintBacking (..),
     -- | Definition and last-rollback markers for a type or schema.
     DefinitionState (..),
     TypeState (..),

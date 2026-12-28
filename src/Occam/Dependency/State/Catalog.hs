@@ -58,6 +58,7 @@ module Occam.Dependency.State.Catalog (
     TriggerState (..),
     SequenceState (..),
     ConstraintState (..),
+    PgConstraintBacking (..),
     DefinitionState (..),
     definitionOrigins,
     indexOrigins,
@@ -557,10 +558,16 @@ data SequenceState = SequenceState
     }
     deriving (Eq, Show, Generic)
 
+-- A direct explicitly named PostgreSQL key has a stable backing slot.
+-- USING INDEX and generated names do not yet establish that identity.
+data PgConstraintBacking = NoPgIndexBacking | NamedPgIndexBacking | UnprovenPgIndexBacking
+    deriving (Eq, Show)
+
 data ConstraintState = ConstraintState
     { constraintStateTable :: !RelationKey
     , constraintDefinition :: !(Maybe StatementId)
     , constraintValue :: !Constraint
+    , constraintPgBacking :: !PgConstraintBacking
     , constraintRestoredBy :: !(Maybe StatementId)
     }
     deriving (Eq, Show)

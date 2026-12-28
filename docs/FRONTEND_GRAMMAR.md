@@ -618,9 +618,10 @@ are not silently re-emitted as opaque bodies unless listed as opaque.
     `CREATE [TEMP|TEMPORARY|UNLOGGED]` is validated per object type and dialect, and
     PostgreSQL `ALTER TABLE RENAME` and `SET SCHEMA` are rejected when combined
     with other actions. Schema relocation models explicitly resolved ordinary
-    permanent tables with explicitly named standalone indexes and column-owned
-    sequences; implicit constraint/counter names, uncertain owners and name
-    conflicts remain conservatively fenced.
+    permanent tables with explicitly named standalone indexes, directly named
+    PRIMARY KEY/UNIQUE backing indexes, and column-owned sequences. Generated
+    names, unproven USING INDEX attachments, uncertain owners and name conflicts
+    remain conservatively fenced.
   - Dialect-gated structures: multi-name `DROP TABLE` (`dropMultiTarget = Unsupported` on
     SQLite/DuckDB), SQLite `REFERENCES schema.t` (`tblForeignKeyAllowSchemaQual = Unsupported`),
     SQLite `CREATE TABLE (cols) AS SELECT` (`tblCtasColumnList = Unsupported`), transaction

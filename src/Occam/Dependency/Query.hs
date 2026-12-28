@@ -95,6 +95,7 @@ module Occam.Dependency.Query (
     recordForeignKeyRemovals,
     hasUnresolvedForeignKeyDefinition,
     constraintNameIdent,
+    namedPgBackingIndex,
     installConstraints,
     resolveUsingIndex,
     namespaceDeps,
@@ -196,6 +197,7 @@ import Occam.Dependency.State (
     IndexKey (..),
     IndexState (..),
     OwnedKey (..),
+    PgConstraintBacking (..),
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
@@ -392,28 +394,40 @@ releaseGeneratedObjects ::
 releaseGeneratedObjects session sid key before after
     | Just PostgreSQLPublic <- sessDefaultRelationSchema session
     , Just old <- lookupRelation before key
-    , Just generation <- relDefinition old
-    , Set.member generation (catalogCopiedDeps before) =
+    , Just generation <- relDefinition old =
         let current = lookupRelation after key
             removed :: (Ord a) => (RelationState -> Set a) -> Set a
             removed field = field old `Set.difference` maybe Set.empty field current
+            removedConstraints =
+                [ state
+                | ck <- Set.toList (removed relConstraints)
+                , Just state <- [Map.lookup ck (catalogConstraints before)]
+                ]
+            exact =
+                foldl'
+                    (\cat idx -> releaseNamedObject session sid (OwnedIndex idx) cat)
+                    after
+                    (mapMaybe (namedPgBackingIndex session) removedConstraints)
             names =
                 constraintIndexNames
                     [ constraintValue state
-                    | ck <- Set.toList (removed relConstraints)
-                    , Just state <- [Map.lookup ck (catalogConstraints before)]
+                    | state <- removedConstraints
+                    , constraintPgBacking state /= NamedPgIndexBacking
                     ]
             release catalog name =
                 releaseNamedObject session sid (OwnedIndex (tableSchemaIndexKey session key name)) catalog
-            named = foldl' release after (catMaybes names)
-         in if Set.null (removed relOwnedSequenceColumns) && Nothing `notElem` names
-                then (named, Set.empty)
+            named = foldl' release exact (catMaybes names)
+         in if Set.notMember generation (catalogCopiedDeps before)
+                then (exact, Set.empty)
                 else
-                    ( named
-                        { catalogGeneratedReleases = Map.insert (classNamespace key) sid (catalogGeneratedReleases named)
-                        }
-                    , generatedReleaseDeps before key
-                    )
+                    if Set.null (removed relOwnedSequenceColumns) && Nothing `notElem` names
+                        then (named, Set.empty)
+                        else
+                            ( named
+                                { catalogGeneratedReleases = Map.insert (classNamespace key) sid (catalogGeneratedReleases named)
+                                }
+                            , generatedReleaseDeps before key
+                            )
     | otherwise = (after, Set.empty)
 
 -- The reverse dependency matters too: dropping an earlier table/view
@@ -2064,6 +2078,15 @@ constraintNameIdent constraint =
         NamedColumnConstraint name _ _ -> Just name
         OtherConstraint name -> name
 
+-- A directly declared named key is its backing index's authoritative
+-- identity. Normalized USING INDEX constraints have only possible names.
+namedPgBackingIndex :: SessionState -> ConstraintState -> Maybe IndexKey
+namedPgBackingIndex session state
+    | constraintPgBacking state == NamedPgIndexBacking =
+        tableSchemaIndexKey session (constraintStateTable state)
+            <$> constraintNameIdent (constraintValue state)
+    | otherwise = Nothing
+
 -- Constraint installation
 installConstraints ::
     SessionState ->
@@ -2079,7 +2102,7 @@ installConstraints session sid key constraints catalog =
             let resolved = bindParent current (resolveUsingIndex session current key constraint)
                 serial = catalogNextConstraint current
                 constraintKey = ConstraintKey serial
-                state = ConstraintState key (Just sid) resolved Nothing
+                state = ConstraintState key (Just sid) resolved (pgBacking constraint) Nothing
                 fks = case resolved of
                     ForeignKeyConstraint {} -> Set.insert constraintKey (catalogForeignKeyIds current)
                     _ -> catalogForeignKeyIds current
@@ -2090,6 +2113,16 @@ installConstraints session sid key constraints catalog =
                     }
                 , Set.insert constraintKey keys
                 )
+
+        pgBacking constraint
+            | sessDefaultRelationSchema session /= Just PostgreSQLPublic = NoPgIndexBacking
+            | otherwise = case constraint of
+                PrimaryKeyConstraint (Just _) _ -> NamedPgIndexBacking
+                UniqueConstraint (Just _) _ -> NamedPgIndexBacking
+                PrimaryKeyConstraint Nothing _ -> UnprovenPgIndexBacking
+                UniqueConstraint Nothing _ -> UnprovenPgIndexBacking
+                UsingIndexConstraint {} -> UnprovenPgIndexBacking
+                _ -> NoPgIndexBacking
 
         bindParent current (ForeignKeyConstraint fk)
             | foreignKeyParentBinding fk == BindParentAtDefinition =
