@@ -639,6 +639,19 @@ alterChange ctx visitor table actionSpan stmt action =
                      in resolvedRelationOp
                             (Core.RenameOp (renameSourceRequirement stmt) (Core.RenameRelation table target placement))
                 Nothing -> unknownAlter
+        AST.AlterSetSchema (L _ schema) ->
+            case (nameFromAST ctx IdentRelation schema, Core.nameParts (Core.nameRefName table)) of
+                (Just (Core.Name [targetSchema]), [_, ident]) ->
+                    resolvedRelationOp
+                        ( Core.RenameOp
+                            (renameSourceRequirement stmt)
+                            ( Core.RenameRelation
+                                table
+                                (Core.Name [targetSchema, ident])
+                                (Core.RenamePgOwnerSchema Core.IndexTableSchema)
+                            )
+                        )
+                _ -> unknownAlter
         AST.AlterStoragePartition _ partitionAction ->
             let transfer source moving = do
                     peer <- relationRef ctx (locValue source)

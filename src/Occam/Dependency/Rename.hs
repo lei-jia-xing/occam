@@ -15,10 +15,11 @@ module Occam.Dependency.Rename (
     renameForeignKeyParentColumn,
 ) where
 
+import Control.Monad (guard)
 import Data.Bifunctor (first, second)
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
@@ -58,7 +59,7 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Alter (renameTypeReferences)
-import Occam.Dependency.Barrier (relationTouchKeys, sequenceTouchKeys)
+import Occam.Dependency.Barrier (indexTouchKeys, relationTouchKeys, sequenceTouchKeys)
 import Occam.Dependency.Define (installInFreeSqliteSlot)
 import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
@@ -71,13 +72,16 @@ import Occam.Dependency.Query (
     duckDBIndexReleaseDeps,
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
+    indexRelationKey,
+    ownedSequencesForRelation,
     reachableRelations,
     relationAllDeps,
     relationAndAncestors,
     relationConstraintDeps,
+    relationDefinitionDeps,
     relationNameDeps,
     relationObjectDeps,
-    relationSlotDeps,
+    relationOwnedIndexes,
     relationTargetDeps,
     releaseNamedObject,
     releaseRowType,
@@ -97,12 +101,16 @@ import Occam.Dependency.Resolve (
     resolveRelationKeys,
     resolveSequenceKeys,
     sequenceFallbackKey,
+    tableSchemaIndexKey,
     tableSequenceOwner,
     unambiguousExternalRelation,
  )
 import Occam.Dependency.State (
     Catalog (..),
+    ConstraintKey,
     ConstraintState (..),
+    DefinitionState (definitionStatement),
+    DomainState (domainStateFallbacks),
     Eval (..),
     IndexKey (..),
     IndexState (..),
@@ -116,17 +124,19 @@ import Occam.Dependency.State (
     RuleRoute (..),
     ScanState,
     SequenceKey (..),
-    SequenceState (sequenceDefinition, sequenceRestoredBy, sequenceStateOwner),
+    SequenceState (sequenceDefinition, sequenceOrigin, sequenceRestoredBy, sequenceStateOwner),
     SessionState (sessDefaultRelationSchema, sessSettingsSurviveRollback, sessViewSourceBinding),
     StatisticsState (..),
     TriggerKey (..),
     TriggerState (..),
+    TypeState (typeStateFallbacks),
     addBarrier,
     addDeps,
     addTouches,
     ambiguousMutation,
     clearRemovedColumn,
     clearRemovedRelationTarget,
+    declaredColumnOrder,
     definedRelationKind,
     deleteRelation,
     duckDBDeclaredColumns,
@@ -201,7 +211,7 @@ processPgSequenceRename sid source destination eval
         let name = qualifyRenameName (sequenceKeyName old) destination
             new = SequenceKey (sequenceKeyTemp old) name
             slot = RelationKey (sequenceKeyTemp old) name
-            occupied = relationSlotDeps session catalog slot
+            occupied = foldMap snd (pgClassClaims session catalog slot)
          in if Set.null occupied
                 then moveSequenceSlot sid source old new state eval
                 else
@@ -213,6 +223,184 @@ processPgSequenceRename sid source destination eval
     where
         catalog = evalCatalog eval
         session = evalSession eval
+
+-- Name occupancy is distinct from release provenance. Inspect rare
+-- PostgreSQL namespace transitions directly from the authoritative catalog,
+-- rather than maintaining another inventory of implicit key names.
+data PgClassClaim
+    = PgRelationClaim !RelationKey
+    | PgIndexClaim !IndexKey
+    | PgSequenceClaim !SequenceKey
+    | PgKeyConstraintClaim !ConstraintKey
+    deriving (Eq)
+
+pgClassClaims :: SessionState -> Catalog -> RelationKey -> [(PgClassClaim, Set.Set StatementId)]
+pgClassClaims session catalog slot@(RelationKey temporary name) =
+    [ (PgRelationClaim slot, relationDefinitionDeps catalog slot)
+    | Just rel <- [lookupRelation catalog slot]
+    , isJust (relDefinition rel)
+    ]
+        ++ [ (PgIndexClaim key, origins (indexDefinition st) (indexRestoredBy st))
+           | Just part <- [nameLast name]
+           , let key = tableSchemaIndexKey session slot part
+           , Just st <- [Map.lookup key (catalogIndexes catalog)]
+           , isJust (indexDefinition st)
+           ]
+        ++ [ (PgSequenceClaim key, origins (sequenceDefinition st) (sequenceRestoredBy st))
+           | let key = SequenceKey temporary name
+           , Just st <- [Map.lookup key (catalogSequences catalog)]
+           , isJust (sequenceDefinition st)
+           ]
+        ++ [ ( PgKeyConstraintClaim key
+             , origins (constraintDefinition st) (constraintRestoredBy st)
+                <> relationDefinitionDeps catalog (constraintStateTable st)
+             )
+           | (key, st) <- Map.toList (catalogConstraints catalog)
+           , Just cname <- [explicitKeyName (constraintValue st)]
+           , NamedIndexKey indexName <- [tableSchemaIndexKey session (constraintStateTable st) cname]
+           , indexRelationKey session indexName == slot
+           , isJust (constraintDefinition st)
+           ]
+    where
+        origins definition restored = Set.fromList (catMaybes [definition, restored])
+        explicitKeyName (PrimaryKeyConstraint cname _) = cname
+        explicitKeyName (UniqueConstraint cname _) = cname
+        explicitKeyName _ = Nothing
+
+-- A group move is installed only after every member's exact source
+-- and destination slot is checked. Ordinary explicit indexes and sequences
+-- can move together; implicit key/counter names or uncertain owners fence.
+processPgOwnerSchemaMove :: StatementId -> Eval -> NameRef -> Name -> Eval
+processPgOwnerSchemaMove sid eval ref destination =
+    case plan of
+        Nothing -> ambiguousMutation (addDeps (evalPriorCatalogChanges eval) eval)
+        Just (old, new, indexes, sequences, slots)
+            | old == new -> addDeps (relationDefinitionDeps catalog old) eval
+            | otherwise ->
+                let initial =
+                        addDeps
+                            ( relationAllDeps session catalog old
+                                <> foldMap (foldMap snd . pgClassClaims session catalog . fst) slots
+                                <> foldMap (renameReleaseDeps catalog . snd) slots
+                                <> schemaPrefixDeps catalog destination
+                            )
+                            eval
+                    indexed = foldl' (moveIndex old new) initial indexes
+                    sequenced = foldl' moveSequence indexed sequences
+                 in renameRelationWith
+                        sid
+                        resolveRelationKeys
+                        (Just TableRelation)
+                        False
+                        sequenced
+                        ref
+                        destination
+                        (RenameInSourceSchema IndexTableSchema)
+    where
+        session = evalSession eval
+        catalog = evalCatalog eval
+        plan = do
+            guard (sessDefaultRelationSchema session == Just PostgreSQLPublic)
+            guard (isNothing (catalogOpaqueDdlHorizon catalog))
+            Name [sourceSchema, _] <- pure (nameRefName ref)
+            Name [targetSchema, _] <- pure destination
+            [old] <- pure (resolveRelationKeys session catalog ref)
+            guard (old == RelationKey False (nameRefName ref))
+            let new = RelationKey False destination
+            relation <- lookupRelation catalog old
+            guard (relKind relation == TableRelation && isJust (relDefinition relation))
+            guard
+                (isJust (declaredColumnOrder relation) && not (relFromQuery relation) && not (relOpaqueLike relation))
+            guard
+                ( Set.null (relCreationFallbacks relation)
+                    && Set.null (relPartitionParents relation)
+                    && Set.null (relInheritParents relation)
+                )
+            guard (null (childrenOf session catalog old))
+            guard (Set.null (relConstraints relation) && Set.null (relOwnedSequenceColumns relation))
+            guard (Set.null (relTriggers relation) && Set.null (relStatistics relation))
+            guard (isJust (Map.lookup (Name [targetSchema]) (catalogSchemas catalog) >>= definitionStatement))
+            guard (Map.null (catalogSequenceFallbacks catalog))
+            guard
+                ( old == new
+                    || ( Map.notMember destination (catalogTypes catalog)
+                            && Map.notMember destination (catalogDomains catalog)
+                       )
+                )
+            guard (not (any (unresolvedNamespace targetSchema) (Map.toList (catalogRelations catalog))))
+            guard (not (any (Set.member (Name [targetSchema]) . typeStateFallbacks) (catalogTypes catalog)))
+            guard (not (any (Set.member (Name [targetSchema]) . domainStateFallbacks) (catalogDomains catalog)))
+            let ownedIndexes = relationOwnedIndexes catalog old relation
+            guard (length ownedIndexes == Set.size (relIndexes relation))
+            indexes <- traverse (indexMove sourceSchema targetSchema) ownedIndexes
+            sequences <-
+                traverse (sequenceMove sourceSchema targetSchema relation) (ownedSequencesForRelation old catalog)
+            let relationSlot = (old, new, PgRelationClaim old)
+                indexSlot (key, next, _) = (indexSlotKey key, indexSlotKey next, PgIndexClaim key)
+                sequenceSlot (key, next, _) = (sequenceSlotKey key, sequenceSlotKey next, PgSequenceClaim key)
+                members = relationSlot : map indexSlot indexes ++ map sequenceSlot sequences
+                slots = [(from, to) | (from, to, _) <- members]
+                exact (from, to, claim) =
+                    map fst (pgClassClaims session catalog from) == [claim]
+                        && (from == to || null (pgClassClaims session catalog to))
+            guard (all exact members && Set.size (Set.fromList (map snd slots)) == length slots)
+            pure (old, new, indexes, sequences, slots)
+
+        unresolvedNamespace schema (RelationKey temporary (Name parts), rel) =
+            not temporary
+                && ( Set.member (Name [schema]) (relCreationFallbacks rel)
+                        || case parts of
+                            [actual, _]
+                                | actual == schema ->
+                                    relOpaqueLike rel
+                                        || not (Set.null (relCreationFallbacks rel))
+                                        || not (Set.null (relOwnedSequenceColumns rel))
+                                        || any unknownKey (Set.toList (relConstraints rel))
+                            _ -> False
+                   )
+        unknownKey key = case constraintValue <$> Map.lookup key (catalogConstraints catalog) of
+            Just (PrimaryKeyConstraint Nothing _) -> True
+            Just (UniqueConstraint Nothing _) -> True
+            Just OtherConstraint {} -> True
+            Nothing -> True
+            _ -> False
+
+        indexMove sourceSchema targetSchema (key@(NamedIndexKey (Name [schema, ident])), st)
+            | schema == sourceSchema
+            , isJust (indexDefinition st) =
+                Just (key, NamedIndexKey (Name [targetSchema, ident]), st)
+        indexMove _ _ _ = Nothing
+        sequenceMove sourceSchema targetSchema relation (key@(SequenceKey False (Name [schema, ident])), st)
+            | schema == sourceSchema
+            , Just (_, col) <- sequenceStateOwner st
+            , hasDeclaredColumn relation col
+            , isJust (sequenceDefinition st)
+            , isJust (sequenceOrigin st) =
+                Just (key, SequenceKey False (Name [targetSchema, ident]), st)
+        sequenceMove _ _ _ _ = Nothing
+        indexSlotKey (NamedIndexKey name) = indexRelationKey session name
+        indexSlotKey (TableIndexKey key _) = key
+        sequenceSlotKey (SequenceKey temporary name) = RelationKey temporary name
+
+        moveIndex old new current (key, next, st) =
+            let before = evalCatalog current
+                moved =
+                    before
+                        { catalogIndexes =
+                            Map.insert next (st {indexDefinition = Just sid}) (Map.delete key (catalogIndexes before))
+                        }
+                released = releaseNamedObject session sid (OwnedIndex key) moved
+                adjust rel = rel {relIndexes = Set.insert next (Set.delete key (relIndexes rel))}
+                withOwner = maybe released (\rel -> insertRelation old (adjust rel) released) (lookupRelation released old)
+                named = recordRelationNameEvent (indexSlotKey next) (CoupledName sid) withOwner
+             in (addTouches (indexTouchKeys key (Just old) ++ indexTouchKeys next (Just new)) current)
+                    { evalCatalog = named
+                    }
+        moveSequence current (key, next, st) =
+            let moved = moveSequenceSlot sid (NameRef (sequenceKeyName key) False) key next st current
+             in moved
+                    { evalCatalog = recordRelationNameEvent (sequenceSlotKey next) (CoupledName sid) (evalCatalog moved)
+                    }
 
 -- Shared object move after each dialect has resolved the source and
 -- checked its own destination policy. Creation origin does not change.
@@ -252,6 +440,8 @@ processRename scan sid eval RequireRenameSource operation
             RenameRelation from _ _ -> from
             RenamePermanentRelation from _ _ -> from
             RenameColumnOp from _ _ _ -> from
+processRename _ sid eval _ (RenameRelation from to RenamePgOwnerSchema {}) =
+    processPgOwnerSchemaMove sid eval from to
 processRename _ sid eval (RequireProvenRenameSource kind) (RenameRelation from to placement) =
     renameRelationWith sid resolveRelationKeys (Just kind) False eval from to placement
 processRename _ sid eval req (RenameRelation from to placement)
@@ -484,6 +674,7 @@ renameRelationWith sid resolveFn requiredKind ignoreMissing eval from to placeme
         blocked relation old new =
             case placement of
                 RenameInSourceSchema {} -> False
+                RenamePgOwnerSchema {} -> False
                 RenameInCurrentDatabase {} ->
                     database old /= database new
                         && (relKind relation == ViewRelation || not (Set.null (relTriggers relation)))

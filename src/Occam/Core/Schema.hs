@@ -1057,6 +1057,7 @@ indexes is independent of how the destination database is selected.
 data RenamePlacement
     = RenameInSourceSchema {renameIndexPlacement :: !IndexSchemaPlacement}
     | RenameInCurrentDatabase {renameIndexPlacement :: !IndexSchemaPlacement}
+    | RenamePgOwnerSchema {renameIndexPlacement :: !IndexSchemaPlacement}
     deriving (Eq, Show)
 
 {- | The source check for a rename. IF EXISTS never suppresses an
