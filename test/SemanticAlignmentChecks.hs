@@ -1339,6 +1339,53 @@ tests =
                             [1, 2, 3, 4, 6, 7]
                     check (script shadow [] call) [1, 2, 3, 4, 5, 7]
                     check (script shadow [] qualified) [1, 2, 3, 4, 7]
+        , testCase "PostgreSQL table creation shares explicit and directly named backing index slots" $ do
+            let check declarations slot = do
+                    let prefix = "CREATE SCHEMA s;" : declarations
+                        conditional = prefix ++ ["CREATE TABLE IF NOT EXISTS s." <> slot <> "(v INT);"]
+                    (_, skipGraph, skipDeps, _) <-
+                        parseAndSlice PostgreSQL (BSC.unlines conditional) (length conditional)
+                    assertBool "proven conditional skip does not fence" (not (graphHasGlobalBarrier skipGraph))
+                    assertEqual
+                        "conditional skip retains the occupied slot's provenance"
+                        [1 .. length conditional]
+                        (IntSet.toList skipDeps)
+                    let duplicate = prefix ++ ["CREATE TABLE s." <> slot <> "(v INT);"]
+                    (_, duplicateGraph, duplicateDeps, _) <-
+                        parseAndSlice PostgreSQL (BSC.unlines duplicate) (length duplicate)
+                    assertBool "resolved duplicate name stays scoped" (not (graphHasGlobalBarrier duplicateGraph))
+                    assertEqual
+                        "duplicate preserves slot provenance"
+                        [1 .. length duplicate]
+                        (IntSet.toList duplicateDeps)
+                    let released = prefix ++ ["DROP TABLE s.t;", "CREATE TABLE s." <> slot <> "(v INT);"]
+                    (_, releasedGraph, _, _) <- parseAndSlice PostgreSQL (BSC.unlines released) (length released)
+                    assertBool "owner drop frees the slot" (not (graphHasGlobalBarrier releasedGraph))
+            check ["CREATE TABLE s.t(id INT);", "CREATE INDEX ix ON s.t(id);"] "ix"
+            check ["CREATE TABLE s.t(id INT, CONSTRAINT uq UNIQUE(id));"] "uq"
+            check ["CREATE TABLE s.t(id INT, CONSTRAINT pk PRIMARY KEY(id));"] "pk"
+            let rollback =
+                    [ "CREATE SCHEMA s;"
+                    , "BEGIN;"
+                    , "CREATE TABLE s.t(id INT, CONSTRAINT uq UNIQUE(id));"
+                    , "ROLLBACK;"
+                    , "CREATE TABLE s.uq(v INT);"
+                    ]
+            (_, restoreGraph, _, _) <- parseAndSlice PostgreSQL (BSC.unlines rollback) (length rollback)
+            assertBool "rollback frees backing slot" (not (graphHasGlobalBarrier restoreGraph))
+            let duplicateTx =
+                    [ "CREATE SCHEMA s;"
+                    , "CREATE TABLE s.t(id INT, CONSTRAINT uq UNIQUE(id));"
+                    , "BEGIN;"
+                    , "CREATE TABLE s.uq(v INT);"
+                    , "COMMIT;"
+                    , "SELECT 42;"
+                    ]
+            (_, _, txDeps, _) <- parseAndSlice PostgreSQL (BSC.unlines duplicateTx) (length duplicateTx)
+            assertEqual
+                "failed DDL history retains closing boundary"
+                [1 .. length duplicateTx]
+                (IntSet.toList txDeps)
         , testCase "PostgreSQL explicit sequence OWNED BY tracks owner dependencies and lifetime" $ do
             let checkExact label sql target expected = do
                     (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) target
@@ -1549,6 +1596,18 @@ tests =
                 , "ALTER TABLE source.t SET SCHEMA destination;"
                 ]
                 5
+            checkExact
+                "sequence rename to a relocated key's occupied slot retains the relocation"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "CREATE TABLE source.t(id INT, CONSTRAINT uq UNIQUE(id));"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                , "CREATE SEQUENCE destination.seq START 2;"
+                , "ALTER SEQUENCE destination.seq RENAME TO uq;"
+                , "SELECT pg_catalog.nextval('destination.seq') AS result;"
+                ]
+                7
+                [1 .. 7]
             checkFenced
                 "USING INDEX name does not prove attachment identity"
                 [ "CREATE SCHEMA source;"

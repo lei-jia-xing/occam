@@ -621,7 +621,10 @@ are not silently re-emitted as opaque bodies unless listed as opaque.
     permanent tables with explicitly named standalone indexes, directly named
     PRIMARY KEY/UNIQUE backing indexes, and column-owned sequences. Generated
     names, unproven USING INDEX attachments, uncertain owners and name conflicts
-    remain conservatively fenced.
+    remain conservatively fenced. Ordinary `CREATE TABLE` also consults known
+    explicitly named indexes and direct named key backing slots in the shared
+    namespace, rather than assuming a table can replace them. Unknown generated
+    names and additional uncertain namespace alternatives remain unmodeled.
   - Dialect-gated structures: multi-name `DROP TABLE` (`dropMultiTarget = Unsupported` on
     SQLite/DuckDB), SQLite `REFERENCES schema.t` (`tblForeignKeyAllowSchemaQual = Unsupported`),
     SQLite `CREATE TABLE (cols) AS SELECT` (`tblCtasColumnList = Unsupported`), transaction

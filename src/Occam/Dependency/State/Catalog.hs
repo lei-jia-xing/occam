@@ -59,6 +59,9 @@ module Occam.Dependency.State.Catalog (
     SequenceState (..),
     ConstraintState (..),
     PgConstraintBacking (..),
+    constraintNameIdent,
+    putConstraintState,
+    rebuildPgBackingNames,
     DefinitionState (..),
     definitionOrigins,
     indexOrigins,
@@ -113,6 +116,7 @@ import Occam.Core.Schema (
     Constraint (..),
     DeleteScope,
     DuckMacroKind,
+    ForeignKey (foreignKeyName),
     Ident,
     IndexShape,
     MaterializedViewPopulation,
@@ -572,6 +576,19 @@ data ConstraintState = ConstraintState
     }
     deriving (Eq, Show)
 
+constraintNameIdent :: Constraint -> Maybe Ident
+constraintNameIdent constraint =
+    case constraint of
+        PrimaryKeyConstraint name _ -> name
+        UniqueConstraint name _ -> name
+        ForeignKeyConstraint foreignKey -> foreignKeyName foreignKey
+        CheckConstraint name _ _ _ _ -> name
+        IndexConstraint name _ _ -> name
+        UsingIndexConstraint name _ _ _ -> name
+        ColumnConflictConstraint name _ _ -> name
+        NamedColumnConstraint name _ _ -> Just name
+        OtherConstraint name -> name
+
 data DefinitionState = DefinitionState
     { definitionStatement :: !(Maybe StatementId)
     , definitionRestoredBy :: !(Maybe StatementId)
@@ -687,6 +704,8 @@ data Catalog = Catalog
     , catalogOwnedSequenceWrites :: !(Map AllocationOwner StatementId)
     -- ^ Declaration or most recent possible allocation for each implicit sequence.
     , catalogConstraints :: !(Map ConstraintKey ConstraintState)
+    , catalogPgBackingNames :: !(Map Ident (Set ConstraintKey))
+    -- ^ Candidate name index only; live state determines actual backing and owner.
     , catalogForeignKeyIds :: !(Set ConstraintKey)
     -- ^ Index only. Constraint values and provenance live in catalogConstraints.
     , catalogChildRelations :: !(Set RelationKey)
@@ -730,6 +749,7 @@ emptyCatalog =
         , catalogSequenceFallbacks = Map.empty
         , catalogOwnedSequenceWrites = Map.empty
         , catalogConstraints = Map.empty
+        , catalogPgBackingNames = Map.empty
         , catalogForeignKeyIds = Set.empty
         , catalogChildRelations = Set.empty
         , catalogTypes = Map.empty
@@ -1009,12 +1029,49 @@ deleteStatistics key catalog =
                     $ catalog
      in withoutOwner & #catalogStatistics %~ Map.delete key
 
+pgBackingName :: ConstraintState -> Maybe Ident
+pgBackingName state
+    | constraintPgBacking state == NoPgIndexBacking = Nothing
+    | otherwise = constraintNameIdent (constraintValue state)
+
+removePgBackingName ::
+    ConstraintKey -> ConstraintState -> Map Ident (Set ConstraintKey) -> Map Ident (Set ConstraintKey)
+removePgBackingName key state names = case pgBackingName state of
+    Nothing -> names
+    Just name -> Map.update remove name names
+    where
+        remove keys = let rest = Set.delete key keys in if Set.null rest then Nothing else Just rest
+
+addPgBackingName ::
+    ConstraintKey -> ConstraintState -> Map Ident (Set ConstraintKey) -> Map Ident (Set ConstraintKey)
+addPgBackingName key state names = case pgBackingName state of
+    Nothing -> names
+    Just name -> Map.insertWith Set.union name (Set.singleton key) names
+
+-- Name changes and new declarations share the single candidate index maintenance path.
+putConstraintState :: ConstraintKey -> ConstraintState -> Catalog -> Catalog
+putConstraintState key state catalog =
+    catalog
+        { catalogConstraints = Map.insert key state (catalogConstraints catalog)
+        , catalogPgBackingNames = addPgBackingName key state withoutOld
+        }
+    where
+        withoutOld =
+            maybe
+                (catalogPgBackingNames catalog)
+                (\old -> removePgBackingName key old (catalogPgBackingNames catalog))
+                (Map.lookup key (catalogConstraints catalog))
+
+rebuildPgBackingNames :: Map ConstraintKey ConstraintState -> Map Ident (Set ConstraintKey)
+rebuildPgBackingNames = Map.foldlWithKey' (\names key state -> addPgBackingName key state names) Map.empty
+
 deleteConstraint :: ConstraintKey -> Catalog -> Catalog
 deleteConstraint key catalog = case Map.lookup key (catalogConstraints catalog) of
     Nothing -> catalog
     Just state ->
         catalog
             { catalogConstraints = Map.delete key (catalogConstraints catalog)
+            , catalogPgBackingNames = removePgBackingName key state (catalogPgBackingNames catalog)
             , catalogForeignKeyIds = Set.delete key (catalogForeignKeyIds catalog)
             , catalogRelations =
                 Map.adjust
