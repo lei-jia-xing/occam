@@ -113,6 +113,7 @@ library
     Occam.Reducer.Scoped
     Occam.Slicer
     Occam.StaticAnalysis
+    Occam.StaticAnalysis.Impact
     Occam.Trace
     Occam.UI
     Occam.Version

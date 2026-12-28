@@ -9,6 +9,7 @@ module Output (
     dumpStatementFacts,
     explainSliceRetention,
     lintStaticSQL,
+    impactStaticSQL,
     sliceStaticSQL,
     exitCliError,
     exitTimeout,
@@ -47,20 +48,16 @@ import Data.Time.Clock (UTCTime, diffUTCTime)
 import Occam.AtomicFile (writeAtomicBytes, writeAtomicBytesWithPermissionsOf, writeAtomicLazyBytes)
 import Occam.Core (
     BarrierScope (..),
-    Ident (identText),
     NameRef (..),
-    ReadMode (..),
     ScopedBarrier (..),
     SessionInit,
     Span (..),
     Statement (..),
     StatementId (..),
-    WriteKind (..),
     nameText,
  )
 import Occam.Dependency (
     DependencyGraph (graphFastEdges),
-    DependencyWitness (..),
     analyzeStatementsForLintDetailed,
     analyzeStatementsWithBarriers,
     analyzeStatementsWithWitnesses,
@@ -101,6 +98,7 @@ import Occam.StaticAnalysis (
     SliceLineRef (..),
     analyzeStaticRisksDetailed,
     analyzeStaticRisksMulti,
+    describeDependencyWitness,
     displayFileLabel,
     renderLintSarif,
     renderLintText,
@@ -108,8 +106,14 @@ import Occam.StaticAnalysis (
     selectLintTargets,
     staticSliceMultiSQL,
  )
+import Occam.StaticAnalysis.Impact (
+    ImpactReport (impactParseErrors),
+    analyzeImpact,
+    renderImpactText,
+ )
 import Occam.Trace (TraceSink (..), encodeTraceLine, nullTraceSink)
 import Options (
+    ImpactFormat (..),
     LintFormat (..),
     ReductionStrategy,
     SliceRequest (..),
@@ -271,7 +275,7 @@ readInputBytes logger inputFile = do
         reportCliError
             logger
             "cli"
-            ("directory inputs are only supported with --lint or --slice: " <> T.pack inputFile)
+            ("directory inputs are only supported with --lint, --impact, or --slice: " <> T.pack inputFile)
         exitCliError
     fileExists <- doesFileExist inputFile
     unless fileExists do
@@ -426,7 +430,14 @@ explainSliceRetention logger dialect inputFile (SliceRequest root target) = do
                 putStrLn "Dependency witnesses (one modeled contribution per edge, when available):"
                 forM_ links \(from, to) -> do
                     let reason = Map.lookup (StatementId from) witnesses >>= Map.lookup (StatementId to)
-                    putStrLn ("  #" ++ show from ++ " -> #" ++ show to ++ ": " ++ renderDependencyWitness reason)
+                    putStrLn
+                        ( "  #"
+                            ++ show from
+                            ++ " -> #"
+                            ++ show to
+                            ++ ": "
+                            ++ T.unpack (snd (describeDependencyWitness reason))
+                        )
             let observed =
                     [ (sid, barrier)
                     | sid <- path
@@ -447,45 +458,6 @@ explainSliceRetention logger dialect inputFile (SliceRequest root target) = do
     putStrLn
         "This is the conservative input graph under static session defaults, not a reduction trace."
     putStrLn "No oracle was run. This does not decide whether deletion would be accepted."
-
-renderDependencyWitness :: Maybe DependencyWitness -> String
-renderDependencyWitness = \case
-    Nothing -> "unattributed static dependency"
-    Just (RelationReadWitness ref mode columns) ->
-        "modeled relation read: "
-            ++ boundRelation ref
-            ++ " ("
-            ++ readLabel mode
-            ++ columnLabel "requested columns" columns
-            ++ ")"
-    Just (RelationWriteWitness ref kind columns) ->
-        "modeled relation write: "
-            ++ boundRelation ref
-            ++ " ("
-            ++ writeLabel kind
-            ++ columnLabel "written columns" columns
-            ++ ")"
-    Just (RelationNameWitness ref) -> "modeled name binding history for " ++ boundRelation ref
-    Just TransactionWitness -> "transaction context"
-    Just ConservativeTransactionWitness -> "conservative transaction history"
-    Just BarrierHistoryWitness -> "conservative barrier or session history"
-    Just ReplayHistoryWitness -> "conservative replay history"
-    where
-        boundRelation ref =
-            (if nameRefTemp ref then "temporary " else "")
-                ++ T.unpack (displayText (nameText (nameRefName ref)))
-        readLabel ReadSchema = "schema"
-        readLabel ReadData = "data"
-        readLabel ReadRowCount = "row count"
-        readLabel ReadRowExistence = "row existence"
-        readLabel _ = "special input"
-        writeLabel (InsertWrite _) = "insert"
-        writeLabel (UpdateWrite _) = "update"
-        writeLabel (DeleteWrite _) = "delete"
-        writeLabel MergeWrite {} = "merge"
-        writeLabel TruncateWrite {} = "truncate"
-        columnLabel _ [] = ""
-        columnLabel label columns = "; " ++ label ++ ": " ++ T.unpack (T.intercalate ", " (map (displayText . identText) columns))
 
 {- | Print the conservative input graph, or the real induced backward slice.
 Graphviz is not invoked by Occam. Unless @fullEdges@ holds, the emitted
@@ -608,6 +580,28 @@ lintStaticSQL logger dialect rawInputs onlyFiles warningsAsErrors fmt outPath = 
     writeBytesDestination logger inputFiles outPath rendered
     let summary = lintSummary report
     when (summaryErrors summary > 0 || (warningsAsErrors && summaryWarnings summary > 0)) exitFailure
+
+-- | Offline impact report; selection restricts changes, not replay context.
+impactStaticSQL ::
+    Logger ->
+    SQLDialect ->
+    [FilePath] ->
+    [FilePath] ->
+    ImpactFormat ->
+    Maybe FilePath ->
+    IO ()
+impactStaticSQL logger dialect rawInputs onlyFiles fmt outPath = do
+    (inputFiles, aliases) <- expandMigrationInputs logger rawInputs
+    (initialSession, files) <- readMigrationFiles logger dialect inputFiles
+    scoped <-
+        either (failCliPath logger) pure $
+            selectLintTargets (map (T.pack . resolveMigrationAlias aliases) onlyFiles) files
+    let report = analyzeImpact dialect initialSession scoped
+        rendered = case fmt of
+            ImpactText -> TE.encodeUtf8 (renderImpactText report)
+            ImpactJSON -> BSL.toStrict (encode report <> "\n")
+    writeBytesDestination logger inputFiles outPath rendered
+    unless (null (impactParseErrors report)) exitFailure
 
 {- | Replay each canonical input once, preserving the exact supplied aliases
 to its first representative for explicit file selectors.

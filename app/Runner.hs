@@ -122,6 +122,7 @@ import Output (
     exitCliError,
     exitTimeout,
     explainSliceRetention,
+    impactStaticSQL,
     lintStaticSQL,
     readInputBytes,
     reportCliError,
@@ -200,6 +201,14 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                     (valInputFile : valExtraInputFiles)
                     onlyFiles
                     warningsAsErrors
+                    fmt
+                    valOut
+            ImpactSQL fmt onlyFiles ->
+                impactStaticSQL
+                    logger
+                    valDialect
+                    (valInputFile : valExtraInputFiles)
+                    onlyFiles
                     fmt
                     valOut
         exitSuccess
@@ -671,7 +680,7 @@ requireOracleCommand :: Logger -> Maybe String -> IO String
 requireOracleCommand _ (Just command) = pure command
 requireOracleCommand logger Nothing = do
     let message = "no action specified: choose --oracle COMMAND, --result-oracle, or a static inspection flag"
-        hint = "e.g. -c './check.sh', --result-oracle (sqlite/duckdb), --slice, --lint, or --help"
+        hint = "e.g. -c './check.sh', --result-oracle (sqlite/duckdb), --slice, --lint, --impact, or --help"
     case logFormat (loggerConfig logger) of
         FormatJSON -> logError' logger "cli" message [("hint", toJSON (hint :: T.Text))]
         FormatText -> do

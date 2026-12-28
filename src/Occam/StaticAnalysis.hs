@@ -3,6 +3,14 @@ module Occam.StaticAnalysis (
     SliceDirection (..),
     SliceLineRef (..),
     MigrationFile (..),
+    ReplayLayout (rlGlobalUnits, rlOrigins),
+    StatementOrigin (soIsTarget, soLocalUnit),
+    buildReplayLayout,
+    originLocation,
+    originErrorLocation,
+    opTargetNames,
+    dependentKindText,
+    describeDependencyWitness,
     MultiSliceResult (..),
     FindingSeverity (..),
     DestructiveKind (..),
@@ -34,7 +42,16 @@ module Occam.StaticAnalysis (
 import Data.Aeson (ToJSON (..), Value, object, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.Char (isAlpha, isAscii, isAsciiLower, isAsciiUpper, isDigit)
+import Data.Char (
+    GeneralCategory (Format),
+    generalCategory,
+    isAlpha,
+    isAscii,
+    isAsciiLower,
+    isAsciiUpper,
+    isControl,
+    isDigit,
+ )
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
@@ -64,8 +81,9 @@ import Occam.Core.Schema (
     IndexDef (indexRef, indexTable),
     IndexRef (..),
     Name (..),
-    NameRef (nameRefName),
+    NameRef (..),
     PartitionLink (linkChild, linkParent),
+    ReadMode (..),
     RefreshOp (refreshTarget),
     RenameOp (..),
     SchemaDef (schemaName),
@@ -76,7 +94,7 @@ import Occam.Core.Schema (
     TriggerRef (..),
     TypeDef (typeName),
     ViewDef (viewName),
-    WriteKind (TruncateWrite),
+    WriteKind (..),
     nameText,
  )
 import Occam.Core.Semantics (
@@ -102,6 +120,7 @@ import Occam.Core.Types (Span (..), Statement (..), StatementId (..))
 import Occam.Dependency (
     BreakingAlter (..),
     DependencyGraph (..),
+    DependencyWitness (..),
     DependentKind (..),
     DroppedObjectRef (..),
     InvalidConcurrentRefresh (..),
@@ -442,6 +461,25 @@ buildReplayLayout files =
                 , IntMap.insert gid origin originAcc
                 , (gid, localStmt) : pairsAcc
                 )
+
+-- | The original migration-file location, independent of the replay ID.
+originLocation :: StatementOrigin -> FindingLocation
+originLocation origin =
+    makeLocationWithFile
+        (Just (soFilePath origin))
+        (soSourceIndex origin)
+        (soLocalStatementId origin)
+        (stmtSpan (unitStatement (soLocalUnit origin)))
+
+-- | Diagnostic coordinates in the original file, not the replay buffer.
+originErrorLocation :: StatementOrigin -> ParseError -> FindingLocation
+originErrorLocation origin err =
+    let ByteSpan start end = parseErrorSpan err
+     in makeLocationWithFile
+            (Just (soFilePath origin))
+            (soSourceIndex origin)
+            (soLocalStatementId origin)
+            (Span start end)
 
 {- | Slice across an ordered sequence of SQL migration files while preserving
 each file's exact original bytes and emitting dialect-valid @-- source:@
@@ -1035,6 +1073,53 @@ mkDestructiveFinding loc formatRef mapRelated kind targets actions liveObjs depe
             DestructiveDetachPartition -> "DETACH PARTITION statement"
             DestructiveDetachInherit -> "NO INHERIT statement"
             DestructivePurgeHistory -> "DELETE HISTORY statement"
+
+{- | Stable reason code and human-readable description for one observed
+static edge contribution. Shared by the explanation and impact reports.
+-}
+describeDependencyWitness :: Maybe DependencyWitness -> (Text, Text)
+describeDependencyWitness = \case
+    Nothing -> ("unattributed", "unattributed static dependency")
+    Just (RelationReadWitness ref mode columns) ->
+        ( "relation_read"
+        , "modeled relation read: "
+            <> boundRelation ref
+            <> " ("
+            <> readLabel mode
+            <> columnLabel "requested columns" columns
+            <> ")"
+        )
+    Just (RelationWriteWitness ref kind columns) ->
+        ( "relation_write"
+        , "modeled relation write: "
+            <> boundRelation ref
+            <> " ("
+            <> writeLabel kind
+            <> columnLabel "written columns" columns
+            <> ")"
+        )
+    Just (RelationNameWitness ref) ->
+        ("relation_name", "modeled name binding history for " <> boundRelation ref)
+    Just TransactionWitness -> ("transaction_context", "transaction context")
+    Just ConservativeTransactionWitness -> ("conservative_transaction", "conservative transaction history")
+    Just BarrierHistoryWitness -> ("conservative_barrier", "conservative barrier or session history")
+    Just ReplayHistoryWitness -> ("conservative_replay", "conservative replay history")
+    where
+        display = T.map (\c -> if isControl c || generalCategory c == Format then '�' else c)
+        boundRelation ref =
+            (if nameRefTemp ref then "temporary " else "") <> display (nameText (nameRefName ref))
+        readLabel ReadSchema = "schema"
+        readLabel ReadData = "data"
+        readLabel ReadRowCount = "row count"
+        readLabel ReadRowExistence = "row existence"
+        readLabel _ = "special input"
+        writeLabel (InsertWrite _) = "insert"
+        writeLabel (UpdateWrite _) = "update"
+        writeLabel (DeleteWrite _) = "delete"
+        writeLabel MergeWrite {} = "merge"
+        writeLabel TruncateWrite {} = "truncate"
+        columnLabel _ [] = ""
+        columnLabel label columns = "; " <> label <> ": " <> T.intercalate ", " (map (display . identText) columns)
 
 -- | Render a 'LintReport' as concise single-line diagnostics.
 renderLintText :: LintReport -> Text

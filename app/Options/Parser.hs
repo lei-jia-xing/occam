@@ -17,6 +17,7 @@ import Occam.Reducer (ConfigError (..), StatementSearchPolicy, configErrorMessag
 import Options (
     Action (..),
     DumpDepsMode,
+    ImpactFormat,
     LintFormat,
     RawOptions (..),
     ReductionStrategy (..),
@@ -26,6 +27,7 @@ import Options (
     getSpecified,
     parseColorMode,
     parseDumpDepsMode,
+    parseImpactFormat,
     parseLintFormat,
     parseLogFormat,
     parseLogLevel,
@@ -109,13 +111,13 @@ baseOptionsParser =
     RawOptions
         <$> strArgument
             ( metavar "INPUT.sql"
-                <> help "Input SQL file, directory (with --lint/--slice), or '-' for stdin"
+                <> help "Input SQL file, directory (with --lint/--impact/--slice), or '-' for stdin"
                 <> action "file"
             )
         <*> many
             ( strArgument
                 ( metavar "INPUT.sql..."
-                    <> help "Additional ordered SQL files or directories (with --lint or --slice)"
+                    <> help "Additional ordered SQL files or directories (with --lint, --impact or --slice)"
                     <> action "file"
                 )
             )
@@ -327,11 +329,13 @@ baseOptionsParser =
                 )
             )
         <*> lintFormatParser
+        <*> impactFormatParser
         <*> many
             ( strOption
                 ( long "only"
                     <> metavar "FILE"
-                    <> help "With --lint, report findings only for FILE while replaying all inputs in order (repeatable)"
+                    <> help
+                        "With --lint, select findings in FILE; with --impact, select changes in FILE. Replay all inputs in order (repeatable)"
                     <> action "file"
                 )
             )
@@ -379,6 +383,17 @@ lintFormatParser =
                 <> metavar "text|json|sarif"
                 <> help "Report static migration and dependency risks without running SQL (exit 1 on parse errors)."
                 <> completeWith ["text", "json", "sarif"]
+            )
+
+impactFormatParser :: Parser (Maybe ImpactFormat)
+impactFormatParser =
+    optional $
+        option
+            (eitherReader (configReader parseImpactFormat))
+            ( long "impact"
+                <> metavar "text|json"
+                <> help "Report modeled migration changes and downstream dependencies without running SQL"
+                <> completeWith ["text", "json"]
             )
 
 optionSpecified :: ReadM a -> Mod OptionFields (Specified a) -> Specified a -> Parser (Specified a)
@@ -469,7 +484,6 @@ quickHelp =
     unlines
         [ usage
         , "Use - for stdin. Reduced SQL goes to stdout unless you choose a file."
-        , ""
         , "Reduce (choose one):"
         , "  --result-oracle       Keep the last result set (SQLite or DuckDB)"
         , "  -c, --oracle COMMAND  Feed SQL to COMMAND on stdin; exit 0 keeps it"
@@ -477,6 +491,7 @@ quickHelp =
         , "Inspect instead (no SQL execution):"
         , "  --slice DIR           Exact slice (backward|forward) via --object/--line"
         , "  --lint FORMAT         Check syntax/DDL risks (text|json|sarif)"
+        , "  --impact FORMAT       Review migration impact (text|json)"
         , "  --warnings-as-errors  With --lint, fail on warnings too"
         , "  --explain-slice 7:5   Why does statement 7 depend on 5? IDs start at 1"
         , "  --dump-deps reduced   Graphviz DOT; full keeps all edges, --root ID to slice"
