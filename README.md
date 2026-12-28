@@ -151,8 +151,9 @@ nix run github:lei-jia-xing/occam -- --help
 nix profile install github:lei-jia-xing/occam
 ```
 
-The flake includes shell completions and DuckDB library support. For NixOS
-or Home Manager, use `overlays.default` with `pkgs.occam`, or
+The flake includes shell completions and configures both SQLite and DuckDB
+shared libraries for the native result oracles. For NixOS or Home Manager, use
+`overlays.default` with `pkgs.occam`, or
 `packages.<system>.default` for the wrapped binary.
 
 ### Arch Linux
@@ -171,8 +172,8 @@ makepkg -si
 The package repackages the prebuilt x86-64 Linux
 [release artifact](https://github.com/lei-jia-xing/occam/releases) (mirrored in
 [`packaging/aur/occam-bin/`](packaging/aur/occam-bin/)). Install the optional
-`duckdb` package for the native DuckDB result oracle. The old `occam-git`
-source recipe is no longer maintained.
+`sqlite` or `duckdb` package for the corresponding native result oracle.
+The old `occam-git` source recipe is no longer maintained.
 
 ### Cabal or Stack
 
@@ -188,10 +189,12 @@ stack install
 ```
 
 See [stack.yaml](stack.yaml) for the resolver.
-For result preservation, make the corresponding shared library available
-on the library path or set `OCCAM_SQLITE_LIB` or `OCCAM_DUCKDB_LIB` to the
-library file. On Linux, SQLite discovery also checks `../lib/libsqlite3.so`
-relative to the directory of `sqlite3` on `PATH`.
+For result preservation with Cabal, Stack, or the standalone release binary,
+make the corresponding SQLite or DuckDB shared library available on the library
+path or set `OCCAM_SQLITE_LIB` or `OCCAM_DUCKDB_LIB` to the library file. On
+Linux, SQLite discovery also checks `../lib/libsqlite3.so` relative to the
+directory of `sqlite3` on `PATH`. Static `--lint` and `--slice` do not require
+either native result-oracle library.
 Use `make install-completions` or `occam --completion bash|zsh|fish` for shells.
 
 ## Develop and verify
