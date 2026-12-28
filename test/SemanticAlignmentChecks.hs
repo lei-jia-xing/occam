@@ -1478,6 +1478,62 @@ tests =
                 6
                 [1, 2, 3, 4, 5, 6]
             checkExact
+                "explicit table schema move keeps the owned index and sequence"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "CREATE TABLE source.t(id INT);"
+                , "CREATE INDEX ix ON source.t(id);"
+                , "CREATE SEQUENCE source.seq START 10 OWNED BY source.t.id;"
+                , "CREATE TABLE noise(x INT);"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                , "SELECT pg_catalog.nextval('destination.seq') AS result;"
+                ]
+                8
+                [1, 2, 3, 4, 5, 7, 8]
+            checkExact
+                "moved sequence ownership survives schema relocation and table drop"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "CREATE TABLE source.t(id INT);"
+                , "CREATE INDEX ix ON source.t(id);"
+                , "CREATE SEQUENCE source.seq START 10 OWNED BY source.t.id;"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                , "DROP TABLE destination.t;"
+                , "CREATE SEQUENCE destination.seq START 2;"
+                , "SELECT pg_catalog.nextval('destination.seq') AS result;"
+                ]
+                9
+                [1 .. 9]
+            checkFenced
+                "unresolved implicit ownership fences a schema move"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "CREATE TABLE source.t(id SERIAL);"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                ]
+                4
+            checkFenced
+                "occupied destination index slot prevents a group move"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "CREATE TABLE source.t(id INT);"
+                , "CREATE INDEX ix ON source.t(id);"
+                , "CREATE TABLE destination.other(id INT);"
+                , "CREATE INDEX ix ON destination.other(id);"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                ]
+                7
+            checkFenced
+                "possible search-path owners in the destination namespace fence a move"
+                [ "CREATE SCHEMA source;"
+                , "CREATE SCHEMA destination;"
+                , "SET search_path TO external, destination;"
+                , "CREATE TABLE other(id INT);"
+                , "CREATE TABLE source.t(id INT);"
+                , "ALTER TABLE source.t SET SCHEMA destination;"
+                ]
+                6
+            checkExact
                 "schema-qualified OWNED BY tracks owner in matching schema"
                 [ "CREATE SCHEMA s;"
                 , "CREATE TABLE s.t(id INT);"

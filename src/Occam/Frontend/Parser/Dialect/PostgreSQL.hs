@@ -101,6 +101,7 @@ postgresqlGrammar =
                   alterTableConstraintValidation = Native
                 , alterTableOwnerTo = ParseOnly
                 , alterTableSetLogged = ParseOnly
+                , alterTableSetSchema = Native
                 , alterTableRls = ParseOnly
                 , alterColumnStatistics = Native
                 , alterColumnGeneratedIdentity = Native

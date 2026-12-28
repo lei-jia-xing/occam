@@ -448,6 +448,7 @@ parseOtherAlter = do
         standaloneOption = wordIn ["ALGORITHM", "LOCK"]
         isPgStandaloneRename (L _ (AlterRenameTable _)) = True
         isPgStandaloneRename (L _ (AlterRenameColumn _ _)) = True
+        isPgStandaloneRename (L _ AlterSetSchema {}) = True
         isPgStandaloneRename _ = False
 
 parseAlterTypeActions :: P [Located AlterAction]
@@ -700,12 +701,16 @@ parseAlterAction = withLocated $ evalContT do
     onWordTok "OWNER" \tok -> do
         _ <- requireSupport (alterTableOwnerTo . gramAlter) (locSpan tok) "ALTER TABLE ... OWNER TO"
         expectWordCI "TO" *> (AlterOwnerTo <$> parseName)
-    onWordTok "SET" \tok -> do
-        _ <- requireSupport (alterTableSetLogged . gramAlter) (locSpan tok) "ALTER TABLE ... SET"
-        evalContT do
-            onWord "LOGGED" (pure (AlterSetLogged True))
-            onWord "UNLOGGED" (pure (AlterSetLogged False))
-            lift (unexpectedHere "expected LOGGED or UNLOGGED after ALTER TABLE ... SET")
+    onWordTok "SET" \tok -> evalContT do
+        onWord "SCHEMA" do
+            _ <- requireSupport (alterTableSetSchema . gramAlter) (locSpan tok) "ALTER TABLE ... SET SCHEMA"
+            AlterSetSchema <$> withLocated (Name . (: []) <$> parseNamePart)
+        lift do
+            _ <- requireSupport (alterTableSetLogged . gramAlter) (locSpan tok) "ALTER TABLE ... SET"
+            evalContT do
+                onWord "LOGGED" (pure (AlterSetLogged True))
+                onWord "UNLOGGED" (pure (AlterSetLogged False))
+                lift (unexpectedHere "expected SCHEMA, LOGGED or UNLOGGED after ALTER TABLE ... SET")
     onWordTok "UPDATE" \tok -> do
         _ <- requireSupport (alterTableUpdateDelete . gramAlter) (locSpan tok) "ALTER TABLE ... UPDATE"
         assignments <- parseAssignmentList

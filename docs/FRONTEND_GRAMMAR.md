@@ -616,7 +616,11 @@ are not silently re-emitted as opaque bodies unless listed as opaque.
     `FOR NO KEY UPDATE`/`FOR KEY SHARE` are dialect-gated, `WITHIN GROUP` is gated to
     PostgreSQL, DuckDB, and (with `OVER`) MariaDB, `FILTER` is gated to PostgreSQL/SQLite/DuckDB/ClickHouse,
     `CREATE [TEMP|TEMPORARY|UNLOGGED]` is validated per object type and dialect, and
-    PostgreSQL `ALTER TABLE RENAME` is rejected when combined with other actions.
+    PostgreSQL `ALTER TABLE RENAME` and `SET SCHEMA` are rejected when combined
+    with other actions. Schema relocation models explicitly resolved ordinary
+    permanent tables with explicitly named standalone indexes and column-owned
+    sequences; implicit constraint/counter names, uncertain owners and name
+    conflicts remain conservatively fenced.
   - Dialect-gated structures: multi-name `DROP TABLE` (`dropMultiTarget = Unsupported` on
     SQLite/DuckDB), SQLite `REFERENCES schema.t` (`tblForeignKeyAllowSchemaQual = Unsupported`),
     SQLite `CREATE TABLE (cols) AS SELECT` (`tblCtasColumnList = Unsupported`), transaction

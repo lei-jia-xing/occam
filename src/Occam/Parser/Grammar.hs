@@ -385,6 +385,7 @@ data AlterGrammar = AlterGrammar
     , alterTableCheckIfNotExists :: !Support
     , alterTableOwnerTo :: !Support
     , alterTableSetLogged :: !Support
+    , alterTableSetSchema :: !Support
     , alterTableUpdateDelete :: !Support
     , alterTableRls :: !Support
     , alterTableAddIndex :: !Support
@@ -1200,6 +1201,7 @@ defaultBaseGrammar =
                 , alterTableCheckIfNotExists = Unsupported
                 , alterTableOwnerTo = Unsupported
                 , alterTableSetLogged = Unsupported
+                , alterTableSetSchema = Unsupported
                 , alterTableUpdateDelete = Unsupported
                 , alterTableRls = Unsupported
                 , alterTableAddIndex = Unsupported
