@@ -1055,6 +1055,23 @@ staticSliceAndLintTests =
                     assertContains "diagnoses colliding paths" "--out path must differ from the input path" err
                     preserved <- BSC.readFile input
                     assertEqual "preserves original SQL bytes" sql preserved
+        , testCase "--lint text uses singular and plural statement counts" $ do
+            forM_
+                [ ("SELECT 1;", "No static risks found (1 statement).\n")
+                , ("SELECT 1; SELECT 2;", "No static risks found (2 statements).\n")
+                ,
+                    ( "DO $$ BEGIN NULL; END $$;"
+                    , "1 statement: 0 error(s), 0 warning(s), 0 info.\nStatic coverage is incomplete for unmodeled statements: #1.\n"
+                    )
+                ,
+                    ( "DO $$ BEGIN NULL; END $$; SELECT 1;"
+                    , "2 statements: 0 error(s), 0 warning(s), 0 info.\nStatic coverage is incomplete for unmodeled statements: #1.\n"
+                    )
+                ]
+                $ \(sql, expected) -> do
+                    (code, out, err) <- runOccamCLIWithStdin ["-d", "postgresql", "--lint", "text", "-"] sql
+                    assertEqual err ExitSuccess code
+                    assertEqual "statement count" expected out
         , testCase "--lint separates unmodeled statements from risk findings" $ do
             let sql = "SELECT 1;\nDO $$ BEGIN NULL; END $$;\nSET statement_timeout=0;\nSELECT 2;"
             (textCode, out, textErr) <- runOccamCLIWithStdin ["-d", "postgresql", "--lint", "text", "-"] sql
@@ -1358,7 +1375,7 @@ staticSliceAndLintTests =
                             (lintCode, lintOut, lintErr) <-
                                 runOccamCLI (inputs ++ ["-d", "postgresql", "--lint", "text", "--only", selector])
                             assertEqual lintErr ExitSuccess lintCode
-                            assertContains "one physical migration is replayed" "1 statements:" lintOut
+                            assertContains "one physical migration is replayed" "1 statement:" lintOut
                             assertContains "keeps first representative" representative lintOut
                             (sliceCode, sliceOut, sliceErr) <-
                                 runOccamCLI (inputs ++ ["-d", "postgresql", "--slice", "backward", "--line", selector ++ ":1"])

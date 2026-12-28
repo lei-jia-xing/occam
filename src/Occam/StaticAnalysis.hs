@@ -1044,7 +1044,7 @@ renderLintText LintReport {..} =
         hasUnmodeled = not (null lintUnmodeledStatements) || not (null lintUnmodeledLocations)
         diagnostics
             | null lintFindings && not hasUnmodeled =
-                ["No static risks found (" <> T.pack (show lintStatements) <> " statements)."]
+                ["No static risks found (" <> statementCount <> ")."]
             | otherwise = map formatFinding lintFindings ++ [summaryLine]
         coverage
             | not (null lintUnmodeledLocations) =
@@ -1081,10 +1081,11 @@ renderLintText LintReport {..} =
             SeverityError -> "error"
             SeverityWarning -> "warning"
             SeverityInfo -> "info"
+        statementCount = T.pack (show lintStatements) <> if lintStatements == 1 then " statement" else " statements"
         LintSummary {..} = lintSummary
         summaryLine =
-            T.pack (show lintStatements)
-                <> " statements: "
+            statementCount
+                <> ": "
                 <> T.pack (show summaryErrors)
                 <> " error(s), "
                 <> T.pack (show summaryWarnings)
