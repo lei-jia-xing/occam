@@ -6,6 +6,7 @@ module Options (
     DependencyReport (..),
     DumpDepsMode (..),
     LintFormat (..),
+    ImpactFormat (..),
     RawOptions (..),
     SliceDirection (..),
     SliceLineRef (..),
@@ -24,6 +25,7 @@ module Options (
     parseConfigPatch,
     parseDumpDepsMode,
     parseLintFormat,
+    parseImpactFormat,
     parseLogFormat,
     parseLogLevel,
     parseSQLDialectConfig,
@@ -234,7 +236,8 @@ data RawOptions = RawOptions
     , rawSliceLines :: ![String]
     , rawSliceObjects :: ![String]
     , rawLintFormat :: !(Maybe LintFormat)
-    , rawLintOnly :: ![FilePath]
+    , rawImpactFormat :: !(Maybe ImpactFormat)
+    , rawReportOnly :: ![FilePath]
     , rawWarningsAsErrors :: !Bool
     , rawGraphRoot :: !(Maybe String)
     }
@@ -282,7 +285,8 @@ defaultRawOptions =
         , rawSliceLines = []
         , rawSliceObjects = []
         , rawLintFormat = Nothing
-        , rawLintOnly = []
+        , rawImpactFormat = Nothing
+        , rawReportOnly = []
         , rawWarningsAsErrors = False
         , rawGraphRoot = Nothing
         }
@@ -315,6 +319,15 @@ parseLintFormat "json" = Right LintJSON
 parseLintFormat "sarif" = Right LintSARIF
 parseLintFormat _ = Left (ConfigOther "--lint expects text, json, or sarif")
 
+-- | Output format for the offline migration impact report.
+data ImpactFormat = ImpactText | ImpactJSON
+    deriving (Eq, Show)
+
+parseImpactFormat :: String -> Either ConfigError ImpactFormat
+parseImpactFormat "text" = Right ImpactText
+parseImpactFormat "json" = Right ImpactJSON
+parseImpactFormat _ = Left (ConfigOther "--impact expects text or json")
+
 parseSliceDirection :: String -> Either ConfigError SliceDirection
 parseSliceDirection "backward" = Right SliceBackward
 parseSliceDirection "forward" = Right SliceForward
@@ -326,6 +339,7 @@ data DependencyReport
     | DumpDependencies !(Maybe Int) !DumpDepsMode
     | StaticSlice !SliceDirection ![SliceLineRef] ![Text]
     | LintSQL !LintFormat ![FilePath] !Bool
+    | ImpactSQL !ImpactFormat ![FilePath]
     deriving (Eq, Show)
 
 -- | Partial JSON configuration decoded from @--config@ (e.g. compiled from Dhall).
@@ -599,6 +613,7 @@ validateCliOptions opts@RawOptions {..} = do
             DumpDependencies _ _ -> forbidAll mode
             StaticSlice {} -> forbidNonStatic mode
             LintSQL {} -> forbidNonStatic mode
+            ImpactSQL {} -> forbidNonStatic mode
     when (rawDumpFacts && rawAnonymize) $
         Left (ConfigMutuallyExclusive "--anonymize requires a reduction run")
     when (rawDumpFacts && isJust rawTraceFile) $
@@ -612,9 +627,11 @@ validateCliOptions opts@RawOptions {..} = do
     let supportsMultiFile = case report of
             Just (StaticSlice {}) -> True
             Just (LintSQL {}) -> True
+            Just (ImpactSQL {}) -> True
             _ -> False
     when (not (null rawExtraInputFiles) && not supportsMultiFile) $
-        Left (ConfigMutuallyExclusive "Multiple input files are only supported with --lint or --slice")
+        Left
+            (ConfigMutuallyExclusive "Multiple input files are only supported with --lint, --impact, or --slice")
     when (length (filter (== "-") (rawInputFile : rawExtraInputFiles)) > 1) $
         Left (ConfigOther "stdin ('-') can be specified at most once")
     when resultOracle $ do
@@ -689,6 +706,7 @@ reportFlag = \case
     DumpDependencies _ _ -> "--dump-deps"
     StaticSlice {} -> "--slice"
     LintSQL {} -> "--lint"
+    ImpactSQL {} -> "--impact"
 
 dependencyReport :: RawOptions -> Either ConfigError (Maybe DependencyReport)
 dependencyReport RawOptions {..} =
@@ -701,14 +719,14 @@ dependencyReport RawOptions {..} =
                     Left (ConfigMutuallyExclusive "--object requires --slice")
                 unless (null rawSliceLines) $
                     Left (ConfigMutuallyExclusive "--line requires --slice")
-                unless (null rawLintOnly) $
-                    Left (ConfigMutuallyExclusive "--only requires --lint")
+                unless (null rawReportOnly) $
+                    Left (ConfigMutuallyExclusive "--only requires --lint or --impact")
                 (\root -> Just (DumpDependencies root mode)) <$> traverse parseRoot rawGraphRoot
             | Just direction <- rawSliceDirection -> do
                 when (isJust rawGraphRoot) $
                     Left (ConfigMutuallyExclusive "--root requires --dump-deps")
-                unless (null rawLintOnly) $
-                    Left (ConfigMutuallyExclusive "--only requires --lint")
+                unless (null rawReportOnly) $
+                    Left (ConfigMutuallyExclusive "--only requires --lint or --impact")
                 lineRefs <- traverse parseSliceLineRef rawSliceLines
                 let objects = map T.pack rawSliceObjects
                 when (null lineRefs && null objects) $
@@ -723,15 +741,23 @@ dependencyReport RawOptions {..} =
                     Left (ConfigMutuallyExclusive "--object requires --slice")
                 unless (null rawSliceLines) $
                     Left (ConfigMutuallyExclusive "--line requires --slice")
-                Right (Just (LintSQL fmt rawLintOnly rawWarningsAsErrors))
+                Right (Just (LintSQL fmt rawReportOnly rawWarningsAsErrors))
+            | Just fmt <- rawImpactFormat -> do
+                when (isJust rawGraphRoot) $
+                    Left (ConfigMutuallyExclusive "--root requires --dump-deps")
+                unless (null rawSliceObjects) $
+                    Left (ConfigMutuallyExclusive "--object requires --slice")
+                unless (null rawSliceLines) $
+                    Left (ConfigMutuallyExclusive "--line requires --slice")
+                Right (Just (ImpactSQL fmt rawReportOnly))
             | isJust rawGraphRoot ->
                 Left (ConfigMutuallyExclusive "--root requires --dump-deps")
             | not (null rawSliceObjects) ->
                 Left (ConfigMutuallyExclusive "--object requires --slice")
             | not (null rawSliceLines) ->
                 Left (ConfigMutuallyExclusive "--line requires --slice")
-            | not (null rawLintOnly) ->
-                Left (ConfigMutuallyExclusive "--only requires --lint")
+            | not (null rawReportOnly) ->
+                Left (ConfigMutuallyExclusive "--only requires --lint or --impact")
             | otherwise ->
                 traverse (fmap ExplainSlice . parseSliceRequest) rawExplainSlice
     where
@@ -741,6 +767,7 @@ dependencyReport RawOptions {..} =
                 , ["--explain-slice" | isJust rawExplainSlice]
                 , ["--slice" | isJust rawSliceDirection]
                 , ["--lint" | isJust rawLintFormat]
+                , ["--impact" | isJust rawImpactFormat]
                 ]
         parseRoot raw =
             maybe

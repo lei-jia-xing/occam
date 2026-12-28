@@ -9,6 +9,7 @@ module Output (
     dumpStatementFacts,
     explainSliceRetention,
     lintStaticSQL,
+    impactStaticSQL,
     sliceStaticSQL,
     exitCliError,
     exitTimeout,
@@ -39,6 +40,7 @@ import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Sequence qualified as Seq
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -46,7 +48,7 @@ import Data.Time.Clock (UTCTime, diffUTCTime)
 import Occam.AtomicFile (writeAtomicBytes, writeAtomicBytesWithPermissionsOf, writeAtomicLazyBytes)
 import Occam.Core (
     BarrierScope (..),
-    NameRef (nameRefName),
+    NameRef (..),
     ScopedBarrier (..),
     SessionInit,
     Span (..),
@@ -58,6 +60,7 @@ import Occam.Dependency (
     DependencyGraph (graphFastEdges),
     analyzeStatementsForLintDetailed,
     analyzeStatementsWithBarriers,
+    analyzeStatementsWithWitnesses,
  )
 import Occam.Evaluation (
     EvaluationConfig (..),
@@ -95,6 +98,7 @@ import Occam.StaticAnalysis (
     SliceLineRef (..),
     analyzeStaticRisksDetailed,
     analyzeStaticRisksMulti,
+    describeDependencyWitness,
     displayFileLabel,
     renderLintSarif,
     renderLintText,
@@ -102,8 +106,14 @@ import Occam.StaticAnalysis (
     selectLintTargets,
     staticSliceMultiSQL,
  )
+import Occam.StaticAnalysis.Impact (
+    ImpactReport (impactParseErrors),
+    analyzeImpact,
+    renderImpactText,
+ )
 import Occam.Trace (TraceSink (..), encodeTraceLine, nullTraceSink)
 import Options (
+    ImpactFormat (..),
     LintFormat (..),
     ReductionStrategy,
     SliceRequest (..),
@@ -265,7 +275,7 @@ readInputBytes logger inputFile = do
         reportCliError
             logger
             "cli"
-            ("directory inputs are only supported with --lint or --slice: " <> T.pack inputFile)
+            ("directory inputs are only supported with --lint, --impact, or --slice: " <> T.pack inputFile)
         exitCliError
     fileExists <- doesFileExist inputFile
     unless fileExists do
@@ -383,7 +393,7 @@ No candidate is generated or executed.
 -}
 explainSliceRetention :: Logger -> SQLDialect -> FilePath -> SliceRequest -> IO ()
 explainSliceRetention logger dialect inputFile (SliceRequest root target) = do
-    (statements, graph, barriers) <- readDependencySnapshot logger dialect inputFile
+    (statements, graph, barriers, parsed) <- readDependencySnapshot logger dialect inputFile
     requireStatement logger "root" root statements
     requireStatement logger "statement" target statements
     case shortestDependencyPath (graphFastEdges graph) root target of
@@ -410,6 +420,24 @@ explainSliceRetention logger dialect inputFile (SliceRequest root target) = do
             forM_ (zip ("  " : repeat "  -> ") path) \(prefix, sid) ->
                 forM_ (IntMap.lookup sid statements) \stmt -> do
                     putStrLn (prefix ++ T.unpack (statementLabel stmt <> " " <> statementPreview stmt))
+            let links = zip path (drop 1 path)
+            unless (null links) do
+                let requests =
+                        Map.fromListWith
+                            Set.union
+                            [(StatementId from, Set.singleton (StatementId to)) | (from, to) <- links]
+                    (_, witnesses) = analyzeStatementsWithWitnesses (parsedInitialSession parsed) (parsedUnits parsed) requests
+                putStrLn "Dependency witnesses (one modeled contribution per edge, when available):"
+                forM_ links \(from, to) -> do
+                    let reason = Map.lookup (StatementId from) witnesses >>= Map.lookup (StatementId to)
+                    putStrLn
+                        ( "  #"
+                            ++ show from
+                            ++ " -> #"
+                            ++ show to
+                            ++ ": "
+                            ++ T.unpack (snd (describeDependencyWitness reason))
+                        )
             let observed =
                     [ (sid, barrier)
                     | sid <- path
@@ -439,7 +467,7 @@ by a longer dependency path are omitted so the drawing stays readable.
 -}
 dumpDependencyGraph :: Logger -> SQLDialect -> FilePath -> Maybe Int -> Bool -> IO ()
 dumpDependencyGraph logger dialect inputFile root fullEdges = do
-    (statements, graph, barriers) <- readDependencySnapshot logger dialect inputFile
+    (statements, graph, barriers, _) <- readDependencySnapshot logger dialect inputFile
     forM_ root \sid -> requireStatement logger "root" sid statements
     let visible =
             maybe (IntMap.keysSet statements) (`backwardSliceFast` graph) root
@@ -553,6 +581,28 @@ lintStaticSQL logger dialect rawInputs onlyFiles warningsAsErrors fmt outPath = 
     let summary = lintSummary report
     when (summaryErrors summary > 0 || (warningsAsErrors && summaryWarnings summary > 0)) exitFailure
 
+-- | Offline impact report; selection restricts changes, not replay context.
+impactStaticSQL ::
+    Logger ->
+    SQLDialect ->
+    [FilePath] ->
+    [FilePath] ->
+    ImpactFormat ->
+    Maybe FilePath ->
+    IO ()
+impactStaticSQL logger dialect rawInputs onlyFiles fmt outPath = do
+    (inputFiles, aliases) <- expandMigrationInputs logger rawInputs
+    (initialSession, files) <- readMigrationFiles logger dialect inputFiles
+    scoped <-
+        either (failCliPath logger) pure $
+            selectLintTargets (map (T.pack . resolveMigrationAlias aliases) onlyFiles) files
+    let report = analyzeImpact dialect initialSession scoped
+        rendered = case fmt of
+            ImpactText -> TE.encodeUtf8 (renderImpactText report)
+            ImpactJSON -> BSL.toStrict (encode report <> "\n")
+    writeBytesDestination logger inputFiles outPath rendered
+    unless (null (impactParseErrors report)) exitFailure
+
 {- | Replay each canonical input once, preserving the exact supplied aliases
 to its first representative for explicit file selectors.
 -}
@@ -659,13 +709,13 @@ readDependencySnapshot ::
     Logger ->
     SQLDialect ->
     FilePath ->
-    IO (IntMap.IntMap Statement, DependencyGraph, Map.Map StatementId [ScopedBarrier])
+    IO (IntMap.IntMap Statement, DependencyGraph, Map.Map StatementId [ScopedBarrier], ParsedSQL)
 readDependencySnapshot logger dialect inputFile = do
     (_, parsed) <- readParsedSnapshot logger dialect inputFile
     let units = parsedUnits parsed
         statements = IntMap.fromList [(unStatementId (stmtId stmt), stmt) | stmt <- map unitStatement units]
         (graph, barriers) = analyzeStatementsWithBarriers (parsedInitialSession parsed) units
-    pure (statements, graph, barriers)
+    pure (statements, graph, barriers, parsed)
 
 requireStatement :: Logger -> T.Text -> Int -> IntMap.IntMap Statement -> IO ()
 requireStatement logger label sid statements

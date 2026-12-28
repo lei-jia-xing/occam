@@ -162,6 +162,7 @@ import Occam.Dependency.State (
     ConstraintTimingOverrides (..),
     DefaultSequenceAccess (..),
     DefaultSequenceBinding (..),
+    DependencyWitness (..),
     Eval (..),
     OwnedKey (OwnedSequence),
     RelationKey (..),
@@ -179,6 +180,7 @@ import Occam.Dependency.State (
     addBarrier,
     addDeps,
     addTouches,
+    addWitnessedDeps,
     ambiguousMutation,
     columnsWithStorageFeature,
     declaredColumnOrder,
@@ -413,10 +415,8 @@ applyRelationReads ::
 applyRelationReads enclosing resolve session catalog readFact relationKeys eval =
     Foldable.foldl'
         ( \current key ->
-            addTouches
-                (relationTouchKeys key)
-                ( addDeps
-                    ( relationReadDepsIn
+            let inputs =
+                    relationReadDepsIn
                         enclosing
                         session
                         catalog
@@ -424,10 +424,17 @@ applyRelationReads enclosing resolve session catalog readFact relationKeys eval 
                         (readMode readFact)
                         (readColumns readFact)
                         (readOnly readFact)
-                        `Set.union` relationNameDeps resolve catalog key (readSource readFact)
+                names = relationNameDeps resolve catalog key (readSource readFact)
+                bound = NameRef (relationKeyName key) (relationKeyTemp key)
+             in addTouches
+                    (relationTouchKeys key)
+                    ( addWitnessedDeps
+                        (inputs `Set.union` names)
+                        [ (RelationNameWitness bound, names)
+                        , (RelationReadWitness bound (readMode readFact) (readColumns readFact), inputs)
+                        ]
+                        current
                     )
-                    current
-                )
         )
         eval
         relationKeys
@@ -1192,18 +1199,24 @@ applyRelationWrite origin sid key kind columns only = do
                         Set.insert (key, signature) (evalVisitedWrites current)
                     , evalPgMayAbort = evalPgMayAbort current || temporalChecks
                     }
+            writeInputs = relationWriteDeps session catalog key kind columns
             evalDeps =
                 addTouches
                     (relationTouchKeys key)
-                    ( addDeps
+                    ( addWitnessedDeps
                         ( Set.unions
-                            [ relationWriteDeps session catalog key kind columns
+                            [ writeInputs
                             , triggerInputDeps
                             , orderReleaseDeps
                             , backingDeps
                             , temporalInputs
                             ]
                         )
+                        [
+                            ( RelationWriteWitness (NameRef (relationKeyName key) (relationKeyTemp key)) kind columns
+                            , writeInputs
+                            )
+                        ]
                         evalMarked
                     )
          in if suppressOriginal

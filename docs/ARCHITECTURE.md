@@ -40,8 +40,12 @@ propagates as a fence to later statements without a dense all-prior edge set.
 The read-only `--explain-slice` and `--dump-deps` commands stop at this
 static graph. Their IDs refer to the current input, and their edges point
 from dependent to prerequisite. They do not run a predicate, use a native
-result trace, or reconstruct the reducer's actual search. Barriers label
-statements, not individual edges.
+result trace, or reconstruct the reducer's actual search. For a chosen
+path, an optional replay records one observed typed dependency contribution
+per requested edge at its emission site. This does not change the graph;
+uninstrumented edges remain unattributed. Ordinary graph construction does
+not collect these witnesses. Barrier labels still describe statements, not
+individual edge causes.
 
 ### From proposals to a validated output
 

@@ -75,10 +75,13 @@ readable; use `--dump-deps full` for every graph edge. Graphviz is an
 optional external renderer. Statement IDs are one-based in the supplied
 script; both commands accept stdin.
 
-Arrows run from dependent to prerequisite. A barrier label is an observed
-effect at a statement, not the cause assigned to an edge. Neither command
-runs an oracle or describes an actual reduction attempt: an absent edge or
-path does not mean deletion will pass.
+Arrows run from dependent to prerequisite. `--explain-slice` can show one
+modeled contribution per path edge, e.g. a relation read or write, name
+binding, or transaction history. These are collected only for the requested path; some
+edges remain unattributed. A barrier label is a separate observation at a
+statement, not by itself the cause of an edge. Neither command runs an
+oracle or describes an actual reduction attempt: an absent edge or path does
+not mean deletion will pass.
 
 ## Review migration risks without a database
 
@@ -106,6 +109,28 @@ The JSON `unmodeled_statements` array lists one-based IDs of statements
 whose effects lint cannot assess (for example, opaque procedural blocks).
 Text output notes these separately from findings; they do not change the
 exit status.
+
+For offline migration impact review, select the changed migrations while
+keeping the complete ordered scripts as context:
+
+```bash
+occam migrations/ -d postgresql --impact text --only 003_drop.sql
+occam migrations/ -d postgresql --impact json --only 003_drop.sql -o impact.json
+```
+
+The impact report distinguishes modeled schema-change attempts and visible
+references before each attempt, modeled later references to removed or renamed
+objects, and possible later dependencies with one graph witness and a
+modeled reason where available. The deterministic witness prefers the most
+recent reachable direct predecessor; it is not a proof of runtime necessity
+or an inventory of all possible causes. Transaction
+context and conservative boundaries describe the entire replay, including
+unselected files. A reported change need not have succeeded or been committed;
+this is not a final schema diff, an exhaustive impact inventory, or a safety
+certification. SQL is never executed. Recoverable statement parse errors
+anywhere in the supplied replay produce exit 1 after the report; fatal input
+errors (such as invalid UTF-8) fail before a report is produced. Possible
+dependencies alone do not fail the command.
 
 A static slice retains the original SQL for selected statements and their
 graph dependencies (`backward`) or dependents (`forward`). With multiple
