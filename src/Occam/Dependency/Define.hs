@@ -126,6 +126,7 @@ import Occam.Dependency.Drop (
  )
 import Occam.Dependency.DuckMacro (defaultSequenceCandidates)
 import Occam.Dependency.Query (
+    PgClassClaim (..),
     childrenOf,
     classNamespace,
     constraintIndexDeps,
@@ -143,6 +144,8 @@ import Occam.Dependency.Query (
     installConstraints,
     namespaceDeps,
     ownedReleaseDeps,
+    pgClassClaimCertain,
+    pgClassClaims,
     postgresBoundTypeCandidates,
     reachableRelations,
     recordForeignKeyRemovals,
@@ -1035,7 +1038,41 @@ processDefineTable scan sid definition =
                         eval2
                 | otherwise = eval2
             checkBeforeSkip = any ((== LikeKeySnapshot CheckLikeSourceFirst) . likePolicy) (tableLike definition)
-            occupant = relationSlotDeps session catalog key
+            occupant =
+                relationSlotDeps session catalog key
+                    <> foldMap snd (filter (pgClassClaimCertain . fst) pgIndexClaims)
+            pgIndexClaims
+                | Just PostgreSQLPublic <- sessDefaultRelationSchema session =
+                    [(claim, origins) | (claim, origins) <- pgClassClaims session catalog key, indexClaim claim]
+                | otherwise = []
+            indexClaim (PgIndexClaim _) = True
+            indexClaim (PgPossibleIndexClaim _) = True
+            indexClaim (PgKeyConstraintClaim _) = True
+            indexClaim (PgPossibleKeyConstraintClaim _) = True
+            indexClaim _ = False
+            uncertainPgNamespace =
+                not
+                    ( Set.null
+                        (creationFallbacks session catalog (NameRef (tableName definition) (tableTemporary definition)))
+                    )
+            certainPgClaims = filter (pgClassClaimCertain . fst) pgIndexClaims
+            relevantPgClaims
+                | null certainPgClaims = pgIndexClaims
+                | otherwise = certainPgClaims
+            uncertainPgSlot = uncertainPgNamespace || null certainPgClaims
+            occupiedPgIndex = not (null pgIndexClaims)
+            rejectPgIndexSlot =
+                addBarrier
+                    ( ScopedBarrier
+                        scope
+                        UnknownDDLBarrier
+                        (Just "PostgreSQL table creation names an occupied or uncertain index slot")
+                    )
+                    ((addDeps (foldMap snd relevantPgClaims) eval3) {evalPgMayAbort = True})
+                where
+                    scope
+                        | uncertainPgNamespace = GlobalScope
+                        | otherwise = RelationScope (NameRef (relationKeyName key) (relationKeyTemp key))
             outputRefs = tableQueryTypeReferences definition
             (outputTypeDeps, outputTypes, outputDomains) =
                 resolveOutputTypeDeps session catalog (concatMap outputBindingReferences outputRefs)
@@ -1078,6 +1115,7 @@ processDefineTable scan sid definition =
                 (_, problem)
                     | Just detail <- rejectedForeignKey ->
                         addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just detail)) eval3
+                    | occupiedPgIndex && (not (tableIfNotExists definition) || uncertainPgSlot) -> rejectPgIndexSlot
                     | tableIfNotExists definition && (isJust existing || not (Set.null occupant)) ->
                         let skipped = addDeps occupant (if checkBeforeSkip then eval3 else eval2)
                          in if any relImplicitRollback existing

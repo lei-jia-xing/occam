@@ -120,6 +120,7 @@ import Occam.Dependency.State (
     transactionActive,
     transactionOpener,
  )
+import Occam.Dependency.State.Catalog (rebuildPgBackingNames)
 import Optics.Core ((%~), (&), (.~), (?~))
 
 -- | Snapshot catalog/session state in a fresh frame and allocate its frame ID.
@@ -829,6 +830,7 @@ restoreCatalog sid snapshot current =
               -- Tokens for discarded definitions cannot bind a new column.
               catalogOwnedSequenceWrites = catalogOwnedSequenceWrites current
             , catalogConstraints = constraints
+            , catalogPgBackingNames = rebuildPgBackingNames constraints
             , catalogForeignKeyIds = fks
             , catalogChildRelations = children
             , catalogTypes =

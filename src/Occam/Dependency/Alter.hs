@@ -222,7 +222,7 @@ import Occam.Dependency.State (
     sqliteDeclaredColumns,
  )
 
-import Occam.Dependency.State.Catalog (sequenceOrigins, storageProofCurrent)
+import Occam.Dependency.State.Catalog (putConstraintState, sequenceOrigins, storageProofCurrent)
 
 -- Constraint columns
 
@@ -2052,7 +2052,7 @@ updateNamedConstraint session current@(catalog, relation) name change =
         Nothing -> current
         Just (key, state) ->
             let updated = state {constraintValue = change (constraintValue state)}
-             in (catalog {catalogConstraints = Map.insert key updated (catalogConstraints catalog)}, relation)
+             in (putConstraintState key updated catalog, relation)
 
 applyDropIndexChange ::
     (Catalog, RelationState) ->

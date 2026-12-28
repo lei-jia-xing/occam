@@ -669,6 +669,7 @@ scanStatement capture priorState details (sid, facts) =
         uncertainNow =
             sqliteUncertainNow
                 || pgForbiddenIndexMutation
+                || (transactionActive state3 && evalPgMayAbort eval1)
                 || setConstraintsMayAbort state5 (factPostTx facts)
         sqliteUncertainNow = transactionActive state3 && (evalSqliteMayRollback eval1 || any mayRollback effectiveOps)
         mayRollback (WriteDataOp w) = case dataWriteKind w of

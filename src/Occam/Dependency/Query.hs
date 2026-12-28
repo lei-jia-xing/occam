@@ -21,6 +21,9 @@ module Occam.Dependency.Query (
     indexCreationDeps,
     indexRelationKey,
     relationSlotDeps,
+    PgClassClaim (..),
+    pgClassClaims,
+    pgClassClaimCertain,
     constraintIndexDeps,
     releaseGeneratedObjects,
     classNamespace,
@@ -103,7 +106,7 @@ module Occam.Dependency.Query (
     relationConstraintDeps,
 ) where
 
-import Data.List (unsnoc)
+import Data.List (find, unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Set (Set)
@@ -231,8 +234,10 @@ import Occam.Dependency.State (
     sqliteDeclaredColumns,
  )
 import Occam.Dependency.State.Catalog (
+    constraintNameIdent,
     definitionStateDeps,
     indexOrigins,
+    putConstraintState,
     recordDetachedColumnDeps,
     sequenceOrigins,
     triggerOrigins,
@@ -505,26 +510,94 @@ indexCreationDeps session catalog key =
                 createReleaseDeps catalog (indexRelationKey session name)
         _ -> Set.empty
 
+-- Name occupancy is distinct from release provenance. The candidate index
+-- narrows the authoritative states to this final identifier.
+data PgClassClaim
+    = PgRelationClaim !RelationKey
+    | PgIndexClaim !IndexKey
+    | PgPossibleIndexClaim !IndexKey
+    | PgSequenceClaim !SequenceKey
+    | PgKeyConstraintClaim !ConstraintKey
+    | PgPossibleKeyConstraintClaim !ConstraintKey
+    deriving (Eq)
+
+pgClassClaimCertain :: PgClassClaim -> Bool
+pgClassClaimCertain (PgPossibleIndexClaim _) = False
+pgClassClaimCertain (PgPossibleKeyConstraintClaim _) = False
+pgClassClaimCertain _ = True
+
+pgClassClaims :: SessionState -> Catalog -> RelationKey -> [(PgClassClaim, Set StatementId)]
+pgClassClaims session catalog slot@(RelationKey temporary name) =
+    [ (PgRelationClaim slot, relationDefinitionDeps catalog slot)
+    | Just rel <- [lookupRelation catalog slot]
+    , isJust (relDefinition rel)
+    ]
+        ++ [ ( indexClaim key st
+             , origins (indexDefinition st) (indexRestoredBy st)
+             )
+           | Just part <- [nameLast name]
+           , let key = tableSchemaIndexKey session slot part
+           , Just st <- [Map.lookup key (catalogIndexes catalog)]
+           , isJust (indexDefinition st)
+           ]
+        ++ [ (PgSequenceClaim key, origins (sequenceDefinition st) (sequenceRestoredBy st))
+           | let key = SequenceKey temporary name
+           , Just st <- [Map.lookup key (catalogSequences catalog)]
+           , isJust (sequenceDefinition st)
+           ]
+        ++ [ ( claim
+             , origins (constraintDefinition st) (constraintRestoredBy st)
+             )
+           | Just part <- [nameLast name]
+           , key <- Set.toList (Map.findWithDefault Set.empty part (catalogPgBackingNames catalog))
+           , Just st <- [Map.lookup key (catalogConstraints catalog)]
+           , Just (claim, NamedIndexKey indexName) <- [keyClaim key st]
+           , indexRelationKey session indexName == slot
+           , isJust (constraintDefinition st)
+           ]
+    where
+        origins definition restored = Set.fromList (catMaybes [definition, restored])
+        exactOwner owner =
+            any
+                (\rel -> isJust (relDefinition rel) && Set.null (relCreationFallbacks rel))
+                (lookupRelation catalog owner)
+        indexClaim key st
+            | any exactOwner (indexStateTable st) = PgIndexClaim key
+            | otherwise = PgPossibleIndexClaim key
+        keyClaim key st
+            | Just index <- namedPgBackingIndex session st =
+                Just
+                    ( if exactOwner (constraintStateTable st)
+                        then PgKeyConstraintClaim key
+                        else PgPossibleKeyConstraintClaim key
+                    , index
+                    )
+            | constraintPgBacking st == UnprovenPgIndexBacking
+            , Just cname <- constraintNameIdent (constraintValue st) =
+                Just (PgPossibleKeyConstraintClaim key, tableSchemaIndexKey session (constraintStateTable st) cname)
+            | otherwise = Nothing
+
 -- IF NOT EXISTS also skips installation when another kind of object
 -- occupies the slot. Placeholder states do not prove existence.
 relationSlotDeps :: SessionState -> Catalog -> RelationKey -> Set StatementId
 relationSlotDeps session catalog key@(RelationKey temporary name)
-    | sharesSequenceNames session
-    , Just part <- nameLast name =
+    | Just PostgreSQLPublic <- sessDefaultRelationSchema session =
+        foldMap snd (find (legacyClaim . fst) (pgClassClaims session catalog key))
+    | sharesSequenceNames session =
         case lookupRelation catalog key of
             Just relation | Just _ <- relDefinition relation -> relationDefinitionDeps catalog key
             _
-                | Just PostgreSQLPublic <- sessDefaultRelationSchema session
-                , Just index <- Map.lookup (tableSchemaIndexKey session key part) (catalogIndexes catalog)
-                , Just sid <- indexDefinition index ->
-                    deps sid (indexRestoredBy index)
                 | Just sequenceState <- Map.lookup (SequenceKey temporary name) (catalogSequences catalog)
                 , Just sid <- sequenceDefinition sequenceState ->
-                    deps sid (sequenceRestoredBy sequenceState)
+                    Set.insert sid (foldMap Set.singleton (sequenceRestoredBy sequenceState))
                 | otherwise -> Set.empty
     | otherwise = Set.empty
     where
-        deps sid restored = Set.insert sid (foldMap Set.singleton restored)
+        -- Existing conditional-creation and attachment callers use this
+        -- provenance query, not the stronger occupancy proof used by CREATE TABLE.
+        legacyClaim (PgKeyConstraintClaim _) = False
+        legacyClaim (PgPossibleKeyConstraintClaim _) = False
+        legacyClaim _ = True
 
 {- | DROP and CREATE OR REPLACE both remove the old owner's indexes
 and triggers. Record these names before clearing the catalog objects:
@@ -2065,19 +2138,6 @@ relationAllDeps session catalog key =
         `Set.union` relationWriteDeps session catalog key (DeleteWrite DeleteFilteredRows) []
 
 -- Constraint names and installation
-constraintNameIdent :: Constraint -> Maybe Ident
-constraintNameIdent constraint =
-    case constraint of
-        PrimaryKeyConstraint name _ -> name
-        UniqueConstraint name _ -> name
-        ForeignKeyConstraint foreignKey -> foreignKeyName foreignKey
-        CheckConstraint name _ _ _ _ -> name
-        IndexConstraint name _ _ -> name
-        UsingIndexConstraint name _ _ _ -> name
-        ColumnConflictConstraint name _ _ -> name
-        NamedColumnConstraint name _ _ -> Just name
-        OtherConstraint name -> name
-
 -- A directly declared named key is its backing index's authoritative
 -- identity. Normalized USING INDEX constraints have only possible names.
 namedPgBackingIndex :: SessionState -> ConstraintState -> Maybe IndexKey
@@ -2106,9 +2166,8 @@ installConstraints session sid key constraints catalog =
                 fks = case resolved of
                     ForeignKeyConstraint {} -> Set.insert constraintKey (catalogForeignKeyIds current)
                     _ -> catalogForeignKeyIds current
-             in ( current
-                    { catalogConstraints = Map.insert constraintKey state (catalogConstraints current)
-                    , catalogForeignKeyIds = fks
+             in ( (putConstraintState constraintKey state current)
+                    { catalogForeignKeyIds = fks
                     , catalogNextConstraint = serial + 1
                     }
                 , Set.insert constraintKey keys

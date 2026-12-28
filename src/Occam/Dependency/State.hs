@@ -458,6 +458,7 @@ data Eval = Eval
     -- ^ Shared scan frontier for a direct or deferred live catalog read.
     , evalWroteSequence :: !Bool
     , evalSqliteMayRollback :: !Bool
+    , evalPgMayAbort :: !Bool
     , evalNeedsReplayPrefix :: !Bool
     , evalDeps :: !(Set StatementId)
     , evalTouches :: !(Set BarrierKey)
@@ -490,6 +491,7 @@ initialEval sid state =
         , evalPriorCatalogChanges = scanCatalogChanges state
         , evalWroteSequence = False
         , evalSqliteMayRollback = False
+        , evalPgMayAbort = False
         , evalNeedsReplayPrefix = False
         , evalDeps = Set.empty
         , evalTouches = Set.empty

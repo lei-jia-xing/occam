@@ -19,7 +19,7 @@ import Control.Monad (guard)
 import Data.Bifunctor (first, second)
 import Data.List (unsnoc)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
@@ -63,6 +63,7 @@ import Occam.Dependency.Barrier (indexTouchKeys, relationTouchKeys, sequenceTouc
 import Occam.Dependency.Define (installInFreeSqliteSlot)
 import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
+    PgClassClaim (..),
     allForeignKeys,
     childrenOf,
     constraintNameIdent,
@@ -76,6 +77,7 @@ import Occam.Dependency.Query (
     indexRelationKey,
     namedPgBackingIndex,
     ownedSequencesForRelation,
+    pgClassClaims,
     reachableRelations,
     relationAllDeps,
     relationAndAncestors,
@@ -109,7 +111,6 @@ import Occam.Dependency.Resolve (
  )
 import Occam.Dependency.State (
     Catalog (..),
-    ConstraintKey,
     ConstraintState (..),
     DefinitionState (definitionStatement),
     DomainState (domainStateFallbacks),
@@ -220,58 +221,12 @@ processPgSequenceRename sid source destination eval
                 else
                     let attempted = Map.insert old (state {sequenceRestoredBy = Just sid}) (catalogSequences catalog)
                      in addDeps
-                            (occupied <> sequenceAccessDeps session catalog source old ReadData)
+                            (occupied <> renameReleaseDeps catalog slot <> sequenceAccessDeps session catalog source old ReadData)
                             eval {evalCatalog = catalog {catalogSequences = attempted}}
     | otherwise = ambiguousMutation (addDeps (evalPriorCatalogChanges eval) eval)
     where
         catalog = evalCatalog eval
         session = evalSession eval
-
--- Name occupancy is distinct from release provenance. Inspect rare
--- PostgreSQL namespace transitions directly from the authoritative catalog,
--- rather than maintaining another inventory of implicit key names.
-data PgClassClaim
-    = PgRelationClaim !RelationKey
-    | PgIndexClaim !IndexKey
-    | PgSequenceClaim !SequenceKey
-    | PgKeyConstraintClaim !ConstraintKey
-    | PgPossibleKeyConstraintClaim !ConstraintKey
-    deriving (Eq)
-
-pgClassClaims :: SessionState -> Catalog -> RelationKey -> [(PgClassClaim, Set.Set StatementId)]
-pgClassClaims session catalog slot@(RelationKey temporary name) =
-    [ (PgRelationClaim slot, relationDefinitionDeps catalog slot)
-    | Just rel <- [lookupRelation catalog slot]
-    , isJust (relDefinition rel)
-    ]
-        ++ [ (PgIndexClaim key, origins (indexDefinition st) (indexRestoredBy st))
-           | Just part <- [nameLast name]
-           , let key = tableSchemaIndexKey session slot part
-           , Just st <- [Map.lookup key (catalogIndexes catalog)]
-           , isJust (indexDefinition st)
-           ]
-        ++ [ (PgSequenceClaim key, origins (sequenceDefinition st) (sequenceRestoredBy st))
-           | let key = SequenceKey temporary name
-           , Just st <- [Map.lookup key (catalogSequences catalog)]
-           , isJust (sequenceDefinition st)
-           ]
-        ++ [ ( claim
-             , origins (constraintDefinition st) (constraintRestoredBy st)
-                <> relationDefinitionDeps catalog (constraintStateTable st)
-             )
-           | (key, st) <- Map.toList (catalogConstraints catalog)
-           , Just (claim, NamedIndexKey indexName) <- [keyClaim key st]
-           , indexRelationKey session indexName == slot
-           , isJust (constraintDefinition st)
-           ]
-    where
-        origins definition restored = Set.fromList (catMaybes [definition, restored])
-        keyClaim key st
-            | Just index <- namedPgBackingIndex session st = Just (PgKeyConstraintClaim key, index)
-            | constraintPgBacking st == UnprovenPgIndexBacking
-            , Just cname <- constraintNameIdent (constraintValue st) =
-                Just (PgPossibleKeyConstraintClaim key, tableSchemaIndexKey session (constraintStateTable st) cname)
-            | otherwise = Nothing
 
 -- A group move is installed only after every member's exact source
 -- and destination slot is checked. Ordinary explicit indexes and sequences
