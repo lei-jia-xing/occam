@@ -98,7 +98,10 @@ path; explicitly supplied aliases also select that migration.
 `--only FILE` scopes reported findings while still replaying the full sequence. Lint reports dependents visible
 from the supplied script; it does not inspect a live catalog, execute SQL,
 or certify that a migration is safe. Parse errors produce a nonzero exit
-status after writing the report; warnings alone do not fail the command.
+status after writing the report; warnings alone do not fail the command
+unless you opt in with `--warnings-as-errors` (e.g. for migration CI).
+The switch leaves diagnostics and their severities unchanged and only checks
+the emitted report, including any `--only` filtering.
 The JSON `unmodeled_statements` array lists one-based IDs of statements
 whose effects lint cannot assess (for example, opaque procedural blocks).
 Text output notes these separately from findings; they do not change the

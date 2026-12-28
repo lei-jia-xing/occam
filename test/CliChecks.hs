@@ -1188,6 +1188,39 @@ staticSliceAndLintTests =
             assertEqual "no stdout when action missing" "" mOut
             assertContains "missing action lists reduce flags" "no action specified" mErr
             assertContains "missing action hint mentions static flags" "--slice, --lint" mErr
+        , testCase "--warnings-as-errors only changes exit status, across lint formats" $ do
+            let infoSQL = "CREATE TABLE t(a INT); DROP TABLE t;"
+            forM_
+                [ ("text", "info [destructive-ddl]")
+                , ("json", "\"severity\":\"info\"")
+                , ("sarif", "\"level\":\"note\"")
+                ]
+                $ \(fmt, infoMarker) -> do
+                    let args = ["-d", "postgresql", "--lint", fmt, "-"]
+                    forM_
+                        [ ("SELECT 1;", ExitSuccess, ExitSuccess)
+                        , (infoSQL, ExitSuccess, ExitSuccess)
+                        ,
+                            ( "CREATE TABLE t(a INT); CREATE VIEW v AS SELECT a FROM t; DROP TABLE t;"
+                            , ExitSuccess
+                            , ExitFailure 1
+                            )
+                        , ("SELECT INTERVAL '1' DAY TO 7;", ExitFailure 1, ExitFailure 1)
+                        ]
+                        $ \(sql, expected, strictExpected) -> do
+                            (code, out, err) <- runOccamCLIWithStdin args sql
+                            (strictCode, strictOut, strictErr) <-
+                                runOccamCLIWithStdin (args ++ ["--warnings-as-errors"]) sql
+                            assertEqual (fmt ++ ": default " ++ err) expected code
+                            assertEqual (fmt ++ ": strict " ++ strictErr) strictExpected strictCode
+                            assertEqual (fmt ++ ": unchanged report") out strictOut
+                            assertBool (fmt ++ ": report emitted") (not (null out))
+                            when (sql == infoSQL) $ assertContains (fmt ++ ": info diagnostic") infoMarker out
+            forM_ [[], ["--result-oracle"], ["--slice", "backward", "--line", "1"], ["--dump-deps", "full"]] $ \actions -> do
+                (code, out, err) <-
+                    runOccamCLIWithStdin (["-d", "sqlite", "-", "--warnings-as-errors"] ++ actions) "SELECT 1;"
+                assertEqual err (ExitFailure 2, "") (code, out)
+                assertContains "reject lint-only switch" "--warnings-as-errors requires --lint" err
         , testCase "ordered migration directories and files work naturally with --lint, --only, and --slice" $ do
             tempBase <- getTemporaryDirectory
             (sentinel, h) <- openTempFile tempBase "occam-mig-"
@@ -1214,6 +1247,14 @@ staticSliceAndLintTests =
                 assertContains "text lint qualifies target file" (f3 ++ ":1:1: warning [destructive-ddl]") ltOut
                 assertContains "detects live view from earlier file" "view public.v_orders" ltOut
                 assertBool "suppresses legacy finding outside --only" (not ("legacy_tmp" `isInfixOf` ltOut))
+                -- Strict exit policy uses the emitted report, not warnings in other migrations.
+                forM_ [("002_views.sql", ExitSuccess), ("003_drop.sql", ExitFailure 1)] $ \(file, expected) -> do
+                    let args = [migDir, "-d", "postgresql", "--lint", "text", "--only", file]
+                    (code, out, err) <- runOccamCLI args
+                    (strictCode, strictOut, strictErr) <- runOccamCLI (args ++ ["--warnings-as-errors"])
+                    assertEqual err ExitSuccess code
+                    assertEqual strictErr expected strictCode
+                    assertEqual "identical scoped report" out strictOut
                 -- 2. Directory + stdin target in natural order works cleanly for SARIF CI checks.
                 (stCode, stOut, stErr) <-
                     runOccamCLIWithStdin
@@ -2205,6 +2246,7 @@ tests =
                 , "--result-oracle"
                 , "--oracle"
                 , "--dump-deps"
+                , "--warnings-as-errors"
                 , "--explain-slice"
                 , "--list-dialects"
                 , "--help-all"
@@ -2222,6 +2264,7 @@ tests =
             assertContains "error points to help" "--help" badErr
             (helpCode, helpOut, _) <- runOccamCLI ["--help-all"]
             assertEqual "full help" ExitSuccess helpCode
+            assertContains "lint exit policy" "--warnings-as-errors" helpOut
             assertContains "in-place budget caveat" "only after final validation" (unwords (words helpOut))
             assertBool "Internal options are not public" (not ("--dump-facts" `isInfixOf` helpOut))
             assertBool "removed --time-limit alias leaked into help" (not ("time-limit" `isInfixOf` helpOut))
@@ -2338,6 +2381,7 @@ tests =
             assertBool "completion includes --config" ("--config" `isInfixOf` cOut)
             assertBool "completion includes --dialect" ("--dialect" `isInfixOf` cOut)
             assertBool "completion includes --strategy" ("--strategy" `isInfixOf` cOut)
+            assertBool "completion includes --warnings-as-errors" ("--warnings-as-errors" `isInfixOf` cOut)
             assertBool "completion includes --completion" ("--completion" `isInfixOf` cOut)
 
             -- Dynamic argument completion (completeWith)

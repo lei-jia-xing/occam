@@ -513,17 +513,18 @@ sliceStaticSQL logger dialect rawInputs direction lineRefs objects outPath = do
 Replays ordered SQL files and directories so live catalog and transaction state
 carry across migrations. Optional @--only@ filters findings to specific file(s)
 while still replaying the full sequence. Writes the full report before exiting
-nonzero on parse errors.
+nonzero on errors, or on warnings when the caller requests it.
 -}
 lintStaticSQL ::
     Logger ->
     SQLDialect ->
     [FilePath] ->
     [FilePath] ->
+    Bool ->
     LintFormat ->
     Maybe FilePath ->
     IO ()
-lintStaticSQL logger dialect rawInputs onlyFiles fmt outPath = do
+lintStaticSQL logger dialect rawInputs onlyFiles warningsAsErrors fmt outPath = do
     (inputFiles, aliases) <- expandMigrationInputs logger rawInputs
     (defaultArtifact, report) <- case (onlyFiles, inputFiles) of
         ([], [inputFile]) -> do
@@ -549,7 +550,8 @@ lintStaticSQL logger dialect rawInputs onlyFiles fmt outPath = do
             LintJSON -> BSL.toStrict (encode report <> "\n")
             LintSARIF -> BSL.toStrict (encode (renderLintSarif defaultArtifact report) <> "\n")
     writeBytesDestination logger inputFiles outPath rendered
-    when (summaryErrors (lintSummary report) > 0) exitFailure
+    let summary = lintSummary report
+    when (summaryErrors summary > 0 || (warningsAsErrors && summaryWarnings summary > 0)) exitFailure
 
 {- | Replay each canonical input once, preserving the exact supplied aliases
 to its first representative for explicit file selectors.
