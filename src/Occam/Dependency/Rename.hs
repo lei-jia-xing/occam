@@ -65,6 +65,7 @@ import Occam.Dependency.Drop (markViewSourceRelease)
 import Occam.Dependency.Query (
     allForeignKeys,
     childrenOf,
+    constraintNameIdent,
     duckDBForeignKeyReleaseDeps,
     duckDBHasBoundForeignKeyChild,
     duckDBHasBoundStandaloneIndex,
@@ -73,6 +74,7 @@ import Occam.Dependency.Query (
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
     indexRelationKey,
+    namedPgBackingIndex,
     ownedSequencesForRelation,
     reachableRelations,
     relationAllDeps,
@@ -115,6 +117,7 @@ import Occam.Dependency.State (
     IndexKey (..),
     IndexState (..),
     OwnedKey (..),
+    PgConstraintBacking (..),
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
@@ -232,6 +235,7 @@ data PgClassClaim
     | PgIndexClaim !IndexKey
     | PgSequenceClaim !SequenceKey
     | PgKeyConstraintClaim !ConstraintKey
+    | PgPossibleKeyConstraintClaim !ConstraintKey
     deriving (Eq)
 
 pgClassClaims :: SessionState -> Catalog -> RelationKey -> [(PgClassClaim, Set.Set StatementId)]
@@ -251,30 +255,32 @@ pgClassClaims session catalog slot@(RelationKey temporary name) =
            , Just st <- [Map.lookup key (catalogSequences catalog)]
            , isJust (sequenceDefinition st)
            ]
-        ++ [ ( PgKeyConstraintClaim key
+        ++ [ ( claim
              , origins (constraintDefinition st) (constraintRestoredBy st)
                 <> relationDefinitionDeps catalog (constraintStateTable st)
              )
            | (key, st) <- Map.toList (catalogConstraints catalog)
-           , Just cname <- [explicitKeyName (constraintValue st)]
-           , NamedIndexKey indexName <- [tableSchemaIndexKey session (constraintStateTable st) cname]
+           , Just (claim, NamedIndexKey indexName) <- [keyClaim key st]
            , indexRelationKey session indexName == slot
            , isJust (constraintDefinition st)
            ]
     where
         origins definition restored = Set.fromList (catMaybes [definition, restored])
-        explicitKeyName (PrimaryKeyConstraint cname _) = cname
-        explicitKeyName (UniqueConstraint cname _) = cname
-        explicitKeyName _ = Nothing
+        keyClaim key st
+            | Just index <- namedPgBackingIndex session st = Just (PgKeyConstraintClaim key, index)
+            | constraintPgBacking st == UnprovenPgIndexBacking
+            , Just cname <- constraintNameIdent (constraintValue st) =
+                Just (PgPossibleKeyConstraintClaim key, tableSchemaIndexKey session (constraintStateTable st) cname)
+            | otherwise = Nothing
 
 -- A group move is installed only after every member's exact source
 -- and destination slot is checked. Ordinary explicit indexes and sequences
--- can move together; implicit key/counter names or uncertain owners fence.
+-- and direct named backing keys can move together; generated names or uncertain owners fence.
 processPgOwnerSchemaMove :: StatementId -> Eval -> NameRef -> Name -> Eval
 processPgOwnerSchemaMove sid eval ref destination =
     case plan of
         Nothing -> ambiguousMutation (addDeps (evalPriorCatalogChanges eval) eval)
-        Just (old, new, indexes, sequences, slots)
+        Just (old, new, indexes, sequences, keys, slots)
             | old == new -> addDeps (relationDefinitionDeps catalog old) eval
             | otherwise ->
                 let initial =
@@ -287,12 +293,13 @@ processPgOwnerSchemaMove sid eval ref destination =
                             eval
                     indexed = foldl' (moveIndex old new) initial indexes
                     sequenced = foldl' moveSequence indexed sequences
+                    keyed = foldl' (moveKey old new) sequenced keys
                  in renameRelationWith
                         sid
                         resolveRelationKeys
                         (Just TableRelation)
                         False
-                        sequenced
+                        keyed
                         ref
                         destination
                         (RenameInSourceSchema IndexTableSchema)
@@ -317,7 +324,7 @@ processPgOwnerSchemaMove sid eval ref destination =
                     && Set.null (relInheritParents relation)
                 )
             guard (null (childrenOf session catalog old))
-            guard (Set.null (relConstraints relation) && Set.null (relOwnedSequenceColumns relation))
+            guard (Set.null (relOwnedSequenceColumns relation))
             guard (Set.null (relTriggers relation) && Set.null (relStatistics relation))
             guard (isJust (Map.lookup (Name [targetSchema]) (catalogSchemas catalog) >>= definitionStatement))
             guard (Map.null (catalogSequenceFallbacks catalog))
@@ -335,16 +342,18 @@ processPgOwnerSchemaMove sid eval ref destination =
             indexes <- traverse (indexMove sourceSchema targetSchema) ownedIndexes
             sequences <-
                 traverse (sequenceMove sourceSchema targetSchema relation) (ownedSequencesForRelation old catalog)
+            keys <- traverse (keyMove old new) (Set.toList (relConstraints relation))
             let relationSlot = (old, new, PgRelationClaim old)
                 indexSlot (key, next, _) = (indexSlotKey key, indexSlotKey next, PgIndexClaim key)
                 sequenceSlot (key, next, _) = (sequenceSlotKey key, sequenceSlotKey next, PgSequenceClaim key)
-                members = relationSlot : map indexSlot indexes ++ map sequenceSlot sequences
+                keySlot (key, from, next) = (indexSlotKey from, indexSlotKey next, PgKeyConstraintClaim key)
+                members = relationSlot : map indexSlot indexes ++ map sequenceSlot sequences ++ map keySlot keys
                 slots = [(from, to) | (from, to, _) <- members]
                 exact (from, to, claim) =
                     map fst (pgClassClaims session catalog from) == [claim]
                         && (from == to || null (pgClassClaims session catalog to))
             guard (all exact members && Set.size (Set.fromList (map snd slots)) == length slots)
-            pure (old, new, indexes, sequences, slots)
+            pure (old, new, indexes, sequences, keys, slots)
 
         unresolvedNamespace schema (RelationKey temporary (Name parts), rel) =
             not temporary
@@ -358,12 +367,26 @@ processPgOwnerSchemaMove sid eval ref destination =
                                         || any unknownKey (Set.toList (relConstraints rel))
                             _ -> False
                    )
-        unknownKey key = case constraintValue <$> Map.lookup key (catalogConstraints catalog) of
-            Just (PrimaryKeyConstraint Nothing _) -> True
-            Just (UniqueConstraint Nothing _) -> True
-            Just OtherConstraint {} -> True
+        unknownKey key = case Map.lookup key (catalogConstraints catalog) of
+            Just st
+                | constraintPgBacking st == UnprovenPgIndexBacking -> True
+                | OtherConstraint {} <- constraintValue st -> True
+                | otherwise -> False
             Nothing -> True
-            _ -> False
+
+        keyMove from to key = do
+            st <- Map.lookup key (catalogConstraints catalog)
+            guard (constraintStateTable st == from && isJust (constraintDefinition st))
+            old <- namedPgBackingIndex session st
+            name <- constraintNameIdent (constraintValue st)
+            pure (key, old, tableSchemaIndexKey session to name)
+
+        moveKey old new current (_, key, next) =
+            let released = releaseNamedObject session sid (OwnedIndex key) (evalCatalog current)
+                named = recordRelationNameEvent (indexSlotKey next) (CoupledName sid) released
+             in (addTouches (indexTouchKeys key (Just old) ++ indexTouchKeys next (Just new)) current)
+                    { evalCatalog = named
+                    }
 
         indexMove sourceSchema targetSchema (key@(NamedIndexKey (Name [schema, ident])), st)
             | schema == sourceSchema
