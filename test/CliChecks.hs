@@ -568,6 +568,104 @@ dumpDependenciesTests =
             assertEqual "invalid options do not write partial graphs" "" out
             assertContains "usage diagnostic" part err
 
+impactTests :: TestTree
+impactTests =
+    testGroup
+        "CLI migration impact"
+        [ testCase
+            "selected schema attempts retain prior references and locate later dependencies across files"
+            $ withCLIInput
+                "CREATE TABLE t(a INT,b TEXT); CREATE VIEW v AS SELECT b FROM t; CREATE TABLE noise(n INT);"
+            $ \setup _ ->
+                withCLIInput "ALTER TABLE t RENAME COLUMN b TO memo;" $ \change _ ->
+                    withCLIInput "SELECT memo FROM t;\nSELECT n FROM noise;\nSELECT b FROM t;" $ \queries _ -> do
+                        let args = [setup, change, queries, "-d", "postgresql", "--only", change, "--impact"]
+                        (code, out, err) <- runOccamCLI (args ++ ["text"])
+                        assertEqual err ExitSuccess code
+                        assertContains "selected change" "rename column t (b to memo)" out
+                        assertContains "prior view visible" "modeled reference before attempt: view public.v" out
+                        assertContains "later modeled removed reference" "t.b (rename" out
+                        assertContains "related SELECT location" (queries ++ ":1:1 (#1): change ") out
+                        assertContains "shared modeled relation-read witness" "modeled relation read:" out
+                        assertBool "unrelated query has no impact witness" (not ((queries ++ ":2:1 (#2)") `isInfixOf` out))
+                        assertBool "context creation not a selected change" (not ("create table" `isInfixOf` out))
+                        (jCode, json, jErr) <- runOccamCLI (args ++ ["json"])
+                        assertEqual jErr ExitSuccess jCode
+                        assertContains "machine-readable reason kind" "\"kind\":\"relation_read\"" json
+                        let decoded =
+                                eitherDecodeStrict' (BSC.pack json)
+                                    >>= parseEither
+                                        ( withObject "impact" $ \o ->
+                                            (,,) <$> o .: "changes" <*> o .: "modeled_removed_references" <*> o .: "execution_verified"
+                                        )
+                        case decoded of
+                            Right ([_] :: [Value], [_] :: [Value], False) -> pure ()
+                            other -> assertFailure (show other)
+        , testCase "selected changes can also depend on earlier selected changes" $ do
+            let sql = "CREATE TABLE t(a INT);\nCREATE VIEW v AS SELECT a FROM t;\nSELECT a FROM v;"
+                args = ["-d", "postgresql", "--impact", "text", "-"]
+            (code, out, err) <- runOccamCLIWithStdin args sql
+            assertEqual err ExitSuccess code
+            assertContains "the dependent view is included as a selected change" "create view v" out
+            assertContains
+                "a selected change can have an earlier selected prerequisite"
+                "<stdin>:2:1 (#2): change <stdin>:1:1 (#1); via <stdin>:1:1 (#1)"
+                out
+            (againCode, againOut, againErr) <- runOccamCLIWithStdin args sql
+            assertEqual againErr ExitSuccess againCode
+            assertEqual "one witness chain is deterministic" out againOut
+        , testCase "the most recent reachable direct change supplies the witness" $ do
+            let sql =
+                    "CREATE TABLE inventory(id INT,note TEXT);\nALTER TABLE inventory RENAME COLUMN note TO memo;\nSELECT memo FROM inventory;"
+            (code, out, err) <- runOccamCLIWithStdin ["-d", "postgresql", "--impact", "text", "-"] sql
+            assertEqual err ExitSuccess code
+            assertContains
+                "reader witnesses the rename, not just the original creation"
+                "<stdin>:3:1 (#3): change <stdin>:2:1 (#2); via <stdin>:2:1 (#2); modeled relation read:"
+                out
+        , testCase "rolled back drop remains an attempt without claiming a later broken reference" $ do
+            let sql = "CREATE TABLE t(a INT,b TEXT); BEGIN; ALTER TABLE t DROP COLUMN b; ROLLBACK; SELECT b FROM t;"
+            (code, out, err) <- runOccamCLIWithStdin ["-d", "postgresql", "--impact", "text", "-"] sql
+            assertEqual err ExitSuccess code
+            assertContains "attempt is shown" "alter table t (drop column b)" out
+            assertContains "rollback context is shown" "rollback transaction" out
+            assertContains
+                "no false broken reference"
+                "Modeled later references to removed or renamed objects:\n  None recorded."
+                out
+        , testCase "recreated generations do not inherit old removed references" $ do
+            let sql =
+                    "CREATE TABLE t(a INT); DROP TABLE t; CREATE TABLE t(b INT); ALTER TABLE t ADD COLUMN c INT; SELECT c FROM t;"
+            (code, out, err) <- runOccamCLIWithStdin ["-d", "postgresql", "--impact", "text", "-"] sql
+            assertEqual err ExitSuccess code
+            assertContains "add-column attempt is visible" "alter table t (add column c)" out
+            assertContains
+                "old removal not attributed to the recreated table"
+                "Modeled later references to removed or renamed objects:\n  None recorded."
+                out
+        , testCase "opaque prefix and parse errors are visible even outside selected changes" $
+            withCLIInput "DO $$ BEGIN NULL; END $$;\nSELECT INTERVAL '1' DAY TO 7;" $ \context _ ->
+                withCLIInput "CREATE TABLE t(a INT);" $ \change _ -> do
+                    (code, out, err) <-
+                        runOccamCLI [context, change, "-d", "postgresql", "--impact", "text", "--only", change]
+                    assertEqual err (ExitFailure 1) code
+                    assertContains "selected attempt" "create table t" out
+                    assertContains "opaque context location" (context ++ ":1:1 (#1)") out
+                    assertContains "context parse failure location" (context ++ ":2:") out
+        , testCase "impact validates its format and conflicts" $ do
+            forM_
+                [ ["--impact", "sarif"]
+                , ["--impact", "text", "--lint", "text"]
+                , ["--impact", "text", "--result-oracle"]
+                , ["--impact", "json", "--only", "missing.sql"]
+                , ["--impact", "text", "--warnings-as-errors"]
+                ]
+                $ \args -> do
+                    (code, out, _) <- runOccamCLIWithStdin (["-d", "sqlite", "-"] ++ args) "CREATE TABLE t(a INT);"
+                    assertEqual "invalid report invocation" (ExitFailure 2) code
+                    assertEqual "no partial report on usage failure" "" out
+        ]
+
 staticSliceAndLintTests :: TestTree
 staticSliceAndLintTests =
     testGroup
@@ -1387,13 +1485,19 @@ staticSliceAndLintTests =
                 -- 6. Clean validation errors for invalid directory / multi-file / --only / --line uses.
                 (badDir, _, errDir) <- runOccamCLI [migDir, "-d", "sqlite", "--result-oracle"]
                 assertEqual errDir (ExitFailure 2) badDir
-                assertContains "rejects directory outside lint/slice" "only supported with --lint or --slice" errDir
+                assertContains
+                    "rejects directory outside static migration reports"
+                    "only supported with --lint, --impact, or --slice"
+                    errDir
                 (badEmpty, _, errEmpty) <- runOccamCLI [emptyDir, "-d", "postgresql", "--lint", "text"]
                 assertEqual errEmpty (ExitFailure 2) badEmpty
                 assertContains "rejects empty directory" "contains no .sql files" errEmpty
                 (bad1, _, err1) <- runOccamCLI [f1, f2, "-d", "sqlite", "--result-oracle"]
                 assertEqual err1 (ExitFailure 2) bad1
-                assertContains "rejects multi-file outside lint/slice" "only supported with --lint or --slice" err1
+                assertContains
+                    "rejects multi-file outside static migration reports"
+                    "only supported with --lint, --impact, or --slice"
+                    err1
                 (bad2, _, err2) <-
                     runOccamCLI [f1, "-d", "postgresql", "--slice", "backward", "--object", "orders", "--only", f1]
                 assertEqual err2 (ExitFailure 2) bad2
@@ -1456,7 +1560,7 @@ staticSliceAndLintTests =
                 BSC.writeFile firstFile "CREATE TABLE t(x TEXT);\n"
                 BS.writeFile badFile (BS.pack [255])
                 BSC.writeFile finalFile "SELECT * FROM t;\n"
-                forM_ [["--lint", "json"], ["--slice", "backward", "--line", "003_ok.sql:1"]] $ \action -> do
+                forM_ [["--lint", "json"], ["--impact", "json"], ["--slice", "backward", "--line", "003_ok.sql:1"]] $ \action -> do
                     (code, out, err) <- runOccamCLI (inputs ++ action)
                     assertEqual err (ExitFailure 1) code
                     assertEqual "fatal failure does not emit a partial report" "" out
@@ -2323,6 +2427,7 @@ tests =
                 , "--oracle"
                 , "--dump-deps"
                 , "--warnings-as-errors"
+                , "--impact"
                 , "--explain-slice"
                 , "--list-dialects"
                 , "--help-all"
@@ -2341,6 +2446,7 @@ tests =
             (helpCode, helpOut, _) <- runOccamCLI ["--help-all"]
             assertEqual "full help" ExitSuccess helpCode
             assertContains "lint exit policy" "--warnings-as-errors" helpOut
+            assertContains "migration impact" "--impact" helpOut
             assertContains "in-place budget caveat" "only after final validation" (unwords (words helpOut))
             assertBool "Internal options are not public" (not ("--dump-facts" `isInfixOf` helpOut))
             assertBool "removed --time-limit alias leaked into help" (not ("time-limit" `isInfixOf` helpOut))
@@ -2398,6 +2504,7 @@ tests =
         , explainSliceTests
         , dumpDependenciesTests
         , staticSliceAndLintTests
+        , impactTests
         , testCase "informational actions exit 0 without input file" $ do
             (dCode, dOut, _) <- runOccamCLI ["--list-dialects"]
             assertEqual "--list-dialects exit code" ExitSuccess dCode

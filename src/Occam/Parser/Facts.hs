@@ -1,6 +1,8 @@
 -- | Diagnostics for the hidden @--dump-facts@ CLI.
 module Occam.Parser.Facts (
     factDumpJson,
+    barrierReasonName,
+    barrierScopeName,
 ) where
 
 import Data.Aeson (Value, object, (.=))
