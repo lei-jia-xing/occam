@@ -1063,10 +1063,7 @@ renderLintText LintReport {..} =
         formatFinding StaticFinding {..} =
             let FindingLocation {..} = findingLocation
                 filePrefix = maybe "" ((<> ":") . displayFileLabel) locFile
-                singleLineMsg =
-                    let collapsed = T.unwords (T.words findingMessage)
-                        (prefix, rest) = T.splitAt 160 collapsed
-                     in if T.null rest then prefix else prefix <> "…"
+                singleLineMsg = T.unwords (T.words findingMessage)
              in filePrefix
                     <> T.pack (show locStartLine)
                     <> ":"
