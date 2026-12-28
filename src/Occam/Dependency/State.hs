@@ -96,6 +96,10 @@ module Occam.Dependency.State (
     duckDBReadOnlyRelationBarrier,
     duckDBReadOnlyCatalogBarrier,
     addDeps,
+    DependencyWitness (..),
+    WitnessCapture (..),
+    captureWitnesses,
+    addWitnessedDeps,
     recordCopiedInputs,
     recordExternalInputs,
     recordWriteInputs,
@@ -163,7 +167,9 @@ import Occam.Core.Schema (
     DuckMacroCall,
     Ident (..),
     Name (..),
+    NameRef,
     ReadMode,
+    WriteKind,
  )
 import Occam.Core.Semantics (
     AlterColumnPhasePolicy,
@@ -451,6 +457,23 @@ initialScanState initSession =
 
 -- Evaluation accumulator
 
+-- | One observed contribution to a static edge, not a proof of runtime necessity.
+data DependencyWitness
+    = RelationReadWitness !NameRef !ReadMode ![Ident]
+    | RelationWriteWitness !NameRef !WriteKind ![Ident]
+    | RelationNameWitness !NameRef
+    | TransactionWitness
+    | ConservativeTransactionWitness
+    | BarrierHistoryWitness
+    | ReplayHistoryWitness
+    deriving (Eq, Show)
+
+-- Only requested prerequisites of this statement can acquire a witness.
+data WitnessCapture = WitnessCapture
+    { requestedWitnesses :: !(Set StatementId)
+    , capturedWitnesses :: !(Map StatementId DependencyWitness)
+    }
+
 -- | Per-statement dependency result and working copies of catalog/session state.
 data Eval = Eval
     { evalCurrentStatement :: !StatementId
@@ -461,6 +484,7 @@ data Eval = Eval
     , evalPgMayAbort :: !Bool
     , evalNeedsReplayPrefix :: !Bool
     , evalDeps :: !(Set StatementId)
+    , evalWitnessCapture :: !(Maybe WitnessCapture)
     , evalTouches :: !(Set BarrierKey)
     , evalBarriers :: ![ScopedBarrier]
     , evalCatalog :: !Catalog
@@ -494,6 +518,7 @@ initialEval sid state =
         , evalPgMayAbort = False
         , evalNeedsReplayPrefix = False
         , evalDeps = Set.empty
+        , evalWitnessCapture = Nothing
         , evalTouches = Set.empty
         , evalBarriers = []
         , evalCatalog = scanCatalog state
@@ -561,6 +586,30 @@ addDeps deps eval
     | Set.null deps = eval
     | Set.null (evalDeps eval) = eval {evalDeps = deps}
     | otherwise = eval {evalDeps = Set.union deps (evalDeps eval)}
+
+{- | Keep one deterministic observed contribution per requested edge, even
+when another contribution already supplied the same prerequisite.
+-}
+captureWitnesses ::
+    [(DependencyWitness, Set StatementId)] -> Maybe WitnessCapture -> Maybe WitnessCapture
+captureWitnesses _ Nothing = Nothing
+captureWitnesses contributions (Just capture) =
+    Just capture {capturedWitnesses = foldl' record (capturedWitnesses capture) contributions}
+    where
+        record acc (reason, deps) =
+            Set.foldl'
+                (\current sid -> Map.insertWith (\_ old -> old) sid reason current)
+                acc
+                (Set.intersection (requestedWitnesses capture) deps)
+
+{- | Preserve the original dependency union. Witness contributions are only
+evaluated in diagnostic mode, never by ordinary graph construction.
+-}
+addWitnessedDeps :: Set StatementId -> [(DependencyWitness, Set StatementId)] -> Eval -> Eval
+addWitnessedDeps deps contributions eval
+    | Just _ <- evalWitnessCapture eval =
+        (addDeps deps eval) {evalWitnessCapture = captureWitnesses contributions (evalWitnessCapture eval)}
+    | otherwise = addDeps deps eval
 
 {- | A write can hold on to a source generation after the source is
 dropped. Use the resolved read edges (including those through views),

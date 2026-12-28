@@ -75,10 +75,13 @@ readable; use `--dump-deps full` for every graph edge. Graphviz is an
 optional external renderer. Statement IDs are one-based in the supplied
 script; both commands accept stdin.
 
-Arrows run from dependent to prerequisite. A barrier label is an observed
-effect at a statement, not the cause assigned to an edge. Neither command
-runs an oracle or describes an actual reduction attempt: an absent edge or
-path does not mean deletion will pass.
+Arrows run from dependent to prerequisite. `--explain-slice` can show one
+modeled contribution per path edge, e.g. a relation read or write, name
+binding, or transaction history. These are collected only for the requested path; some
+edges remain unattributed. A barrier label is a separate observation at a
+statement, not by itself the cause of an edge. Neither command runs an
+oracle or describes an actual reduction attempt: an absent edge or path does
+not mean deletion will pass.
 
 ## Review migration risks without a database
 

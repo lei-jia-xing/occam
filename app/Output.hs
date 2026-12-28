@@ -39,6 +39,7 @@ import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Sequence qualified as Seq
+import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
@@ -46,18 +47,23 @@ import Data.Time.Clock (UTCTime, diffUTCTime)
 import Occam.AtomicFile (writeAtomicBytes, writeAtomicBytesWithPermissionsOf, writeAtomicLazyBytes)
 import Occam.Core (
     BarrierScope (..),
-    NameRef (nameRefName),
+    Ident (identText),
+    NameRef (..),
+    ReadMode (..),
     ScopedBarrier (..),
     SessionInit,
     Span (..),
     Statement (..),
     StatementId (..),
+    WriteKind (..),
     nameText,
  )
 import Occam.Dependency (
     DependencyGraph (graphFastEdges),
+    DependencyWitness (..),
     analyzeStatementsForLintDetailed,
     analyzeStatementsWithBarriers,
+    analyzeStatementsWithWitnesses,
  )
 import Occam.Evaluation (
     EvaluationConfig (..),
@@ -383,7 +389,7 @@ No candidate is generated or executed.
 -}
 explainSliceRetention :: Logger -> SQLDialect -> FilePath -> SliceRequest -> IO ()
 explainSliceRetention logger dialect inputFile (SliceRequest root target) = do
-    (statements, graph, barriers) <- readDependencySnapshot logger dialect inputFile
+    (statements, graph, barriers, parsed) <- readDependencySnapshot logger dialect inputFile
     requireStatement logger "root" root statements
     requireStatement logger "statement" target statements
     case shortestDependencyPath (graphFastEdges graph) root target of
@@ -410,6 +416,17 @@ explainSliceRetention logger dialect inputFile (SliceRequest root target) = do
             forM_ (zip ("  " : repeat "  -> ") path) \(prefix, sid) ->
                 forM_ (IntMap.lookup sid statements) \stmt -> do
                     putStrLn (prefix ++ T.unpack (statementLabel stmt <> " " <> statementPreview stmt))
+            let links = zip path (drop 1 path)
+            unless (null links) do
+                let requests =
+                        Map.fromListWith
+                            Set.union
+                            [(StatementId from, Set.singleton (StatementId to)) | (from, to) <- links]
+                    (_, witnesses) = analyzeStatementsWithWitnesses (parsedInitialSession parsed) (parsedUnits parsed) requests
+                putStrLn "Dependency witnesses (one modeled contribution per edge, when available):"
+                forM_ links \(from, to) -> do
+                    let reason = Map.lookup (StatementId from) witnesses >>= Map.lookup (StatementId to)
+                    putStrLn ("  #" ++ show from ++ " -> #" ++ show to ++ ": " ++ renderDependencyWitness reason)
             let observed =
                     [ (sid, barrier)
                     | sid <- path
@@ -431,6 +448,45 @@ explainSliceRetention logger dialect inputFile (SliceRequest root target) = do
         "This is the conservative input graph under static session defaults, not a reduction trace."
     putStrLn "No oracle was run. This does not decide whether deletion would be accepted."
 
+renderDependencyWitness :: Maybe DependencyWitness -> String
+renderDependencyWitness = \case
+    Nothing -> "unattributed static dependency"
+    Just (RelationReadWitness ref mode columns) ->
+        "modeled relation read: "
+            ++ boundRelation ref
+            ++ " ("
+            ++ readLabel mode
+            ++ columnLabel "requested columns" columns
+            ++ ")"
+    Just (RelationWriteWitness ref kind columns) ->
+        "modeled relation write: "
+            ++ boundRelation ref
+            ++ " ("
+            ++ writeLabel kind
+            ++ columnLabel "written columns" columns
+            ++ ")"
+    Just (RelationNameWitness ref) -> "modeled name binding history for " ++ boundRelation ref
+    Just TransactionWitness -> "transaction context"
+    Just ConservativeTransactionWitness -> "conservative transaction history"
+    Just BarrierHistoryWitness -> "conservative barrier or session history"
+    Just ReplayHistoryWitness -> "conservative replay history"
+    where
+        boundRelation ref =
+            (if nameRefTemp ref then "temporary " else "")
+                ++ T.unpack (displayText (nameText (nameRefName ref)))
+        readLabel ReadSchema = "schema"
+        readLabel ReadData = "data"
+        readLabel ReadRowCount = "row count"
+        readLabel ReadRowExistence = "row existence"
+        readLabel _ = "special input"
+        writeLabel (InsertWrite _) = "insert"
+        writeLabel (UpdateWrite _) = "update"
+        writeLabel (DeleteWrite _) = "delete"
+        writeLabel MergeWrite {} = "merge"
+        writeLabel TruncateWrite {} = "truncate"
+        columnLabel _ [] = ""
+        columnLabel label columns = "; " ++ label ++ ": " ++ T.unpack (T.intercalate ", " (map (displayText . identText) columns))
+
 {- | Print the conservative input graph, or the real induced backward slice.
 Graphviz is not invoked by Occam. Unless @fullEdges@ holds, the emitted
 edges are the transitive reduction of the visible graph: reachability (and
@@ -439,7 +495,7 @@ by a longer dependency path are omitted so the drawing stays readable.
 -}
 dumpDependencyGraph :: Logger -> SQLDialect -> FilePath -> Maybe Int -> Bool -> IO ()
 dumpDependencyGraph logger dialect inputFile root fullEdges = do
-    (statements, graph, barriers) <- readDependencySnapshot logger dialect inputFile
+    (statements, graph, barriers, _) <- readDependencySnapshot logger dialect inputFile
     forM_ root \sid -> requireStatement logger "root" sid statements
     let visible =
             maybe (IntMap.keysSet statements) (`backwardSliceFast` graph) root
@@ -659,13 +715,13 @@ readDependencySnapshot ::
     Logger ->
     SQLDialect ->
     FilePath ->
-    IO (IntMap.IntMap Statement, DependencyGraph, Map.Map StatementId [ScopedBarrier])
+    IO (IntMap.IntMap Statement, DependencyGraph, Map.Map StatementId [ScopedBarrier], ParsedSQL)
 readDependencySnapshot logger dialect inputFile = do
     (_, parsed) <- readParsedSnapshot logger dialect inputFile
     let units = parsedUnits parsed
         statements = IntMap.fromList [(unStatementId (stmtId stmt), stmt) | stmt <- map unitStatement units]
         (graph, barriers) = analyzeStatementsWithBarriers (parsedInitialSession parsed) units
-    pure (statements, graph, barriers)
+    pure (statements, graph, barriers, parsed)
 
 requireStatement :: Logger -> T.Text -> Int -> IntMap.IntMap Statement -> IO ()
 requireStatement logger label sid statements

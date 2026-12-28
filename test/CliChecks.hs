@@ -17,14 +17,17 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Occam.Core (
     BarrierReason (UnsupportedTriggerBodyBarrier),
+    Ident (..),
     OracleOutcome (OracleAccepted, OracleRejected),
     ScopedBarrier (barrierReason),
     StatementId (..),
  )
 import Occam.Dependency (
     DependencyGraph (graphEdges, graphStmts),
+    DependencyWitness (..),
     analyzeStatements,
     analyzeStatementsWithBarriers,
+    analyzeStatementsWithWitnesses,
  )
 import Occam.Evaluation (
     EvaluationConfig (..),
@@ -207,6 +210,63 @@ explainSliceTests =
                 outside <- success [input, "-d", "sqlite", "--explain-slice", "7:6"] ""
                 assertContains "no path is not a deletion verdict" "outside the static backward slice" outside
                 assertContains "read-only" "No oracle was run" outside
+        , testCase "requested typed witnesses do not change the graph" $ do
+            let sql = "CREATE TABLE t(a INT,b INT); INSERT INTO t VALUES(1,2); SELECT a FROM t;"
+                root = StatementId 3
+                target = StatementId 2
+                requests = Map.singleton root (Set.fromList [target, StatementId 99])
+            parsedResult <- parseSQL (defaultParseOptions SQLite) sql
+            parsed <- either (assertFailure . show) pure parsedResult
+            let session = parsedInitialSession parsed
+                units = parsedUnits parsed
+                (graph, witnesses) = analyzeStatementsWithWitnesses session units requests
+            assertEqual "capturing reasons does not change the graph" (analyzeStatements session units) graph
+            assertEqual
+                "capture is limited to requested existing edges"
+                [target]
+                (Map.keys (Map.findWithDefault Map.empty root witnesses))
+            case Map.lookup root witnesses >>= Map.lookup target of
+                Just (RelationReadWitness _ _ columns) -> assertBool "requested column in typed read" (Ident "a" `elem` columns)
+                other -> assertFailure ("expected modeled relation read, got " ++ show other)
+            out <- success ["-d", "sqlite", "--explain-slice", "3:2", "-"] (BSC.unpack sql)
+            assertContains "read witness shown" "#3 -> #2: modeled relation read:" out
+            assertContains "requested column shown" "requested columns: a" out
+            name <-
+                success
+                    ["-d", "sqlite", "--explain-slice", "4:3", "-"]
+                    "CREATE TABLE t(a INT); CREATE TEMP TABLE t(a INT); DROP TABLE temp.t; SELECT a FROM t;"
+            assertContains "name binding witness shown" "#4 -> #3: modeled name binding history" name
+            tx <- success ["-d", "postgresql", "--explain-slice", "3:1", "-"] "BEGIN; SELECT 1; COMMIT;"
+            assertContains "transaction witness shown" "#3 -> #1: transaction context" tx
+        , testCase "transaction and barrier witnesses preserve strict graph; other edges remain unattributed" $ do
+            forM_
+                [ ("BEGIN; SELECT 1; COMMIT;", StatementId 3, Just TransactionWitness)
+                , ("SELECT 1; SELECT INTERVAL '1' DAY TO 7;", StatementId 2, Just BarrierHistoryWitness)
+                , ("CREATE SCHEMA s; CREATE TABLE s.t(a INT);", StatementId 2, Nothing)
+                ]
+                $ \(sql, root, expected) -> do
+                    let target = StatementId 1
+                    parsedResult <- parseSQL (defaultParseOptions PostgreSQL) sql
+                    parsed <- either (assertFailure . show) pure parsedResult
+                    let session = parsedInitialSession parsed
+                        units = parsedUnits parsed
+                        (graph, witnesses) = analyzeStatementsWithWitnesses session units (Map.singleton root (Set.singleton target))
+                    assertEqual "capture preserves graph" (analyzeStatements session units) graph
+                    assertBool
+                        "requested edge exists"
+                        (Set.member target (Map.findWithDefault Set.empty root (graphEdges graph)))
+                    assertEqual
+                        "actual contribution, when instrumented"
+                        expected
+                        (Map.lookup root witnesses >>= Map.lookup target)
+            out <-
+                success
+                    ["-d", "postgresql", "--explain-slice", "2:1", "-"]
+                    "CREATE SCHEMA s; CREATE TABLE s.t(a INT);"
+            assertContains
+                "unattributed edge survives in the explanation"
+                "#2 -> #1: unattributed static dependency"
+                out
         , testCase "a transitive witness follows actual earlier writes" $ do
             let sql =
                     unlines
@@ -223,6 +283,8 @@ explainSliceTests =
                 "both edges, not a direct link to the overwritten frontier"
                 "  -> #4 [84,110) UPDATE t SET x=3 WHERE y=1\n  -> #3 [56,82) UPDATE t SET x=2 WHERE y=1"
                 out
+            assertContains "write contribution shown" "#4 -> #3: modeled relation write:" out
+            assertContains "written column shown" "written columns: x" out
         , testCase "dynamic trigger barrier is displayed without claiming an edge reason" $ do
             let sql = dependencyTriggerSQL
             parsedResult <- parseSQL (defaultParseOptions SQLite) sql
@@ -257,6 +319,10 @@ explainSliceTests =
                     "SELECT '前'; SELECT INTERVAL '1' DAY TO 7; SELECT 3;"
             assertContains "byte spans, not Unicode character offsets" "-> #1 [0,12) SELECT '前'" out
             assertContains "parse failures are conservatively modeled" "#2: SyntaxErrorBarrier (global)" out
+            assertContains
+                "actual conservative witness is distinct from observed labels"
+                "conservative barrier or session history"
+                out
         , testCase "invalid, missing and oversized IDs are usage errors" $ do
             forM_ ["2", "2:0", "-1:2", "1:2:3", "9999999999999999999999:1"] \pair ->
                 usage

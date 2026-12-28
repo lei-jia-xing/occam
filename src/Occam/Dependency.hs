@@ -17,6 +17,8 @@ module Occam.Dependency (
     relaxableGlobalBarrier,
     analyzeStatements,
     analyzeStatementsWithBarriers,
+    analyzeStatementsWithWitnesses,
+    DependencyWitness (..),
     analyzeStatementsForLint,
     analyzeStatementsForLintDetailed,
     BreakingAlter (..),
@@ -195,6 +197,7 @@ import Occam.Dependency.State (
     ConstraintState (constraintStateTable),
     DefaultSequenceBinding (EarlyPgSequenceOrigin),
     DefinitionState (..),
+    DependencyWitness (..),
     DomainState (..),
     Eval (..),
     IndexKey (..),
@@ -214,9 +217,12 @@ import Occam.Dependency.State (
     TriggerKey (..),
     TxFrame (frameExplicit),
     TypeState (..),
+    WitnessCapture (..),
     addBarrier,
     addDeps,
     addTouch,
+    addWitnessedDeps,
+    captureWitnesses,
     clearAllRemovedObjects,
     clearRelationObjects,
     clearRemovedForKeys,
@@ -332,6 +338,18 @@ analyzeStatementsWithBarriers ::
 analyzeStatementsWithBarriers initialSession units =
     let (graph, details) = buildGraphWithDetails CaptureBarriers initialSession (statementFacts units)
      in (graph, detailedBarriers details)
+
+{- | Replay the same strict graph, collecting one observed modeled reason
+for requested edges only. Absence of a reason does not remove an edge.
+-}
+analyzeStatementsWithWitnesses ::
+    SessionInit ->
+    [StatementUnit] ->
+    Map StatementId (Set StatementId) ->
+    (DependencyGraph, Map StatementId (Map StatementId DependencyWitness))
+analyzeStatementsWithWitnesses initialSession units requests =
+    let (graph, details) = buildGraphWithDetails (CaptureWitnesses requests) initialSession (statementFacts units)
+     in (graph, detailedWitnesses details)
 
 -- | Kind of live catalog object referencing a target of @DROP@, @ALTER@, @RENAME@, or @TRUNCATE@.
 data DependentKind
@@ -482,17 +500,24 @@ cascadeWrites initialSession units =
             let (!next, _, _, _, _, !captured) = scanStatement CaptureCascades prior details input
              in (next, captured)
 
-data ScanMode = StrictGraph | RelaxedGraph | CaptureCascades | CaptureBarriers | CaptureLint
+data ScanMode
+    = StrictGraph
+    | RelaxedGraph
+    | CaptureCascades
+    | CaptureBarriers
+    | CaptureLint
+    | CaptureWitnesses !(Map StatementId (Set StatementId))
     deriving (Eq)
 
 data CapturedDetails = CapturedDetails
     { detailedCascades :: !(Map StatementId [DataWrite])
     , detailedBarriers :: !(Map StatementId [ScopedBarrier])
     , detailedLint :: !LintDetails
+    , detailedWitnesses :: !(Map StatementId (Map StatementId DependencyWitness))
     }
 
 emptyDetails :: CapturedDetails
-emptyDetails = CapturedDetails Map.empty Map.empty emptyLintDetails
+emptyDetails = CapturedDetails Map.empty Map.empty emptyLintDetails Map.empty
 
 buildGraphWithDetails ::
     ScanMode ->
@@ -556,6 +581,9 @@ scanStatement capture priorState details (sid, facts) =
         state3 = ensureFrameForOps state2
         eval0
             | capture == CaptureCascades = (initialEval sid state3) {evalCapturedCascades = Just []}
+            | CaptureWitnesses requests <- capture
+            , Just targets <- Map.lookup sid requests =
+                (initialEval sid state3) {evalWitnessCapture = Just (WitnessCapture targets Map.empty)}
             | otherwise = initialEval sid state3
         (effectiveOps, resolvedAttachedMeta) =
             resolveAttachedMetadataOps (scanSession state3) (factOps facts)
@@ -647,14 +675,15 @@ scanStatement capture priorState details (sid, facts) =
         eval3 =
             preserveSetConstraints sid state5 state6 (factPostTx facts) $
                 preserveDeferredChecks state5 state6 $
-                    (addDeps (Set.union preTxDeps postTxDeps) eval2)
+                    (addWitnessedDeps txDeps [(TransactionWitness, txDeps)] eval2)
                         { evalCatalog = scanCatalog state6
                         , evalSession = scanSession state6
                         }
+        txDeps = Set.union preTxDeps postTxDeps
         -- ROLLBACK TO can undo a SET and COMMIT can remove a SET LOCAL.
         -- A later lookup needs this restoring statement, not only the SET.
         restoredSettings = not (null (factPostTx facts)) && scanSession state5 /= scanSession state6
-        (ordinaryDeps, state7, newBarrierEdges, hasBarrier, barrierActions) =
+        (ordinaryDeps, state7, newBarrierEdges, hasBarrier, barrierActions, ordinaryWitnesses) =
             finalizeStatement
                 sid
                 eval3
@@ -709,11 +738,22 @@ scanStatement capture priorState details (sid, facts) =
         -- An unknown writer needs its full prefix. Each checkpoint links
         -- its predecessor plus intervening statements once.
         needsPrefix = evalNeedsReplayPrefix eval3
+        replayInputs = case scanReplayCheckpoint priorState of
+            Nothing -> scanPriorStatements priorState
+            Just prev -> Set.insert prev (snd (Set.split prev (scanPriorStatements priorState)))
         replayDeps
-            | needsPrefix = Set.union ordinaryDeps $ case scanReplayCheckpoint priorState of
-                Nothing -> scanPriorStatements priorState
-                Just prev -> Set.insert prev (snd (Set.split prev (scanPriorStatements priorState)))
+            | needsPrefix = Set.union ordinaryDeps replayInputs
             | otherwise = ordinaryDeps
+        uncertainInputs = case uncertainBefore of
+            Just previous -> Set.singleton previous
+            Nothing | uncertainNow -> scanPriorStatements priorState
+            _ -> Set.empty
+        finalWitnesses =
+            captureWitnesses
+                [ (ReplayHistoryWitness, if needsPrefix then replayInputs else Set.empty)
+                , (ConservativeTransactionWitness, uncertainInputs)
+                ]
+                ordinaryWitnesses
         state8 =
             finishStatement
                 sid
@@ -822,6 +862,10 @@ scanStatement capture priorState details (sid, facts) =
                         msg : _ -> lint5 {lintUnverifiedAlters = Map.insert sid msg (lintUnverifiedAlters lint5)}
                         [] -> lint5
                  in withBarriers {detailedLint = lint6}
+            | CaptureWitnesses _ <- capture
+            , Just witnessed <- finalWitnesses =
+                let reasons = Map.restrictKeys (capturedWitnesses witnessed) deps
+                 in details {detailedWitnesses = Map.insert sid reasons (detailedWitnesses details)}
             | Just writes@(_ : _) <- evalCapturedCascades eval3 =
                 details {detailedCascades = Map.insert sid (reverse writes) (detailedCascades details)}
             | otherwise = details
@@ -1181,7 +1225,7 @@ finalizeStatement ::
     Bool ->
     ScanState ->
     ScanState ->
-    (Set StatementId, ScanState, Int, Bool, Int)
+    (Set StatementId, ScanState, Int, Bool, Int, Maybe WitnessCapture)
 finalizeStatement sid eval sessionTouched readsSessionConfig priorState resolutionState =
     let declared = evalBarriers eval
         resolutionSession = scanSession resolutionState
@@ -1281,7 +1325,8 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
                 }
         hasBarrier = not (null declared) || sessionTouched
         barrierActions = length declared + if sessionTouched then 1 else 0
-     in (allDeps, state', barrierEdges, hasBarrier, barrierActions)
+        witnesses = captureWitnesses [(BarrierHistoryWitness, barrierDeps)] (evalWitnessCapture eval)
+     in (allDeps, state', barrierEdges, hasBarrier, barrierActions, witnesses)
 
 resolveAttachedMetadataOps :: SessionState -> [CatalogOp] -> ([CatalogOp], Bool)
 resolveAttachedMetadataOps session = foldr resolve ([], False)
