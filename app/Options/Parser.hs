@@ -335,6 +335,10 @@ baseOptionsParser =
                     <> action "file"
                 )
             )
+        <*> switch
+            ( long "warnings-as-errors"
+                <> help "With --lint, exit 1 if the emitted report contains warnings"
+            )
         <*> optional
             ( strOption
                 ( long "root"
@@ -473,6 +477,7 @@ quickHelp =
         , "Inspect instead (no SQL execution):"
         , "  --slice DIR           Exact slice (backward|forward) via --object/--line"
         , "  --lint FORMAT         Check syntax/DDL risks (text|json|sarif)"
+        , "  --warnings-as-errors  With --lint, fail on warnings too"
         , "  --explain-slice 7:5   Why does statement 7 depend on 5? IDs start at 1"
         , "  --dump-deps reduced   Graphviz DOT; full keeps all edges, --root ID to slice"
         , ""
@@ -483,7 +488,6 @@ quickHelp =
         , "  --budget SECONDS      Total time; exit 124 keeps the last checkpoint"
         , "  --scope LEVEL         statements (default), syntax, or syntax+columns"
         , "  --anonymize           Best-effort oracle-verified renaming; values may remain"
-        , ""
         , "Example: occam case.sql -d sqlite --result-oracle -o small.sql"
         , "See --list-dialects for dialects or --help-all for every option."
         ]

@@ -193,12 +193,13 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                     lineRefs
                     objects
                     valOut
-            LintSQL fmt onlyFiles ->
+            LintSQL fmt onlyFiles warningsAsErrors ->
                 lintStaticSQL
                     logger
                     valDialect
                     (valInputFile : valExtraInputFiles)
                     onlyFiles
+                    warningsAsErrors
                     fmt
                     valOut
         exitSuccess

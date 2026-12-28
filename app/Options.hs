@@ -53,7 +53,7 @@ import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types (Parser)
 import Data.ByteString (ByteString)
 import Data.Char (isDigit, toLower)
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -235,6 +235,7 @@ data RawOptions = RawOptions
     , rawSliceObjects :: ![String]
     , rawLintFormat :: !(Maybe LintFormat)
     , rawLintOnly :: ![FilePath]
+    , rawWarningsAsErrors :: !Bool
     , rawGraphRoot :: !(Maybe String)
     }
     deriving (Eq, Show)
@@ -282,6 +283,7 @@ defaultRawOptions =
         , rawSliceObjects = []
         , rawLintFormat = Nothing
         , rawLintOnly = []
+        , rawWarningsAsErrors = False
         , rawGraphRoot = Nothing
         }
 
@@ -323,7 +325,7 @@ data DependencyReport
     = ExplainSlice !SliceRequest
     | DumpDependencies !(Maybe Int) !DumpDepsMode
     | StaticSlice !SliceDirection ![SliceLineRef] ![Text]
-    | LintSQL !LintFormat ![FilePath]
+    | LintSQL !LintFormat ![FilePath] !Bool
     deriving (Eq, Show)
 
 -- | Partial JSON configuration decoded from @--config@ (e.g. compiled from Dhall).
@@ -552,6 +554,8 @@ data ValidatedOptions = ValidatedOptions
 validateCliOptions :: RawOptions -> Either ConfigError ValidatedOptions
 validateCliOptions opts@RawOptions {..} = do
     dialect <- maybe (Left ConfigMissingDialect) Right rawDialect
+    when (rawWarningsAsErrors && isNothing rawLintFormat) $
+        Left (ConfigMutuallyExclusive "--warnings-as-errors requires --lint")
     report <- dependencyReport opts
     let verbose = getSpecified rawVerbose
         quiet = getSpecified rawQuiet
@@ -719,7 +723,7 @@ dependencyReport RawOptions {..} =
                     Left (ConfigMutuallyExclusive "--object requires --slice")
                 unless (null rawSliceLines) $
                     Left (ConfigMutuallyExclusive "--line requires --slice")
-                Right (Just (LintSQL fmt rawLintOnly))
+                Right (Just (LintSQL fmt rawLintOnly rawWarningsAsErrors))
             | isJust rawGraphRoot ->
                 Left (ConfigMutuallyExclusive "--root requires --dump-deps")
             | not (null rawSliceObjects) ->
