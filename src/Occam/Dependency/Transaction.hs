@@ -91,6 +91,7 @@ import Occam.Dependency.State (
     ConstraintState (..),
     ConstraintTimingOverrides (..),
     DefinitionState (..),
+    DependencyWitness (..),
     DomainState (..),
     DuckMacroState (..),
     Eval (..),
@@ -110,6 +111,7 @@ import Occam.Dependency.State (
     TypeState (..),
     addBarrier,
     addDeps,
+    addWitnessedDeps,
     clearTransactionSession,
     effectiveNamespacePrefix,
     lookupRelation,
@@ -492,9 +494,10 @@ preserveDeferredChecks before after eval
     , (frameId <$> listToMaybe (scanTransactions after)) /= Just (frameId frame)
     , Just opener <- transactionOpener before =
         let changes = snd (Set.split opener (scanCatalogChanges before))
+            deps = Set.insert opener changes
          in addBarrier
                 (ScopedBarrier TransactionStateScope DeferredForeignKeyBarrier Nothing)
-                (addDeps (Set.insert opener changes) eval)
+                (addWitnessedDeps deps [(ConservativeTransactionWitness, deps)] eval)
     | otherwise = eval
 
 -- A deferred write might still have a failing check when IMMEDIATE is
@@ -570,13 +573,14 @@ preserveSetConstraints _ before _ effects initial =
                  in case retroactiveConstraintCheckOpener before [effect] of
                         Just opener ->
                             let changes = snd (Set.split opener (scanCatalogChanges before))
+                                deps = Set.insert opener changes
                              in addBarrier
                                     ( ScopedBarrier
                                         TransactionStateScope
                                         DeferredForeignKeyBarrier
                                         (Just "retroactive SET CONSTRAINTS IMMEDIATE check")
                                     )
-                                    (addDeps (Set.insert opener changes) withTargetBarriers)
+                                    (addWitnessedDeps deps [(ConservativeTransactionWitness, deps)] withTargetBarriers)
                         Nothing -> withTargetBarriers
         step eval _ = eval
 
@@ -602,7 +606,8 @@ preserveTransactionBoundaries before scan preEffects effects eval
     -- the last close, even ones preceding BEGIN. Keep only the two
     -- boundaries; rolled-back writes need not be retained.
     | TxRollbackAll : rest <- effects =
-        let order = addDeps (rollbackPrefixDeps scan) eval
+        let deps = rollbackPrefixDeps scan
+            order = addWitnessedDeps deps [(TransactionWitness, deps)] eval
          in if not (null rest) && not (evalTransactionActive eval) then boundary order else order
     | [TxCommit True] <- effects, not (evalTransactionActive eval) = boundary eval
     | not (catalogMayHaveOnCommit catalog) = eval
@@ -621,7 +626,8 @@ preserveTransactionBoundaries before scan preEffects effects eval
     -- the source was explicitly dropped before COMMIT.
     | not (null touched)
     , Just prerequisite <- evalTransactionBoundary eval =
-        addDeps (Set.singleton prerequisite) eval
+        let deps = Set.singleton prerequisite
+         in addWitnessedDeps deps [(TransactionWitness, deps)] eval
     | otherwise = eval
     where
         duckDB = sessDefaultRelationSchema (evalSession eval) == Just DuckDBMain
