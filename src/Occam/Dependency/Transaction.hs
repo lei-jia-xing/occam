@@ -10,7 +10,7 @@ module Occam.Dependency.Transaction (
     applyTxEffects,
     preserveDeferredChecks,
     preserveSetConstraints,
-    retroactiveConstraintCheckOpener,
+    setConstraintsMayAbort,
     preserveTransactionBoundaries,
     applyTxEffect,
     savepoint,
@@ -48,6 +48,7 @@ module Occam.Dependency.Transaction (
 ) where
 
 import Control.Applicative ((<|>))
+import Data.Either (isLeft)
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -509,6 +510,19 @@ retroactiveConstraintCheckOpener state effects
     where
         immediate (TxSetConstraints _ False) = True
         immediate _ = False
+
+-- Failed name selection can abort the frame as well as a retroactive
+-- check. Neither outcome is known without executing the transaction.
+setConstraintsMayAbort :: ScanState -> [TxEffect] -> Bool
+setConstraintsMayAbort state effects =
+    sessDefaultRelationSchema session == Just PostgreSQLPublic
+        && transactionActive state
+        && (isJust (retroactiveConstraintCheckOpener state effects) || any unresolved effects)
+    where
+        session = scanSession state
+        unresolved (TxSetConstraints (Just refs) _) =
+            any (isLeft . resolveConstraintTarget session (scanCatalog state)) refs
+        unresolved _ = False
 
 {- | Apply conservative barriers and retroactive checks for PostgreSQL
 @SET CONSTRAINTS@ statements. Outside an explicit transaction, keep an

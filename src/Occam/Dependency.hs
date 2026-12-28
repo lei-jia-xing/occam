@@ -251,7 +251,7 @@ import Occam.Dependency.Transaction (
     preserveDeferredChecks,
     preserveSetConstraints,
     preserveTransactionBoundaries,
-    retroactiveConstraintCheckOpener,
+    setConstraintsMayAbort,
     settleAutocommit,
  )
 import Occam.Dependency.Write (
@@ -661,7 +661,7 @@ scanStatement capture priorState details (sid, facts) =
                 priorState
                 state6
         -- A failed SQLite OR ROLLBACK can leave autocommit; a PostgreSQL
-        -- transaction-forbidden index mutation or retroactive deferred FK check
+        -- transaction-forbidden index mutation or SET CONSTRAINTS failure
         -- may abort instead of completing. These error histories are not
         -- modeled exactly. Keep the replay prefix and
         -- tail with one edge per subsequent statement, not a copied catalog.
@@ -669,7 +669,7 @@ scanStatement capture priorState details (sid, facts) =
         uncertainNow =
             sqliteUncertainNow
                 || pgForbiddenIndexMutation
-                || isJust (retroactiveConstraintCheckOpener state5 (factPostTx facts))
+                || setConstraintsMayAbort state5 (factPostTx facts)
         sqliteUncertainNow = transactionActive state3 && (evalSqliteMayRollback eval1 || any mayRollback effectiveOps)
         mayRollback (WriteDataOp w) = case dataWriteKind w of
             InsertWrite ConflictExplicitRollback -> True

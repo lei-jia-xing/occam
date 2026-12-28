@@ -1602,6 +1602,35 @@ checks =
                 graph <- analyzeParsed PostgreSQL (BSC.unlines script)
                 let kept = backwardSliceFast (length script) graph
                 assertBool "unrelated read remains removable" (IntSet.notMember (length script - 2) kept)
+    , testCase "PostgreSQL unresolved SET CONSTRAINTS retains the closing transaction boundary" $ do
+        forM_ ["DEFERRED", "IMMEDIATE"] $ \mode ->
+            forM_ ["ROLLBACK;", "COMMIT;"] $ \close -> do
+                graph <-
+                    analyzeParsed PostgreSQL $
+                        BSC.unlines
+                            [ "BEGIN;"
+                            , "SET CONSTRAINTS no_such_fk " <> mode <> ";"
+                            , close
+                            , "SELECT 1;"
+                            ]
+                assertEqual
+                    "possible aborted transaction retains its close"
+                    [1, 2, 3, 4]
+                    (IntSet.toAscList (backwardSliceFast 4 graph))
+        graph <-
+            analyzeParsed PostgreSQL $
+                BSC.unlines
+                    [ "CREATE TABLE p(k INT, CONSTRAINT pk PRIMARY KEY(k));"
+                    , "CREATE TABLE c(k INT, CONSTRAINT fk FOREIGN KEY(k) REFERENCES p(k) DEFERRABLE);"
+                    , "BEGIN;"
+                    , "SET CONSTRAINTS fk DEFERRED;"
+                    , "SELECT 42;"
+                    , "ROLLBACK;"
+                    , "SELECT 1;"
+                    ]
+        assertBool
+            "proven selector leaves unrelated read removable"
+            (IntSet.notMember 5 (backwardSliceFast 7 graph))
     , testCase "PostgreSQL named SET CONSTRAINTS retains its declaration when selected directly" $ do
         graph <-
             analyzeParsed PostgreSQL $
