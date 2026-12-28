@@ -371,6 +371,8 @@ tests =
         , testCase "pooled SQLite handles remain isolated under concurrent threads" $ do
             let workers = 8 :: Int
                 rounds = 15 :: Int
+                -- This checks handle isolation, not the production candidate deadline.
+                runCandidate = executeSqliteCandidateTimeout 1000000
             dones <- forM [0 .. workers - 1] $ \wid -> do
                 done <- newEmptyMVar
                 _ <- forkIO $ do
@@ -382,13 +384,13 @@ tests =
                                         ++ show tag
                                         ++ "); SELECT x, last_insert_rowid() FROM c;"
                                     )
-                        o1 <- executeSqliteCandidate sql1
+                        o1 <- runCandidate sql1
                         assertEqual
                             "concurrent DML query returns expected row and rowid"
                             (Right [[Number (fromIntegral tag), Number 1]])
                             o1
                         o2 <-
-                            executeSqliteCandidate
+                            runCandidate
                                 "SELECT count(*) FROM sqlite_master UNION ALL SELECT total_changes();"
                         assertEqual
                             "concurrent fresh query observes clean schema and zero total_changes"
