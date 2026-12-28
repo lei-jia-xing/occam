@@ -344,7 +344,10 @@ reporting `ParseUnsupported` with the offending construct and dialect name.
   FUNCTION/PROCEDURE, TRIGGER, RULE, POLICY, partitions, RLS.
 - Utility: COPY, ANALYZE, VACUUM, SET (`SESSION`/`LOCAL`, `TO`, `ON`/`OFF`..`NONE`,
   unreserved names/literals; rejects reserved words and compound expressions),
-  transactions/savepoints, PREPARE, EXECUTE, DEALLOCATE, NOTIFY, TRUNCATE, EXPLAIN.
+  transactions/savepoints, `SET CONSTRAINTS { ALL | name [, ...] }
+  { DEFERRED | IMMEDIATE }` (without a `SESSION` or `LOCAL` prefix),
+  PREPARE, EXECUTE, DEALLOCATE, NOTIFY, TRUNCATE, EXPLAIN. See the
+  [constraint timing model](DIALECTS.md) for its semantic boundaries.
 
 ### MySQL
 
