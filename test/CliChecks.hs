@@ -40,6 +40,7 @@ import Occam.Trace
 import OracleChecks qualified
 import System.Directory (
     createDirectory,
+    createDirectoryIfMissing,
     createFileLink,
     doesFileExist,
     findExecutable,
@@ -1468,12 +1469,21 @@ staticSliceAndLintTests =
                 (sentinel, h) <- openTempFile tempBase "occam-lint-hardening-"
                 hClose h
                 removeFile sentinel
-                let migDir = sentinel ++ "-dir"
+                let fixtureRoot = sentinel ++ "-dir"
+                    migDir =
+                        fixtureRoot
+                            </> "workspace"
+                            </> "application-platform"
+                            </> "customer-service"
+                            </> "database"
+                            </> "versioned-schema"
+                            </> "release-migrations"
+                            </> "2026-Q4"
                     f1 = migDir </> "001_schema.sql"
                     f2 = migDir </> "002_changes.sql"
                     f3 = migDir </> "003_risks.sql"
-                createDirectory migDir
-                flip finally (removeDirectoryRecursive migDir) $ do
+                createDirectoryIfMissing True migDir
+                flip finally (removeDirectoryRecursive fixtureRoot) $ do
                     BSC.writeFile
                         f1
                         ( "CREATE TABLE accounts (id INT PRIMARY KEY, legacy_col TEXT);\n"
@@ -1496,7 +1506,7 @@ staticSliceAndLintTests =
                         runOccamCLI [migDir, "-d", "postgresql", "--lint", "text", "--only", "003_risks.sql"]
                     assertEqual tErr ExitSuccess tCode
                     assertContains "text lint flags transaction-forbidden" "[transaction-forbidden]" tOut
-                    assertContains "text lint cites opener file" "002_changes.sql:#2" tOut
+                    assertContains "text lint cites complete opener file and statement" (f2 ++ ":#2") tOut
                     assertContains "text lint flags invalid-concurrent-refresh" "[invalid-concurrent-refresh]" tOut
                     assertContains "text lint flags dropped-object-reference" "[dropped-object-reference]" tOut
                     assertContains "text lint cites dropped column" "accounts.legacy_col" tOut
