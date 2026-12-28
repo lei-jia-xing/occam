@@ -32,11 +32,12 @@ import Occam.Core.Schema (
     DropMode (..),
     DropObject (..),
     DropOp (..),
-    ForeignKey (foreignKeyParentColumns),
+    ForeignKey (..),
     Ident (..),
     IndexRef (..),
     IndexShape (..),
     InlineIndexKind (..),
+    KeyColumns (..),
     Name (..),
     NameRef (..),
     ReadFact (readSource),
@@ -45,6 +46,8 @@ import Occam.Core.Schema (
     TriggerRef,
     WriteKind (..),
     lowerIdent,
+    sameKeyMembers,
+    temporalKey,
  )
 import Occam.Core.Semantics (
     BarrierReason (UnknownDropBarrier),
@@ -524,8 +527,8 @@ recordDroppedForeignKeys sid before eval
         disputed (state, fk)
             | Just child <- lookupRelation current (constraintStateTable state)
             , Set.notMember sid (relSchemaWrites child)
-            , not (null (foreignKeyParentColumns fk)) =
-                any (hasSupport current (Set.fromList (foreignKeyParentColumns fk))) $
+            , Just columns <- foreignKeyParentKey fk =
+                any (hasSupport current columns) $
                     foreignKeyParentKeys (evalSession eval) before (constraintStateTable state) fk
             | otherwise = False
         mark catalog (state, _) =
@@ -548,8 +551,9 @@ detachIndexForeignKeys mode before eval
                 [ key
                 | (key, state, fk) <- allForeignKeys before
                 , owner `elem` foreignKeyParentKeys session before (constraintStateTable state) fk
-                , not (null (foreignKeyParentColumns fk))
-                , matches (Set.fromList (foreignKeyParentColumns fk))
+                , not (temporalKey (foreignKeyChildKey fk))
+                , Just (EqualityColumns columns) <- [foreignKeyParentKey fk]
+                , matches (Set.fromList columns)
                 ]
          in case affected of
                 []
@@ -570,20 +574,22 @@ unknownKeyDrop =
     addBarrier
         (ScopedBarrier GlobalScope UnknownDropBarrier (Just "unresolved PostgreSQL foreign-key support"))
 
-hasSupport :: Catalog -> Set Ident -> RelationKey -> Bool
+hasSupport :: Catalog -> KeyColumns Ident -> RelationKey -> Bool
 hasSupport catalog columns owner
     | Just relation <- lookupRelation catalog owner =
         any keyMatches (relConstraints relation) || any indexMatches (relIndexes relation)
     | otherwise = False
     where
         keyMatches key = case constraintValue <$> Map.lookup key (catalogConstraints catalog) of
-            Just (PrimaryKeyConstraint _ xs) -> Set.fromList xs == columns
-            Just (UniqueConstraint _ xs) -> Set.fromList xs == columns
+            Just (PrimaryKeyConstraint _ xs) -> sameKeyMembers xs columns
+            Just (UniqueConstraint _ xs) -> sameKeyMembers xs columns
             _ -> False
         indexMatches key
-            | Just index <- Map.lookup key (catalogIndexes catalog)
+            | EqualityColumns members <- columns
+            , Just index <- Map.lookup key (catalogIndexes catalog)
             , indexStateUnique index =
-                indexStateShape index == OpaqueIndex || Set.fromList (indexStateColumns index) == columns
+                indexStateShape index == OpaqueIndex
+                    || Set.fromList (indexStateColumns index) == Set.fromList members
             | otherwise = False
 
 {- | Record releases made by removing a view. Resolve its old

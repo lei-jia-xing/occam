@@ -20,11 +20,19 @@ module Occam.Core.Schema (
     IndexRole (..),
     IndexSchemaPlacement (..),
     Constraint (..),
+    KeyColumns (..),
+    keyMembers,
+    equalityMembers,
+    temporalKey,
+    sameKeyMembers,
+    temporalConstraint,
     ColumnConflictEffect (..),
     ColumnConstraintRetention (..),
     SqliteNullPolicy (..),
     usesDeclaredConflicts,
     ForeignKey (..),
+    foreignKeyChildColumns,
+    foreignKeyParentColumns,
     ForeignKeyParentBinding (..),
     ReferentialAction (..),
     OnCommitAction (..),
@@ -123,6 +131,7 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (toList)
 import Data.List (unsnoc)
 import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Generics (Generic)
@@ -256,10 +265,39 @@ instead uses the complete set of bound physical input columns.
 data CheckBinding = TableCheck | SQLiteColumnCheck !Ident | DuckDBBoundCheck
     deriving (Eq, Show)
 
+{- | Equality members and a temporal final range member have distinct roles.
+Map or inspect all members for ownership; use equalityMembers for proofs
+that require an ordinary unique tuple.
+-}
+data KeyColumns a
+    = EqualityColumns ![a]
+    | TemporalColumns ![a] !a
+    deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
+
+keyMembers :: KeyColumns a -> [a]
+keyMembers = toList
+
+equalityMembers :: KeyColumns a -> Maybe [a]
+equalityMembers (EqualityColumns columns) = Just columns
+equalityMembers TemporalColumns {} = Nothing
+
+temporalKey :: KeyColumns a -> Bool
+temporalKey TemporalColumns {} = True
+temporalKey EqualityColumns {} = False
+
+{- | Constraint support may ignore equality-member ordering, but must
+preserve the distinguished range member and the kind of comparison.
+-}
+sameKeyMembers :: (Ord a) => KeyColumns a -> KeyColumns a -> Bool
+sameKeyMembers (EqualityColumns left) (EqualityColumns right) = Set.fromList left == Set.fromList right
+sameKeyMembers (TemporalColumns left period) (TemporalColumns right period') =
+    period == period' && Set.fromList left == Set.fromList right
+sameKeyMembers _ _ = False
+
 -- | A table constraint definition modeled for column and foreign-key coupling.
 data Constraint
-    = PrimaryKeyConstraint !(Maybe Ident) ![Ident]
-    | UniqueConstraint !(Maybe Ident) ![Ident]
+    = PrimaryKeyConstraint !(Maybe Ident) !(KeyColumns Ident)
+    | UniqueConstraint !(Maybe Ident) !(KeyColumns Ident)
     | ForeignKeyConstraint !ForeignKey
     | CheckConstraint !(Maybe Ident) ![Ident] !ConstraintValidity !(Set ColumnReadInput) !CheckBinding
     | IndexConstraint !(Maybe Ident) ![Ident] !InlineIndexKind
@@ -268,6 +306,12 @@ data Constraint
     | NamedColumnConstraint !Ident !Ident !ColumnConstraintRetention
     | OtherConstraint !(Maybe Ident)
     deriving (Eq, Show)
+
+temporalConstraint :: Constraint -> Bool
+temporalConstraint (PrimaryKeyConstraint _ columns) = temporalKey columns
+temporalConstraint (UniqueConstraint _ columns) = temporalKey columns
+temporalConstraint (ForeignKeyConstraint fk) = temporalKey (foreignKeyChildKey fk)
+temporalConstraint _ = False
 
 -- | Whether SQLite DROP CONSTRAINT may remove a named non-key column declaration.
 data ColumnConstraintRetention = DroppableColumnConstraint | FixedColumnConstraint
@@ -283,12 +327,12 @@ data ColumnConflictEffect = OnNull !SqliteNullPolicy | SkipDuplicate | ReplaceDu
 -- | Foreign-key relationship linking child columns on a table to parent columns.
 data ForeignKey = ForeignKey
     { foreignKeyName :: !(Maybe Ident)
-    , foreignKeyChildColumns :: ![Ident]
+    , foreignKeyChildKey :: !(KeyColumns Ident)
     , foreignKeyInline :: !Bool
     -- ^ A SQLite REFERENCES clause on a column disappears with that column.
     , foreignKeyParent :: !NameRef
     , foreignKeyParentBinding :: !ForeignKeyParentBinding
-    , foreignKeyParentColumns :: ![Ident]
+    , foreignKeyParentKey :: !(Maybe (KeyColumns Ident))
     , foreignKeyOnDelete :: !ReferentialAction
     , foreignKeyOnUpdate :: !ReferentialAction
     , foreignKeyNotValid :: !Bool
@@ -296,6 +340,13 @@ data ForeignKey = ForeignKey
     , foreignKeyInitiallyDeferred :: !Bool
     }
     deriving (Eq, Show)
+
+-- All column references participate in catalog lifetime and column reads.
+foreignKeyChildColumns :: ForeignKey -> [Ident]
+foreignKeyChildColumns = keyMembers . foreignKeyChildKey
+
+foreignKeyParentColumns :: ForeignKey -> [Ident]
+foreignKeyParentColumns = maybe [] keyMembers . foreignKeyParentKey
 
 -- | Whether a parent uses name lookup or is bound when the constraint is installed.
 data ForeignKeyParentBinding

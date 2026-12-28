@@ -621,7 +621,15 @@ are not silently re-emitted as opaque bodies unless listed as opaque.
     permanent tables with explicitly named standalone indexes, directly named
     PRIMARY KEY/UNIQUE backing indexes, and column-owned sequences. Generated
     names, unproven USING INDEX attachments, uncertain owners and name conflicts
-    remain conservatively fenced. Ordinary `CREATE TABLE` also consults known
+    remain conservatively fenced. PostgreSQL 18 temporal keys and PERIOD foreign
+    keys keep their final range member distinct from equality members in the
+    catalog. Dependencies retain the relevant relation histories and possible
+    failed transaction tails; Occam does not evaluate overlaps, range coverage,
+    eligibility of GiST operator classes, or exact deferred temporal-key checks.
+    Temporal foreign keys require at least one ordinary equality member and
+    PERIOD on both explicitly listed sides (or omit the parent list); only
+    NO ACTION referential actions are supported.
+    Ordinary `CREATE TABLE` also consults known
     explicitly named indexes and direct named key backing slots in the shared
     namespace, rather than assuming a table can replace them. Unknown generated
     names and additional uncertain namespace alternatives remain unmodeled.
@@ -705,7 +713,7 @@ use SQLite and DuckDB, separate from the engine-free parser target.
 
 | Dialect | Representative branches covered | Explicitly not yet covered |
 | --- | --- | --- |
-| PostgreSQL | identity/generated/`UNLOGGED` table DDL; `INCLUDE` + partial index; `CREATE`/`ALTER`/`DROP TYPE`/`DOMAIN`/`STATISTICS`; materialized views + `REFRESH`; range partitions; RLS/`POLICY`/`RULE`; `COMMENT ON` (table/view/column/type/domain/statistics/policy/schema); `VACUUM` options; `REINDEX`; `ON CONFLICT (key)` & `ON CONSTRAINT`; shared `MERGE`; `COPY`; `PREPARE`/`EXECUTE`/`DEALLOCATE`; `SET` var rules; transaction modes/savepoints; `FILTER`, `WITHIN GROUP`, `FOR NO KEY UPDATE SKIP LOCKED`, `DISTINCT ON`; dollar/E/U&/UTF-8 lexical; sequence/view/rename/CTE/`RETURNING`/`LIMIT` | broader `ALTER TABLE` action combinations; `OPERATOR`/`CONVERSION` edge options; PostgreSQL 18 temporal `PRIMARY KEY`/`UNIQUE` with `WITHOUT OVERLAPS` and `PERIOD` foreign keys (not parsed or semantically modeled by Occam) |
+| PostgreSQL | identity/generated/`UNLOGGED` table DDL; `INCLUDE` + partial index; `CREATE`/`ALTER`/`DROP TYPE`/`DOMAIN`/`STATISTICS`; materialized views + `REFRESH`; range partitions; RLS/`POLICY`/`RULE`; `COMMENT ON` (table/view/column/type/domain/statistics/policy/schema); `VACUUM` options; `REINDEX`; `ON CONFLICT (key)` & `ON CONSTRAINT`; shared `MERGE`; `COPY`; `PREPARE`/`EXECUTE`/`DEALLOCATE`; `SET` var rules; transaction modes/savepoints; `FILTER`, `WITHIN GROUP`, `FOR NO KEY UPDATE SKIP LOCKED`, `DISTINCT ON`; dollar/E/U&/UTF-8 lexical; sequence/view/rename/CTE/`RETURNING`/`LIMIT`; temporal `PRIMARY KEY`/`UNIQUE` with `WITHOUT OVERLAPS` and `PERIOD` foreign keys (typed dependencies) | broader `ALTER TABLE` action combinations; `OPERATOR`/`CONVERSION` edge options |
 | MySQL | table options, prefix/fulltext keys, MySQL 8.0/8.4 collation; shared fulltext/hash index and `ALTER ... ALGORITHM`; `GROUP_CONCAT(... [ORDER BY ...] [SEPARATOR ...])`; before-insert trigger; `ON DUPLICATE KEY UPDATE`; multi-table `UPDATE`; `VALUES ROW`; `DO` & `INTERVAL <expr> <unit>`; `DELIMITER $$` procedure, `//` function, and glued `AS a$$` tail; UTF-8 introducer/cast; shared view, rename, recursive CTE, comma/offset limits | view algorithms and standalone `ALTER` DDL; multi-table `DELETE`; utility `PREPARE`/`SET`/`EXPLAIN`/`ANALYZE`/`OPTIMIZE`/`SHOW`; JSON query forms; window aggregates; `INSERT ... RETURNING` is a curated reject only |
 | MariaDB | shared sequence with PostgreSQL/DuckDB; shared fulltext/hash index with MySQL; shared `ALTER ... ALGORITHM`; `GROUP_CONCAT(... SEPARATOR ... [LIMIT ...])` & `PASSWORD()`; `GENERATED ALWAYS AS ROW START/END` + `PERIOD FOR SYSTEM_TIME` + `WITH SYSTEM VERSIONING`; `INSERT`/single-table `UPDATE ... RETURNING` shared with PostgreSQL/SQLite/DuckDB; `WITHIN GROUP (ORDER BY ...) OVER ()`; `PREPARE ... FROM` expression; `DO` & `INTERVAL <expr> <unit>`; `//` routine and glued `$$` tail; UTF-8 introducer/cast; shared view/rename/recursive CTE/limits | `DELETE ... RETURNING`; `TABLE` query; virtual-column `ALTER`; utility `SET`/`ANALYZE`/`OPTIMIZE`; JSON/fulltext query forms |
 | SQLite | `STRICT` table; shared partial index; `ALTER ADD`/`DROP`/`RENAME COLUMN`; upsert + `RETURNING`; opaque trigger body; `PRAGMA`/`ATTACH`/`DETACH`/`VACUUM`/`REINDEX`; `BEGIN IMMEDIATE` + savepoints; window aggregates + `FILTER`; recursive CTE; comma vs `OFFSET` limits; bracket vs double-quote + UTF-8/blob lexical; shared view | virtual tables/FTS (deliberately excluded until optional build features are verified); `RIGHT`/`FULL` joins |

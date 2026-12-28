@@ -32,6 +32,7 @@ import Data.List (intercalate)
 import Data.Maybe (mapMaybe)
 import Data.Typeable (Typeable, cast)
 import Data.Word (Word8)
+import Occam.Core (KeyColumns (..))
 import Occam.Frontend.AST
 import Occam.Frontend.Lexer (asciiUpperBS)
 import Occam.Frontend.Span (
@@ -198,6 +199,7 @@ deriving instance Data ColumnDef
 deriving instance Data ColumnConstraint
 deriving instance Data GeneratedColumnStorage
 deriving instance Data ColumnConflictAction
+deriving instance (Data a) => Data (KeyColumns a)
 deriving instance Data TableConstraint
 deriving instance Data ConstraintIndexOptions
 deriving instance Data TableLikeOption

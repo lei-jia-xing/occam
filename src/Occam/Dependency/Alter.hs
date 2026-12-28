@@ -66,12 +66,18 @@ import Occam.Core.Schema (
     ForeignKey (..),
     Ident (..),
     IndexSchemaPlacement (IndexTableSchema),
+    KeyColumns,
     Name (..),
     NameRef (..),
     PartitionLink (..),
     ReadMode (..),
     RelationKind (..),
+    foreignKeyChildColumns,
+    keyMembers,
     lowerIdent,
+    sameKeyMembers,
+    temporalConstraint,
+    temporalKey,
     uncertainRowRollback,
  )
 import Occam.Core.Semantics (
@@ -124,6 +130,7 @@ import Occam.Dependency.Query (
     duckDBRetainedIndexDrops,
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
+    hasUnprovenTemporalForeignKeyDefinition,
     hasUnresolvedForeignKeyDefinition,
     indexRelationKey,
     installConstraints,
@@ -1307,12 +1314,24 @@ alterRelationKey session sid only changes foreignKeyDeps key =
                         )
                         releasedState
                 | otherwise = releasedState
-         in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
+            temporalChange = \case
+                AddConstraint constraint -> temporalConstraint constraint
+                AddColumn addition -> any temporalConstraint (columnAdditionConstraints addition)
+                DropConstraint name _ _ -> temporalNamed name
+                ValidateConstraint name -> temporalNamed name
+                _ -> False
+            temporalNamed name = any (temporalConstraint . constraintValue) (namedConstraint session currentCatalog key name)
+            checked
+                | any temporalChange changes
+                    || hasUnprovenTemporalForeignKeyDefinition sid key (evalCatalog installed) =
+                    installed {evalPgMayAbort = True}
+                | otherwise = installed
+         in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog checked)
                 then
                     addBarrier
-                        (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "unresolved PostgreSQL foreign-key parent"))
-                        installed
-                else installed
+                        (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "unresolved PostgreSQL foreign-key parent key"))
+                        checked
+                else checked
 
 data HierarchyPropagation = LocalChange | PartitionChange | InheritedChange
     deriving (Eq, Ord)
@@ -1955,11 +1974,11 @@ data DropConstraintEffects = DropConstraintEffects
     }
 
 -- | Target columns and kind for a primary-key or unique constraint.
-constraintDropTarget :: ConstraintState -> Maybe (Bool, Set Ident)
+constraintDropTarget :: ConstraintState -> Maybe (Bool, KeyColumns Ident)
 constraintDropTarget state =
     case constraintValue state of
-        PrimaryKeyConstraint _ columns -> Just (True, Set.fromList columns)
-        UniqueConstraint _ columns -> Just (False, Set.fromList columns)
+        PrimaryKeyConstraint _ columns -> Just (True, columns)
+        UniqueConstraint _ columns -> Just (False, columns)
         _ -> Nothing
 
 -- A retained child declaration can prevent changing a parent key,
@@ -1981,19 +2000,24 @@ keyReleaseDeps session catalog key relation changes
         affected (DropConstraint name DropRestrict _)
             | Just state <- namedConstraint session catalog key name
             , Just (_, columns) <- constraintDropTarget state =
-                detachedKeyDeps relation (== columns)
+                detachedKeyDeps relation (== Set.fromList (keyMembers columns))
         affected _ = Set.empty
 
 -- | Test whether a foreign key depends on the dropped unique or primary key.
 foreignKeyDependsOnDrop ::
-    SessionState -> Catalog -> RelationKey -> RelationKey -> (Bool, Set Ident) -> ForeignKey -> Bool
+    SessionState ->
+    Catalog ->
+    RelationKey ->
+    RelationKey ->
+    (Bool, KeyColumns Ident) ->
+    ForeignKey ->
+    Bool
 foreignKeyDependsOnDrop session catalog key child (primary, targetColumns) foreignKey =
     key `elem` foreignKeyParentKeys session catalog child foreignKey
-        && if Set.null parentColumns
-            then primary
-            else parentColumns == targetColumns
-    where
-        parentColumns = Set.fromList (foreignKeyParentColumns foreignKey)
+        && temporalKey targetColumns == temporalKey (foreignKeyChildKey foreignKey)
+        && case foreignKeyParentKey foreignKey of
+            Nothing -> primary
+            Just parentColumns -> sameKeyMembers parentColumns targetColumns
 
 -- | Collect foreign keys that depend on a named constraint being dropped.
 dropConstraintEffects ::
@@ -2006,7 +2030,7 @@ dropConstraintEffects session catalog key relation name =
                 | droppedKey <- matching
                 , Just droppedState <- [Map.lookup droppedKey (catalogConstraints catalog)]
                 , Just target <- [constraintDropTarget droppedState]
-                , not (Set.null (snd target))
+                , not (null (keyMembers (snd target)))
                 , (foreignKey, childState, keyValue) <- allForeignKeys catalog
                 , foreignKey `notElem` matching
                 , foreignKeyDependsOnDrop session catalog key (constraintStateTable childState) target keyValue

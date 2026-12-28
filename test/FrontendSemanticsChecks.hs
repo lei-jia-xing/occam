@@ -31,9 +31,11 @@ import Occam.Core (
     DropMode (..),
     DropObject (..),
     DropOp (..),
+    ForeignKey (..),
     Ident (..),
     IndexShape (PlainIndex),
     InlineIndexKind (..),
+    KeyColumns (..),
     MaterializedViewPopulation (..),
     Name (..),
     NameRef (..),
@@ -777,6 +779,66 @@ mysqlAndMariaDbTests =
                 other -> assertFailure ("expected one UPDATE write, got " <> show other)
             old <- parseSingleFacts MariaDB "UPDATE t SET v=v+1 WHERE id=1 RETURNING OLD_VALUE(v);"
             assertBool "not-yet-modeled OLD_VALUE remains conservative" (not (null (factBarriers old)))
+        , testCase "PostgreSQL temporal key and PERIOD references retain typed ordered members" do
+            let keys = TemporalColumns [Ident "id"] (Ident "valid_at")
+            forM_
+                [ ("PRIMARY KEY", PrimaryKeyConstraint)
+                , ("UNIQUE", UniqueConstraint)
+                ]
+                $ \(keyword, constraint) -> do
+                    facts <-
+                        parseSingleFacts
+                            PostgreSQL
+                            ( "CREATE TABLE parent(id int4range, valid_at daterange, CONSTRAINT k "
+                                <> keyword
+                                <> "(id, valid_at WITHOUT OVERLAPS));"
+                            )
+                    case tableDefs facts of
+                        [t] -> assertEqual "temporal terminal member" [constraint (Just (Ident "k")) keys] (tableConstraints t)
+                        other -> assertFailure (show other)
+            forM_ [("(id, PERIOD valid_at)", Just keys), ("", Nothing)] $ \(parentCols, expected) -> do
+                facts <-
+                    parseSingleFacts
+                        PostgreSQL
+                        ( "CREATE TABLE child(id int4range, valid_at daterange, FOREIGN KEY(id, PERIOD valid_at) REFERENCES parent"
+                            <> parentCols
+                            <> ");"
+                        )
+                case tableDefs facts of
+                    [t] -> case tableConstraints t of
+                        [ForeignKeyConstraint fk] -> do
+                            assertEqual "child temporal key" keys (foreignKeyChildKey fk)
+                            assertEqual "explicit versus primary-key selector" expected (foreignKeyParentKey fk)
+                        other -> assertFailure (show other)
+                    other -> assertFailure (show other)
+            ordinary <-
+                parseSingleFacts
+                    PostgreSQL
+                    "CREATE TABLE t(period int, PRIMARY KEY(period), FOREIGN KEY(period) REFERENCES p(period));"
+            case tableDefs ordinary of
+                [t] -> case tableConstraints t of
+                    [PrimaryKeyConstraint _ (EqualityColumns [Ident "period"]), ForeignKeyConstraint fk] ->
+                        assertEqual
+                            "bare PERIOD name is not a marker"
+                            (EqualityColumns [Ident "period"])
+                            (foreignKeyChildKey fk)
+                    other -> assertFailure (show other)
+                other -> assertFailure (show other)
+        , testCase "PostgreSQL temporal grammar is dialect-gated and final-column only" do
+            let rejected dialect sql = do
+                    units <- parseUnits dialect sql
+                    assertBool (show dialect <> " rejects " <> show sql) (any ((/= Nothing) . unitParseError) units)
+            forM_ [SQLite, DuckDB, MySQL, MariaDB, ClickHouse] $ \dialect ->
+                rejected dialect "CREATE TABLE t(id int, p int, PRIMARY KEY(id, p WITHOUT OVERLAPS));"
+            forM_
+                [ "CREATE TABLE t(id int4range, p daterange, UNIQUE(id WITHOUT OVERLAPS, p));"
+                , "CREATE TABLE t(id int4range, p daterange, UNIQUE(id, (p) WITHOUT OVERLAPS));"
+                , "CREATE TABLE t(id int4range, p daterange, FOREIGN KEY(PERIOD p) REFERENCES parent(PERIOD p));"
+                , "CREATE TABLE t(id int4range, p daterange, FOREIGN KEY(PERIOD id, p) REFERENCES parent(id, PERIOD p));"
+                , "CREATE TABLE t(id int4range, p daterange, FOREIGN KEY(id, PERIOD p) REFERENCES parent(id,p));"
+                , "CREATE TABLE t(id int4range, p daterange, FOREIGN KEY(id, PERIOD p) REFERENCES parent(id, PERIOD p) ON DELETE CASCADE);"
+                ]
+                (rejected PostgreSQL)
         , testCase "MariaDB/MySQL inline KEY sets notNull+PK and named prefix INDEX lifts routine barrier" do
             fKey <- parseSingleFacts MariaDB "CREATE TABLE t (id INT KEY, a VARCHAR(16), INDEX sk (a(4)));"
             assertEqual "no barriers" [] (factBarriers fKey)
@@ -785,7 +847,7 @@ mysqlAndMariaDbTests =
                     assertEqual "id is not null" [True, False] (map columnNotNull (tableColumns t))
                     assertEqual
                         "constraints include PK and named index"
-                        [ PrimaryKeyConstraint Nothing [Ident "id"]
+                        [ PrimaryKeyConstraint Nothing (EqualityColumns [Ident "id"])
                         , IndexConstraint (Just (Ident "sk")) [Ident "a"] (IndexNonUnique PlainIndex)
                         ]
                         (tableConstraints t)
@@ -1219,7 +1281,7 @@ postgresRulePartitionAndOnlyTests =
                 [t] ->
                     assertEqual
                         "named PK constraint"
-                        [PrimaryKeyConstraint (Just (Ident "t_pk")) [Ident "id"]]
+                        [PrimaryKeyConstraint (Just (Ident "t_pk")) (EqualityColumns [Ident "id"])]
                         (tableConstraints t)
                 other -> assertFailure ("expected 1 table def, got " <> show other)
         , testCase "GROUPING SETS with nested ROLLUP/CUBE emits no spurious routine barrier" do

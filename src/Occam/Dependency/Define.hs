@@ -46,12 +46,13 @@ import Occam.Core.Schema (
     Constraint (..),
     DomainDef (..),
     DuckMacroCall,
-    ForeignKey (foreignKeyChildColumns, foreignKeyParent, foreignKeyParentColumns),
+    ForeignKey (..),
     Ident (..),
     IndexDef (..),
     IndexRef (..),
     IndexSchemaPlacement (..),
     IndexShape (..),
+    KeyColumns (..),
     LikeSourceCheck (..),
     Name (..),
     NameRef (..),
@@ -84,10 +85,13 @@ import Occam.Core.Schema (
     ViewDef (..),
     ViewInsertProjection (..),
     ViewReadEffect (ObserveLiveCatalog, ReadDuckSequence, WriteStoredSequence),
+    foreignKeyChildColumns,
+    foreignKeyParentColumns,
     mysqlDefaultEngineSetting,
     nameText,
     scanOrderReadCandidate,
     tableLikeReads,
+    temporalConstraint,
     uncertainRowRollback,
  )
 import Occam.Core.Semantics (
@@ -138,6 +142,7 @@ import Occam.Dependency.Query (
     duckDBSequenceDefaultOwners,
     exactReleasedRelationStillVacant,
     foreignKeyParentKeys,
+    hasUnprovenTemporalForeignKeyDefinition,
     hasUnresolvedForeignKeyDefinition,
     indexCreationDeps,
     indexRelationKey,
@@ -1095,12 +1100,17 @@ processDefineTable scan sid definition =
                                         (Set.union outputTypes outputDomains, outputColumnTypes, outputColumnDomains)
                                 )
                                 (addDeps outputTypeDeps (recordExternalInputs key parentDeps (recordCopiedInputs key eval3)))
-                 in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog installed)
+                    checked
+                        | any temporalConstraint (tableConstraints definition)
+                            || hasUnprovenTemporalForeignKeyDefinition sid key (evalCatalog installed) =
+                            installed {evalPgMayAbort = True}
+                        | otherwise = installed
+                 in if hasUnresolvedForeignKeyDefinition sid key (evalCatalog checked)
                         then
                             addBarrier
-                                (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unresolved PostgreSQL foreign-key parent"))
-                                installed
-                        else installInFreeSqliteSlot key eval (protectSequenceSlot key installed)
+                                (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unresolved PostgreSQL foreign-key parent key"))
+                                checked
+                        else installInFreeSqliteSlot key eval (protectSequenceSlot key checked)
             checkOnCommit =
                 addBarrier
                     ( ScopedBarrier
@@ -1166,8 +1176,8 @@ sqliteTableDeclarationProblem definition
         declared = Set.fromList (map columnName columns)
         generated = Set.fromList [columnName col | col <- columns, columnGenerated col]
         constraints = tableConstraints definition
-        primary = [members | PrimaryKeyConstraint _ members <- constraints]
-        keys = primary ++ [members | UniqueConstraint _ members <- constraints]
+        primary = [members | PrimaryKeyConstraint _ (EqualityColumns members) <- constraints]
+        keys = primary ++ [members | UniqueConstraint _ (EqualityColumns members) <- constraints]
 
 -- Only definite occupants of the actual CREATE slot count. Ordinary
 -- CREATE rejects either kind; OR REPLACE can replace only its own kind.
@@ -1231,10 +1241,10 @@ duckDBForeignKeyProblem catalog child (parent, relation) foreignKey
         -- Without an explicit column list DuckDB uses only the primary
         -- key. Explicit lists match a declared key in order. A standalone
         -- unique index enforces local writes but is not a referenced key.
-        requiredKey (PrimaryKeyConstraint _ keyColumns)
+        requiredKey (PrimaryKeyConstraint _ (EqualityColumns keyColumns))
             | null columns = length keyColumns == arity
             | otherwise = explicitKey keyColumns
-        requiredKey (UniqueConstraint _ keyColumns) = explicitKey keyColumns
+        requiredKey (UniqueConstraint _ (EqualityColumns keyColumns)) = explicitKey keyColumns
         requiredKey _ = False
         explicitKey keyColumns = not (null columns) && length columns == arity && columns == keyColumns
 

@@ -251,6 +251,7 @@ data TableGrammar = TableGrammar
     , tblForeignKeyAllowSchemaQual :: !Support
     , tblForeignKeyDeferrable :: !Support
     , tblForeignKeyTiming :: !Support
+    , tblTemporalKeys :: !Support
     , tblForeignKeyForbiddenActions :: !(Set ByteString)
     , tblInlineIndexMethod :: !Support
     , tblInlineFulltextIndex :: !Support
@@ -1100,6 +1101,7 @@ defaultBaseGrammar =
                 , tblForeignKeyAllowSchemaQual = Native
                 , tblForeignKeyDeferrable = Unsupported
                 , tblForeignKeyTiming = Unsupported
+                , tblTemporalKeys = Unsupported
                 , tblForeignKeyForbiddenActions = Set.empty
                 , tblInlineIndexMethod = Unsupported
                 , tblInlineFulltextIndex = Unsupported

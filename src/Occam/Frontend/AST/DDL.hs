@@ -30,6 +30,7 @@ module Occam.Frontend.AST.DDL (
     ConstraintIndexOptions (..),
     TableLikeOption (..),
     ForeignKeyRef (..),
+    foreignKeyColumns,
     ForeignKeyTiming (..),
     ForeignKeyAction (..),
     ForeignKeyActionKind (..),
@@ -75,6 +76,7 @@ module Occam.Frontend.AST.DDL (
 import Data.ByteString (ByteString)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Maybe (maybeToList)
+import Occam.Core.Schema (KeyColumns, keyMembers)
 import Occam.Frontend.AST.DML (Assignment (..))
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
@@ -313,11 +315,11 @@ data ColumnConflictAction
 
 -- | Table-level constraint or index definition.
 data TableConstraint
-    = TableConstraintPrimaryKey !ConstraintIndexOptions ![Located IndexKeyPart]
-    | TableConstraintUnique !ConstraintIndexOptions ![Located IndexKeyPart]
+    = TableConstraintPrimaryKey !ConstraintIndexOptions !(KeyColumns (Located IndexKeyPart))
+    | TableConstraintUnique !ConstraintIndexOptions !(KeyColumns (Located IndexKeyPart))
     | TableConstraintForeignKey
         !ConstraintIndexOptions
-        ![Located NamePart]
+        !(KeyColumns (Located NamePart))
         !(Located ForeignKeyRef)
     | TableConstraintCheck !(Maybe (Located NamePart)) !(Located Expr)
     | TableConstraintIndex !ConstraintIndexOptions ![Located IndexKeyPart]
@@ -403,8 +405,8 @@ columnValues col =
 tableConstraintValues :: TableConstraint -> [TableValue]
 tableConstraintValues = \case
     TableConstraintCheck _ e -> [TableExpression StoredValueExpr e]
-    TableConstraintPrimaryKey _ keys -> indexValues keys
-    TableConstraintUnique _ keys -> indexValues keys
+    TableConstraintPrimaryKey _ keys -> indexValues (keyMembers keys)
+    TableConstraintUnique _ keys -> indexValues (keyMembers keys)
     TableConstraintIndex _ keys -> indexValues keys
     TableConstraintForeignKey {} -> []
     TableConstraintUsingIndex {} -> []
@@ -430,7 +432,7 @@ data TableLikeOption = TableLikeOption
 -- | Referenced relation, optional key columns, and foreign-key action/timing clauses.
 data ForeignKeyRef = ForeignKeyRef
     { foreignKeyTable :: !(Located Name)
-    , foreignKeyColumns :: ![Located NamePart]
+    , foreignKeyRefKey :: !(Maybe (KeyColumns (Located NamePart)))
     , foreignKeyOnDelete :: !(Maybe (Located ForeignKeyAction))
     , foreignKeyOnUpdate :: !(Maybe (Located ForeignKeyAction))
     , foreignKeyMatch :: !(Maybe (Located NamePart))
@@ -438,6 +440,9 @@ data ForeignKeyRef = ForeignKeyRef
     , foreignKeyInitially :: !(Maybe ForeignKeyTiming)
     }
     deriving (Eq, Ord, Show)
+
+foreignKeyColumns :: ForeignKeyRef -> [Located NamePart]
+foreignKeyColumns = maybe [] keyMembers . foreignKeyRefKey
 
 -- | Initial timing selected for a deferrable foreign-key constraint.
 data ForeignKeyTiming = ForeignKeyInitiallyDeferred | ForeignKeyInitiallyImmediate

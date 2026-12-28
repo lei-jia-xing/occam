@@ -152,8 +152,8 @@ foldGenerationChange chain implicit change gen = case change of
 
 foldConstraint :: [Core.Name] -> Core.Constraint -> FenceSet -> FenceSet
 foldConstraint chain c gen = case c of
-    Core.PrimaryKeyConstraint _ cols -> touch cols
-    Core.UniqueConstraint _ cols -> touch cols
+    Core.PrimaryKeyConstraint _ cols -> touch (Core.keyMembers cols)
+    Core.UniqueConstraint _ cols -> touch (Core.keyMembers cols)
     Core.CheckConstraint _ cols _ _ _ -> touch cols
     Core.IndexConstraint _ _ (Core.IndexNonUnique Core.OpaqueIndex) -> gen {fsAll = True}
     Core.IndexConstraint _ cols _ -> touch cols
