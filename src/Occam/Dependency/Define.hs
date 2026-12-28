@@ -65,6 +65,7 @@ import Occam.Core.Schema (
     RelationKind (..),
     SchemaDef (..),
     SequenceDef (..),
+    SequenceOwner (..),
     SequenceWrite (..),
     SourceColumn (..),
     SqliteRowLayout (SqliteWithoutRowidTable),
@@ -126,6 +127,7 @@ import Occam.Dependency.Drop (
 import Occam.Dependency.DuckMacro (defaultSequenceCandidates)
 import Occam.Dependency.Query (
     childrenOf,
+    classNamespace,
     constraintIndexDeps,
     createReleaseDeps,
     detachedRelationDeps,
@@ -1914,19 +1916,21 @@ processDefineSequence sid definition =
             existing = Map.lookup key (catalogSequences catalog)
             existingDeps =
                 foldMap sequenceOrigins existing
-            state =
+            -- A skipped definition does not restart the sequence. Unbound
+            -- calls can also create a placeholder, not proof of existence.
+            slot = RelationKey (sequenceKeyTemp key) (sequenceKeyName key)
+            occupant = relationSlotDeps session catalog slot
+            (ownerResult, ownerDeps, ownerTouches) = resolveSequenceOwner session catalog key slot (sequenceOwner definition)
+            makeState owner =
                 SequenceState
                     { sequenceDefinition = Just sid
                     , sequenceOrigin = Just sid
+                    , sequenceStateOwner = owner
                     , sequenceWrites = Set.empty
                     , sequenceNonTxWrites = Set.empty
                     , sequenceRestoredBy = Nothing
                     , sequenceStateTransactional = sequenceTransactional definition
                     }
-            -- A skipped definition does not restart the sequence. Unbound
-            -- calls can also create a placeholder, not proof of existence.
-            slot = RelationKey (sequenceKeyTemp key) (sequenceKeyName key)
-            occupant = relationSlotDeps session catalog slot
             replacementGeneration
                 | sequenceOrReplace definition = existing >>= sequenceDefinition
                 | otherwise = Nothing
@@ -1942,31 +1946,35 @@ processDefineSequence sid definition =
                 | sequenceIfNotExists definition
                 , isJust (existing >>= sequenceDefinition) || not (Set.null occupant) =
                     addDeps occupant
-                | not (null replacementOwners) =
-                    addBarrier
-                        ( ScopedBarrier
-                            (ObjectScope (ObjectSequence ref))
-                            UnknownDDLBarrier
-                            (Just "DuckDB cannot replace a sequence with a bound column default")
-                        )
-                        . addDeps (foldMap (relationDefinitionDeps catalog) replacementOwners)
-                | sessSequenceTables session
-                , not (sequenceOrReplace definition)
-                , isJust (existing >>= sequenceDefinition) =
-                    addBarrier
-                        ( ScopedBarrier
-                            GlobalScope
-                            UnknownDDLBarrier
-                            (Just "MariaDB CREATE SEQUENCE name is already occupied")
-                        )
-                | Just DuckDBMain <- sessDefaultRelationSchema session
-                , not (sequenceOrReplace definition)
-                , isJust (existing >>= sequenceDefinition)
-                , Map.notMember key (catalogSequenceFallbacks catalog) =
-                    addBarrier
-                        (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "DuckDB CREATE SEQUENCE name is already occupied"))
-                | otherwise = protectSequenceSlot slot . modifyCatalog remember
-            remember cat =
+                | Left ownerFailure <- ownerResult = ownerFailure
+                | Right resolvedOwner <- ownerResult =
+                    let installValid
+                            | not (null replacementOwners) =
+                                addBarrier
+                                    ( ScopedBarrier
+                                        (ObjectScope (ObjectSequence ref))
+                                        UnknownDDLBarrier
+                                        (Just "DuckDB cannot replace a sequence with a bound column default")
+                                    )
+                                    . addDeps (foldMap (relationDefinitionDeps catalog) replacementOwners)
+                            | sessSequenceTables session
+                            , not (sequenceOrReplace definition)
+                            , isJust (existing >>= sequenceDefinition) =
+                                addBarrier
+                                    ( ScopedBarrier
+                                        GlobalScope
+                                        UnknownDDLBarrier
+                                        (Just "MariaDB CREATE SEQUENCE name is already occupied")
+                                    )
+                            | Just DuckDBMain <- sessDefaultRelationSchema session
+                            , not (sequenceOrReplace definition)
+                            , isJust (existing >>= sequenceDefinition)
+                            , Map.notMember key (catalogSequenceFallbacks catalog) =
+                                addBarrier
+                                    (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "DuckDB CREATE SEQUENCE name is already occupied"))
+                            | otherwise = protectSequenceSlot slot . modifyCatalog (remember (makeState resolvedOwner))
+                     in installValid
+            remember state cat =
                 cat
                     { catalogSequences = Map.insert key state (catalogSequences cat)
                     , catalogSequenceDefaultReleases = case replacementGeneration of
@@ -1977,18 +1985,90 @@ processDefineSequence sid definition =
                             then catalogSequenceFallbacks cat
                             else Map.insert key fallbacks (catalogSequenceFallbacks cat)
                     }
-         in eval
-                & addTouches (sequenceTouchKeys key)
-                & addDeps
-                    ( Set.unions
-                        [ existingDeps
-                        , replacementReleases
-                        , objectSchemaDeps session catalog (sequenceKeyName key)
-                        , fallbackSchemaDeps catalog fallbacks
-                        , ownedReleaseDeps session catalog (OwnedSequence key)
-                        ]
-                    )
-                & install
+            -- Avoid passing the updated eval twice into ownerFailure.
+            base =
+                eval
+                    & addTouches (sequenceTouchKeys key ++ ownerTouches)
+                    & addDeps
+                        ( Set.unions
+                            [ existingDeps
+                            , replacementReleases
+                            , objectSchemaDeps session catalog (sequenceKeyName key)
+                            , fallbackSchemaDeps catalog fallbacks
+                            , ownedReleaseDeps session catalog (OwnedSequence key)
+                            , ownerDeps
+                            ]
+                        )
+         in install base
+
+resolveSequenceOwner ::
+    SessionState ->
+    Catalog ->
+    SequenceKey ->
+    RelationKey ->
+    SequenceOwner ->
+    (Either (Eval -> Eval) (Maybe (RelationKey, Ident)), Set StatementId, [BarrierKey])
+resolveSequenceOwner _ _ _ _ SequenceOwnerNone = (Right Nothing, Set.empty, [])
+resolveSequenceOwner _ _ _ _ SequenceOwnerUnknown =
+    ( Left
+        (addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unknown sequence OWNED BY target")))
+    , Set.empty
+    , []
+    )
+resolveSequenceOwner session catalog seqKey slot (SequenceOwnerColumn ownerRef ownerCol)
+    | sessDefaultRelationSchema session /= Just PostgreSQLPublic =
+        ( Left
+            ( addBarrier
+                ( ScopedBarrier
+                    GlobalScope
+                    UnknownDDLBarrier
+                    (Just "sequence OWNED BY is only modeled for PostgreSQL")
+                )
+            )
+        , Set.empty
+        , []
+        )
+    | otherwise = case resolveRelationKeys session catalog ownerRef of
+        [] ->
+            ( Left
+                (addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unresolved sequence OWNED BY table")))
+            , createReleaseDeps catalog (relationFallbackKey session ownerRef)
+            , relationTouchKeys (relationFallbackKey session ownerRef)
+            )
+        _ : _ : _ ->
+            ( Left (\ev -> ambiguousMutation (addDeps (evalPriorCatalogChanges ev) ev))
+            , Set.empty
+            , []
+            )
+        [ownerKey] ->
+            let deps =
+                    relationReadDeps session catalog ownerKey ReadSchema [ownerCol] False
+                        `Set.union` relationTargetDeps session catalog ownerKey ownerRef
+                touches = relationTouchKeys ownerKey
+                fence reason = (Left (addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just reason))), deps, touches)
+             in case lookupRelation catalog ownerKey of
+                    Nothing ->
+                        ( Left
+                            (addBarrier (ScopedBarrier GlobalScope UnknownDDLBarrier (Just "unresolved sequence OWNED BY table")))
+                        , deps `Set.union` createReleaseDeps catalog ownerKey
+                        , touches
+                        )
+                    Just ownerRel
+                        | isNothing (relDefinition ownerRel) ->
+                            fence "unresolved sequence OWNED BY table"
+                        | not (Set.null (relCreationFallbacks ownerRel)) ->
+                            (Left ambiguousMutation, deps, touches)
+                        | relKind ownerRel == MaterializedViewRelation ->
+                            fence "sequence OWNED BY target is a materialized view"
+                        | sequenceKeyTemp seqKey /= relationKeyTemp ownerKey
+                            || classNamespace slot /= classNamespace ownerKey ->
+                            fence "sequence OWNED BY table is in a different schema"
+                        -- A partial column inventory cannot prove that a missing name
+                        -- is invalid, but neither can it establish an ownership edge.
+                        | not (hasDeclaredColumn ownerRel ownerCol) ->
+                            fence "unresolved sequence OWNED BY column"
+                        | otherwise ->
+                            (Right (Just (ownerKey, ownerCol)), deps, touches)
 
 -- A MariaDB table and a sequence cannot both own this exact slot.
 -- IF NOT EXISTS has already skipped the install. A remaining collision

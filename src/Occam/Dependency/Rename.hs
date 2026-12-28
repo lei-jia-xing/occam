@@ -116,7 +116,7 @@ import Occam.Dependency.State (
     RuleRoute (..),
     ScanState,
     SequenceKey (..),
-    SequenceState (sequenceDefinition, sequenceRestoredBy),
+    SequenceState (sequenceDefinition, sequenceRestoredBy, sequenceStateOwner),
     SessionState (sessDefaultRelationSchema, sessSettingsSurviveRollback, sessViewSourceBinding),
     StatisticsState (..),
     TriggerKey (..),
@@ -626,6 +626,7 @@ renameCatalogColumns sid session currentCatalog group renameColumn =
         { catalogConstraints = Map.map renameConstraint (catalogConstraints currentCatalog)
         , catalogIndexes = Map.map renameIndex (catalogIndexes currentCatalog)
         , catalogStatistics = Map.map renameStatistics (catalogStatistics currentCatalog)
+        , catalogSequences = Map.map renameSequenceOwner (catalogSequences currentCatalog)
         , catalogTriggers =
             rewriteTriggers sid (renameTriggerColumns session currentCatalog group renameColumn) currentCatalog
         , catalogRelations =
@@ -649,6 +650,11 @@ renameCatalogColumns sid session currentCatalog group renameColumn =
             | Set.member (statsStateTable state) group =
                 state {statsStateColumns = map renameColumn (statsStateColumns state)}
             | otherwise = state
+        renameSequenceOwner state = case sequenceStateOwner state of
+            Just (owner, col)
+                | Set.member owner group ->
+                    state {sequenceStateOwner = Just (owner, renameColumn col)}
+            _ -> state
 
 -- | Re-key attached indexes, triggers, constraints, and statistics when renaming a relation to @newKey@.
 moveRelationObjects ::
@@ -659,8 +665,8 @@ moveRelationObjects ::
     RelationState ->
     Catalog ->
     (Catalog, RelationState)
-moveRelationObjects placement _sid _oldKey newKey relation catalog =
-    (catalog4, relation1)
+moveRelationObjects placement _sid oldKey newKey relation catalog =
+    (catalog5, relation1)
     where
         (catalog1, newIndexes) =
             foldl'
@@ -683,6 +689,14 @@ moveRelationObjects placement _sid _oldKey newKey relation catalog =
                 (moveRelationStatistics newKey)
                 catalog3
                 (Set.toList (relStatistics relation))
+        catalog5 =
+            catalog4
+                { catalogSequences =
+                    Map.map (retargetSequenceOwner oldKey newKey) (catalogSequences catalog4)
+                }
+        retargetSequenceOwner from to state = case sequenceStateOwner state of
+            Just (owner, col) | owner == from -> state {sequenceStateOwner = Just (to, col)}
+            _ -> state
         relation1 =
             relation
                 { relIndexes = newIndexes

@@ -17,9 +17,13 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Occam.Core (
     BarrierReason (..),
-    CatalogOp (AdvanceMariaSequenceOp, ReadMariaSequencePreviousOp),
+    CatalogOp (AdvanceMariaSequenceOp, ReadMariaSequencePreviousOp, ReadOp),
+    Ident (..),
+    Name (..),
+    NameRef (nameRefName),
+    ReadFact (readColumns, readSource),
     ScopedBarrier (barrierDetail, barrierReason),
-    SemanticFacts (factOps),
+    SemanticFacts (factBarriers, factExactColumnRefs, factOps),
     Statement (stmtId),
     StatementId (..),
  )
@@ -3817,6 +3821,121 @@ tests =
                         [6]
                         (map (locStatement . findingLocation) refs)
         , testCase
+            "ClickHouse scalar WITH models alias visibility, free variables, CTEs, and nested scopes (#723)"
+            $ do
+                let semOf parsed idx = case unitFacts (parsedUnits parsed !! idx) of
+                        Just facts -> factSemantics facts
+                        Nothing -> error ("expected StatementFacts for unit " ++ show idx)
+                    exactColsOf parsed idx =
+                        [ (map identText (nameParts (nameRefName ref)), identText col)
+                        | (ref, col, _) <- factExactColumnRefs (semOf parsed idx)
+                        ]
+                    readTablesOf parsed idx =
+                        [map identText (nameParts (nameRefName (readSource rf))) | ReadOp rf <- factOps (semOf parsed idx)]
+                    readColsOf parsed idx =
+                        [ (map identText (nameParts (nameRefName (readSource rf))), map identText (readColumns rf))
+                        | ReadOp rf <- factOps (semOf parsed idx)
+                        ]
+                    barriersOf parsed idx = factBarriers (semOf parsed idx)
+                    droppedRefs sql = do
+                        p <- parseOrFail ClickHouse sql
+                        let refs =
+                                filter ((== "dropped-object-reference") . findingCode) $
+                                    lintFindings $
+                                        analyzeStaticRisksMulti
+                                            ClickHouse
+                                            (parsedInitialSession p)
+                                            [MigrationFile "ch_with.sql" sql (parsedUnits p) True]
+                        pure (map (locStatement . findingLocation) refs)
+
+                -- 1. All three issue #723 queries produce clean semantics (no bogus reads/refs/barriers).
+                p1 <- parseOrFail ClickHouse "WITH 2 AS n SELECT n+1;"
+                assertEqual "case 1 reads" [] (readTablesOf p1 0)
+                assertEqual "case 1 exact cols" [] (exactColsOf p1 0)
+                assertEqual "case 1 barriers" [] (barriersOf p1 0)
+
+                p2 <-
+                    parseOrFail ClickHouse $
+                        "CREATE TABLE t(a UInt32, b UInt32) ENGINE=Memory;\n"
+                            <> "INSERT INTO t VALUES(2, 9);\n"
+                            <> "WITH a+1 AS k SELECT sum(k) FROM t;\n"
+                assertEqual "case 2 reads" [["t"]] (readTablesOf p2 2)
+                assertEqual
+                    "case 2 read cols conservatively retain k and resolve free var a"
+                    [(["t"], ["k", "a"])]
+                    (readColsOf p2 2)
+                assertEqual "case 2 exact cols resolve a, not k" [(["t"], "a")] (exactColsOf p2 2)
+                assertEqual "case 2 barriers" [] (barriersOf p2 2)
+
+                p3 <- parseOrFail ClickHouse "WITH 2 AS n, q AS (SELECT n+1 AS k) SELECT k FROM q;"
+                assertEqual "case 3 reads (q is CTE, n is scalar)" [] (readTablesOf p3 0)
+                assertEqual "case 3 exact cols" [] (exactColsOf p3 0)
+                assertEqual "case 3 barriers" [] (barriersOf p3 0)
+
+                -- 2. Scalar alias does not shadow or reference a physical table of the same name.
+                tableShadowRefs <-
+                    droppedRefs $
+                        "CREATE TABLE n(x UInt32) ENGINE=Memory;\n"
+                            <> "DROP TABLE n;\n"
+                            <> "WITH 2 AS n SELECT n+1;\n"
+                            <> "WITH 2 AS n SELECT x FROM n;\n"
+                assertEqual
+                    "scalar alias n clean (#3); FROM n still caught (#4)"
+                    [4]
+                    tableShadowRefs
+
+                -- 3. Free-variable resolution, shadowing, self/forward refs, sibling CTEs, subqueries, UNION ALL.
+                lintSQL <-
+                    droppedRefs $
+                        "CREATE TABLE t(a UInt32, old_col UInt32) ENGINE=Memory;\n" -- 1
+                            <> "CREATE TABLE u(id UInt32, old_col UInt32) ENGINE=Memory;\n" -- 2
+                            <> "CREATE TABLE t2(a UInt32) ENGINE=Memory;\n" -- 3
+                            <> "ALTER TABLE t DROP COLUMN old_col;\n" -- 4
+                            <> "ALTER TABLE u DROP COLUMN old_col;\n" -- 5
+                            <> "WITH a+1 AS old_col SELECT sum(old_col) FROM t;\n" -- 6: clean (scalar shadows)
+                            <> "WITH old_col+1 AS k SELECT sum(k) FROM t;\n" -- 7: catch t.old_col
+                            <> "WITH old_col+1 AS k SELECT 1 FROM t;\n" -- 8: catch unreferenced t.old_col
+                            <> "WITH 2 AS old_col SELECT t.old_col FROM t;\n" -- 9: catch qualified t.old_col
+                            <> "WITH old_col+1 AS k, q AS (SELECT k FROM t) SELECT k FROM q;\n" -- 10: catch t.old_col in sibling CTE
+                            <> "WITH 2 AS old_col, old_col+1 AS k SELECT k FROM t;\n" -- 11: clean (chained scalar)
+                            <> "WITH old_col+1 AS old_col SELECT old_col FROM t;\n" -- 12: catch only RHS self-ref (1 ref)
+                            <> "WITH old_col+1 AS k, 2 AS old_col SELECT k FROM t;\n" -- 13: catch forward ref t.old_col
+                            <> "WITH 2 AS old_col SELECT x FROM (WITH old_col+1 AS k SELECT k AS x FROM t);\n" -- 14: clean (nested)
+                            <> "WITH (SELECT old_col FROM u) AS n SELECT n;\n" -- 15: catch u.old_col in scalar subquery
+                            <> "WITH old_col+1 AS k SELECT k FROM t UNION ALL SELECT a FROM t2;\n" -- 16: catch t.old_col in arm 1
+                            <> "WITH old_col+1 AS k SELECT a FROM t WHERE k > 0;\n" -- 17: catch t.old_col via WHERE k
+                assertEqual
+                    "exact dropped-object statements for ClickHouse scalar WITH"
+                    [7, 8, 9, 10, 12, 13, 15, 16, 17]
+                    lintSQL
+
+                -- 4. Forward relation CTE inside scalar subquery does not bind to later CTE.
+                pFwd <-
+                    parseOrFail
+                        ClickHouse
+                        "WITH (SELECT x FROM r) AS n, r AS (SELECT 1 AS x) SELECT n;\n"
+                assertEqual "forward r inside scalar subquery stays physical" [["r"]] (readTablesOf pFwd 0)
+
+                -- 5. Scalar alias k used inside sibling CTE q does not produce bogus exact ref (t, k).
+                pSib <-
+                    parseOrFail ClickHouse $
+                        "CREATE TABLE t(a UInt32, b UInt32) ENGINE=Memory;\n"
+                            <> "WITH a+1 AS k, q AS (SELECT k, b FROM t) SELECT k, b FROM q;\n"
+                assertEqual
+                    "sibling CTE resolves free var a and b on t, never k"
+                    (Set.fromList [(["t"], "a"), (["t"], "b")])
+                    (Set.fromList (exactColsOf pSib 1))
+
+                -- 6. Calling a scalar WITH lambda keeps free variables in the use-site scope.
+                pCall <-
+                    parseOrFail ClickHouse $
+                        "CREATE TABLE t(a UInt32, old_col UInt32) ENGINE=Memory;\n"
+                            <> "WITH (x -> x + old_col) AS f, q AS (SELECT f(a) AS k FROM t) SELECT k FROM q;\n"
+                assertEqual
+                    "direct lambda call in sibling CTE resolves a and old_col, not its parameter x"
+                    (Set.fromList [(["t"], "a"), (["t"], "old_col")])
+                    (Set.fromList (exactColsOf pCall 1))
+        , testCase
             "lint handles SQLite file-backed ATTACH, table-level CHECK drop, PG bare SAVEPOINT, and colliding renames"
             $ do
                 -- 1. SQLite file-backed ATTACH prevents unqualified dropped-object-reference false positives.
@@ -4320,4 +4439,260 @@ tests =
                 "ALTER TABLE IF EXISTS catches dropped column on existing table (#3)"
                 [3]
                 (map (locStatement . findingLocation) altIfERefs)
+        , testCase
+            "MySQL-family ALTER TABLE column-position anchor rejection and MariaDB 13.1.2 phases (#712)"
+            $ do
+                let check dialect rows expectedRejected expectedDropped = do
+                        let sql = BSC.unlines rows
+                        parsed <- parseOrFail dialect sql
+                        let units = parsedUnits parsed
+                            session = parsedInitialSession parsed
+                            (graph, barriers, details) = analyzeStatementsForLintDetailed session units
+                            report = analyzeStaticRisksDetailed dialect session sql units graph details
+                            rejected =
+                                [ unStatementId sid
+                                | (sid, bs) <- Map.toList barriers
+                                , any ((== MySQLFamilyRejectedAlterBarrier) . barrierReason) bs
+                                ]
+                            dropped =
+                                [ locStatement (findingLocation finding)
+                                | finding <- lintFindings report
+                                , findingCode finding == "dropped-object-reference"
+                                ]
+                            label = show dialect <> ": " <> BSC.unpack sql
+                        assertEqual label (replicate (length rows) Nothing) (map unitParseError units)
+                        assertEqual (label <> " rejected") expectedRejected rejected
+                        assertEqual (label <> " dropped-refs") expectedDropped dropped
+                    tbl2 = "CREATE TABLE t(a INT,b INT);"
+                    tbl3 = "CREATE TABLE t(a INT,b INT,x INT);"
+                -- Issue repro: CHANGE after dropped anchor fails atomically; SELECT a remains valid.
+                forM_ [MariaDB, MySQL] $ \dialect -> do
+                    check
+                        dialect
+                        [ tbl3
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "ALTER TABLE t CHANGE COLUMN a c BIGINT AFTER b;"
+                        , "SELECT a FROM t;"
+                        ]
+                        [3]
+                        [3]
+                    check
+                        dialect
+                        [ tbl3
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "ALTER TABLE t ADD COLUMN c INT AFTER b;"
+                        , "SELECT c FROM t;"
+                        ]
+                        [3]
+                        [3]
+                    check
+                        dialect
+                        [ tbl3
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "ALTER TABLE t MODIFY COLUMN a BIGINT AFTER b;"
+                        , "SELECT a FROM t;"
+                        ]
+                        [3]
+                        [3]
+                    -- Failed ADD b AFTER x (both dropped) preserves b's removed state.
+                    check
+                        dialect
+                        [ tbl3
+                        , "ALTER TABLE t DROP COLUMN b;"
+                        , "ALTER TABLE t DROP COLUMN x;"
+                        , "ALTER TABLE t ADD COLUMN b INT AFTER x;"
+                        , "SELECT b FROM t;"
+                        ]
+                        [4]
+                        [4, 5]
+                -- MariaDB 13.1.2 phase matrix (verified against sql_table.cc#L8648-L9153 in #712).
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT AFTER d, ADD COLUMN d INT;", "SELECT c FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN d INT, ADD COLUMN c INT AFTER d;", "SELECT d, c FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t DROP COLUMN b, ADD COLUMN c INT AFTER b;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT AFTER b, DROP COLUMN b;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT, ADD COLUMN c INT AFTER d;", "SELECT d, c FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT AFTER d, CHANGE COLUMN b d INT;", "SELECT d, c FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT, MODIFY COLUMN d INT FIRST;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t RENAME COLUMN b TO d, ADD COLUMN c INT AFTER d;", "SELECT d, c FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [ tbl2
+                    , "ALTER TABLE t ADD COLUMN IF NOT EXISTS a INT AFTER missing, ADD COLUMN c INT;"
+                    , "SELECT a, b, c FROM t;"
+                    ]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t DROP COLUMN b, ADD COLUMN IF NOT EXISTS b INT;", "SELECT b FROM t;"]
+                    []
+                    [3]
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT, ADD COLUMN IF NOT EXISTS b INT;", "SELECT b FROM t;"]
+                    []
+                    [3]
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT, DROP COLUMN c;", "SELECT a, b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t DROP COLUMN b, ADD COLUMN b INT;", "SELECT b FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN b INT, DROP COLUMN b;", "SELECT b FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT, ADD COLUMN b INT;", "SELECT b, d FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN b INT, CHANGE COLUMN b d INT;", "SELECT b, d FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t DROP COLUMN b, MODIFY COLUMN b INT;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t MODIFY COLUMN b INT, DROP COLUMN b;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT, MODIFY COLUMN c BIGINT;", "SELECT c FROM t;"]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t ADD COLUMN c INT, CHANGE COLUMN c d INT;", "SELECT a, b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t RENAME COLUMN b TO d, CHANGE COLUMN d e INT;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT AFTER b;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT AFTER d;", "SELECT b FROM t;"]
+                    [2]
+                    []
+                -- Pre-ALTER implicit commit remains separate from atomic catalog rejection.
+                let txSQL =
+                        BSC.unlines
+                            [ tbl3
+                            , "ALTER TABLE t DROP COLUMN b;"
+                            , "BEGIN;"
+                            , "ALTER TABLE t CHANGE COLUMN a c BIGINT AFTER b;"
+                            , "SELECT a FROM t;"
+                            ]
+                pTx <- parseOrFail MariaDB txSQL
+                let (txGraph, txBarriers, txDetails) =
+                        analyzeStatementsForLintDetailed (parsedInitialSession pTx) (parsedUnits pTx)
+                    txReport =
+                        analyzeStaticRisksDetailed
+                            MariaDB
+                            (parsedInitialSession pTx)
+                            txSQL
+                            (parsedUnits pTx)
+                            txGraph
+                            txDetails
+                assertEqual
+                    "failed ALTER inside tx still records rejection barrier"
+                    [4]
+                    [ unStatementId sid
+                    | (sid, bs) <- Map.toList txBarriers
+                    , any ((== MySQLFamilyRejectedAlterBarrier) . barrierReason) bs
+                    ]
+                assertEqual
+                    "pre-ALTER implicit commit is still reported"
+                    [4]
+                    [ locStatement (findingLocation f)
+                    | f <- lintFindings txReport
+                    , findingCode f == "implicit-ddl-commit"
+                    ]
+                assertEqual
+                    "SELECT a stays clean after failed ALTER inside tx"
+                    [4]
+                    [ locStatement (findingLocation f)
+                    | f <- lintFindings txReport
+                    , findingCode f == "dropped-object-reference"
+                    ]
+                -- Mixed index actions have not been validated by the column
+                -- planner. A following placement must not use an inferred order.
+                forM_ ["missing", "c"] $ \indexColumn ->
+                    check
+                        MariaDB
+                        [ tbl2
+                        , "ALTER TABLE t ADD COLUMN c INT FIRST, ADD INDEX ix(" <> indexColumn <> ");"
+                        , "ALTER TABLE t ADD COLUMN d INT AFTER never_declared;"
+                        ]
+                        []
+                        []
+                -- Conservative fallback on opaque LIKE and ALGORITHM=INPLACE; MySQL multi-action stays conservative.
+                check
+                    MariaDB
+                    [ "CREATE TABLE src(a INT);"
+                    , "CREATE TABLE t LIKE src;"
+                    , "ALTER TABLE t CHANGE COLUMN a c INT AFTER missing;"
+                    ]
+                    []
+                    []
+                check
+                    MariaDB
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN a c INT AFTER missing, ALGORITHM=INPLACE;"]
+                    []
+                    []
+                check
+                    MySQL
+                    [tbl2, "ALTER TABLE t CHANGE COLUMN b d INT, MODIFY COLUMN d INT FIRST;"]
+                    []
+                    []
         ]

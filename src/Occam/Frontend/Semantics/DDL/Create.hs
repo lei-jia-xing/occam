@@ -1705,7 +1705,30 @@ sequenceDefinition ctx createStmt cs (name, temporary) =
         , Core.sequenceTransactional = ctxDialect ctx `notElem` [MySQL, MariaDB, ClickHouse]
         , Core.sequenceIfNotExists = AST.createSequenceIfNotExists cs
         , Core.sequenceOrReplace = AST.createOrReplace createStmt
+        , Core.sequenceOwner = extractSequenceOwner ctx (AST.createSequenceOptions cs)
         }
+
+extractSequenceOwner :: AnalysisContext -> [Located AST.TableOption] -> Core.SequenceOwner
+extractSequenceOwner ctx options
+    | ctxDialect ctx /= PostgreSQL = Core.SequenceOwnerNone
+    | otherwise = case [opt | L _ opt <- options, isOwnedOption opt] of
+        [] -> Core.SequenceOwnerNone
+        [opt]
+            | tableOptionWords opt == ["OWNED", "BY"] -> case AST.tableOptionValue opt of
+                Just (L _ (AST.ExprColumn (L _ (AST.Name [L _ (AST.NamePart raw False)]))))
+                    | T.toUpper (TE.decodeUtf8 raw) == "NONE" -> Core.SequenceOwnerNone
+                Just (L _ (AST.ExprColumn (L _ (AST.Name parts))))
+                    | Just (tableParts, L _ colPart) <- unsnoc parts
+                    , not (null tableParts)
+                    , length tableParts <= 3
+                    , Just ownerRef <- relationRef ctx (AST.Name tableParts) ->
+                        Core.SequenceOwnerColumn ownerRef (canonicalIdent ctx IdentColumn colPart)
+                _ -> Core.SequenceOwnerUnknown
+        _ -> Core.SequenceOwnerUnknown
+    where
+        isOwnedOption opt = case tableOptionWords opt of
+            ("OWNED" : _) -> True
+            _ -> False
 
 -- | Record a schema definition or a conservative barrier for an unknown name.
 createSchemaFacts ::

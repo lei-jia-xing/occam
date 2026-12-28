@@ -154,7 +154,9 @@ import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (..),
+    ConstraintKey,
     ConstraintState (..),
+    ConstraintTimingOverrides (..),
     DefaultSequenceAccess (..),
     DefaultSequenceBinding (..),
     Eval (..),
@@ -1794,7 +1796,8 @@ writeResolvedSequence sid write key = modify' $ \current ->
     let catalog = evalCatalog current
         transactional = sequenceWriteTransactional write
         existing = Map.lookup key (catalogSequences catalog)
-        state = fromMaybe (SequenceState Nothing Nothing Set.empty Set.empty Nothing transactional) existing
+        state =
+            fromMaybe (SequenceState Nothing Nothing Nothing Set.empty Set.empty Nothing transactional) existing
         nextState = recordSequenceWrite sid transactional state
         rememberAllocation ev
             | sessDefaultRelationSchema (evalSession ev) == Just PostgreSQLPublic
@@ -1816,10 +1819,11 @@ writeResolvedSequence sid write key = modify' $ \current ->
                     & modifyCatalog (#catalogSequences %~ Map.insert key nextState)
 
 -- Foreign keys
-referencingForeignKeys :: SessionState -> Catalog -> RelationKey -> [(ConstraintState, ForeignKey)]
+referencingForeignKeys ::
+    SessionState -> Catalog -> RelationKey -> [(ConstraintKey, ConstraintState, ForeignKey)]
 referencingForeignKeys session catalog parent =
-    [ (state, foreignKey)
-    | (_, state, foreignKey) <- allForeignKeys catalog
+    [ (ckey, state, foreignKey)
+    | (ckey, state, foreignKey) <- allForeignKeys catalog
     , parent `elem` foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey
     ]
 
@@ -1897,7 +1901,7 @@ duckDBParentForeignKeyDeps scan eval parent kind columns output
             [ (event, changedParentColumns session catalog parent inputs)
             | (event, inputs) <- events
             ]
-        matching (_, foreignKey) =
+        matching (_, _, foreignKey) =
             truncateRows || reinsertsRows || any (checksKey foreignKey) changedEvents
         checksKey foreignKey (event, changed) =
             parentForeignKeyEventMatches catalog parent changed event foreignKey
@@ -1905,7 +1909,7 @@ duckDBParentForeignKeyDeps scan eval parent kind columns output
             | evalTransactionActive eval = frameCatalog <$> listToMaybe (scanTransactions scan)
             | otherwise = Nothing
 
-        readChild (state, foreignKey) =
+        readChild (_, state, foreignKey) =
             readKeys catalog child childColumns `Set.union` fromMaybe Set.empty oldValues
             where
                 child = constraintStateTable state
@@ -1952,17 +1956,29 @@ applyForeignKeys sid key kind columns = do
 -- A read inside the transaction may need the opener even before
 -- COMMIT is scanned. A PostgreSQL simple-query batch can be atomic
 -- without any explicit opener, so its boundaries cannot be inferred.
-deferCheck :: ForeignKey -> Eval -> Eval
-deferCheck fk eval
-    | not (foreignKeyInitiallyDeferred fk) = eval
+deferCheck :: ConstraintKey -> ForeignKey -> Eval -> Eval
+deferCheck ckey fk eval
+    | not effectiveDeferred = addSetBy eval
     | evalTransactionActive eval
     , Just opener <- evalTransactionBoundary eval =
-        addDeps (Set.singleton opener) eval {evalDeferredCheck = True}
+        addDeps (Set.singleton opener) (addSetBy eval {evalDeferredCheck = True})
     | evalTransactionActive eval || sessDefaultRelationSchema (evalSession eval) == Just PostgreSQLPublic =
         addBarrier
             (ScopedBarrier GlobalScope DeferredForeignKeyBarrier (Just "implicit deferred check boundary"))
-            eval
-    | otherwise = eval
+            (addSetBy eval)
+    | otherwise = addSetBy eval
+    where
+        session = evalSession eval
+        overrides = sessTxConstraintModes session
+        activeOverride
+            | sessDefaultRelationSchema session == Just PostgreSQLPublic
+            , foreignKeyDeferrable fk =
+                Map.lookup ckey (ctoNamedOverrides overrides) <|> ctoDefaultDeferred overrides
+            | otherwise = Nothing
+        effectiveDeferred = maybe (foreignKeyInitiallyDeferred fk) fst activeOverride
+        addSetBy e = case activeOverride of
+            Just (_, setter) -> addDeps (Set.singleton setter) e
+            Nothing -> e
 
 applyChildChecks :: Eval -> RelationKey -> WriteKind -> [Ident] -> Eval
 applyChildChecks eval key kind _columns = case kind of
@@ -1980,9 +1996,9 @@ applyChildChecks eval key kind _columns = case kind of
             | sessDefaultRelationSchema session == Just PostgreSQLPublic =
                 relationAndAncestors session catalog relPartitionParents key
             | otherwise = Set.singleton key
-        checkParent current (_, state, foreignKey)
+        checkParent current (ckey, state, foreignKey)
             | Set.notMember owner owners = current
-            | otherwise = deferCheck foreignKey (addDeps (Set.union ownerDeps parentDeps) current)
+            | otherwise = deferCheck ckey foreignKey (addDeps (Set.union ownerDeps parentDeps) current)
             where
                 owner = constraintStateTable state
                 ownerDeps
@@ -2044,7 +2060,7 @@ applyParentActions sid key kind columns = do
                              in
                                 modify' (\eval -> eval {evalCapturedCascades = Just (effect : captured)})
                     writeRelationFrom ForeignKeyAction sid childKey childKind childColumns False
-        applyReferentialAction action childKey foreignKey =
+        applyReferentialAction action ckey childKey foreignKey =
             case (referentialAction action foreignKey, action) of
                 (Cascade, DeleteWrite _) ->
                     -- Only matching children are deleted, even when the parent
@@ -2065,18 +2081,18 @@ applyParentActions sid key kind columns = do
                         (DefaultsAssigned childColumns)
                     writeChild childKey (UpdateWrite UpdateFilteredRows) childColumns
                 (Restrict, _) -> recordRowDependentCheck childKey
-                (NoAction, _) -> modify' (deferCheck foreignKey) >> recordRowDependentCheck childKey
+                (NoAction, _) -> modify' (deferCheck ckey foreignKey) >> recordRowDependentCheck childKey
                 _ -> pure ()
         recordRowDependentCheck childKey =
             modify' $ \current ->
                 addDeps (relationReadDeps session catalog childKey ReadData [] False) $
                     current {evalDropForeignKeyCheck = True <$ evalDropForeignKeyCheck current}
-        parentAction (state, foreignKey)
+        parentAction (ckey, state, foreignKey)
             | not (parentForeignKeyEventMatches catalog key changed kind foreignKey) = pure ()
-            | otherwise = applyReferentialAction kind (constraintStateTable state) foreignKey
-        cascadeTruncate (state, _) =
+            | otherwise = applyReferentialAction kind ckey (constraintStateTable state) foreignKey
+        cascadeTruncate (_, state, _) =
             writeChild (constraintStateTable state) (TruncateWrite TruncateCascade ContinueIdentity) []
-        addForeignKeyDep (state, _) =
+        addForeignKeyDep (_, state, _) =
             let childDeps = relationReadDeps session catalog (constraintStateTable state) ReadSchema [] False
              in modify' (addDeps (childDeps `Set.union` foreignKeyConstraintDeps state))
         foldActions = Foldable.traverse_ parentAction fks

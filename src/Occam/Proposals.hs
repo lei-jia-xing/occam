@@ -367,6 +367,7 @@ applyTxGroupEffect _ idsBetween idx sid state@(txStack, spStack, blocks, wrapper
          in (txStack, restSp, blocks', wrappers')
     | otherwise = state
 applyTxGroupEffect _ _ _ _ state (TxSetReadOnly _) = state
+applyTxGroupEffect _ _ _ _ state (TxSetConstraints _ _) = state
 
 markSavepoint :: Text -> [(Text, Int, Int, Bool)] -> (Maybe Int, [(Text, Int, Int, Bool)])
 markSavepoint _ [] = (Nothing, [])

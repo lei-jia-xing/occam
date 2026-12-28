@@ -1179,4 +1179,25 @@ checks =
                 "bulk anonymized integers reach immediate fixed point"
                 []
                 (planAnonymizePhase SQLite AnonNumber bulkExpected)
+
+            -- 5. ClickHouse scalar WITH items anonymize literals without entering the relation CTE namespace.
+            let chWithSql =
+                    "WITH 'alice@example.org' AS email, 987654 AS secret, q AS (SELECT email AS e) SELECT e, secret FROM q;"
+            (chWithAnon, chWithStats) <- anonymizeSQL ClickHouse pool chWithSql
+            assertBool
+                ("ClickHouse scalar WITH literals anonymized, got: " ++ BSC.unpack chWithAnon)
+                ( BSC.isInfixOf "'s0'" chWithAnon
+                    && BSC.isInfixOf "10 AS secret" chWithAnon
+                    && not (BSC.isInfixOf "alice@example.org" chWithAnon)
+                    && not (BSC.isInfixOf "987654" chWithAnon)
+                )
+            assertEqual "ClickHouse scalar WITH has zero skipped strings" 0 (anonSkippedStrings chWithStats)
+            assertEqual "ClickHouse scalar WITH has zero skipped numbers" 0 (anonSkippedNumbers chWithStats)
+            let chWithCtes = planAnonymizePhase ClickHouse AnonCTE chWithSql
+            assertEqual
+                "only relation CTE q is renamed to q0, not scalar aliases email/secret"
+                ( Just
+                    "WITH 'alice@example.org' AS email, 987654 AS secret, q0 AS (SELECT email AS e) SELECT e, secret FROM q0;"
+                )
+                (applySpanReplacements chWithSql (concatMap abReplacements chWithCtes))
     ]

@@ -193,6 +193,11 @@ sessionInit options =
         , Core.sessionViewSourceBinding = semViewSourceBinding (dialectSemantics profile)
         , Core.sessionForeignKeyActionsFireTriggers =
             semForeignKeyActionsFireTriggers (dialectSemantics profile)
+        , Core.sessionAlterColumnPhases =
+            case dialect of
+                MariaDB -> Core.AlterColumnPhasesMariaDB
+                MySQL -> Core.AlterColumnPhasesMySQLConservative
+                _ -> Core.AlterColumnPhasesNone
         }
     where
         dialect = parseDialect options

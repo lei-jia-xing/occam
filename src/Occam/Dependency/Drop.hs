@@ -83,6 +83,7 @@ import Occam.Dependency.Query (
     mayDisambiguateGeneratedName,
     namespaceDeps,
     ownedReleaseDeps,
+    ownedSequencesForRelation,
     partitionChildrenOf,
     postgresBoundTypeCandidates,
     reachableRelations,
@@ -703,8 +704,22 @@ finishRemovedRelations sid mode before after
                             capturedIndexes
                     | otherwise = rowReleased
                 (catalog0, prior) = releaseGeneratedObjects session sid key before named
-                catalog = recordRemovedRelation key (RemovalInfo RemovedByDrop sid Nothing) catalog0
-                done = addDeps prior (current {evalCatalog = catalog})
+                ownedSeqs =
+                    if sessDefaultRelationSchema session == Just PostgreSQLPublic
+                        then ownedSequencesForRelation key before
+                        else []
+                ownedSeqDeps = foldMap (sequenceOrigins . snd) ownedSeqs
+                ownedSeqTouches = concatMap (sequenceTouchKeys . fst) ownedSeqs
+                releaseOwnedSeq cat (seqKey, _)
+                    | Map.member seqKey (catalogSequences cat) =
+                        deleteSequence seqKey (releaseNamedObject session sid (OwnedSequence seqKey) cat)
+                    | otherwise = cat
+                withoutOwnedSeqs = Foldable.foldl' releaseOwnedSeq catalog0 ownedSeqs
+                catalog = recordRemovedRelation key (RemovalInfo RemovedByDrop sid Nothing) withoutOwnedSeqs
+                done =
+                    addTouches
+                        ownedSeqTouches
+                        (addDeps (prior `Set.union` ownedSeqDeps) (current {evalCatalog = catalog}))
              in case postgresRowTypeName session key of
                     Just name
                         | hasTypeDependents name catalog ->

@@ -245,6 +245,7 @@ postgresqlGrammar =
                 , sessSetBareKeywords = Set.fromList ["ON", "OFF", "YES", "NO", "MEMORY", "NONE"]
                 , sessSetValueRule = SetValuePgVar
                 , sessSetTransaction = Native
+                , sessSetConstraints = Native
                 , sessSetSessionCharacteristics = Native
                 , sessSetTxSnapshot = ParseOnly
                 , sessSetRole = Native

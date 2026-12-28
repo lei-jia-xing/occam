@@ -382,6 +382,7 @@ barrierReasonName reason = case reason of
     MariaDBAnonymousBlockBarrier -> "MariaDBAnonymousBlockBarrier"
     MySQLMergeTableBarrier -> "MySQLMergeTableBarrier"
     SQLiteRejectedAlterBarrier -> "SQLiteRejectedAlterBarrier"
+    MySQLFamilyRejectedAlterBarrier -> "MySQLFamilyRejectedAlterBarrier"
     SQLiteAlterValidationBarrier -> "SQLiteAlterValidationBarrier"
     SQLiteExecutionModeBarrier -> "SQLiteExecutionModeBarrier"
     SQLiteSequenceAccessBarrier -> "SQLiteSequenceAccessBarrier"
@@ -437,6 +438,7 @@ txEffectName (TxRollbackTo _) = "TxRollbackTo"
 txEffectName (TxSavepoint _) = "TxSavepoint"
 txEffectName (TxReleaseSavepoint _) = "TxReleaseSavepoint"
 txEffectName (TxSetReadOnly _) = "TxSetReadOnly"
+txEffectName (TxSetConstraints _ _) = "TxSetConstraints"
 
 -- | Trigger body and WHEN-clause effects JSON.
 triggerEffectsJson :: [CatalogOp] -> Value

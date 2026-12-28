@@ -527,9 +527,11 @@ visitQuerySeq ctx q st0 =
     where
         visitWithSeq w =
             foldl'
-                (\acc (L _ cte) -> visitCteBodySeq (locValue (AST.cteBody cte)) acc)
+                (\acc (L _ item) -> visitWithItemSeq item acc)
                 st0
-                (AST.withCtes w)
+                (AST.withItems w)
+        visitWithItemSeq (AST.WithCte cte) acc = visitCteBodySeq (locValue (AST.cteBody cte)) acc
+        visitWithItemSeq (AST.WithScalar (L s e) _) acc = visitExprSeq ctx s e acc
         visitCteBodySeq (AST.CteQuery (L _ iq)) acc = visitQuerySeq ctx iq acc
         visitCteBodySeq (AST.CteStatement _) acc = acc
         visitQueryBodySeq body acc = case body of

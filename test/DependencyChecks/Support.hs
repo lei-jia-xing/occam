@@ -34,6 +34,7 @@ import Data.Maybe (isJust, listToMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core (
+    AlterColumnPhasePolicy (AlterColumnPhasesNone),
     CatalogOp (..),
     ColumnDef (..),
     Constraint (..),
@@ -166,6 +167,7 @@ defaultSessionInit =
         , sessionPermViewIgnoresTemp = False
         , sessionViewSourceBinding = BindViewRelations
         , sessionForeignKeyActionsFireTriggers = True
+        , sessionAlterColumnPhases = AlterColumnPhasesNone
         }
 
 analyzeParsed :: SQLDialect -> ByteString -> IO DependencyGraph

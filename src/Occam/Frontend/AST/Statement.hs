@@ -11,6 +11,9 @@ module Occam.Frontend.AST.Statement (
     SetScope (..),
     SetItem (..),
     SetTarget (..),
+    SetConstraintsStmt (..),
+    SetConstraintsTarget (..),
+    SetConstraintsMode (..),
     ResetStmt (..),
     LockTablesStmt (..),
     LockTableItem (..),
@@ -171,13 +174,33 @@ data PragmaValue
     | PragmaValueExpr !(Located Expr)
     deriving (Eq, Show)
 
--- | SET with scope, targets, and transaction modes.
+-- | SET with scope, targets, transaction modes, or constraint timing modes.
 data SetStmt = SetStmt
     { setScope :: !SetScope
     , setItems :: ![Located SetItem]
     , setTransactionModes :: ![Located ByteString]
+    , setConstraints :: !(Maybe (Located SetConstraintsStmt))
     }
     deriving (Eq, Show)
+
+-- | Target of PostgreSQL @SET CONSTRAINTS@.
+data SetConstraintsTarget
+    = SetConstraintsAll
+    | SetConstraintsNames ![Located Name]
+    deriving (Eq, Ord, Show)
+
+-- | Mode of PostgreSQL @SET CONSTRAINTS@.
+data SetConstraintsMode
+    = SetConstraintsDeferred
+    | SetConstraintsImmediate
+    deriving (Eq, Ord, Show)
+
+-- | PostgreSQL @SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }@.
+data SetConstraintsStmt = SetConstraintsStmt
+    { setConstraintsTarget :: !SetConstraintsTarget
+    , setConstraintsMode :: !SetConstraintsMode
+    }
+    deriving (Eq, Ord, Show)
 
 -- | Explicit session/local/global scope, or no scope keyword.
 data SetScope

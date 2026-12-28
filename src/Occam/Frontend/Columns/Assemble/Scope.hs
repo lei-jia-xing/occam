@@ -143,10 +143,10 @@ foldGenerationChange chain implicit change gen = case change of
     -- Tracking the counter on MODIFY/CHANGE does not make column edits safe.
     Core.AlterColumn _ _ _ _ (Core.ReplaceColumnDefinition def)
         | Core.columnDefault def == Core.AutoIncrementDefault -> gen {fsAll = True}
-    Core.AlterColumn col _ referenced repositions _ ->
+    Core.AlterColumn col _ referenced position _ ->
         gen
             { fsTouched = Set.union (fsTouched gen) (Set.fromList (col : referenced))
-            , fsAll = fsAll gen || repositions
+            , fsAll = fsAll gen || isJust position
             }
     _ -> gen {fsAll = True}
 

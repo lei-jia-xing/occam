@@ -9,6 +9,8 @@ module Occam.Dependency.Transaction (
     settleAutocommit,
     applyTxEffects,
     preserveDeferredChecks,
+    preserveSetConstraints,
+    setConstraintsMayAbort,
     preserveTransactionBoundaries,
     applyTxEffect,
     savepoint,
@@ -46,17 +48,23 @@ module Occam.Dependency.Transaction (
 ) where
 
 import Control.Applicative ((<|>))
+import Data.Either (isLeft)
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
+import Data.Text (Text)
 import Occam.Core.Schema (
+    Constraint (ForeignKeyConstraint),
     DropMode (..),
+    ForeignKey (..),
     Ident,
     Name (..),
+    NameRef (..),
     OnCommitAction (..),
+    RelationKind (TableRelation),
     TableRollbackPolicy (..),
  )
 import Occam.Core.Semantics (
@@ -74,11 +82,14 @@ import Occam.Core.Semantics (
  )
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Drop (removeRelationCascade)
+import Occam.Dependency.Query (constraintNameIdent, relationDefinitionDeps)
+import Occam.Dependency.Resolve (defaultObjectPath)
 import Occam.Dependency.State (
     BarrierKey (RelationBarrierKey, SqliteFailedVacuumKey),
     Catalog (..),
     ConstraintKey,
     ConstraintState (..),
+    ConstraintTimingOverrides (..),
     DefinitionState (..),
     DomainState (..),
     DuckMacroState (..),
@@ -100,6 +111,7 @@ import Occam.Dependency.State (
     addBarrier,
     addDeps,
     clearTransactionSession,
+    effectiveNamespacePrefix,
     lookupRelation,
     rebuildChildRelations,
     rebuildForeignKeys,
@@ -225,6 +237,7 @@ applyTxEffects sid effects state = foldl' step (state, Set.empty) effects
                 TxRollbackTo name -> saved name
                 TxReleaseSavepoint name -> saved name
                 TxSavepoint _ -> opener
+                TxSetConstraints {} -> opener
                 _ -> Nothing
 
 -- An explicit close also splits a PostgreSQL simple-query batch
@@ -247,6 +260,118 @@ applyTxEffect _ state (TxSetReadOnly value) =
     where
         session = scanSession state
         txVars' = Map.insert "transaction_read_only" (SessionBool value) (sessTxVariables session)
+applyTxEffect sid state (TxSetConstraints mRefs deferred)
+    | not (transactionActive state) = state
+    | otherwise = case mRefs of
+        Nothing ->
+            let session = scanSession state
+                overrides =
+                    ConstraintTimingOverrides
+                        { ctoDefaultDeferred = Just (deferred, sid)
+                        , ctoNamedOverrides = Map.empty
+                        }
+             in state {scanSession = session {sessTxConstraintModes = overrides}}
+        Just refs ->
+            let resolved = map (resolveConstraintTarget (scanSession state) (scanCatalog state)) refs
+             in case sequence resolved of
+                    Right keys ->
+                        let session = scanSession state
+                            overrides = sessTxConstraintModes session
+                            named' =
+                                foldl'
+                                    (\acc (key, _) -> Map.insert key (deferred, sid) acc)
+                                    (ctoNamedOverrides overrides)
+                                    (concat keys)
+                            overrides' = overrides {ctoNamedOverrides = named'}
+                         in state {scanSession = session {sessTxConstraintModes = overrides'}}
+                    Left _
+                        | deferred ->
+                            state
+                                { scanTransactions = case scanTransactions state of
+                                    frame : rest -> frame {frameDeferredCheck = True} : rest
+                                    frames -> frames
+                                }
+                        | otherwise -> state
+
+-- SET CONSTRAINTS operates on all matching constraints in the selected
+-- schema, not just foreign keys. Only the explicitly named deferrable FK
+-- subset is modeled. The first match across multiple search-path entries
+-- would also require preserving negative name-slot history in earlier schemas.
+resolveConstraintTarget ::
+    SessionState -> Catalog -> NameRef -> Either Text [(ConstraintKey, ConstraintState)]
+resolveConstraintTarget session catalog (NameRef (Name parts) _temp) =
+    case parts of
+        [cname] -> case constraintPath of
+            [Name [schema]] -> pick schema cname
+            _ -> Left "unresolved SET CONSTRAINTS search path"
+        [schema, cname] -> pick schema cname
+        _ -> Left "unresolvable SET CONSTRAINTS target"
+    where
+        constraintPath = case effectiveNamespacePrefix session of
+            [] -> defaultObjectPath session
+            prefix -> [Name prefix]
+        relationSchema (RelationKey _ (Name relParts)) = case relParts of
+            [schema, _] -> Just schema
+            _ -> Nothing
+        pick schema cname =
+            let named =
+                    [ (key, st)
+                    | (key, st) <- Map.toList (catalogConstraints catalog)
+                    , constraintNameIdent (constraintValue st) == Just cname
+                    ]
+             in case filter (inSchema schema) named of
+                    [] -> Left "unresolved SET CONSTRAINTS target"
+                    matches
+                        | not completeConstraintInventory -> Left "incomplete SET CONSTRAINTS catalog inventory"
+                        | any uncertainOwner named -> Left "uncertain SET CONSTRAINTS owner schema"
+                        | any (unresolvedName schema) (Map.toList (catalogConstraints catalog)) ->
+                            Left "unresolved generated constraint name in SET CONSTRAINTS schema"
+                        | catalogNextConstraint catalog /= Map.size (catalogConstraints catalog) ->
+                            Left "SET CONSTRAINTS may depend on removed constraint names"
+                        | hasOtherSchemaWrites matches ->
+                            Left "SET CONSTRAINTS may depend on previous constraint name changes"
+                        | otherwise -> traverse validate matches
+        -- The authoritative table-constraint map does not include every
+        -- PostgreSQL source of constraint names. Keep this exact selector
+        -- confined to ordinary explicit definitions, with no opaque catalog
+        -- mutation or known domain/trigger inventory or named releases.
+        completeConstraintInventory =
+            isNothing (catalogOpaqueDdlHorizon catalog)
+                && Map.null (catalogDomains catalog)
+                && Map.null (catalogTriggers catalog)
+                && Map.null (catalogOwnedReleases catalog)
+                && all explicitTable (Map.elems (catalogRelations catalog))
+        explicitTable rel =
+            relKind rel == TableRelation
+                && isJust (relDefinition rel)
+                && not (relFromQuery rel || relOpaqueLike rel)
+                && Set.null (relCreationFallbacks rel)
+                && Set.null (relPartitionParents rel)
+                && Set.null (relInheritParents rel)
+        unresolvedName schema entry@(_, st) =
+            (inSchema schema entry || uncertainOwner entry)
+                && isNothing (constraintNameIdent (constraintValue st))
+        -- The existing ordinal allocator is monotone across deletion/rollback;
+        -- the inventory size mismatch above is an uncertainty test, not a new
+        -- name index. Renames can retain the ordinal. We may keep known schema
+        -- writes of selected owners, but cannot resolve absent names on other
+        -- owners without their name-event history.
+        hasOtherSchemaWrites matches =
+            let owners = Set.fromList (map (constraintStateTable . snd) matches)
+             in any
+                    (\(key, rel) -> Set.notMember key owners && not (Set.null (relSchemaWrites rel)))
+                    (Map.toList (catalogRelations catalog))
+        inSchema schema = (== Just schema) . relationSchema . constraintStateTable . snd
+        uncertainOwner (_, st) =
+            let owner = constraintStateTable st
+             in relationKeyTemp owner
+                    || isNothing (relationSchema owner)
+                    || case lookupRelation catalog owner of
+                        Just relation -> not (Set.null (relCreationFallbacks relation))
+                        Nothing -> True
+        validate entry@(_, st) = case constraintValue st of
+            ForeignKeyConstraint fk | foreignKeyDeferrable fk -> Right entry
+            _ -> Left "SET CONSTRAINTS target is not a modeled deferrable foreign key"
 
 applyTxBegin :: StatementId -> BeginPolicy -> ScanState -> ScanState
 applyTxBegin sid policy state = case scanTransactions state of
@@ -317,6 +442,7 @@ restoreSettings current saved
             , sessTxSessionUser = sessTxSessionUser saved
             , sessTxCurrentUser = sessTxCurrentUser saved
             , sessTxVariables = sessTxVariables saved
+            , sessTxConstraintModes = sessTxConstraintModes saved
             }
     | otherwise = saved
 
@@ -369,6 +495,89 @@ preserveDeferredChecks before after eval
                 (ScopedBarrier TransactionStateScope DeferredForeignKeyBarrier Nothing)
                 (addDeps (Set.insert opener changes) eval)
     | otherwise = eval
+
+-- A deferred write might still have a failing check when IMMEDIATE is
+-- requested. The frame's evidence is deliberately monotone, not a proof of
+-- a pending violation (writes can repair one, and savepoints can rewind it).
+retroactiveConstraintCheckOpener :: ScanState -> [TxEffect] -> Maybe StatementId
+retroactiveConstraintCheckOpener state effects
+    | sessDefaultRelationSchema (scanSession state) == Just PostgreSQLPublic
+    , frame : _ <- scanTransactions state
+    , frameDeferredCheck frame
+    , any immediate effects =
+        transactionOpener state
+    | otherwise = Nothing
+    where
+        immediate (TxSetConstraints _ False) = True
+        immediate _ = False
+
+-- Failed name selection can abort the frame as well as a retroactive
+-- check. Neither outcome is known without executing the transaction.
+setConstraintsMayAbort :: ScanState -> [TxEffect] -> Bool
+setConstraintsMayAbort state effects =
+    sessDefaultRelationSchema session == Just PostgreSQLPublic
+        && transactionActive state
+        && (isJust (retroactiveConstraintCheckOpener state effects) || any unresolved effects)
+    where
+        session = scanSession state
+        unresolved (TxSetConstraints (Just refs) _) =
+            any (isLeft . resolveConstraintTarget session (scanCatalog state)) refs
+        unresolved _ = False
+
+{- | Apply conservative barriers and retroactive checks for PostgreSQL
+@SET CONSTRAINTS@ statements. Outside an explicit transaction, keep an
+implicit-batch barrier. Inside one, fence unknown/ambiguous/non-deferrable
+targets and trigger a retroactive check when switching to @IMMEDIATE@ with
+pending deferred writes.
+-}
+preserveSetConstraints :: StatementId -> ScanState -> ScanState -> [TxEffect] -> Eval -> Eval
+preserveSetConstraints _ before _ effects initial =
+    foldl' step initial effects
+    where
+        step eval effect@(TxSetConstraints mRefs _)
+            | not (transactionActive before) =
+                addBarrier
+                    ( ScopedBarrier
+                        GlobalScope
+                        DeferredForeignKeyBarrier
+                        (Just "implicit SET CONSTRAINTS transaction boundary")
+                    )
+                    eval
+            | otherwise =
+                let withTargetBarriers = case mRefs of
+                        Nothing -> eval
+                        Just refs ->
+                            foldl'
+                                ( \e ref -> case resolveConstraintTarget (scanSession before) (scanCatalog before) ref of
+                                    Right matches ->
+                                        addDeps
+                                            ( foldMap
+                                                ( \(_, st) ->
+                                                    relationDefinitionDeps (scanCatalog before) (constraintStateTable st)
+                                                        <> Set.fromList (catMaybes [constraintDefinition st, constraintRestoredBy st])
+                                                )
+                                                matches
+                                            )
+                                            e
+                                    Left reason ->
+                                        addBarrier
+                                            (ScopedBarrier TransactionStateScope DeferredForeignKeyBarrier (Just reason))
+                                            e {evalNeedsReplayPrefix = True}
+                                )
+                                eval
+                                refs
+                 in case retroactiveConstraintCheckOpener before [effect] of
+                        Just opener ->
+                            let changes = snd (Set.split opener (scanCatalogChanges before))
+                             in addBarrier
+                                    ( ScopedBarrier
+                                        TransactionStateScope
+                                        DeferredForeignKeyBarrier
+                                        (Just "retroactive SET CONSTRAINTS IMMEDIATE check")
+                                    )
+                                    (addDeps (Set.insert opener changes) withTargetBarriers)
+                        Nothing -> withTargetBarriers
+        step eval _ = eval
 
 {- | Preserve a known DuckDB error or the boundary needed by a PostgreSQL
 ON COMMIT table. Such a table must stay within its transaction even

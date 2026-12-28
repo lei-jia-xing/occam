@@ -70,6 +70,7 @@ module Occam.Core.Schema (
     TriggerRef (..),
     ConstraintRef (..),
     SequenceDef (..),
+    SequenceOwner (..),
     TypeDef (..),
     TypePeerSource (..),
     DomainDef (..),
@@ -101,6 +102,8 @@ module Occam.Core.Schema (
     ColumnNullabilityChange (..),
     AlterChange (..),
     ColumnAddition (..),
+    ColumnPosition (..),
+    AlterColumnStep (..),
     ColumnDrop (..),
     DuckColumnAddTypeCheck (..),
     AlterTable (..),
@@ -684,6 +687,13 @@ data DmlEvent
     | DmlTruncate !NameRef !TruncateBehavior
     deriving (Eq, Show)
 
+-- | Explicit ownership declared by PostgreSQL @CREATE SEQUENCE ... OWNED BY@.
+data SequenceOwner
+    = SequenceOwnerNone
+    | SequenceOwnerColumn !NameRef !Ident
+    | SequenceOwnerUnknown
+    deriving (Eq, Show)
+
 -- | Metadata extracted from @CREATE [TEMP] SEQUENCE@.
 data SequenceDef = SequenceDef
     { sequenceName :: !Name
@@ -691,6 +701,7 @@ data SequenceDef = SequenceDef
     , sequenceTransactional :: !Bool
     , sequenceIfNotExists :: !Bool
     , sequenceOrReplace :: !Bool
+    , sequenceOwner :: !SequenceOwner
     }
     deriving (Eq, Show)
 
@@ -933,6 +944,25 @@ type. A simple built-in or a uniquely bound alias can satisfy that check.
 data DuckColumnAddTypeCheck = DuckAddBuiltinType | DuckAddBoundType !Name
     deriving (Eq, Show)
 
+-- | Column placement clause on @ADD@, @MODIFY@, or @CHANGE COLUMN@.
+data ColumnPosition
+    = ColumnFirst
+    | ColumnAfter !Ident
+    deriving (Eq, Ord, Show)
+
+{- | Ordered column-level action within an @ALTER TABLE@ statement.
+Preserves statement order and @CHANGE@\/@RENAME@ target names alongside
+normalized 'AlterChange' values and separate 'RenameOp' operations.
+-}
+data AlterColumnStep
+    = AlterStepAdd !Ident !(Maybe ColumnPosition) !Bool
+    | AlterStepDrop !Ident !Bool
+    | AlterStepModify !Ident !(Maybe ColumnPosition)
+    | AlterStepChange !Ident !Ident !(Maybe ColumnPosition)
+    | AlterStepRename !Ident !Ident
+    | AlterStepOther
+    deriving (Eq, Show)
+
 -- | The written declaration, constraints and conditionality of a column addition.
 data ColumnAddition = ColumnAddition
     { columnAdditionDefinition :: !ColumnDef
@@ -940,6 +970,8 @@ data ColumnAddition = ColumnAddition
     , columnAdditionAlias :: !(Maybe Name)
     -- ^ A written DuckDB alias can be bound for an unconditional addition.
     , columnAdditionIfNotExists :: !Bool
+    , columnAdditionPosition :: !(Maybe ColumnPosition)
+    -- ^ Optional @FIRST@ \/ @AFTER col@ placement clause.
     , columnAdditionDuckSkipCheck :: !(Maybe DuckColumnAddTypeCheck)
     -- ^ Nothing leaves DuckDB's early validation unproven.
     }
@@ -963,8 +995,8 @@ data AlterChange
     | RenameConstraint !Ident !Ident
     | ValidateConstraint !Ident
     | DropIndexChange !Ident
-    | -- | Column name, action detail, referenced columns, repositions column order, catalog effect.
-      AlterColumn !Ident !Text ![Ident] !Bool !ColumnAlteration
+    | -- | Column name, action detail, referenced columns, placement clause, catalog effect.
+      AlterColumn !Ident !Text ![Ident] !(Maybe ColumnPosition) !ColumnAlteration
     | AlterStorageEngine
     | OtherChange !Text
     deriving (Eq, Show)
@@ -977,6 +1009,8 @@ data AlterTable = AlterTable
     , alterTableOnly :: !Bool
     , alterTableIfExists :: !Bool
     , alterTableChanges :: ![AlterChange]
+    , alterTableColumnPlan :: ![AlterColumnStep]
+    -- ^ Statement-ordered column actions for MySQL-family planning.
     }
     deriving (Eq, Show)
 

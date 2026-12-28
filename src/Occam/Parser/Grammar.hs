@@ -535,6 +535,7 @@ data QueryGrammar = QueryGrammar
     , qryCteMaterialized :: !Support
     , qryCteNotMaterialized :: !Support
     , qryCteTraversal :: !CteTraversalStyle
+    , qryScalarWith :: !Support
     , qryIndexedBy :: !Support
     , qryMySQLTableModifiers :: !Support
     , qryMariaDBSystemTime :: !Support
@@ -882,6 +883,7 @@ data SessionGrammar = SessionGrammar
     , sessSetBareKeywords :: !(Set ByteString)
     , sessSetValueRule :: !SetValueRule
     , sessSetTransaction :: !Support
+    , sessSetConstraints :: !Support
     , sessSetGlobalTransaction :: !Support
     , sessSetSessionCharacteristics :: !Support
     , sessSetTxSnapshot :: !Support
@@ -1257,6 +1259,7 @@ defaultBaseGrammar =
                 , qryCteMaterialized = Unsupported
                 , qryCteNotMaterialized = Unsupported
                 , qryCteTraversal = CteTraversalNone
+                , qryScalarWith = Unsupported
                 , qryIndexedBy = Unsupported
                 , qryMySQLTableModifiers = Unsupported
                 , qryMariaDBSystemTime = Unsupported
@@ -1446,6 +1449,7 @@ defaultBaseGrammar =
                 , sessSetBareKeywords = Set.empty
                 , sessSetValueRule = SetValueExpr
                 , sessSetTransaction = Unsupported
+                , sessSetConstraints = Unsupported
                 , sessSetGlobalTransaction = Unsupported
                 , sessSetSessionCharacteristics = Unsupported
                 , sessSetTxSnapshot = Unsupported

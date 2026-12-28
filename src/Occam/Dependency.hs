@@ -22,6 +22,7 @@ module Occam.Dependency (
     BreakingAlter (..),
     breakingAlterChange,
     cascadeWrites,
+    planMySQLAlterColumns,
 ) where
 
 import Control.Applicative ((<|>))
@@ -40,12 +41,14 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
     AlterChange (..),
+    AlterColumnStep (..),
     AlterTable (..),
     ColumnAddition (..),
     ColumnAlteration (..),
     ColumnDef (columnName, columnValueInputs),
     ColumnDrop (..),
     ColumnNullabilityChange (SetColumnNotNull, SetSqliteNotNull),
+    ColumnPosition (ColumnAfter),
     ConflictAction (ConflictExplicitRollback),
     Constraint (ForeignKeyConstraint),
     DataWrite (dataWriteColumns, dataWriteKind, dataWriteOnly, dataWriteReads, dataWriteTarget),
@@ -83,8 +86,10 @@ import Occam.Core.Schema (
     UpdateScope (UpdateSqliteErrorRows, UpdateSqliteIgnoreRows, UpdateSqliteReplaceRows),
     ViewDef (viewSources),
     WriteKind (DeleteWrite, InsertWrite, TruncateWrite, UpdateWrite),
+    lowerIdent,
  )
 import Occam.Core.Semantics (
+    AlterColumnPhasePolicy (AlterColumnPhasesNone),
     BarrierReason (..),
     BarrierScope (..),
     CatalogOp (..),
@@ -107,7 +112,11 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (Statement (..), StatementId (..))
 import Occam.Dependency.Alter (
     DropConstraintEffects (dceDependentConstraints),
+    MySQLAlterPlan (..),
+    PlannedMariaDBAlter (..),
+    applyPlannedAlterChanges,
     dropConstraintEffects,
+    planMySQLFamilyAlter,
     processAlterDomain,
     processAlterStatistics,
     processAlterTable,
@@ -116,6 +125,7 @@ import Occam.Dependency.Alter (
     processAttachPartition,
     processDetachInherit,
     processDetachPartition,
+    setPlannedColumnOrder,
  )
 import Occam.Dependency.Barrier (
     addDeclaredBarrier,
@@ -179,6 +189,7 @@ import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (..),
+    ColumnShape (UnorderedColumns),
     ConstraintState (constraintStateTable),
     DefaultSequenceBinding (EarlyPgSequenceOrigin),
     DefinitionState (..),
@@ -207,20 +218,25 @@ import Occam.Dependency.State (
     clearAllRemovedObjects,
     clearRelationObjects,
     clearRemovedForKeys,
+    declaredShape,
+    emptyCatalog,
     evalToState,
     hasDeclaredColumn,
     initialEval,
     initialScanState,
+    insertRelation,
     isTableCounter,
     lookupRelation,
     modifyRelation,
     nameLast,
+    newRelation,
     recordExternalInputs,
     recordRelationNameEvent,
     recordWriteInputs,
     relColumns,
     rememberInputs,
     ruleBindings,
+    sessionFromInit,
     transactionActive,
     transactionOpener,
  )
@@ -233,7 +249,9 @@ import Occam.Dependency.Transaction (
     ensureFrameForOps,
     finishStatement,
     preserveDeferredChecks,
+    preserveSetConstraints,
     preserveTransactionBoundaries,
+    setConstraintsMayAbort,
     settleAutocommit,
  )
 import Occam.Dependency.Write (
@@ -625,11 +643,12 @@ scanStatement capture priorState details (sid, facts) =
         state5 = settleAutocommit sid state3 state4
         (state6, postTxDeps) = applyTxEffects sid (factPostTx facts) state5
         eval3 =
-            preserveDeferredChecks state5 state6 $
-                (addDeps (Set.union preTxDeps postTxDeps) eval2)
-                    { evalCatalog = scanCatalog state6
-                    , evalSession = scanSession state6
-                    }
+            preserveSetConstraints sid state5 state6 (factPostTx facts) $
+                preserveDeferredChecks state5 state6 $
+                    (addDeps (Set.union preTxDeps postTxDeps) eval2)
+                        { evalCatalog = scanCatalog state6
+                        , evalSession = scanSession state6
+                        }
         -- ROLLBACK TO can undo a SET and COMMIT can remove a SET LOCAL.
         -- A later lookup needs this restoring statement, not only the SET.
         restoredSettings = not (null (factPostTx facts)) && scanSession state5 /= scanSession state6
@@ -642,11 +661,15 @@ scanStatement capture priorState details (sid, facts) =
                 priorState
                 state6
         -- A failed SQLite OR ROLLBACK can leave autocommit; a PostgreSQL
-        -- transaction-forbidden index mutation aborts instead of changing indexes.
-        -- Neither error history is modeled exactly. Keep the replay prefix and
+        -- transaction-forbidden index mutation or SET CONSTRAINTS failure
+        -- may abort instead of completing. These error histories are not
+        -- modeled exactly. Keep the replay prefix and
         -- tail with one edge per subsequent statement, not a copied catalog.
         uncertainBefore = scanUncertainRollbackTail priorState
-        uncertainNow = sqliteUncertainNow || pgForbiddenIndexMutation
+        uncertainNow =
+            sqliteUncertainNow
+                || pgForbiddenIndexMutation
+                || setConstraintsMayAbort state5 (factPostTx facts)
         sqliteUncertainNow = transactionActive state3 && (evalSqliteMayRollback eval1 || any mayRollback effectiveOps)
         mayRollback (WriteDataOp w) = case dataWriteKind w of
             InsertWrite ConflictExplicitRollback -> True
@@ -806,15 +829,102 @@ scanStatement capture priorState details (sid, facts) =
 -- Catalog operation dispatch
 -- ----------------------------------------------------------------------------
 
+{- | Plan a MySQL-family @ALTER TABLE@ against an explicitly ordered plain table.
+Returns @Left reason@ on proven rejection, @Right (Just cols)@ on proven MariaDB
+final column order, or @Right Nothing@ when left conservative.
+-}
+planMySQLAlterColumns :: SessionInit -> [Ident] -> AlterTable -> Either Text (Maybe [Ident])
+planMySQLAlterColumns initSess initCols alter =
+    let session = sessionFromInit initSess
+        rel =
+            (newRelation TableRelation)
+                { relDefinition = Just (StatementId 1)
+                , relColumnShape = declaredShape initCols
+                }
+        cat = insertRelation (RelationKey False (nameRefName (alterTableTarget alter))) rel emptyCatalog
+     in case planMySQLFamilyAlter session cat alter of
+            MySQLAlterRejected detail -> Left detail
+            MySQLAlterPlanned plan -> Right (Just (plannedFinalOrder plan))
+            MySQLAlterUnplanned -> Right Nothing
+
 processOps :: ScanState -> StatementId -> [CatalogOp] -> State Eval ()
 processOps scan sid ops =
     state $ \eval ->
-        let !eval' =
-                foldl'
-                    (\current op -> execState (processOp scan sid op) current)
-                    eval
-                    ops
+        let !eval' = case [a | AlterTableOp a <- ops] of
+                [alter]
+                    | sessAlterColumnPhases (evalSession eval) /= AlterColumnPhasesNone ->
+                        case planMySQLFamilyAlter (evalSession eval) (evalCatalog eval) alter of
+                            MySQLAlterRejected detail ->
+                                let target = alterTableTarget alter
+                                    remaining = filter (not . isTargetedAlterOrColumnRename target) ops
+                                    rejected =
+                                        addBarrier
+                                            (ScopedBarrier GlobalScope MySQLFamilyRejectedAlterBarrier (Just detail))
+                                            eval
+                                 in runOps scan sid remaining rejected
+                            MySQLAlterPlanned plan ->
+                                let target = alterTableTarget alter
+                                    origLower = plannedOriginalColumns plan
+                                    isSkippedAdd (AddColumn add) =
+                                        columnAdditionIfNotExists add
+                                            && Set.member (lowerIdent (columnName (columnAdditionDefinition add))) origLower
+                                    isSkippedAdd _ = False
+                                    kept = filter (not . isSkippedAdd) (alterTableChanges alter)
+                                    dropChanges = [c | c@DropColumn {} <- kept]
+                                    origAlterChanges =
+                                        [c | c@(AlterColumn col _ _ _ _) <- kept, Set.member (lowerIdent col) origLower]
+                                    addChanges = [c | c@AddColumn {} <- kept]
+                                    addedAlterChanges =
+                                        [c | c@(AlterColumn col _ _ _ _) <- kept, Set.notMember (lowerIdent col) origLower]
+                                    miscChanges =
+                                        [ c
+                                        | c <- kept
+                                        , case c of
+                                            DropColumn {} -> False
+                                            AddColumn {} -> False
+                                            AlterColumn {} -> False
+                                            _ -> True
+                                        ]
+                                    renameOps = [r | r@(RenameOp _ (RenameColumnOp tbl _ _ _)) <- ops, tbl == target]
+                                    otherOps = filter (not . isTargetedAlterOrColumnRename target) ops
+                                    action = do
+                                        applyPlannedAlterChanges scan sid alter dropChanges
+                                        applyPlannedAlterChanges scan sid alter origAlterChanges
+                                        mapM_ (processOp scan sid) renameOps
+                                        applyPlannedAlterChanges scan sid alter addChanges
+                                        applyPlannedAlterChanges scan sid alter addedAlterChanges
+                                        applyPlannedAlterChanges scan sid alter miscChanges
+                                        setPlannedColumnOrder (evalSession eval) alter (plannedFinalOrder plan)
+                                        mapM_ (processOp scan sid) otherOps
+                                 in execState action eval
+                            MySQLAlterUnplanned ->
+                                runOps scan sid ops (forgetMixedAlterOrder alter eval)
+                _ -> runOps scan sid ops eval
          in ((), eval')
+    where
+        -- Generic catalog processing can still record possible column names,
+        -- but a mixed ALTER may fail atomically. Do not let its inferred
+        -- membership become a proven placement input for another ALTER.
+        forgetMixedAlterOrder alter ev
+            | AlterStepOther `elem` steps
+            , any (/= AlterStepOther) steps =
+                ev
+                    { evalCatalog =
+                        foldl'
+                            ( \cat key -> modifyRelation key (\rel -> rel {relColumnShape = UnorderedColumns (relColumns rel)}) cat
+                            )
+                            (evalCatalog ev)
+                            (resolveRelationKeys (evalSession ev) (evalCatalog ev) (alterTableTarget alter))
+                    }
+            | otherwise = ev
+            where
+                steps = alterTableColumnPlan alter
+        isTargetedAlterOrColumnRename target = \case
+            AlterTableOp a -> alterTableTarget a == target
+            RenameOp _ (RenameColumnOp tbl _ _ _) -> tbl == target
+            _ -> False
+        runOps sc stmtId catalogOps ev =
+            foldl' (\current op -> execState (processOp sc stmtId op) current) ev catalogOps
 
 {- | The possible firing history is monotone across unknown replacements.
 Do not use that history as proof that a restricted DROP cannot execute.
@@ -1595,17 +1705,30 @@ collectDroppedObjectRefs session catalog facts
         checkAlterChange target (hitsAcc, addedCols) = \case
             AddColumn addition ->
                 let colDef = columnAdditionDefinition addition
-                    inputs = filter (`Set.notMember` addedCols) (columnValueInputs colDef)
+                    colNm = columnName colDef
+                    liveCol =
+                        any
+                            (maybe False (`hasDeclaredColumn` colNm) . lookupRelation catalog)
+                            (resolveRelationKeys session catalog target)
+                    skipAnchor = columnAdditionIfNotExists addition && liveCol
+                    anchor =
+                        [ a
+                        | not skipAnchor
+                        , Just (ColumnAfter a) <- [columnAdditionPosition addition]
+                        , Set.notMember a addedCols
+                        ]
+                    inputs = filter (`Set.notMember` addedCols) (columnValueInputs colDef) ++ anchor
                     fks = [fk | ForeignKeyConstraint fk <- columnAdditionConstraints addition]
                     hits = checkRelCols target inputs `Set.union` foldMap checkForeignKey fks
-                 in (hitsAcc `Set.union` hits, Set.insert (columnName colDef) addedCols)
+                 in (hitsAcc `Set.union` hits, Set.insert colNm addedCols)
             DropColumn cd
                 | columnDropIfExists cd -> (hitsAcc, addedCols)
                 | Set.member (columnDropName cd) addedCols -> (hitsAcc, addedCols)
                 | otherwise -> (hitsAcc `Set.union` checkRelCols target [columnDropName cd], addedCols)
-            AlterColumn col _ _ _ _
-                | Set.member col addedCols -> (hitsAcc, addedCols)
-                | otherwise -> (hitsAcc `Set.union` checkRelCols target [col], addedCols)
+            AlterColumn col _ _ mPos _ ->
+                let anchor = [a | Just (ColumnAfter a) <- [mPos], Set.notMember a addedCols]
+                    cols = [col | Set.notMember col addedCols] ++ anchor
+                 in (hitsAcc `Set.union` checkRelCols target cols, addedCols)
             AddConstraint con ->
                 let ownCols = filter (`Set.notMember` addedCols) (constraintColumnsOf con)
                     fkHits = case con of

@@ -548,6 +548,8 @@ data SequenceState = SequenceState
     { sequenceDefinition :: !(Maybe StatementId)
     , sequenceOrigin :: !(Maybe StatementId)
     -- ^ The creating statement, not the latest rename or DDL frontier.
+    , sequenceStateOwner :: !(Maybe (RelationKey, Ident))
+    -- ^ Explicit PostgreSQL OWNED BY table.column owner for this generation.
     , sequenceWrites :: !(Set StatementId)
     , sequenceNonTxWrites :: !(Set StatementId)
     , sequenceRestoredBy :: !(Maybe StatementId)

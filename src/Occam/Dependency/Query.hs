@@ -23,6 +23,9 @@ module Occam.Dependency.Query (
     relationSlotDeps,
     constraintIndexDeps,
     releaseGeneratedObjects,
+    classNamespace,
+    ownedSequencesForRelation,
+    ownedSequencesForColumn,
     mayDisambiguateGeneratedName,
     releaseNamedObject,
     releaseRelationObjectNames,
@@ -906,6 +909,22 @@ missingConcurrentRefreshIndex catalog relation
                 , Just index <- [Map.lookup key (catalogIndexes catalog)]
                 ]
     | otherwise = False
+
+-- | Sequences explicitly owned by a PostgreSQL relation (@OWNED BY@).
+ownedSequencesForRelation :: RelationKey -> Catalog -> [(SequenceKey, SequenceState)]
+ownedSequencesForRelation key catalog =
+    [ entry
+    | entry@(_, state) <- Map.toList (catalogSequences catalog)
+    , fmap fst (sequenceStateOwner state) == Just key
+    ]
+
+-- | Sequences explicitly owned by a PostgreSQL relation column (@OWNED BY@).
+ownedSequencesForColumn :: RelationKey -> Ident -> Catalog -> [(SequenceKey, SequenceState)]
+ownedSequencesForColumn key column catalog =
+    [ entry
+    | entry@(_, state) <- Map.toList (catalogSequences catalog)
+    , sequenceStateOwner state == Just (key, column)
+    ]
 
 -- The index must still be linked to this physical table generation.
 relationOwnedIndexes :: Catalog -> RelationKey -> RelationState -> [(IndexKey, IndexState)]

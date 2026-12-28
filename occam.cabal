@@ -44,7 +44,7 @@ common language
     RecordWildCards
 
 common base-dep
-  build-depends: base >=4.20 && <5
+  build-depends: base >=4.21 && <5
 
 common core-deps
   import: base-dep

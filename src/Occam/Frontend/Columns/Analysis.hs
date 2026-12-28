@@ -535,14 +535,21 @@ collectStmtStars profile rules = walkStmt Set.empty
         walkWith ctes wc
             | AST.withRecursive wc =
                 let ctes' = withCteNames wc ctes
-                 in combineStar [walkCteBody ctes' (locValue (AST.cteBody cte)) | L _ cte <- AST.withCtes wc]
-            | otherwise = go ctes (AST.withCtes wc)
+                 in combineStar [walkWithItem ctes' item | L _ item <- AST.withItems wc]
+            | otherwise = go ctes (AST.withItems wc)
             where
                 go _ [] = ([], False)
-                go accCtes (L _ cte : rest) =
-                    let here = walkCteBody accCtes (locValue (AST.cteBody cte))
-                        accCtes' = Set.insert (cteIdent (AST.cteName cte)) accCtes
-                     in combineStar [here, go accCtes' rest]
+                go accCtes (L _ item : rest) = case item of
+                    AST.WithCte cte ->
+                        let here = walkCteBody accCtes (locValue (AST.cteBody cte))
+                            accCtes' = Set.insert (cteIdent (AST.cteName cte)) accCtes
+                         in combineStar [here, go accCtes' rest]
+                    AST.WithScalar (L _ e) _ ->
+                        combineStar [walkExpr accCtes e, go accCtes rest]
+
+        walkWithItem ctes = \case
+            AST.WithCte cte -> walkCteBody ctes (locValue (AST.cteBody cte))
+            AST.WithScalar (L _ e) _ -> walkExpr ctes e
 
         walkCteBody ctes = \case
             AST.CteQuery (L _ q) -> walkQuery ctes q

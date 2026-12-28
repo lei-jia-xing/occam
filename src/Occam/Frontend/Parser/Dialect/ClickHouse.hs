@@ -101,6 +101,7 @@ clickhouseGrammar =
                 , qryJoinAsof = Native
                 , qryJoinClickHouseModifiers = Native
                 , qryCteMaterialized = Native
+                , qryScalarWith = Native
                 , qryGroupByAll = Native
                 }
         , gramDml =

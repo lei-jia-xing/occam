@@ -20,7 +20,7 @@ common trace-input
 
   build-depends:
     Diff >=1.0.2 && <3,
-    base >=4.20 && <5,
+    base >=4.21 && <5,
     brick >=2.10 && <3.1,
     bytestring,
     containers,
