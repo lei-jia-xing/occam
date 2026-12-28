@@ -36,6 +36,7 @@ import Data.Foldable (find)
 import Data.Functor (($>))
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as Set
+import Occam.Core.Schema (KeyColumns (..), temporalKey)
 import Occam.Frontend.AST.DDL
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
@@ -542,10 +543,11 @@ parseTableConstraintBody cName = do
         parseMethod = whenWordTok "USING" \tok -> do
             _ <- requireSupport (tblInlineIndexMethod . gramTable) (locSpan tok) "index method"
             parseNamePart
-        parseKey ctor = do
+        parseKey :: P a -> (ConstraintIndexOptions -> a -> TableConstraint) -> P TableConstraint
+        parseKey parseKeys ctor = do
             indexName <- parseIndexName
             method <- parseMethod
-            keys <- parseConstraintKeyList
+            keys <- parseKeys
             trailingMethod <- parseMethod
             when (isJust method && isJust trailingMethod) (unexpectedHere "duplicate index method")
             pure (ctor (ConstraintIndexOptions cName indexName (method <|> trailingMethod)) keys)
@@ -566,26 +568,29 @@ parseTableConstraintBody cName = do
         onWord "PRIMARY" do
             _ <- expectWordCI "KEY"
             isUsingIndex <- (&&) <$> wordIsCurrent "USING" <*> wordIsAt 1 "INDEX"
-            if isUsingIndex then parseUsingIndex True else parseKey TableConstraintPrimaryKey
+            if isUsingIndex
+                then parseUsingIndex True
+                else parseKey parseTableKeyColumns TableConstraintPrimaryKey
         onWord "UNIQUE" do
             isUsingIndex <- (&&) <$> wordIsCurrent "USING" <*> wordIsAt 1 "INDEX"
             if isUsingIndex
                 then parseUsingIndex False
-                else matchAnyWordCI ["KEY", "INDEX"] *> parseKey TableConstraintUnique
+                else matchAnyWordCI ["KEY", "INDEX"] *> parseKey parseTableKeyColumns TableConstraintUnique
         onWord "FOREIGN" do
             _ <- expectWordCI "KEY"
             indexName <- parseIndexName
-            cols <- parseParenNamePartList
-            TableConstraintForeignKey (ConstraintIndexOptions cName indexName Nothing) cols
-                <$> parseForeignKeyRef
+            cols <- parseForeignKeyColumns
+            ref <- parseForeignKeyRef
+            validateForeignKeyKind cols (locValue ref)
+            pure (TableConstraintForeignKey (ConstraintIndexOptions cName indexName Nothing) cols ref)
         onWord "CHECK" do
             requiresParens <- asksGrammar (tblTableCheckRequiresParens . gramTable)
             TableConstraintCheck cName <$> if requiresParens then inParens parseExpr else parseExpr
-        onWords ["KEY", "INDEX"] \_ _ -> parseKey TableConstraintIndex
+        onWords ["KEY", "INDEX"] \_ _ -> parseKey parseConstraintKeyList TableConstraintIndex
         onWordTok "FULLTEXT" \tok -> do
             _ <- requireSupport (tblInlineFulltextIndex . gramTable) (locSpan tok) "FULLTEXT index"
             _ <- matchAnyWordCI ["KEY", "INDEX"]
-            parseKey TableConstraintIndex
+            parseKey parseConstraintKeyList TableConstraintIndex
         onWord "LIKE" (TableConstraintLike <$> parseName <*> parseTableLikeOptions)
         lift (unexpectedHere "expected a table constraint")
 
@@ -603,9 +608,6 @@ parseTableLikeOptions = go []
                     optionTok <- advanceTok
                     let optionName = L (locSpan optionTok) (asciiUpperBS (tokenRaw optionTok))
                     go (L (locSpan optionTok) (TableLikeOption (asciiEqCI "INCLUDING" directive) optionName) : acc)
-
-parseParenNamePartList :: P [Located NamePart]
-parseParenNamePartList = parseParenList parseNamePart
 
 {- | Context controls for optional clauses in a column definition.
 'cdoAllowPosition' permits column placement syntax; 'cdoAllowReferences'
@@ -760,7 +762,9 @@ parseColumnConstraint allowReferences = do
                     ParseUnsupported
                     (locSpan tok)
                     "ALTER TABLE MODIFY/CHANGE COLUMN does not support inline REFERENCES"
-            ColumnConstraintReferences <$> (locatedSpanning (locSpan tok) =<< parseForeignKeyRefAfter)
+            ref <- parseForeignKeyRefAfter
+            validateForeignKeyKind (EqualityColumns []) ref
+            ColumnConstraintReferences <$> locatedSpanning (locSpan tok) ref
         onWord "COLLATE" (ColumnConstraintCollate <$> parseNameOrLiteralRaw)
         onWordTok "KEY" \tok ->
             requireSupport (tblColumnKeyAttr . gramTable) (locSpan tok) "column KEY attribute"
@@ -914,6 +918,38 @@ parseGeneratedStorage = evalContT do
     onWord "VIRTUAL" (pure GeneratedStorageVirtual)
     pure GeneratedStorageOmitted
 
+-- PERIOD is contextual: a column named PERIOD followed by comma/close
+-- remains an ordinary identifier. A marker is only valid before the final
+-- name of a key with at least one equality member.
+parseForeignKeyColumns :: P (KeyColumns (Located NamePart))
+parseForeignKeyColumns = do
+    members <- parseParenList $ do
+        following <- peekTokAt 1
+        period <- case following of
+            Just (L _ (TokWord _)) -> whenWordTok "PERIOD" $ \tok ->
+                requireSupport (tblTemporalKeys . gramTable) (locSpan tok) "temporal foreign key"
+            _ -> pure Nothing
+        column <- parseNamePart
+        pure (column, isJust period)
+    case reverse members of
+        (period, True) : prefix
+            | not (null prefix)
+            , not (any snd prefix) ->
+                pure (TemporalColumns (map fst (reverse prefix)) period)
+        _
+            | any snd members ->
+                unexpectedHere "PERIOD requires a final column after at least one equality column"
+        _ -> pure (EqualityColumns (map fst members))
+
+validateForeignKeyKind :: KeyColumns a -> ForeignKeyRef -> P ()
+validateForeignKeyKind child ref = do
+    when (any ((/= temporalKey child) . temporalKey) (foreignKeyRefKey ref)) $
+        unexpectedHere "PERIOD must mark both sides of an explicit temporal foreign key"
+    when (temporalKey child && any unsupported [foreignKeyOnDelete ref, foreignKeyOnUpdate ref]) $
+        unexpectedHere "temporal foreign keys support only ON DELETE/UPDATE NO ACTION"
+    where
+        unsupported = maybe False ((/= ForeignKeyNoAction) . foreignKeyActionKind . locValue)
+
 parseForeignKeyRef :: P (Located ForeignKeyRef)
 parseForeignKeyRef = withLocated (expectWordCI "REFERENCES" *> parseForeignKeyRefAfter)
 
@@ -927,7 +963,8 @@ parseForeignKeyRefAfter = do
                 (locSpan table)
                 "schema-qualified REFERENCES table"
             )
-    columns <- parseOptionalColumnNames
+    next <- peekToken
+    columns <- if next == Just TokLParen then Just <$> parseForeignKeyColumns else pure Nothing
     go (ForeignKeyRef table columns Nothing Nothing Nothing Nothing Nothing)
     where
         go ref = evalContT do

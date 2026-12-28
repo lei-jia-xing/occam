@@ -29,6 +29,7 @@ postgresqlGrammar =
                 , tblColumnGeneratedIdentity = Native
                 , tblForeignKeyDeferrable = Native
                 , tblForeignKeyTiming = Native
+                , tblTemporalKeys = Native
                 , tblInlineConstraintUsingIndex = Native
                 , tblOptions =
                     (tblOptions (gramTable defaultBaseGrammar))

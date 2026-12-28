@@ -41,6 +41,7 @@ import Occam.Core.Schema (
     RenameSourceRequirement (..),
     SourceColumn (..),
     ViewColumnLineage (..),
+    foreignKeyParentColumns,
  )
 import Occam.Core.Semantics (
     BarrierReason (UnknownDDLBarrier),
@@ -173,13 +174,13 @@ renameConstraintChildColumns :: (Ident -> Ident) -> Constraint -> Constraint
 renameConstraintChildColumns rename constraint =
     case constraint of
         PrimaryKeyConstraint name columns ->
-            PrimaryKeyConstraint name (map rename columns)
+            PrimaryKeyConstraint name (fmap rename columns)
         UniqueConstraint name columns ->
-            UniqueConstraint name (map rename columns)
+            UniqueConstraint name (fmap rename columns)
         ForeignKeyConstraint foreignKey ->
             ForeignKeyConstraint
                 foreignKey
-                    { foreignKeyChildColumns = map rename (foreignKeyChildColumns foreignKey)
+                    { foreignKeyChildKey = fmap rename (foreignKeyChildKey foreignKey)
                     }
         CheckConstraint name columns notValid inputs owner ->
             CheckConstraint
@@ -1242,6 +1243,6 @@ renameForeignKeyParentColumn session catalog group rename state
     , any
         (`Set.member` group)
         (foreignKeyParentKeys session catalog (constraintStateTable state) foreignKey) =
-        let fk' = foreignKey {foreignKeyParentColumns = map rename (foreignKeyParentColumns foreignKey)}
+        let fk' = foreignKey {foreignKeyParentKey = fmap (fmap rename) (foreignKeyParentKey foreignKey)}
          in state {constraintValue = ForeignKeyConstraint fk'}
     | otherwise = state

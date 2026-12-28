@@ -86,6 +86,8 @@ import Occam.Core.Schema (
     UpdateScope (UpdateSqliteErrorRows, UpdateSqliteIgnoreRows, UpdateSqliteReplaceRows),
     ViewDef (viewSources),
     WriteKind (DeleteWrite, InsertWrite, TruncateWrite, UpdateWrite),
+    foreignKeyChildColumns,
+    foreignKeyParentColumns,
     lowerIdent,
  )
 import Occam.Core.Semantics (

@@ -35,6 +35,7 @@ import Occam.Core (
     Constraint (PrimaryKeyConstraint),
     DeleteScope (..),
     Ident (..),
+    KeyColumns (..),
     ReadFact (readColumns, readMode, readSource),
     ReadMode (ReadData, ReadMariaDBSystemTime, ReadMySQLTableAccess, ReadSchema, ReadSqliteTableCall),
     RenameOp (..),
@@ -1386,6 +1387,51 @@ tests =
                 "failed DDL history retains closing boundary"
                 [1 .. length duplicateTx]
                 (IntSet.toList txDeps)
+        , testCase "PostgreSQL temporal references retain collective coverage and lifetime" $ do
+            let parent =
+                    "CREATE TABLE parent(id int4range, valid_at daterange, CONSTRAINT pk PRIMARY KEY(id, valid_at WITHOUT OVERLAPS));"
+                child parentCols =
+                    "CREATE TABLE child(id int4range, valid_at daterange, CONSTRAINT fk FOREIGN KEY(id, PERIOD valid_at) REFERENCES parent"
+                        <> parentCols
+                        <> ");"
+                p1 = "INSERT INTO parent VALUES ('[1,2)','[2020-01-01,2020-02-01)');"
+                p2 = "INSERT INTO parent VALUES ('[1,2)','[2020-02-01,2020-03-01)');"
+                c1 = "INSERT INTO child VALUES ('[1,2)','[2020-01-15,2020-02-15)');"
+                prefix parentCols = [parent, child parentCols, "CREATE TABLE noise(x INT);", p1, p2, c1]
+                check label sql expected = do
+                    (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) (length sql)
+                    assertBool
+                        (label <> ": ordinary known declarations are not global fences")
+                        (not (graphHasGlobalBarrier graph))
+                    assertEqual label expected (IntSet.toList deps)
+            forM_ ["(id, PERIOD valid_at)", ""] $ \parentCols -> do
+                check
+                    "child observes both parents contributing coverage"
+                    (prefix parentCols ++ ["SELECT count(*) FROM child;"])
+                    [1, 2, 4, 5, 6, 7]
+                check
+                    "parent removal observes child and prior parent coverage"
+                    (prefix parentCols ++ ["DELETE FROM parent WHERE valid_at='[2020-01-01,2020-02-01)';"])
+                    [1, 2, 4, 5, 6, 7]
+            let bad =
+                    [ "CREATE TABLE parent(id int4range, valid_at daterange, PRIMARY KEY(id,valid_at));"
+                    , child "(id, PERIOD valid_at)"
+                    ]
+            (_, badGraph, _, _) <- parseAndSlice PostgreSQL (BSC.unlines bad) (length bad)
+            assertBool "ordinary equality PK is not temporal support" (graphHasGlobalBarrier badGraph)
+            forM_ ["", "(id, valid_at)"] $ \parentCols -> do
+                let ordinaryChild =
+                        "CREATE TABLE ordinary_child(id int4range, valid_at daterange, FOREIGN KEY(id, valid_at) REFERENCES parent"
+                            <> parentCols
+                            <> ");"
+                (_, wrongKind, _, _) <- parseAndSlice PostgreSQL (BSC.unlines [parent, ordinaryChild]) 2
+                assertBool "known temporal-only key does not support ordinary FK" (graphHasGlobalBarrier wrongKind)
+            let rolled = [parent, child "", "BEGIN;", p1, p2, c1, "COMMIT;", "SELECT 42;"]
+            (_, _, rollbackDeps, _) <- parseAndSlice PostgreSQL (BSC.unlines rolled) (length rolled)
+            assertEqual
+                "possible temporal check failure keeps transaction close"
+                [1 .. length rolled]
+                (IntSet.toList rollbackDeps)
         , testCase "PostgreSQL explicit sequence OWNED BY tracks owner dependencies and lifetime" $ do
             let checkExact label sql target expected = do
                     (_, graph, deps, _) <- parseAndSlice PostgreSQL (BSC.unlines sql) target
@@ -2574,7 +2620,7 @@ sqlitePrimaryKeyNullTest expected (label, definition, keys, required) = testCase
             assertEqual
                 "primary key constraint is preserved"
                 [map Ident keys]
-                [ks | PrimaryKeyConstraint _ ks <- tableConstraints table]
+                [ks | PrimaryKeyConstraint _ (EqualityColumns ks) <- tableConstraints table]
         tables -> assertFailure ("expected one table fact, got " <> show tables)
     case expected of
         Right rows -> assertEqual "stored SQLite values" rows =<< execSqliteOrFail sql

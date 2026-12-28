@@ -213,10 +213,11 @@ referentialAction (Just (L _ act)) = case AST.foreignKeyActionKind act of
     AST.ForeignKeyNoAction -> Core.NoAction
 
 -- | Convert a parsed foreign-key reference when its parent name resolves.
-foreignKey :: AnalysisContext -> AST.ForeignKeyRef -> [Core.Ident] -> Maybe Core.ForeignKey
+foreignKey ::
+    AnalysisContext -> AST.ForeignKeyRef -> Core.KeyColumns Core.Ident -> Maybe Core.ForeignKey
 foreignKey ctx fk childCols = do
     parent <- relationRef ctx (locValue (AST.foreignKeyTable fk))
-    let parentCols = map (canonicalIdent ctx IdentColumn . locValue) (AST.foreignKeyColumns fk)
+    let parentCols = fmap (fmap (canonicalIdent ctx IdentColumn . locValue)) (AST.foreignKeyRefKey fk)
         -- PostgreSQL implies DEFERRABLE from INITIALLY DEFERRED.
         -- SQLite requires both, and DuckDB does not defer FK checks.
         deferred = AST.foreignKeyInitially fk == Just AST.ForeignKeyInitiallyDeferred
@@ -224,14 +225,14 @@ foreignKey ctx fk childCols = do
     pure
         Core.ForeignKey
             { Core.foreignKeyName = Nothing
-            , Core.foreignKeyChildColumns = childCols
+            , Core.foreignKeyChildKey = childCols
             , Core.foreignKeyInline = False
             , Core.foreignKeyParent = parent
             , Core.foreignKeyParentBinding =
                 if ctxDialect ctx `elem` [PostgreSQL, DuckDB, MySQL, MariaDB]
                     then Core.BindParentAtDefinition
                     else Core.ParentByName
-            , Core.foreignKeyParentColumns = parentCols
+            , Core.foreignKeyParentKey = parentCols
             , Core.foreignKeyOnDelete = referentialAction (AST.foreignKeyOnDelete fk)
             , Core.foreignKeyOnUpdate = referentialAction (AST.foreignKeyOnUpdate fk)
             , Core.foreignKeyNotValid = False
@@ -283,10 +284,7 @@ constraintFromTable ::
     AnalysisContext -> Maybe CheckScope -> AST.TableConstraint -> Maybe Core.Constraint
 constraintFromTable ctx scope = \case
     AST.TableConstraintPrimaryKey opts keys ->
-        Just $
-            Core.PrimaryKeyConstraint
-                (optName opts)
-                (mapMaybe (indexColumnIdent ctx . locValue) keys)
+        Core.PrimaryKeyConstraint (optName opts) <$> keyColumns keys
     AST.TableConstraintUnique opts keys
         -- MySQL allows functional parts in inline unique indexes. Their
         -- inputs arbitrate conflicts but are not themselves a UNIQUE tuple.
@@ -298,12 +296,9 @@ constraintFromTable ctx scope = \case
                     (dedupPreserve (concatMap (keyInputs . locValue) keys))
                     Core.IndexUnique
         | otherwise ->
-            Just $
-                Core.UniqueConstraint
-                    (optName opts)
-                    (mapMaybe (indexColumnIdent ctx . locValue) keys)
+            Core.UniqueConstraint (optName opts) <$> keyColumns keys
     AST.TableConstraintForeignKey opts cols (L _ fkRef) -> do
-        let childCols = map (canonicalIdent ctx IdentColumn . locValue) cols
+        let childCols = fmap (canonicalIdent ctx IdentColumn . locValue) cols
         fk <- foreignKey ctx fkRef childCols
         let fk' = fk {Core.foreignKeyName = optName opts}
         Just (Core.ForeignKeyConstraint fk')
@@ -320,6 +315,9 @@ constraintFromTable ctx scope = \case
                 (indexSchemaPlacement ctx)
     AST.TableConstraintLike _ _ -> Nothing
     where
+        keyColumns (Core.EqualityColumns keys) =
+            Just (Core.EqualityColumns (mapMaybe (indexColumnIdent ctx . locValue) keys))
+        keyColumns keys@Core.TemporalColumns {} = traverse (indexColumnIdent ctx . locValue) keys
         optName opts = fmap (canonicalIdent ctx IdentOther . locValue) (AST.constraintName opts)
         keyInputs part = case indexColumnIdent ctx part of
             Just col -> [col]
@@ -462,12 +460,12 @@ columnDefinition ctx scope col =
                 ( nn || ctxDialect ctx /= SQLite
                 , hd
                 , gen
-                , Core.PrimaryKeyConstraint mConstraintName [colName] : cons
+                , Core.PrimaryKeyConstraint mConstraintName (Core.EqualityColumns [colName]) : cons
                 )
             AST.ColumnConstraintKey ->
-                (True, hd, gen, Core.PrimaryKeyConstraint mConstraintName [colName] : cons)
+                (True, hd, gen, Core.PrimaryKeyConstraint mConstraintName (Core.EqualityColumns [colName]) : cons)
             AST.ColumnConstraintUnique ->
-                (nn, hd, gen, Core.UniqueConstraint mConstraintName [colName] : cons)
+                (nn, hd, gen, Core.UniqueConstraint mConstraintName (Core.EqualityColumns [colName]) : cons)
             AST.ColumnConstraintReferences (L _ fkRef) ->
                 maybe
                     acc
@@ -479,7 +477,7 @@ columnDefinition ctx scope col =
                             : cons
                         )
                     )
-                    (foreignKey ctx fkRef [colName])
+                    (foreignKey ctx fkRef (Core.EqualityColumns [colName]))
             AST.ColumnConstraintCheck e ->
                 (nn, hd, gen, checkConstraint ctx scope (Just colName) mConstraintName e : cons)
             _ -> acc
@@ -606,7 +604,7 @@ sqliteTableStorage ::
     (Core.SqliteTableStorage, Set.Set Core.Ident)
 sqliteTableStorage ctx table constraints = (Core.SqliteTableStorage layout strict, required)
     where
-        primaryKeys = [keys | Core.PrimaryKeyConstraint _ keys <- constraints]
+        primaryKeys = [keys | Core.PrimaryKeyConstraint _ (Core.EqualityColumns keys) <- constraints]
         options = map (tableOptionWords . locValue) (AST.createTableOptions table)
         strict = ["STRICT"] `elem` options
         layout
@@ -1058,8 +1056,8 @@ duckDBDeclaredTableProblem elements tbl
         declared = Set.fromList columns
         generated = Set.fromList [Core.columnName col | col <- names, Core.columnGenerated col]
         constraints = Core.tableConstraints tbl
-        primary = [members | Core.PrimaryKeyConstraint _ members <- constraints]
-        keys = primary ++ [members | Core.UniqueConstraint _ members <- constraints]
+        primary = [members | Core.PrimaryKeyConstraint _ (Core.EqualityColumns members) <- constraints]
+        keys = primary ++ [members | Core.UniqueConstraint _ (Core.EqualityColumns members) <- constraints]
         repeated cols = Set.size (Set.fromList cols) /= length cols
 
 tableTypeRefOps :: AnalysisContext -> AST.CreateTable -> [Core.CatalogOp]

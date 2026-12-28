@@ -97,6 +97,7 @@ module Occam.Dependency.Query (
     detachedRelationDeps,
     recordForeignKeyRemovals,
     hasUnresolvedForeignKeyDefinition,
+    hasUnprovenTemporalForeignKeyDefinition,
     constraintNameIdent,
     namedPgBackingIndex,
     installConstraints,
@@ -125,6 +126,7 @@ import Occam.Core.Schema (
     IndexSchemaPlacement (..),
     IndexShape (..),
     InlineIndexKind (..),
+    KeyColumns (..),
     MergeArm (..),
     Name (..),
     NameRef (..),
@@ -141,6 +143,8 @@ import Occam.Core.Schema (
     UpdateScope (..),
     ViewColumnLineage (..),
     WriteKind (..),
+    foreignKeyChildColumns,
+    keyMembers,
     scanOrderReadCandidate,
  )
 import Occam.Core.Semantics (
@@ -160,6 +164,7 @@ import Occam.Dependency.Enforcement (
     detachedKeyDeps,
     detachedRelationDeps,
     foreignKeyParentKeys,
+    hasUnprovenTemporalForeignKeyDefinition,
     hasUnresolvedForeignKeyDefinition,
     lookupForeignKey,
     recordForeignKeyRemovals,
@@ -915,7 +920,7 @@ primaryKeys catalog relation =
     [ keys
     | constraintKey <- Set.toList (relConstraints relation)
     , Just state <- [Map.lookup constraintKey (catalogConstraints catalog)]
-    , PrimaryKeyConstraint _ keys <- [constraintValue state]
+    , PrimaryKeyConstraint _ (EqualityColumns keys) <- [constraintValue state]
     ]
 
 -- Declared columns hide the corresponding implicit SQLite rowid names.
@@ -939,8 +944,8 @@ coupledForeignKeyColumnSets session catalog key =
 constraintColumnsOf :: Constraint -> [Ident]
 constraintColumnsOf constraint =
     case constraint of
-        PrimaryKeyConstraint _ columns -> columns
-        UniqueConstraint _ columns -> columns
+        PrimaryKeyConstraint _ columns -> keyMembers columns
+        UniqueConstraint _ columns -> keyMembers columns
         ForeignKeyConstraint foreignKey -> foreignKeyChildColumns foreignKey
         CheckConstraint _ columns _ _ _ -> columns
         IndexConstraint _ columns _ -> columns
@@ -1233,8 +1238,8 @@ duckDBUpdateOrderImpact eval key relation kind columns output
             ]
         standaloneInputs index = indexInputs (indexStateShape index) (indexStateColumns index)
         constraintInputs = \case
-            PrimaryKeyConstraint _ cs -> Just (knownInputs cs)
-            UniqueConstraint _ cs -> Just (knownInputs cs)
+            PrimaryKeyConstraint _ cs -> Just (knownInputs (keyMembers cs))
+            UniqueConstraint _ cs -> Just (knownInputs (keyMembers cs))
             ForeignKeyConstraint foreignKey -> Just (knownInputs (foreignKeyChildColumns foreignKey))
             IndexConstraint _ cs IndexUnique -> Just (knownInputs cs)
             IndexConstraint _ cs (IndexNonUnique shape) -> Just (indexInputs shape cs)
@@ -1994,7 +1999,7 @@ constraintInputWriteDeps session catalog key relation probe
             | constraint <- Set.toList (relConstraints relation)
             , Just st <- [Map.lookup constraint (catalogConstraints catalog)]
             ]
-        constraintKeys = [cols | c <- constraints, Just cols <- [uniqueColumns c]]
+        constraintKeys = [cols | c <- constraints, Just cols <- [conflictColumns c]]
         nonUnique =
             [(indexStateShape st, indexStateColumns st) | st <- indexes, not (indexStateUnique st)]
                 ++ [(shape, cols) | IndexConstraint _ cols (IndexNonUnique shape) <- constraints]
@@ -2013,9 +2018,10 @@ constraintInputWriteDeps session catalog key relation probe
                    | sessForeignKeyChecks session
                    , ForeignKeyConstraint fk <- constraints
                    ]
-        uniqueColumns = \case
-            PrimaryKeyConstraint _ cols -> Just cols
-            UniqueConstraint _ cols -> Just cols
+        -- Both ordinary uniqueness and temporal exclusion inspect previous keys.
+        conflictColumns = \case
+            PrimaryKeyConstraint _ cols -> Just (keyMembers cols)
+            UniqueConstraint _ cols -> Just (keyMembers cols)
             IndexConstraint _ cols IndexUnique -> Just cols
             _ -> Nothing
         indexKeys = [indexStateColumns st | st <- indexes, indexStateUnique st]
@@ -2197,8 +2203,8 @@ installConstraints session sid key constraints catalog =
 resolveUsingIndex :: SessionState -> Catalog -> RelationKey -> Constraint -> Constraint
 resolveUsingIndex session catalog tableKey (UsingIndexConstraint name index role placement)
     | null columns = OtherConstraint name
-    | role == PrimaryIndex = PrimaryKeyConstraint name columns
-    | otherwise = UniqueConstraint name columns
+    | role == PrimaryIndex = PrimaryKeyConstraint name (EqualityColumns columns)
+    | otherwise = UniqueConstraint name (EqualityColumns columns)
     where
         indexKeys = case placement of
             IndexTableSchema -> [tableSchemaIndexKey session tableKey index]

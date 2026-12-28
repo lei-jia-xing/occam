@@ -73,12 +73,15 @@ import Occam.Core.Schema (
     UpdateScope (..),
     ViewReadEffect (..),
     WriteKind (..),
+    foreignKeyChildColumns,
     mergeArmColumns,
     nameParts,
     nameText,
     populationReadMode,
     scanOrderReadCandidate,
     sqliteLiveDatabaseSource,
+    temporalConstraint,
+    temporalKey,
     usesDeclaredConflicts,
  )
 import Occam.Core.Semantics (
@@ -1125,6 +1128,23 @@ applyRelationWrite origin sid key kind columns only = do
         backingDeps = case relSqliteVirtualModule relation of
             Just (SqliteVirtualBacking _) -> relationReadDeps session catalog key ReadData [] only
             _ -> Set.empty
+        -- Temporal exclusion/coverage is a relation-history constraint,
+        -- not a comparison with one matching row. Capture the complete
+        -- prior input before a write replaces its frontier. In explicit
+        -- transactions the native check may abort the subsequent tail.
+        temporalChecks
+            | sessDefaultRelationSchema session == Just PostgreSQLPublic =
+                any hasTemporal (relationAndAncestors session catalog relPartitionParents key)
+            | otherwise = False
+        hasTemporal owner =
+            any
+                ( maybe False (temporalConstraint . constraintValue)
+                    . (\ck -> Map.lookup ck (catalogConstraints catalog))
+                )
+                (maybe Set.empty relConstraints (lookupRelation catalog owner))
+        temporalInputs
+            | temporalChecks = relationReadDeps session catalog key ReadData [] only
+            | otherwise = Set.empty
         signature = writeSignature kind columns
         output = case origin of
             SqlWrite dmlOutput -> dmlOutput
@@ -1170,6 +1190,7 @@ applyRelationWrite origin sid key kind columns only = do
                 current
                     { evalVisitedWrites =
                         Set.insert (key, signature) (evalVisitedWrites current)
+                    , evalPgMayAbort = evalPgMayAbort current || temporalChecks
                     }
             evalDeps =
                 addTouches
@@ -1180,6 +1201,7 @@ applyRelationWrite origin sid key kind columns only = do
                             , triggerInputDeps
                             , orderReleaseDeps
                             , backingDeps
+                            , temporalInputs
                             ]
                         )
                         evalMarked
@@ -1976,9 +1998,12 @@ deferCheck ckey fk eval
                 Map.lookup ckey (ctoNamedOverrides overrides) <|> ctoDefaultDeferred overrides
             | otherwise = Nothing
         effectiveDeferred = maybe (foreignKeyInitiallyDeferred fk) fst activeOverride
-        addSetBy e = case activeOverride of
+        addSetBy e = markTemporal $ case activeOverride of
             Just (_, setter) -> addDeps (Set.singleton setter) e
             Nothing -> e
+        markTemporal e
+            | temporalKey (foreignKeyChildKey fk) = e {evalPgMayAbort = True}
+            | otherwise = e
 
 applyChildChecks :: Eval -> RelationKey -> WriteKind -> [Ident] -> Eval
 applyChildChecks eval key kind _columns = case kind of

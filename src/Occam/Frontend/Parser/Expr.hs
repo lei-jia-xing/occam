@@ -32,6 +32,7 @@ module Occam.Frontend.Parser.Expr (
     parseFunctionArg,
     parseIndexKeyList,
     parseConstraintKeyList,
+    parseTableKeyColumns,
     parseIndexKeyPart,
     parseOptionalConstraintName,
     exprCallbacks,
@@ -54,6 +55,7 @@ import Data.Text (Text)
 import Data.Text.Encoding qualified as TE
 import Data.Vector qualified as V
 import Data.Word (Word8)
+import Occam.Core.Schema (KeyColumns (..))
 import Occam.Frontend.AST.Expr
 import Occam.Frontend.AST.Query
 import Occam.Frontend.Context (clickHouseColumnMatcher, isColumnsSelectorName, unquoteNamePart)
@@ -83,6 +85,7 @@ import Occam.Parser.Grammar (
     OverFuncRestriction (..),
     StarModifierStyle (..),
     Support (..),
+    TableGrammar (..),
  )
 
 -- ---------------------------------------------------------------------------
@@ -2064,6 +2067,30 @@ parseIndexKeyList = parseParenList parseIndexKeyPart
 -- | Table constraints do not accept PostgreSQL's index-inference collation suffix.
 parseConstraintKeyList :: P [Located IndexKeyPart]
 parseConstraintKeyList = parseParenList (parseIndexKeyPartWith ConstraintIndexKey)
+
+{- | WITHOUT OVERLAPS is a terminal plain-column marker for table keys,
+never an ordinary index expression or ordering modifier.
+-}
+parseTableKeyColumns :: P (KeyColumns (Located IndexKeyPart))
+parseTableKeyColumns = do
+    members <- parseParenList $ do
+        key <- parseIndexKeyPartWith ConstraintIndexKey
+        overlap <- whenWordTok "WITHOUT" $ \tok -> do
+            _ <- requireSupport (tblTemporalKeys . gramTable) (locSpan tok) "temporal key constraint"
+            expectWordCI "OVERLAPS"
+        pure (key, isJust overlap)
+    case reverse members of
+        (period, True) : prefix
+            | not (any snd prefix)
+            , all (plainKey . fst) members ->
+                pure (TemporalColumns (map fst (reverse prefix)) period)
+        _
+            | any snd members ->
+                unexpectedHere "WITHOUT OVERLAPS requires a final plain column in a temporal key"
+        _ -> pure (EqualityColumns (map fst members))
+    where
+        plainKey (L _ (IndexKeyPart (L _ (ExprColumn (L _ (Name [_])))) Nothing Nothing Nothing)) = True
+        plainKey _ = False
 
 data IndexKeyContext = StandaloneIndexKey | ConstraintIndexKey
 
