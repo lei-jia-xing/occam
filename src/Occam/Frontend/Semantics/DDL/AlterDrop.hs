@@ -900,11 +900,8 @@ alterColumnSteps ctx = \case
             (canonicalIdent ctx IdentColumn oldPart)
             (canonicalIdent ctx IdentColumn newPart)
         ]
-    AST.AlterAddConstraint {} -> []
-    AST.AlterAddNotValid {} -> []
-    AST.AlterAddIndex {} -> []
-    AST.AlterDropConstraint {} -> []
-    AST.AlterDropIndex {} -> []
+    -- Other actions can independently reject the entire ALTER. The column
+    -- phase planner cannot certify the outcome of such mixed statements.
     _ -> [Core.AlterStepOther]
 
 changeModifyChange ::

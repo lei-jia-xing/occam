@@ -2366,6 +2366,19 @@ visitLocatedExpr (L sp expr) = do
     when (nested == 0) do
         scopeIdx <- currentAliasScope
         case expr of
+            AST.ExprCall (L _ fn)
+                | ctxDialect ctx == ClickHouse
+                , [L _ part] <- AST.nameParts (locValue (AST.functionName fn)) -> do
+                    -- A scalar WITH lambda may be called by name. Retain the
+                    -- candidates lexical to this use, just as for column reads.
+                    -- This is not proof that the alias wins function resolution.
+                    let name = canonicalIdentText ctx IdentColumn part
+                    shadowed <- gets vsExactShadowed
+                    unless (Set.member name shadowed) $ do
+                        mScalar <- lookupScalarWithAliasAt name (spanStart sp)
+                        forM_ mScalar (uncurry queueScalarExpansion)
+            _ -> pure ()
+        case expr of
             AST.ExprColumn (L _ (AST.Name parts)) -> case parts of
                 [L _ part] | isNiladicBuiltinName ctx part ->
                     when (ctxDialect ctx == DuckDB) do

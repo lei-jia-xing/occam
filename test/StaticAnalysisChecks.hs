@@ -3925,6 +3925,16 @@ tests =
                     "sibling CTE resolves free var a and b on t, never k"
                     (Set.fromList [(["t"], "a"), (["t"], "b")])
                     (Set.fromList (exactColsOf pSib 1))
+
+                -- 6. Calling a scalar WITH lambda keeps free variables in the use-site scope.
+                pCall <-
+                    parseOrFail ClickHouse $
+                        "CREATE TABLE t(a UInt32, old_col UInt32) ENGINE=Memory;\n"
+                            <> "WITH (x -> x + old_col) AS f, q AS (SELECT f(a) AS k FROM t) SELECT k FROM q;\n"
+                assertEqual
+                    "direct lambda call in sibling CTE resolves a and old_col, not its parameter x"
+                    (Set.fromList [(["t"], "a"), (["t"], "old_col")])
+                    (Set.fromList (exactColsOf pCall 1))
         , testCase
             "lint handles SQLite file-backed ATTACH, table-level CHECK drop, PG bare SAVEPOINT, and colliding renames"
             $ do
@@ -4655,6 +4665,17 @@ tests =
                     | f <- lintFindings txReport
                     , findingCode f == "dropped-object-reference"
                     ]
+                -- Mixed index actions have not been validated by the column
+                -- planner. A following placement must not use an inferred order.
+                forM_ ["missing", "c"] $ \indexColumn ->
+                    check
+                        MariaDB
+                        [ tbl2
+                        , "ALTER TABLE t ADD COLUMN c INT FIRST, ADD INDEX ix(" <> indexColumn <> ");"
+                        , "ALTER TABLE t ADD COLUMN d INT AFTER never_declared;"
+                        ]
+                        []
+                        []
                 -- Conservative fallback on opaque LIKE and ALGORITHM=INPLACE; MySQL multi-action stays conservative.
                 check
                     MariaDB

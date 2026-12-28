@@ -2058,17 +2058,14 @@ resolveSequenceOwner session catalog seqKey slot (SequenceOwnerColumn ownerRef o
                             fence "unresolved sequence OWNED BY table"
                         | not (Set.null (relCreationFallbacks ownerRel)) ->
                             (Left ambiguousMutation, deps, touches)
-                        | relKind ownerRel == ViewRelation ->
-                            fence "sequence OWNED BY target is an ordinary view"
+                        | relKind ownerRel == MaterializedViewRelation ->
+                            fence "sequence OWNED BY target is a materialized view"
                         | sequenceKeyTemp seqKey /= relationKeyTemp ownerKey
                             || classNamespace slot /= classNamespace ownerKey ->
                             fence "sequence OWNED BY table is in a different schema"
-                        | hasDeclaredColumns ownerRel
-                            && not (relFromQuery ownerRel)
-                            && not (relOpaqueLike ownerRel)
-                            && Set.null (relInheritParents ownerRel)
-                            && Set.null (relPartitionParents ownerRel)
-                            && not (hasDeclaredColumn ownerRel ownerCol) ->
+                        -- A partial column inventory cannot prove that a missing name
+                        -- is invalid, but neither can it establish an ownership edge.
+                        | not (hasDeclaredColumn ownerRel ownerCol) ->
                             fence "unresolved sequence OWNED BY column"
                         | otherwise ->
                             (Right (Just (ownerKey, ownerCol)), deps, touches)

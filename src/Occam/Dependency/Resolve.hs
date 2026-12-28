@@ -1,5 +1,6 @@
 -- | Name resolution: namespace prefixes, search paths, and fallback keys.
 module Occam.Dependency.Resolve (
+    defaultObjectPath,
     qualifyDefinitionName,
     qualifyRelationDefinitionName,
     canonicalSchemaName,

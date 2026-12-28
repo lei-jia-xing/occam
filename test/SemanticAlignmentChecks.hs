@@ -1376,6 +1376,18 @@ tests =
                 6
                 [1, 2, 4, 5, 6]
             checkExact
+                "DROP VIEW cascades to owned sequence before recreation"
+                [ "CREATE TABLE t(id INT);"
+                , "CREATE VIEW v AS SELECT id FROM t;"
+                , "CREATE SEQUENCE seq START 10 OWNED BY v.id;"
+                , "CREATE TABLE noise(x INT);"
+                , "DROP VIEW v;"
+                , "CREATE SEQUENCE seq START 2;"
+                , "SELECT pg_catalog.nextval('seq') AS result;"
+                ]
+                7
+                [1, 2, 3, 5, 6, 7]
+            checkExact
                 "DROP TABLE frees owned sequence name for CREATE TABLE"
                 [ "CREATE TABLE t(id INT);"
                 , "CREATE SEQUENCE seq START 10 OWNED BY t.id;"
@@ -1557,11 +1569,27 @@ tests =
                         ]
                     )
                 ,
-                    ( "ordinary view cannot own a sequence"
+                    ( "materialized view cannot own a sequence"
                     ,
                         [ "CREATE TABLE t(id INT);"
-                        , "CREATE VIEW v AS SELECT id FROM t;"
+                        , "CREATE MATERIALIZED VIEW v AS SELECT id FROM t;"
                         , "CREATE SEQUENCE seq START 10 OWNED BY v.id;"
+                        , "SELECT pg_catalog.nextval('seq');"
+                        ]
+                    )
+                ,
+                    ( "unresolved view owner column"
+                    ,
+                        [ "CREATE VIEW v AS SELECT 1 AS id;"
+                        , "CREATE SEQUENCE seq START 10 OWNED BY v.missing;"
+                        , "SELECT pg_catalog.nextval('seq');"
+                        ]
+                    )
+                ,
+                    ( "unresolved CTAS owner column"
+                    ,
+                        [ "CREATE TABLE t AS SELECT 1 AS id;"
+                        , "CREATE SEQUENCE seq START 10 OWNED BY t.missing;"
                         , "SELECT pg_catalog.nextval('seq');"
                         ]
                     )

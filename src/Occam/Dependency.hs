@@ -41,6 +41,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Occam.Core.Schema (
     AlterChange (..),
+    AlterColumnStep (..),
     AlterTable (..),
     ColumnAddition (..),
     ColumnAlteration (..),
@@ -188,6 +189,7 @@ import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (..),
+    ColumnShape (UnorderedColumns),
     ConstraintState (constraintStateTable),
     DefaultSequenceBinding (EarlyPgSequenceOrigin),
     DefinitionState (..),
@@ -249,6 +251,7 @@ import Occam.Dependency.Transaction (
     preserveDeferredChecks,
     preserveSetConstraints,
     preserveTransactionBoundaries,
+    retroactiveConstraintCheckOpener,
     settleAutocommit,
  )
 import Occam.Dependency.Write (
@@ -658,11 +661,15 @@ scanStatement capture priorState details (sid, facts) =
                 priorState
                 state6
         -- A failed SQLite OR ROLLBACK can leave autocommit; a PostgreSQL
-        -- transaction-forbidden index mutation aborts instead of changing indexes.
-        -- Neither error history is modeled exactly. Keep the replay prefix and
+        -- transaction-forbidden index mutation or retroactive deferred FK check
+        -- may abort instead of completing. These error histories are not
+        -- modeled exactly. Keep the replay prefix and
         -- tail with one edge per subsequent statement, not a copied catalog.
         uncertainBefore = scanUncertainRollbackTail priorState
-        uncertainNow = sqliteUncertainNow || pgForbiddenIndexMutation
+        uncertainNow =
+            sqliteUncertainNow
+                || pgForbiddenIndexMutation
+                || isJust (retroactiveConstraintCheckOpener state5 (factPostTx facts))
         sqliteUncertainNow = transactionActive state3 && (evalSqliteMayRollback eval1 || any mayRollback effectiveOps)
         mayRollback (WriteDataOp w) = case dataWriteKind w of
             InsertWrite ConflictExplicitRollback -> True
@@ -891,10 +898,27 @@ processOps scan sid ops =
                                         mapM_ (processOp scan sid) otherOps
                                  in execState action eval
                             MySQLAlterUnplanned ->
-                                runOps scan sid ops eval
+                                runOps scan sid ops (forgetMixedAlterOrder alter eval)
                 _ -> runOps scan sid ops eval
          in ((), eval')
     where
+        -- Generic catalog processing can still record possible column names,
+        -- but a mixed ALTER may fail atomically. Do not let its inferred
+        -- membership become a proven placement input for another ALTER.
+        forgetMixedAlterOrder alter ev
+            | AlterStepOther `elem` steps
+            , any (/= AlterStepOther) steps =
+                ev
+                    { evalCatalog =
+                        foldl'
+                            ( \cat key -> modifyRelation key (\rel -> rel {relColumnShape = UnorderedColumns (relColumns rel)}) cat
+                            )
+                            (evalCatalog ev)
+                            (resolveRelationKeys (evalSession ev) (evalCatalog ev) (alterTableTarget alter))
+                    }
+            | otherwise = ev
+            where
+                steps = alterTableColumnPlan alter
         isTargetedAlterOrColumnRename target = \case
             AlterTableOp a -> alterTableTarget a == target
             RenameOp _ (RenameColumnOp tbl _ _ _) -> tbl == target

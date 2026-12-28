@@ -4649,6 +4649,13 @@ checks =
             ["a", "b", "c"]
             "ALTER TABLE t CHANGE COLUMN a a INT AFTER b, CHANGE COLUMN b b INT AFTER a;"
             ["a", "b", "c"]
+        forM_ ["missing", "c"] $ \indexColumn -> do
+            res <-
+                planSQL
+                    MariaDB
+                    ["a", "b"]
+                    ("ALTER TABLE t ADD COLUMN c INT FIRST, ADD INDEX ix(" <> indexColumn <> ");")
+            assertEqual "mixed index action is outside the column-only planner" (Right Nothing) res
         expectReject
             MariaDB
             "forward ADD anchor"
