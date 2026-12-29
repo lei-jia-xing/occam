@@ -19,6 +19,8 @@ module Occam.StaticAnalysis (
     StaticFinding (..),
     LintSummary (..),
     LintReport (..),
+    CoverageGap (..),
+    CoverageReason (..),
     GlobalBarrierHit (..),
     StallStatus (..),
     StallDiagnosticsInput (..),
@@ -40,6 +42,7 @@ module Occam.StaticAnalysis (
 ) where
 
 import Data.Aeson (ToJSON (..), Value, object, (.=))
+import Data.Aeson.Types (Pair)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (
@@ -311,6 +314,27 @@ instance ToJSON LintSummary where
             , "info" .= summaryInfo
             ]
 
+-- | An explanation of an existing coverage gap, not a new lint finding.
+data CoverageReason = CoverageReason
+    { coverageCode :: !Text
+    , coverageMessage :: !Text
+    }
+    deriving (Eq, Ord, Show)
+
+instance ToJSON CoverageReason where
+    toJSON CoverageReason {..} =
+        object ["code" .= coverageCode, "message" .= coverageMessage]
+
+data CoverageGap = CoverageGap
+    { coverageLocation :: !FindingLocation
+    , coverageReasons :: ![CoverageReason]
+    }
+    deriving (Eq, Show)
+
+instance ToJSON CoverageGap where
+    toJSON CoverageGap {..} =
+        object ["location" .= coverageLocation, "reasons" .= coverageReasons]
+
 -- | Complete static risk report for one or more SQL scripts.
 data LintReport = LintReport
     { lintDialect :: !SQLDialect
@@ -322,6 +346,7 @@ data LintReport = LintReport
     , lintFindings :: ![StaticFinding]
     , lintUnmodeledStatements :: ![Int]
     , lintUnmodeledLocations :: ![FindingLocation]
+    , lintUnmodeledDetails :: ![CoverageGap]
     }
     deriving (Eq, Show)
 
@@ -333,10 +358,15 @@ instance ToJSON LintReport where
               , "replayed_statements" .= lintReplayedStatements
               , "summary" .= lintSummary
               , "findings" .= lintFindings
-              , "unmodeled_statements" .= lintUnmodeledStatements
               ]
-                ++ ["unmodeled_locations" .= lintUnmodeledLocations | not (null lintUnmodeledLocations)]
+                ++ lintCoverageProperties lintUnmodeledStatements lintUnmodeledLocations lintUnmodeledDetails
             )
+
+lintCoverageProperties :: [Int] -> [FindingLocation] -> [CoverageGap] -> [Pair]
+lintCoverageProperties statements locations gaps =
+    ["unmodeled_statements" .= statements]
+        ++ ["unmodeled_locations" .= locations | not (null locations)]
+        ++ ["unmodeled_details" .= gaps | not (null gaps)]
 
 {- | Resolve user-supplied object names against statements that define, alter, target, or drop them.
 Accepts the dialect's SQL identifiers and returns all unresolved names on 'Left'.
@@ -734,17 +764,24 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
         , lintReplayedStatements = length units
         , lintSummary = summarizeFindings findings
         , lintFindings = findings
-        , lintUnmodeledStatements =
-            [ unStatementId sid
-            | (sid, facts) <- Map.toAscList (graphFacts graph)
-            , Map.member sid (lintUnverifiedAlters lintDetails)
-                || any (isUnmodeledBarrier . barrierReason) (factBarriers facts)
-            ]
+        , lintUnmodeledStatements = map (locStatement . coverageLocation) gaps
         , lintUnmodeledLocations = []
+        , lintUnmodeledDetails = gaps
         }
     where
         stmtList = map unitStatement units
         source = indexSource sql
+        gaps =
+            [ gap
+            | (sid, stmt) <- Map.toAscList (Map.fromList [(stmtId stmt, stmt) | stmt <- stmtList])
+            , Just gap <-
+                [ coverageGap
+                    (makeLocationWithFile Nothing source (unStatementId sid) (stmtSpan stmt))
+                    sid
+                    graph
+                    lintDetails
+                ]
+            ]
         -- Use the barrier-free graph for downstream statement attribution so
         -- unrelated SET or procedural statements do not fabricate impact.
         relaxedGraph = buildRelaxedGraph initialSession stmtList graph
@@ -787,6 +824,7 @@ analyzeStaticRisksMulti dialect initialSession files =
         , lintFindings = findings
         , lintUnmodeledStatements = map locStatement unmodeledLocs
         , lintUnmodeledLocations = unmodeledLocs
+        , lintUnmodeledDetails = gaps
         }
     where
         ReplayLayout {rlGlobalUnits = globalUnits, rlOrigins = origins} = buildReplayLayout files
@@ -836,28 +874,52 @@ analyzeStaticRisksMulti dialect initialSession files =
                 )
                 targetOrigins
 
-        unmodeledLocs =
-            [ makeLocationWithFile
-                (Just (soFilePath origin))
-                (soSourceIndex origin)
-                (soLocalStatementId origin)
-                (stmtSpan (unitStatement (soLocalUnit origin)))
+        unmodeledLocs = map coverageLocation gaps
+        gaps =
+            [ gap
             | (gid, origin) <- targetOrigins
-            , Just facts <- [Map.lookup (StatementId gid) (graphFacts graph)]
-            , Map.member (StatementId gid) (lintUnverifiedAlters lintDetails)
-                || any (isUnmodeledBarrier . barrierReason) (factBarriers facts)
+            , Just gap <-
+                [ coverageGap
+                    ( makeLocationWithFile
+                        (Just (soFilePath origin))
+                        (soSourceIndex origin)
+                        (soLocalStatementId origin)
+                        (stmtSpan (unitStatement (soLocalUnit origin)))
+                    )
+                    (StatementId gid)
+                    graph
+                    lintDetails
+                ]
             ]
 
-isUnmodeledBarrier :: BarrierReason -> Bool
-isUnmodeledBarrier = \case
-    UnknownStatementBarrier -> True
-    UnknownDDLBarrier -> True
-    UnknownDMLBarrier -> True
-    MariaDBAnonymousBlockBarrier -> True
-    MySQLMergeTableBarrier -> True
-    SQLiteExecutionModeBarrier -> True
-    SQLiteSequenceAccessBarrier -> True
-    _ -> False
+-- Report only the facts already treated as coverage gaps. Barrier details
+-- are not displayed here: they may contain arbitrary input SQL.
+coverageGap :: FindingLocation -> StatementId -> DependencyGraph -> LintDetails -> Maybe CoverageGap
+coverageGap location sid graph details = do
+    facts <- Map.lookup sid (graphFacts graph)
+    let reasons =
+            Set.toAscList $
+                Set.fromList $
+                    mapMaybe (coverageBarrierReason . barrierReason) (factBarriers facts)
+                        ++ [ CoverageReason
+                                "unverified-alter"
+                                "alteration could not be verified; see the unverified-alter finding"
+                           | Map.member sid (lintUnverifiedAlters details)
+                           ]
+    if null reasons then Nothing else Just (CoverageGap location reasons)
+
+coverageBarrierReason :: BarrierReason -> Maybe CoverageReason
+coverageBarrierReason = \case
+    UnknownStatementBarrier -> reason "unknown-statement" "statement effects are not fully modeled"
+    UnknownDDLBarrier -> reason "unknown-ddl" "schema effects are not fully modeled"
+    UnknownDMLBarrier -> reason "unknown-dml" "data modification effects are not fully modeled"
+    MariaDBAnonymousBlockBarrier -> reason "anonymous-block" "effects of an executable BEGIN NOT ATOMIC block are not modeled"
+    MySQLMergeTableBarrier -> reason "merge-table" "effects of a MERGE table are not fully modeled"
+    SQLiteExecutionModeBarrier -> reason "execution-mode" "execution mode effects are not fully modeled"
+    SQLiteSequenceAccessBarrier -> reason "sequence-access" "effects of sqlite_sequence access are not fully modeled"
+    _ -> Nothing
+    where
+        reason code message = Just (CoverageReason code message)
 
 summarizeFindings :: [StaticFinding] -> LintSummary
 summarizeFindings = foldl' step (LintSummary 0 0 0)
@@ -1151,20 +1213,20 @@ renderLintText LintReport {..} =
             | null lintFindings && not hasUnmodeled =
                 ["No static risks found (" <> statementCount <> ")."]
             | otherwise = map formatFinding lintFindings ++ [summaryLine]
-        coverage
-            | not (null lintUnmodeledLocations) =
-                [ "Static coverage is incomplete for unmodeled statements: "
-                    <> T.intercalate ", " (map formatUnmodeledLoc lintUnmodeledLocations)
-                    <> "."
-                ]
-            | null lintUnmodeledStatements = []
-            | otherwise =
-                [ "Static coverage is incomplete for unmodeled statements: "
-                    <> T.intercalate ", " (map (("#" <>) . T.pack . show) lintUnmodeledStatements)
-                    <> "."
-                ]
-        formatUnmodeledLoc FindingLocation {..} =
-            maybe "" ((<> ":") . displayFileLabel) locFile <> "#" <> T.pack (show locStatement)
+        coverage =
+            [ "Static coverage is incomplete for unmodeled statements: "
+                <> T.intercalate "; " (map formatGap lintUnmodeledDetails)
+                <> "."
+            | not (null lintUnmodeledDetails)
+            ]
+        formatGap CoverageGap {..} =
+            let FindingLocation {..} = coverageLocation
+             in maybe "" ((<> ":") . displayFileLabel) locFile
+                    <> "#"
+                    <> T.pack (show locStatement)
+                    <> " ("
+                    <> T.intercalate "; " (map coverageMessage coverageReasons)
+                    <> ")"
         formatFinding StaticFinding {..} =
             let FindingLocation {..} = findingLocation
                 filePrefix = maybe "" ((<> ":") . displayFileLabel) locFile
@@ -1227,9 +1289,8 @@ renderLintSarif rawArtifactUri LintReport {..} =
                             ( [ "dialect" .= dialectName lintDialect
                               , "statements" .= lintStatements
                               , "replayed_statements" .= lintReplayedStatements
-                              , "unmodeled_statements" .= lintUnmodeledStatements
                               ]
-                                ++ ["unmodeled_locations" .= lintUnmodeledLocations | not (null lintUnmodeledLocations)]
+                                ++ lintCoverageProperties lintUnmodeledStatements lintUnmodeledLocations lintUnmodeledDetails
                             )
                     ]
                ]

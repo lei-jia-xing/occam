@@ -118,8 +118,10 @@ The switch leaves diagnostics and their severities unchanged and only checks
 the emitted report, including any `--only` filtering.
 The JSON `unmodeled_statements` array lists one-based IDs of statements
 whose effects lint cannot assess (for example, opaque procedural blocks).
-Text output notes these separately from findings; they do not change the
-exit status.
+Text output explains why each statement has incomplete coverage. JSON and
+SARIF include `unmodeled_details` with source locations, stable reason codes
+and their descriptions. These explain existing conservative boundaries, not
+new lint findings; they do not change the exit status.
 
 For offline migration impact review, select the changed migrations while
 keeping the complete ordered scripts as context:

@@ -1231,11 +1231,11 @@ staticSliceAndLintTests =
                 , ("SELECT 1; SELECT 2;", "No static risks found (2 statements).\n")
                 ,
                     ( "DO $$ BEGIN NULL; END $$;"
-                    , "1 statement: 0 error(s), 0 warning(s), 0 info.\nStatic coverage is incomplete for unmodeled statements: #1.\n"
+                    , "1 statement: 0 error(s), 0 warning(s), 0 info.\nStatic coverage is incomplete for unmodeled statements: #1 (statement effects are not fully modeled).\n"
                     )
                 ,
                     ( "DO $$ BEGIN NULL; END $$; SELECT 1;"
-                    , "2 statements: 0 error(s), 0 warning(s), 0 info.\nStatic coverage is incomplete for unmodeled statements: #1.\n"
+                    , "2 statements: 0 error(s), 0 warning(s), 0 info.\nStatic coverage is incomplete for unmodeled statements: #1 (statement effects are not fully modeled).\n"
                     )
                 ]
                 $ \(sql, expected) -> do
@@ -1248,7 +1248,7 @@ staticSliceAndLintTests =
             assertEqual textErr ExitSuccess textCode
             assertContains
                 "identifies the opaque statement"
-                "Static coverage is incomplete for unmodeled statements: #2."
+                "Static coverage is incomplete for unmodeled statements: #2 (statement effects are not fully modeled)."
                 out
             assertBool "does not claim a clean analysis" (not ("No static risks found" `isInfixOf` out))
             (jsonCode, jOut, jsonErr) <- runOccamCLIWithStdin ["-d", "postgresql", "--lint", "json", "-"] sql
@@ -1271,7 +1271,7 @@ staticSliceAndLintTests =
             assertEqual textErr ExitSuccess textCode
             assertContains
                 "coverage identifies the unknown DML only"
-                "Static coverage is incomplete for unmodeled statements: #3."
+                "Static coverage is incomplete for unmodeled statements: #3 (data modification effects are not fully modeled)."
                 out
             assertBool "no clean-coverage claim" (not ("No static risks found" `isInfixOf` out))
             (jsonCode, jOut, jsonErr) <- runOccamCLIWithStdin ["-d", "mariadb", "--lint", "json", "-"] sql
@@ -1301,6 +1301,35 @@ staticSliceAndLintTests =
                                     _ -> fail "expected one SARIF run"
                             )
             assertEqual "SARIF separates coverage and findings" (Right ([3 :: Int], [] :: [Value])) sarifDecoded
+            let extractDetails = withObject "properties" (.: "unmodeled_details")
+                jsonDetails = eitherDecodeStrict' (BSC.pack jOut) >>= parseEither extractDetails
+                sarifDetails =
+                    eitherDecodeStrict' (BSC.pack sOut)
+                        >>= parseEither
+                            ( withObject "sarif" $ \o -> do
+                                runs <- o .: "runs"
+                                case runs of
+                                    [run] -> withObject "run" (\r -> r .: "properties" >>= extractDetails) run
+                                    _ -> fail "expected one SARIF run"
+                            )
+            case jsonDetails :: Either String [Value] of
+                Right [detail] -> do
+                    assertEqual "same details in JSON and SARIF" jsonDetails sarifDetails
+                    let reason =
+                            parseEither
+                                ( withObject "detail" $ \o -> do
+                                    location <- o .: "location" >>= withObject "location" (.: "line")
+                                    reasons <- o .: "reasons"
+                                    codes <- mapM (withObject "reason" (.: "code")) reasons
+                                    pure (location, codes)
+                                )
+                                detail
+                    assertEqual
+                        "source line and stable reason code"
+                        (Right (3 :: Int, ["unknown-dml"] :: [String]))
+                        reason
+                other -> assertFailure ("expected a single coverage gap: " <> show other)
+            assertBool "coverage details do not dump input SQL" (not ("UPDATE (t JOIN" `isInfixOf` jOut))
         , testCase "--lint emits text and JSON reports with live dependents and exits 1 on parse errors" $ do
             let mysqlTx = "BEGIN;\nCREATE TABLE t (x INT);\nROLLBACK;\n"
             (tCode, tOut, tErr) <- runOccamCLIWithStdin ["-d", "mysql", "--lint", "text", "-"] mysqlTx

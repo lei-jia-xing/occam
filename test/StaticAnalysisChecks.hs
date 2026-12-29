@@ -43,6 +43,8 @@ import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, parse
 import Occam.Proposals (buildRelaxedGraph)
 import Occam.Slicer (backwardSlice)
 import Occam.StaticAnalysis (
+    CoverageGap (..),
+    CoverageReason (..),
     DependentObject (..),
     FindingLocation (..),
     FindingSeverity (..),
@@ -109,6 +111,33 @@ tests =
             assertBool "preserves preamble comment" ("-- header comment" `BSC.isInfixOf` out)
             assertBool "excludes unrelated logs" (not ("logs" `BSC.isInfixOf` out))
             assertBool "excludes downstream view in backward mode" (not ("v_orders" `BSC.isInfixOf` out))
+        , testCase "lint coverage reasons are attached to existing dialect facts, not guessed from SQL text" $ do
+            let check dialect sql expected = do
+                    parsed <- parseOrFail dialect sql
+                    let units = parsedUnits parsed
+                        session = parsedInitialSession parsed
+                        (graph, _, lintDetails) = analyzeStatementsForLintDetailed session units
+                        single = analyzeStaticRisksDetailed dialect session sql units graph lintDetails
+                        multi = analyzeStaticRisksMulti dialect session [MigrationFile "input.sql" sql units True]
+                        codes report =
+                            [ (locStatement location, map coverageCode reasons)
+                            | CoverageGap location reasons <- lintUnmodeledDetails report
+                            ]
+                    assertEqual "all controls parse" (replicate (length units) Nothing) (map unitParseError units)
+                    assertEqual "single coverage" expected (codes single)
+                    assertEqual "multi coverage" expected (codes multi)
+            check
+                SQLite
+                "PRAGMA query_only=ON; SELECT seq FROM sqlite_sequence; SELECT 'sqlite_sequence';"
+                [(1, ["execution-mode"]), (2, ["sequence-access"])]
+            check
+                MariaDB
+                "BEGIN NOT ATOMIC SET @caught=1; END; SELECT 'BEGIN NOT ATOMIC';"
+                [(1, ["anonymous-block"])]
+            check
+                MySQL
+                "CREATE TABLE a(x INT) ENGINE=MyISAM; CREATE TABLE m(x INT) ENGINE=MRG_MyISAM UNION=(a) INSERT_METHOD=FIRST;"
+                [(2, ["merge-table"])]
         , testCase "SQLite explicit sqlite_sequence access retains the replay chain" $ do
             let setup =
                     [ "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT);"
@@ -1800,6 +1829,12 @@ tests =
                     "unmodeled target location points to 003_alter.sql:#2"
                     [(Just "migrations/003_alter.sql", 2, 2)]
                     [(locFile l, locStatement l, locStartLine l) | l <- lintUnmodeledLocations report]
+                assertEqual
+                    "coverage explanation uses the same per-file origin"
+                    [(Just "migrations/003_alter.sql", 2, ["unknown-statement"])]
+                    [ (locFile location, locStatement location, map coverageCode reasons)
+                    | CoverageGap location reasons <- lintUnmodeledDetails report
+                    ]
                 case lintFindings report of
                     [alterFinding, parseFinding] -> do
                         assertEqual
@@ -3476,6 +3511,21 @@ tests =
                     assertEqual label expectedRejected rejected
                     assertEqual label expectedUnmodeled (lintUnmodeledStatements report)
                     assertEqual label expectedUnmodeled (lintUnmodeledStatements multi)
+                    assertEqual
+                        label
+                        expectedUnmodeled
+                        (map (locStatement . coverageLocation) (lintUnmodeledDetails report))
+                    assertEqual
+                        label
+                        expectedUnmodeled
+                        (map (locStatement . coverageLocation) (lintUnmodeledDetails multi))
+                    assertEqual
+                        label
+                        expectedUnverified
+                        [ locStatement location
+                        | CoverageGap location reasons <- lintUnmodeledDetails report
+                        , any ((== "unverified-alter") . coverageCode) reasons
+                        ]
                     assertEqual label expectedUnverified (locations "unverified-alter")
                     assertEqual label expectedRefs (locations "dropped-object-reference")
                 check rows expectedRejected expectedUnknown =
