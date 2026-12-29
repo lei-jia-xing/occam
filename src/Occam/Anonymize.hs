@@ -57,6 +57,7 @@ import Occam.Frontend.Lexer (
     QuoteKind (QuoteUnicodeDouble),
     Token (..),
     WordToken (..),
+    isCommentToken,
     isTriviaToken,
     lexSQLStrict,
  )
@@ -103,6 +104,7 @@ data AnonymizeStats = AnonymizeStats
     , anonSkippedStrings :: !Int
     , anonSkippedNumbers :: !Int
     , anonSkippedIdentifierPhases :: !Bool
+    , anonRetainedComments :: !Bool
     }
     deriving (Eq, Show)
 
@@ -146,15 +148,9 @@ anonymizeSQLWithCommit ::
     ByteString ->
     IO (ByteString, AnonymizeStats)
 anonymizeSQLWithCommit dialect pool onAccepted initialSQL = do
-    (finalSQL, stats) <- foldPhases (initialSQL, AnonymizeStats 0 0 0 0 0 False) allAnonymizePhases
-    let (skippedStrs, skippedNums, skippedId) = computeSkippedCoverage dialect finalSQL
-        finalStats =
-            stats
-                { anonSkippedStrings = skippedStrs
-                , anonSkippedNumbers = skippedNums
-                , anonSkippedIdentifierPhases = skippedId
-                }
-    pure (finalSQL, finalStats)
+    (finalSQL, stats) <-
+        foldPhases (initialSQL, AnonymizeStats 0 0 0 0 0 False False) allAnonymizePhases
+    pure (finalSQL, computeSkippedCoverage dialect finalSQL stats)
     where
         foldPhases state [] = pure state
         foldPhases (!sql, !stats) (phase : rest) = do
@@ -392,8 +388,8 @@ isCanonicalInt upper raw = go 0 0
                     !next = acc * 10 + d
                  in d >= 0 && d <= 9 && next <= upper && go (i + 1) next
 
-computeSkippedCoverage :: SQLDialect -> ByteString -> (Int, Int, Bool)
-computeSkippedCoverage dialect sql =
+computeSkippedCoverage :: SQLDialect -> ByteString -> AnonymizeStats -> AnonymizeStats
+computeSkippedCoverage dialect sql stats =
     case (parseScriptUnits profile sql, lexSQLStrict profile sql) of
         (Right units, Right toks) ->
             let parseOk = all (isJust . eitherToMaybe . snd) units
@@ -445,8 +441,13 @@ computeSkippedCoverage dialect sql =
                 skippedNums =
                     Set.size $
                         Set.filter (not . inTypeSpan) (Set.difference numTokSpans visitedNumSpans)
-             in (skippedStrs, skippedNums, skippedId)
-        _ -> (0, 0, True)
+             in stats
+                    { anonSkippedStrings = skippedStrs
+                    , anonSkippedNumbers = skippedNums
+                    , anonSkippedIdentifierPhases = skippedId
+                    , anonRetainedComments = V.any (isCommentToken . locValue) toks
+                    }
+        _ -> stats {anonSkippedIdentifierPhases = True}
     where
         profile = dialectProfile dialect
 

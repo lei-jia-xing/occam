@@ -126,7 +126,7 @@ baseOptionsParser =
                 ( long "oracle"
                     <> short 'c'
                     <> metavar "COMMAND"
-                    <> help "Read SQL on stdin. Exit 0 accepts."
+                    <> help "Run a non-blank command with SQL on stdin. Exit 0 accepts."
                 )
             )
         <*> optional
@@ -134,7 +134,7 @@ baseOptionsParser =
                 ( long "out"
                     <> short 'o'
                     <> metavar "PATH"
-                    <> help "Write SQL to PATH, or '-' for stdout (default)"
+                    <> help "Write SQL or a report to PATH, or '-' for stdout (default)"
                     <> action "file"
                 )
             )
@@ -149,7 +149,7 @@ baseOptionsParser =
             "in-place"
             "no-in-place"
             (Just 'i')
-            "Replace input only after final validation and keep a .bak backup."
+            "Replace changed input only after final validation. Keep the original in .bak."
             "Disable in-place replacement"
             (getSpecified (rawInPlace defaultRawOptions))
         <*> optional
@@ -172,7 +172,7 @@ baseOptionsParser =
             ( strOption
                 ( long "reset"
                     <> metavar "COMMAND"
-                    <> help "Run before each oracle execution"
+                    <> help "Run a non-blank command before each oracle execution"
                 )
             )
         <*> optional
@@ -294,7 +294,8 @@ baseOptionsParser =
         <*> strategyParser
         <*> switch
             ( long "anonymize"
-                <> help "After reduction, try oracle-verified identifier and literal renaming; values may remain"
+                <> help
+                    "Try oracle-verified renaming after reduction. Review remaining values and comments before sharing."
             )
         <*> switch
             ( long "dump-facts"
@@ -325,7 +326,7 @@ baseOptionsParser =
                 ( long "object"
                     <> metavar "NAME"
                     <> help
-                        "With --slice, select define/alter/target/drop statements for NAME, excluding readers (use --line for a query/PRAGMA; repeatable)"
+                        "With --slice, select statements that act on NAME. Bare names match across schemas. Use --line for readers. Repeatable."
                 )
             )
         <*> lintFormatParser

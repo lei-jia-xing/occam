@@ -1134,6 +1134,43 @@ tests =
                 "ClickHouse preserves identifier case"
                 (Right (IntSet.singleton 1))
                 (selectObjectStatements ClickHouse ["Events"] chGraph)
+        , testCase "qualified object selectors follow the live namespace and exclude readers" $ do
+            let check dialect sql cases = do
+                    parsed <- parseOrFail dialect sql
+                    let graph = analyzeStatements (parsedInitialSession parsed) (parsedUnits parsed)
+                    forM_ cases \(selector, ids) ->
+                        assertEqual
+                            (BSC.unpack sql ++ " --object " ++ T.unpack selector)
+                            (if null ids then Left [selector] else Right (IntSet.fromList ids))
+                            (selectObjectStatements dialect [selector] graph)
+            check
+                PostgreSQL
+                "CREATE SCHEMA app; CREATE TABLE users(id INT); SET search_path TO app; CREATE TABLE users(id INT); INSERT INTO users SELECT id FROM public.users; SET search_path TO public; ALTER TABLE users ADD COLUMN login TEXT; DROP TABLE users;"
+                [ ("public.users", [2, 7, 8])
+                , ("app.users", [4, 5])
+                , ("users", [2, 4, 5, 7, 8])
+                , ("other.users", [])
+                ]
+            check
+                PostgreSQL
+                "CREATE TABLE users(id INT); CREATE TEMP TABLE users(id INT); INSERT INTO users VALUES (1); DROP TABLE users; INSERT INTO users VALUES (2);"
+                [("pg_temp.users", [2, 3, 4]), ("public.users", [1, 5])]
+            check
+                PostgreSQL
+                "CREATE SCHEMA app; SET search_path TO app, public; CREATE TABLE public.users(id INT); INSERT INTO users VALUES (1); ALTER TABLE users RENAME TO members;"
+                [("public.users", [3, 4, 5]), ("public.members", [5]), ("app.users", []), ("app.members", [])]
+            check
+                SQLite
+                "CREATE TABLE users(id INT); CREATE TEMP TABLE users(id INT); INSERT INTO users VALUES (1); INSERT INTO main.users VALUES (2);"
+                [("main.users", [1, 4]), ("temp.users", [2, 3])]
+            check
+                DuckDB
+                "CREATE TABLE users(id INT); INSERT INTO users VALUES (1); CREATE VIEW v AS SELECT * FROM users;"
+                [("main.users", [1, 2]), ("main.v", [3])]
+            check
+                MySQL
+                "USE app; CREATE TABLE users(id INT); USE archive; CREATE TABLE users(id INT);"
+                [("app.users", [2]), ("archive.users", [4])]
         , testCase "MySQL implicit DDL commit warns inside BEGIN and autocommit=0, not for temporary tables" $ do
             let sql =
                     "BEGIN;\n"
@@ -1754,6 +1791,7 @@ tests =
                     textOut = renderLintText report
                     sarifVal = renderLintSarif "migrations/003_alter.sql" report
                 assertEqual "target statement count excludes unselected files" 4 (lintStatements report)
+                assertEqual "replay covers every migration statement" 7 (lintReplayedStatements report)
                 assertEqual
                     "summary counts 1 error and 1 warning (no legacy info)"
                     (LintSummary 1 1 0)

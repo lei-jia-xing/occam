@@ -9,9 +9,10 @@ import Control.Exception (onException)
 import Control.Monad (forM_, when)
 import Data.Aeson (toJSON)
 import Data.ByteString qualified as BS
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text qualified as T
-import Data.Time.Clock (UTCTime, getCurrentTime)
+import Data.Time.Clock (NominalDiffTime, UTCTime, getCurrentTime)
 import GHC.Clock (getMonotonicTimeNSec)
 import Occam.Anonymize (AnonymizeStats (..), anonymizeSQLWithCommit)
 import Occam.Certificate (FailingPrefixCache, newFailingPrefixCacheFor)
@@ -134,7 +135,7 @@ import Output (
  )
 import System.Exit (exitFailure, exitSuccess)
 import System.IO (hIsTerminalDevice, hPutStrLn, stderr)
-import System.IO.Error (catchIOError)
+import System.IO.Error (catchIOError, ioeGetErrorString, ioeGetFileName)
 import System.Timeout (timeout)
 
 -- | Initialized oracle callbacks, preflight timing, budget config, and optional result trace lookup.
@@ -170,21 +171,18 @@ runOccam opts@ValidatedOptions {..} = do
                 , logFormat = valLogFormat
                 , logUseColor = useColor
                 }
-    withLogger logCfg $ \logger -> do
-        let action = runOccamWithLogger logger useColor opts
-        if valLogFormat == FormatJSON
-            then
-                action `catchIOError` \err -> do
-                    logError logger "cli" (T.pack (show err))
-                    exitFailure
-            else action
+    withLogger logCfg $ \logger ->
+        runOccamWithLogger logger useColor opts `catchIOError` \err -> do
+            let target = maybe "I/O error" (\path -> "cannot access '" <> T.pack path <> "'") (ioeGetFileName err)
+            reportCliError logger "cli" (target <> ": " <> T.pack (ioeGetErrorString err))
+            exitFailure
 
 runOccamWithLogger :: Logger -> Bool -> ValidatedOptions -> IO ()
 runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
     forM_ valDependencyReport \report -> do
         case report of
-            ExplainSlice request -> explainSliceRetention logger valDialect valInputFile request
-            DumpDependencies root mode -> dumpDependencyGraph logger valDialect valInputFile root (mode == DumpFull)
+            ExplainSlice request -> explainSliceRetention logger valDialect valInputFile request valOut
+            DumpDependencies root mode -> dumpDependencyGraph logger valDialect valInputFile root (mode == DumpFull) valOut
             StaticSlice direction lineRefs objects ->
                 sliceStaticSQL
                     logger
@@ -271,7 +269,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                 valJobs
                 initialBytes
                 initialStmts
-    withTraceOutput outputs $ \sink -> do
+    withTraceOutput logger outputs $ \sink -> do
         prepared <-
             prepareSessionOracle logger opts oracleCmd timeoutMicros reductionConfig configuredBudget initialSQL
                 `onException` tracePreflightFailure sink traceRun valDialect initialSQL
@@ -292,10 +290,12 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
 
         metricsPolicy <-
             resolveMetricsPolicy logger (statsDestination outputs) valStrategy reductionConfig valJobs
-        let reductionAction =
+        warning <- newIORef []
+        let onAnonymize stats = reportAnonymization logger opts stats >>= writeIORef warning
+            reductionAction =
                 buildReductionAction
                     valStrategy
-                    valAnonymize
+                    (if valAnonymize then Just onAnonymize else Nothing)
                     initialParsed
                     (poFailPrefixCache prepared)
                     (poLookupTrace prepared)
@@ -324,6 +324,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                         , collectCurve = isJust (statsDestination outputs)
                         }
 
+        warnings <- readIORef warning
         finalizeReductionSession
             logger
             ui
@@ -335,6 +336,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
             initialBytes
             initialStmts
             outputs
+            warnings
             result
 
 finalizeReductionSession ::
@@ -348,9 +350,10 @@ finalizeReductionSession ::
     Int ->
     Int ->
     OutputPlan ->
+    [FinishNote] ->
     EvaluationResult ->
     IO ()
-finalizeReductionSession logger ui opts@ValidatedOptions {..} prepared reductionConfig initialSQL initialFullParsed initialBytes initialStmts outputs result = do
+finalizeReductionSession logger ui opts@ValidatedOptions {..} prepared reductionConfig initialSQL initialFullParsed initialBytes initialStmts outputs warnings result = do
     let reducedSQL = result.sql
         evaluation = result.metrics
     reducedStmts <-
@@ -375,7 +378,7 @@ finalizeReductionSession logger ui opts@ValidatedOptions {..} prepared reduction
                 (poBudgetConfig prepared)
                 evaluation
 
-    writtenPath <- writeReductionOutputs logger outputs initialSQL reducedSQL stats
+    output <- writeReductionOutputs logger outputs initialSQL reducedSQL stats
 
     logInfo'
         logger
@@ -401,10 +404,13 @@ finalizeReductionSession logger ui opts@ValidatedOptions {..} prepared reduction
             { finishStats = stats
             , finishChanged = reducedSQL /= initialSQL
             , finishAnonymizeRequested = valAnonymize
-            , finishMinimalPath = writtenPath
+            , finishMinimalPath = either (const Nothing) Just output
             , finishStatsPath = fromMaybe "" (statsDestination outputs)
-            , finishNotes = notes
+            , finishNotes = warnings ++ notes
             }
+    case output of
+        Left reason -> reportCliError logger "cli" reason
+        Right _ -> pure ()
     exitEvaluationStatus evaluation
 
 isQuietOutput :: ValidatedOptions -> Bool
@@ -555,7 +561,7 @@ resolveMetricsPolicy _ (Just _) strategy _ jobs =
 
 buildReductionAction ::
     ReductionStrategy ->
-    Bool ->
+    Maybe (AnonymizeStats -> IO ()) ->
     Maybe (BS.ByteString, (SessionInit, [StatementUnit])) ->
     Maybe FailingPrefixCache ->
     (BS.ByteString -> IO (Maybe ResultTrace)) ->
@@ -618,9 +624,9 @@ buildReductionAction valStrategy anonymize initialParsed failPrefixCache lookupT
                 timedCliStage reporter StageStatementAudit initialSQL $
                     statementAuditWithParser reducerLogger parse pool initialSQL
             pure (ReductionActionResult out (Just (ReductionEvidence out (auditMinimalityConfirmed stats))))
-    if not anonymize
-        then pure (ReductionActionResult sql evidence)
-        else do
+    case anonymize of
+        Nothing -> pure (ReductionActionResult sql evidence)
+        Just onAnonymize -> do
             (anonSQL, anonStats) <-
                 timedCliStage reporter StageAnonymize sql $
                     anonymizeSQLWithCommit
@@ -628,29 +634,45 @@ buildReductionAction valStrategy anonymize initialParsed failPrefixCache lookupT
                         pool
                         (reporter . AcceptedReplacement)
                         sql
-            let (logSummary, message)
-                    | anonBundlesRejected anonStats > 0
-                        || anonSkippedStrings anonStats > 0
-                        || anonSkippedNumbers anonStats > 0
-                        || anonSkippedIdentifierPhases anonStats =
-                        (logWarn', "Anonymization may be incomplete; review output before sharing")
-                    | otherwise = (logInfo', "Anonymization pass finished")
-            logSummary
-                reducerLogger
-                "anonymize"
-                message
-                [ ("accepted_bundles", toJSON (anonBundlesAccepted anonStats))
-                , ("rejected_bundles", toJSON (anonBundlesRejected anonStats))
-                , ("oracle_calls", toJSON (anonOracleCalls anonStats))
-                , ("skipped_string_literals", toJSON (anonSkippedStrings anonStats))
-                , ("skipped_number_literals", toJSON (anonSkippedNumbers anonStats))
-                , ("skipped_identifier_phases", toJSON (anonSkippedIdentifierPhases anonStats))
-                ]
+            onAnonymize anonStats
             pure
                 ( ReductionActionResult
                     anonSQL
                     (if anonSQL == sql then evidence else Just (VerifiedReplacement anonSQL))
                 )
+
+-- Keep text warnings clear of the live progress bar. Structured logs retain the counts.
+reportAnonymization :: Logger -> ValidatedOptions -> AnonymizeStats -> IO [FinishNote]
+reportAnonymization logger opts AnonymizeStats {..}
+    | incomplete && not (isQuietOutput opts || isVerboseOutput opts) =
+        pure [FinishNote NoteWarning message | logMinLevel (loggerConfig logger) <= LevelWarn]
+    | otherwise = do
+        let logSummary = if incomplete then logWarn' else logInfo'
+        logSummary
+            logger
+            "anonymize"
+            message
+            [ ("accepted_bundles", toJSON anonBundlesAccepted)
+            , ("rejected_bundles", toJSON anonBundlesRejected)
+            , ("oracle_calls", toJSON anonOracleCalls)
+            , ("skipped_string_literals", toJSON anonSkippedStrings)
+            , ("skipped_number_literals", toJSON anonSkippedNumbers)
+            , ("skipped_identifier_phases", toJSON anonSkippedIdentifierPhases)
+            , ("retained_comments", toJSON anonRetainedComments)
+            ]
+        pure []
+    where
+        incomplete =
+            anonBundlesRejected > 0
+                || anonSkippedStrings > 0
+                || anonSkippedNumbers > 0
+                || anonSkippedIdentifierPhases
+                || anonRetainedComments
+        message
+            | anonRetainedComments =
+                "Anonymization may be incomplete. Review SQL and unchanged comments before sharing."
+            | incomplete = "Anonymization may be incomplete. Review output before sharing."
+            | otherwise = "Anonymization pass finished"
 
 exitEvaluationStatus :: EvaluationMetrics -> IO a
 exitEvaluationStatus evaluation = case evaluation.runStatus of
@@ -779,7 +801,12 @@ runPreflight logger totalBudgetMicros prepare = do
     prepared <- runWithinBudget preflightStart totalBudgetMicros prepare
     (details, observer, validate) <- case prepared of
         Nothing -> do
-            reportCliError logger "oracle" "initial predicate check exceeded the total budget"
+            let limit =
+                    maybe
+                        ""
+                        (\us -> " of " <> T.pack (show (fromInteger us / 1000000 :: NominalDiffTime)))
+                        totalBudgetMicros
+            reportCliError logger "oracle" ("initial predicate check exceeded the total budget" <> limit)
             exitTimeout
         Just (Left err) -> do
             reportCliError logger "oracle" ("initial predicate check failed: " <> err)

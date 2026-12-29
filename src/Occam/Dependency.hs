@@ -14,6 +14,7 @@ module Occam.Dependency (
     emptyGraph,
     buildGraph,
     buildRelaxedGraph,
+    buildRelaxedGraphWithTargets,
     relaxableGlobalBarrier,
     analyzeStatements,
     analyzeStatementsWithBarriers,
@@ -92,6 +93,7 @@ import Occam.Core.Schema (
     foreignKeyParentColumns,
     lowerIdent,
  )
+import Occam.Core.Schema qualified as Schema
 import Occam.Core.Semantics (
     AlterColumnPhasePolicy (AlterColumnPhasesNone),
     BarrierReason (..),
@@ -106,7 +108,7 @@ import Occam.Core.Semantics (
     SqliteHeaderDatabase (..),
     SqliteHeaderField,
     StatementResult (..),
-    TriggerDef (triggerTable),
+    TriggerDef (triggerRef, triggerTable),
     TxEffect (TxCommit),
     emptySemanticFacts,
     possibleSqliteRollbackBarrier,
@@ -140,6 +142,8 @@ import Occam.Dependency.Barrier (
     touchersForBarrier,
  )
 import Occam.Dependency.Define (
+    definedIndexKeys,
+    definedTableKey,
     processDefineDomain,
     processDefineIndex,
     processDefineSchema,
@@ -150,6 +154,7 @@ import Occam.Dependency.Define (
     processDefineType,
     processDefineView,
     processReadType,
+    scopeTrigger,
  )
 import Occam.Dependency.Drop (processDrop)
 import Occam.Dependency.DuckMacro (defineMacro, dropMacro)
@@ -188,6 +193,7 @@ import Occam.Dependency.Resolve (
     resolveTypeKeys,
     unambiguousExternalRelation,
  )
+import Occam.Dependency.Resolve qualified as Resolve
 import Occam.Dependency.Schema (SchemaContents (..), schemaContents)
 import Occam.Dependency.Session (applySessionEffects)
 import Occam.Dependency.State (
@@ -211,7 +217,7 @@ import Occam.Dependency.State (
     RuleRead (..),
     RuleRoute (..),
     ScanState (..),
-    SequenceKey (sequenceKeyName),
+    SequenceKey (..),
     SequenceState (sequenceDefinition, sequenceOrigin),
     SessionState (..),
     TriggerKey (..),
@@ -486,6 +492,99 @@ buildRelaxedGraph initialSession statements graph =
             , Just facts <- [Map.lookup (stmtId stmt) (graphFacts graph)]
             ]
 
+{- | Resolve direct targets at their statement's position in the same catalog
+replay as the slice. Other graph users do not need to retain this index.
+-}
+buildRelaxedGraphWithTargets ::
+    SessionInit -> DependencyGraph -> (DependencyGraph, Map StatementId (Set Name))
+buildRelaxedGraphWithTargets initialSession graph =
+    let (relaxed, details) = buildGraphWithDetails CaptureTargets initialSession (Map.toAscList (graphFacts graph))
+     in (relaxed, detailedTargets details)
+
+-- Only name the operation's direct targets. A read, trigger or cascade can
+-- touch a different object with the same basename in the very same statement.
+qualifiedTargets :: SessionState -> Catalog -> [CatalogOp] -> Set Name
+qualifiedTargets session catalog = Set.fromList . concatMap targets
+    where
+        scoped True name
+            | Just schema <- sessTempSchema session
+            , Just part <- nameLast name =
+                Name [schema, part]
+        scoped _ name = name
+        relation (RelationKey temporary name) = scoped temporary name
+        sequenceName (SequenceKey temporary name) = scoped temporary name
+        relations = map relation . resolveRelationKeys session catalog
+        sequences = map sequenceName . resolveSequenceKeys session catalog
+        member owner part = Name (nameParts (relation owner) ++ [part])
+        index (NamedIndexKey name) = name
+        index (TableIndexKey owner part) = member owner part
+        trigger (NamedTriggerKey name) = name
+        trigger (TableTriggerKey owner part) = member owner part
+        linkTargets link = relations (linkParent link) ++ relations (linkChild link)
+        renamed keys dst placement =
+            [ name
+            | key@(RelationKey temporary old) <- keys
+            , name <-
+                [relation key, scoped temporary (relationRenameDestination session placement temporary old dst)]
+            ]
+        dropped = \case
+            DropRelation ref _ -> relations ref
+            DropIndex ref -> map index (Resolve.resolveIndexKeys session catalog ref)
+            Schema.DropTrigger ref -> map trigger (Resolve.resolveTriggerKeys session catalog ref)
+            DropSequence ref -> sequences ref
+            DropType name -> resolveTypeKeys session catalog name
+            DropDomain name -> resolveDomainKeys session catalog name
+            Schema.DropStatistics name -> Resolve.resolveStatisticsKeys session catalog name
+            DropSchema name -> [canonicalSchemaName session name]
+            Schema.DropDatabase _ -> []
+        targets = \case
+            DefineTableOp td -> [relation (definedTableKey session td)]
+            DefineViewOp vd ->
+                [ relation
+                    (Resolve.relationFallbackKey session (NameRef (Schema.viewName vd) (Schema.viewTemporary vd)))
+                ]
+            DefineIndexOp def ->
+                let owners = resolveRelationKeys session catalog (indexTable def)
+                 in map relation owners ++ map index (definedIndexKeys session catalog owners def)
+            DefineTriggerOp def ->
+                let tr = scopeTrigger session catalog def
+                 in relations (triggerTable tr)
+                        ++ map trigger (Resolve.resolveTriggerKeys session catalog (triggerRef tr))
+            DefineSequenceOp sd ->
+                [ sequenceName
+                    (Resolve.sequenceFallbackKey session (NameRef (Schema.sequenceName sd) (Schema.sequenceTemporary sd)))
+                ]
+            DefineTypeOp td -> [Resolve.qualifyTypeName session (Schema.typeName td) (Schema.typeTemporary td)]
+            DefineDomainOp dd -> [Resolve.qualifyObjectName session (Schema.domainName dd)]
+            DefineStatisticsOp sd -> Resolve.qualifyObjectName session (Schema.statsName sd) : relations (statsTable sd)
+            DefineSchemaOp sd -> [canonicalSchemaName session (Schema.schemaName sd)]
+            DefineDuckMacroOp (Schema.DuckMacroRef _ ref) _ _ _ -> [relation (Resolve.relationFallbackKey session ref)]
+            DropDuckMacroOp ref -> map relation (Resolve.resolveDuckMacroKeys session catalog ref)
+            ChangeRuleOp ref _ _ -> relations ref
+            ReadTableCounterOp ref -> relations ref
+            MayAllocateMySQLLastInsertIdOp ref -> relations ref
+            WriteDataOp dw -> relations (dataWriteTarget dw)
+            PurgeMariaDBHistoryOp ref _ -> relations ref
+            WriteSequenceOp sw -> sequences (Schema.sequenceWriteTarget sw)
+            MayAdvancePgSequenceOp ref -> sequences ref
+            AdvanceMariaSequenceOp ref -> sequences ref
+            ReadMariaSequencePreviousOp ref -> sequences ref
+            AlterTableOp alter -> relations (alterTableTarget alter)
+            AlterTypeOp alter -> resolveTypeKeys session catalog (Schema.alterTypeTarget alter)
+            AlterDomainOp alter -> resolveDomainKeys session catalog (Schema.alterDomainTarget alter)
+            AlterStatisticsOp alter -> Resolve.resolveStatisticsKeys session catalog (Schema.alterStatsTarget alter)
+            AttachPartitionOp link -> linkTargets link
+            DetachPartitionOp link -> linkTargets link
+            AttachInheritOp link -> linkTargets link
+            DetachInheritOp link -> linkTargets link
+            DropCatalogOp op -> concatMap dropped (dropObjects op)
+            RenamePgSequenceOp ref dst -> concatMap (\old -> [old, Resolve.qualifyRenameName old dst]) (sequences ref)
+            RenameOp _ (RenameRelation ref dst placement) -> renamed (resolveRelationKeys session catalog ref) dst placement
+            RenameOp _ (RenamePermanentRelation ref dst placement) -> renamed (resolvePermanentRelationKeys session catalog ref) dst placement
+            RenameOp _ (RenameColumnOp ref _ _ _) -> relations ref
+            RefreshCatalogOp rf -> relations (refreshTarget rf)
+            _ -> []
+
 {- | Collect diagnostics during the same catalog scan that records
 dependencies. Only the facts dump asks the scan to capture these writes.
 -}
@@ -503,6 +602,7 @@ cascadeWrites initialSession units =
 data ScanMode
     = StrictGraph
     | RelaxedGraph
+    | CaptureTargets
     | CaptureCascades
     | CaptureBarriers
     | CaptureLint
@@ -514,10 +614,11 @@ data CapturedDetails = CapturedDetails
     , detailedBarriers :: !(Map StatementId [ScopedBarrier])
     , detailedLint :: !LintDetails
     , detailedWitnesses :: !(Map StatementId (Map StatementId DependencyWitness))
+    , detailedTargets :: !(Map StatementId (Set Name))
     }
 
 emptyDetails :: CapturedDetails
-emptyDetails = CapturedDetails Map.empty Map.empty emptyLintDetails Map.empty
+emptyDetails = CapturedDetails Map.empty Map.empty emptyLintDetails Map.empty Map.empty
 
 buildGraphWithDetails ::
     ScanMode ->
@@ -594,7 +695,8 @@ scanStatement capture priorState details (sid, facts) =
         -- proof invalidation still see opaque changes, and replay can
         -- discover additional (non-relaxable) barriers of its own.
         (suppressed, emitted)
-            | capture == RelaxedGraph = partition relaxableGlobalBarrier effectiveBarriers
+            | capture == RelaxedGraph || capture == CaptureTargets =
+                partition relaxableGlobalBarrier effectiveBarriers
             | otherwise = ([], effectiveBarriers)
         eval1 =
             preserveTransactionBoundaries
@@ -829,6 +931,10 @@ scanStatement capture priorState details (sid, facts) =
                 then collectDroppedObjectRefs (scanSession state3) (scanCatalog state3) facts
                 else []
         !details'
+            | capture == CaptureTargets
+            , let targets = qualifiedTargets (scanSession state3) (scanCatalog state3) (factOps facts)
+            , not (Set.null targets) =
+                details {detailedTargets = Map.insert sid targets (detailedTargets details)}
             | capture == CaptureBarriers || capture == CaptureLint =
                 let withBarriers = case evalBarriers eval3 of
                         barriers@(_ : _) ->

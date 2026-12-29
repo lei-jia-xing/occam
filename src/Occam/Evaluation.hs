@@ -343,7 +343,7 @@ runEvaluationRequestWithKey sink run candidateKey timeoutMicros observe validate
     attempts <- poolAttempts pool
     let validationCallLimit = maybe 2 (min 2 . max 0 . subtract attempts) remainingCalls
     emitTrace runtime (TraceStageStarted "validation")
-    validationPassed <- runValidationPhase env state finalSQL skipValidation validationCallLimit
+    validationStatus <- runValidationPhase env state finalSQL skipValidation validationCallLimit
     cacheStats <- poolCacheStats pool
     cancelled <- poolCancelled pool
     st <- readIORef state
@@ -373,10 +373,17 @@ runEvaluationRequestWithKey sink run candidateKey timeoutMicros observe validate
         auditSkipped = evalAuditSkipped st
         anonymizeCompleted = evalAnonymizeCompleted st
     totalEnd <- ticks
-    let finalStatus =
-            finalEvaluationStatus status validationPassed validationRejected validationObservations
-        finalFailure =
-            finalEvaluationFailure failure validationRejected validationPassed validationObservations
+    let validationPassed = validationStatus == EvaluationCompleted
+        finalStatus = if status == EvaluationCompleted then validationStatus else status
+        finalFailure
+            | Just err <- failure = Just err
+            | validationRejected = Just "Final candidate failed target validation"
+            | validationStatus == EvaluationTimeout =
+                Just "Shared wall-clock budget expired during final validation"
+            | validationStatus == EvaluationExecutionBudget =
+                Just "Oracle execution budget exhausted during final validation"
+            | not validationPassed = Just "Final candidate failed repeated target validation"
+            | otherwise = Nothing
         claim
             | validationPassed, Just exact <- exactClaim = exact
             | validationPassed && auditCompleted && auditResultIsFinal = StatementDeletionOneMinimal
@@ -487,26 +494,3 @@ classifyReductionOutcome outcome = case outcome of
             , True
             )
         | otherwise -> (EvaluationError, Just (T.pack (displayException err)), False)
-
-finalEvaluationStatus :: EvaluationStatus -> Bool -> Bool -> Int -> EvaluationStatus
-finalEvaluationStatus status validationPassed validationRejected validationObservations
-    | status /= EvaluationCompleted = status
-    | not validationPassed && validationRejected = EvaluationValidationFailed
-    | not validationPassed && validationObservations < 2 = EvaluationValidationIncomplete
-    | not validationPassed = EvaluationValidationFailed
-    | otherwise = EvaluationCompleted
-
-finalEvaluationFailure :: Maybe Text -> Bool -> Bool -> Int -> Maybe Text
-finalEvaluationFailure failure validationRejected validationPassed validationObservations =
-    case failure of
-        Just err -> Just err
-        Nothing
-            | validationRejected ->
-                Just "Final candidate failed target validation"
-        Nothing
-            | not validationPassed && validationObservations < 2 ->
-                Just "Repeated final validation did not complete within the shared limits"
-        Nothing
-            | not validationPassed ->
-                Just "Final candidate failed repeated target validation"
-        Nothing -> Nothing

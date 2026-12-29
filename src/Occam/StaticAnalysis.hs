@@ -133,6 +133,7 @@ import Occam.Dependency (
     analyzeStatementsForLintDetailed,
     analyzeStatementsWithBarriers,
     breakingAlterChange,
+    buildRelaxedGraphWithTargets,
     emptyLintDetails,
  )
 import Occam.Facts (StatementUnit (..))
@@ -143,10 +144,11 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Diagnostic (ParseError (..))
 import Occam.Frontend.Parser (parseQualifiedName)
+import Occam.Frontend.Pipeline (sessionInit)
 import Occam.Frontend.Span (ByteSpan (..), locValue, partitionPoint)
 import Occam.Frontend.Splitter (SplitUnit (..), splitSQL)
 import Occam.Parser.Dialect (dialectProfile)
-import Occam.Parser.Types (SQLDialect, defaultServerConfig, dialectName)
+import Occam.Parser.Types (SQLDialect, defaultParseOptions, defaultServerConfig, dialectName)
 import Occam.Proposals (buildRelaxedGraph, relaxableGlobalBarrier)
 import Occam.Reducer.Statement (cutRemovedStatementInts)
 import Occam.Slicer (backwardSliceManyFast, forwardSliceMany)
@@ -313,6 +315,9 @@ instance ToJSON LintSummary where
 data LintReport = LintReport
     { lintDialect :: !SQLDialect
     , lintStatements :: !Int
+    -- ^ Statements selected for reporting.
+    , lintReplayedStatements :: !Int
+    -- ^ All statements in the ordered inputs, including context outside @--only@.
     , lintSummary :: !LintSummary
     , lintFindings :: ![StaticFinding]
     , lintUnmodeledStatements :: ![Int]
@@ -325,6 +330,7 @@ instance ToJSON LintReport where
         object
             ( [ "dialect" .= dialectName lintDialect
               , "statements" .= lintStatements
+              , "replayed_statements" .= lintReplayedStatements
               , "summary" .= lintSummary
               , "findings" .= lintFindings
               , "unmodeled_statements" .= lintUnmodeledStatements
@@ -337,6 +343,13 @@ Accepts the dialect's SQL identifiers and returns all unresolved names on 'Left'
 -}
 selectObjectStatements :: SQLDialect -> [Text] -> DependencyGraph -> Either [Text] IntSet
 selectObjectStatements dialect queries graph =
+    selectTargets dialect queries graph resolved
+    where
+        (_, resolved) = buildRelaxedGraphWithTargets (sessionInit (defaultParseOptions dialect)) graph
+
+selectTargets ::
+    SQLDialect -> [Text] -> DependencyGraph -> Map StatementId (Set.Set Name) -> Either [Text] IntSet
+selectTargets dialect queries graph resolved =
     case unresolved of
         (_ : _) -> Left unresolved
         [] -> Right (IntSet.fromList matched)
@@ -344,18 +357,21 @@ selectObjectStatements dialect queries graph =
         profile = dialectProfile dialect
         rules = identifierRulesFor dialect defaultServerConfig
         stmtTargets =
-            [ (unStatementId sid, concatMap opTargetNames (factOps facts))
+            [ (sid, concatMap opTargetNames (factOps facts))
             | (sid, facts) <- Map.toAscList (graphFacts graph)
             ]
         resolveOne raw = case parseTarget raw of
             Nothing -> Left raw
             Just target ->
                 let hits =
-                        [ sid
+                        [ unStatementId sid
                         | (sid, names) <- stmtTargets
                         , any (matchObjectName target) names
+                            || (qualified target && any (matchObjectName target) (Map.findWithDefault Set.empty sid resolved))
                         ]
                  in if null hits then Left raw else Right hits
+        qualified (Name (_ : _ : _)) = True
+        qualified _ = False
         parseTarget =
             either (const Nothing) (nameFromASTWith rules IdentRelation . locValue)
                 . parseQualifiedName profile
@@ -539,7 +555,9 @@ staticSliceMultiSQL dialect initialSession files direction lineRefs objects = do
         ReplayLayout {rlGlobalUnits = globalUnits, rlFileEntries = fileEntries} = buildReplayLayout files
         globalStmts = map unitStatement globalUnits
         (graph, barriers) = analyzeStatementsWithBarriers initialSession globalUnits
-        relaxedGraph = buildRelaxedGraph initialSession globalStmts graph
+        (relaxedGraph, resolved)
+            | null objects = (buildRelaxedGraph initialSession globalStmts graph, Map.empty)
+            | otherwise = buildRelaxedGraphWithTargets initialSession graph
 
         resolveLineRoots = fmap IntSet.unions (traverse resolveOneLine lineRefs)
 
@@ -577,7 +595,7 @@ staticSliceMultiSQL dialect initialSession files direction lineRefs objects = do
 
         resolveObjectRoots
             | null objects = Right IntSet.empty
-            | otherwise = case selectObjectStatements dialect objects relaxedGraph of
+            | otherwise = case selectTargets dialect objects relaxedGraph resolved of
                 Right found -> Right found
                 Left missing ->
                     Left
@@ -713,6 +731,7 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
     LintReport
         { lintDialect = dialect
         , lintStatements = length units
+        , lintReplayedStatements = length units
         , lintSummary = summarizeFindings findings
         , lintFindings = findings
         , lintUnmodeledStatements =
@@ -763,6 +782,7 @@ analyzeStaticRisksMulti dialect initialSession files =
     LintReport
         { lintDialect = dialect
         , lintStatements = length targetOrigins
+        , lintReplayedStatements = IntMap.size origins
         , lintSummary = summarizeFindings findings
         , lintFindings = findings
         , lintUnmodeledStatements = map locStatement unmodeledLocs
@@ -1163,7 +1183,14 @@ renderLintText LintReport {..} =
             SeverityError -> "error"
             SeverityWarning -> "warning"
             SeverityInfo -> "info"
-        statementCount = T.pack (show lintStatements) <> if lintStatements == 1 then " statement" else " statements"
+        statementCount
+            | lintStatements /= lintReplayedStatements =
+                T.pack (show lintStatements)
+                    <> " reported / "
+                    <> T.pack (show lintReplayedStatements)
+                    <> " replayed"
+            | otherwise =
+                T.pack (show lintStatements) <> if lintStatements == 1 then " statement" else " statements"
         LintSummary {..} = lintSummary
         summaryLine =
             statementCount
@@ -1199,6 +1226,7 @@ renderLintSarif rawArtifactUri LintReport {..} =
                         .= object
                             ( [ "dialect" .= dialectName lintDialect
                               , "statements" .= lintStatements
+                              , "replayed_statements" .= lintReplayedStatements
                               , "unmodeled_statements" .= lintUnmodeledStatements
                               ]
                                 ++ ["unmodeled_locations" .= lintUnmodeledLocations | not (null lintUnmodeledLocations)]

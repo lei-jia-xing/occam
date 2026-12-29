@@ -83,6 +83,7 @@ data NonTTYState = NonTTYState
 data FinishNoteKind
     = NoteBarrier
     | NoteHint
+    | NoteWarning
     deriving (Eq, Show)
 
 -- | Concise actionable diagnostic line appended to the terminal summary.
@@ -189,6 +190,9 @@ targetDescription UIConfig {uiTargetFile}
     | uiTargetFile == "-" = "<stdin>"
     | otherwise = uiTargetFile
 
+formatStatements :: Int -> String
+formatStatements n = formatInt n ++ if n == 1 then " stmt" else " stmts"
+
 printReductionHeader :: Bool -> UIConfig -> IO ()
 printReductionHeader useColor config@UIConfig {..} = do
     hPutStrLn
@@ -196,8 +200,8 @@ printReductionHeader useColor config@UIConfig {..} = do
         ( renderAction useColor Cyan "Reducing"
             ++ targetDescription config
             ++ " ("
-            ++ formatInt uiInitialStmts
-            ++ " stmts · "
+            ++ formatStatements uiInitialStmts
+            ++ " · "
             ++ formatSize uiInitialBytes
             ++ " · "
             ++ T.unpack uiDialect
@@ -249,8 +253,8 @@ ttyProgressStyle useColor =
                     ( "  "
                         ++ formatInt stmts
                         ++ "/"
-                        ++ formatInt initS
-                        ++ " stmts ("
+                        ++ formatStatements initS
+                        ++ " ("
                         ++ formatSize bytes
                         ++ ")"
                         ++ metaColor
@@ -346,8 +350,8 @@ newNonTTYUI config@UIConfig {..} = do
                         ( renderAction False Cyan (stageVerb phase)
                             ++ formatInt newStmts
                             ++ "/"
-                            ++ formatInt uiInitialStmts
-                            ++ " stmts ("
+                            ++ formatStatements uiInitialStmts
+                            ++ " ("
                             ++ formatSize newBytes
                             ++ ")"
                         )
@@ -368,9 +372,8 @@ resultSize stats =
         pct = formatRatio stats.reduction_ratio
         statements
             | stats.initial_statements /= stats.reduced_statements =
-                formatInt stats.initial_statements ++ " → " ++ formatInt stats.reduced_statements ++ " stmts"
-            | stats.reduced_statements == 1 = "1 stmt"
-            | otherwise = formatInt stats.reduced_statements ++ " stmts"
+                formatInt stats.initial_statements ++ " → " ++ formatStatements stats.reduced_statements
+            | otherwise = formatStatements stats.reduced_statements
         bytes
             | saved == 0 = after
             | saved < 0 =
@@ -446,4 +449,5 @@ printSummary useColor FinishSummary {..} = do
     forM_ finishNotes \FinishNote {..} -> case noteKind of
         NoteBarrier -> line Yellow "Barrier" (T.unpack noteText)
         NoteHint -> line Cyan "Hint" (T.unpack noteText)
+        NoteWarning -> line Yellow "Warning" (T.unpack noteText)
     hFlush stderr

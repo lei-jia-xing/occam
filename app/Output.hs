@@ -21,6 +21,7 @@ module Output (
     writeReductionOutputs,
 ) where
 
+import Control.Exception (bracket)
 import Control.Monad (filterM, forM_, unless, when)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString qualified as BS
@@ -38,14 +39,14 @@ import Data.IntSet qualified as IntSet
 import Data.List (find, sortOn)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, diffUTCTime)
-import Occam.AtomicFile (writeAtomicBytes, writeAtomicBytesWithPermissionsOf, writeAtomicLazyBytes)
+import Occam.AtomicFile (writeAtomicBytes, writeAtomicBytesWithPermissionsOf, writeAtomicWith)
 import Occam.Core (
     BarrierScope (..),
     NameRef (..),
@@ -124,7 +125,17 @@ import Options (
 import System.Directory (canonicalizePath, doesDirectoryExist, doesFileExist, listDirectory)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
 import System.FilePath (takeExtension, (</>))
-import System.IO (IOMode (AppendMode), hFlush, hPutStrLn, stderr, stdout, withBinaryFile)
+import System.IO (
+    Handle,
+    IOMode (AppendMode),
+    hClose,
+    hFlush,
+    hPutStrLn,
+    openBinaryFile,
+    stderr,
+    stdout,
+ )
+import System.IO.Error (catchIOError, ioeGetErrorString)
 
 -- | Terminate immediately with exit status @2@ for CLI usage\/validation failures.
 exitCliError :: IO a
@@ -134,11 +145,20 @@ exitCliError = exitWith (ExitFailure 2)
 exitTimeout :: IO a
 exitTimeout = exitWith (ExitFailure 124)
 
-writeAtomicLazy :: FilePath -> BSL.ByteString -> IO ()
-writeAtomicLazy "-" content = do
-    BSL.putStr content
-    hFlush stdout
-writeAtomicLazy path content = writeAtomicLazyBytes path content
+-- Report the requested destination even when the failing operation used a temporary file.
+writing :: Logger -> FilePath -> IO a -> IO a
+writing logger path action =
+    action `catchIOError` \err -> do
+        isDir <- doesDirectoryExist path
+        let target = if path == "-" then "stdout" else "'" <> displayText (T.pack path) <> "'"
+            reason = if isDir then "is a directory" else T.pack (ioeGetErrorString err)
+        reportCliError logger "cli" ("cannot write " <> target <> ": " <> reason)
+        exitFailure
+
+writeDestination :: Logger -> FilePath -> (Handle -> IO ()) -> IO ()
+writeDestination logger path write =
+    writing logger path $
+        if path == "-" then write stdout >> hFlush stdout else writeAtomicWith path write
 
 rejectPathCollision :: Logger -> Maybe FilePath -> Maybe FilePath -> T.Text -> IO ()
 rejectPathCollision logger left right message =
@@ -216,55 +236,44 @@ resolveSeparateOutput logger input file = do
     rejectPathCollision logger input path "--out path must differ from the input path"
     pure path
 
-withTraceOutput :: OutputPlan -> (TraceSink -> IO a) -> IO a
-withTraceOutput OutputPlan {planTrace = Nothing} action = action nullTraceSink
-withTraceOutput OutputPlan {planTrace = Just path} action = do
+withTraceOutput :: Logger -> OutputPlan -> (TraceSink -> IO a) -> IO a
+withTraceOutput _ OutputPlan {planTrace = Nothing} action = action nullTraceSink
+withTraceOutput logger OutputPlan {planTrace = Just path} action = do
     -- Replace an existing destination before streaming, so an alias cannot
     -- truncate the underlying input file.
-    writeAtomicBytes path BS.empty
-    withBinaryFile path AppendMode $ \handle ->
-        action (TraceSink (\record -> BSL.hPut handle (encodeTraceLine record) >> hFlush handle))
+    writing logger path (writeAtomicBytes path BS.empty)
+    bracket (writing logger path (openBinaryFile path AppendMode)) (writing logger path . hClose) \handle ->
+        action
+            ( TraceSink
+                (\record -> writing logger path (BSL.hPut handle (encodeTraceLine record) >> hFlush handle))
+            )
 
-{- | Commit file output before stats, but flush stdout SQL only after stats.
-Failed validation can still produce statistics without advertising a SQL path.
--}
+-- | Finish statistics before replacing SQL. Defer any refusal notice until after the summary.
 writeReductionOutputs ::
-    Logger -> OutputPlan -> BS.ByteString -> BS.ByteString -> Stats -> IO (Maybe FilePath)
+    Logger -> OutputPlan -> BS.ByteString -> BS.ByteString -> Stats -> IO (Either T.Text FilePath)
 writeReductionOutputs logger OutputPlan {planSQL, planStats} initialSQL reducedSQL stats = do
     let evaluation = stats.evaluation_metrics
         canWriteOutput =
             evaluation.validationPassed
                 || evaluation.runStatus `elem` [EvaluationTimeout, EvaluationExecutionBudget]
-        writeStats = forM_ planStats \path -> unless (null path) $ writeAtomicLazy path (encode stats)
+    forM_ planStats \path -> writeDestination logger path (\handle -> BSL.hPut handle (encode stats))
     case (canWriteOutput, planSQL) of
-        (False, _) -> do
-            reportCliError
-                logger
-                "cli"
-                "refusing to write output because final candidate failed target validation"
-            writeStats
-            pure Nothing
-        (True, ToStdout) -> do
-            writeStats
-            BS.putStr reducedSQL
-            hFlush stdout
-            pure (Just "-")
-        (True, ToFile path) -> do
-            writeAtomicBytes path reducedSQL
-            writeStats
-            pure (Just path)
-        (True, ReplaceInput _ _) | not evaluation.validationPassed -> do
-            reportCliError
-                logger
-                "cli"
-                "input and backup unchanged: final validation incomplete; use --out FILE on a new run to retain a checkpoint"
-            writeStats
-            pure Nothing
+        (False, _) -> pure (Left (fromMaybe "final validation failed" evaluation.failure))
+        (True, ToStdout) -> writeSQL "-"
+        (True, ToFile path) -> writeSQL path
+        (True, ReplaceInput _ _)
+            | not evaluation.validationPassed ->
+                pure (Left "input and backup unchanged: use --out FILE on a new run to retain a checkpoint")
         (True, ReplaceInput input backup) -> do
-            writeAtomicBytesWithPermissionsOf input backup initialSQL
-            writeAtomicBytesWithPermissionsOf input input reducedSQL
-            writeStats
-            pure (Just input)
+            when (initialSQL /= reducedSQL) do
+                let save path = writing logger path . writeAtomicBytesWithPermissionsOf input path
+                save backup initialSQL
+                save input reducedSQL
+            pure (Right input)
+    where
+        writeSQL path = do
+            writeDestination logger path (`BS.hPut` reducedSQL)
+            pure (Right path)
 
 -- | Read the initial SQL input from stdin (@-@) or a file, exiting with a CLI error if missing.
 readInputBytes :: Logger -> FilePath -> IO BS.ByteString
@@ -391,73 +400,75 @@ dumpStatementFacts logger dialect fkOn inputFile = do
 {- | Explain a witness in the conservative graph for this supplied SQL snapshot.
 No candidate is generated or executed.
 -}
-explainSliceRetention :: Logger -> SQLDialect -> FilePath -> SliceRequest -> IO ()
-explainSliceRetention logger dialect inputFile (SliceRequest root target) = do
+explainSliceRetention :: Logger -> SQLDialect -> FilePath -> SliceRequest -> Maybe FilePath -> IO ()
+explainSliceRetention logger dialect inputFile (SliceRequest root target) outPath = do
     (statements, graph, barriers, parsed) <- readDependencySnapshot logger dialect inputFile
     requireStatement logger "root" root statements
     requireStatement logger "statement" target statements
-    case shortestDependencyPath (graphFastEdges graph) root target of
-        Nothing ->
-            putStrLn
-                ( "Statement #"
-                    ++ show target
-                    ++ " is outside the static backward slice of root #"
-                    ++ show root
-                    ++ "."
-                )
-        Just path -> do
-            if root == target
-                then putStrLn ("Statement #" ++ show root ++ " is the selected root.")
-                else
-                    putStrLn
-                        ( "Statement #"
-                            ++ show target
-                            ++ " is retained in the static backward slice of root #"
-                            ++ show root
-                            ++ "."
-                        )
-            putStrLn "Graph path (dependent -> prerequisite; UTF-8 byte ranges):"
-            forM_ (zip ("  " : repeat "  -> ") path) \(prefix, sid) ->
-                forM_ (IntMap.lookup sid statements) \stmt -> do
-                    putStrLn (prefix ++ T.unpack (statementLabel stmt <> " " <> statementPreview stmt))
-            let links = zip path (drop 1 path)
-            unless (null links) do
-                let requests =
-                        Map.fromListWith
-                            Set.union
-                            [(StatementId from, Set.singleton (StatementId to)) | (from, to) <- links]
-                    (_, witnesses) = analyzeStatementsWithWitnesses (parsedInitialSession parsed) (parsedUnits parsed) requests
-                putStrLn "Dependency witnesses (one modeled contribution per edge, when available):"
-                forM_ links \(from, to) -> do
-                    let reason = Map.lookup (StatementId from) witnesses >>= Map.lookup (StatementId to)
-                    putStrLn
-                        ( "  #"
-                            ++ show from
-                            ++ " -> #"
-                            ++ show to
-                            ++ ": "
-                            ++ T.unpack (snd (describeDependencyWitness reason))
-                        )
-            let observed =
-                    [ (sid, barrier)
-                    | sid <- path
-                    , barrier <- Map.findWithDefault [] (StatementId sid) barriers
-                    ]
-            unless (null observed) do
-                putStrLn "Barrier actions observed on path statements (not edge attributions):"
-                forM_ observed \(sid, barrier) ->
-                    putStrLn
-                        ( "  #"
-                            ++ show sid
-                            ++ ": "
-                            ++ show (barrierReason barrier)
-                            ++ " ("
-                            ++ T.unpack (scopeLabel (barrierScope barrier))
-                            ++ ")"
-                        )
-    putStrLn
-        "This is the conservative input graph under static session defaults, not a reduction trace."
-    putStrLn "No oracle was run. This does not decide whether deletion would be accepted."
+    writeReport logger [inputFile] outPath \handle -> do
+        let line = writeLine handle . T.pack
+        case shortestDependencyPath (graphFastEdges graph) root target of
+            Nothing ->
+                line
+                    ( "Statement #"
+                        ++ show target
+                        ++ " is outside the static backward slice of root #"
+                        ++ show root
+                        ++ "."
+                    )
+            Just path -> do
+                if root == target
+                    then line ("Statement #" ++ show root ++ " is the selected root.")
+                    else
+                        line
+                            ( "Statement #"
+                                ++ show target
+                                ++ " is retained in the static backward slice of root #"
+                                ++ show root
+                                ++ "."
+                            )
+                line "Graph path (dependent -> prerequisite; UTF-8 byte ranges):"
+                forM_ (zip ("  " : repeat "  -> ") path) \(prefix, sid) ->
+                    forM_ (IntMap.lookup sid statements) \stmt -> do
+                        line (prefix ++ T.unpack (statementLabel stmt <> " " <> statementPreview stmt))
+                let links = zip path (drop 1 path)
+                unless (null links) do
+                    let requests =
+                            Map.fromListWith
+                                Set.union
+                                [(StatementId from, Set.singleton (StatementId to)) | (from, to) <- links]
+                        (_, witnesses) = analyzeStatementsWithWitnesses (parsedInitialSession parsed) (parsedUnits parsed) requests
+                    line "Dependency witnesses (one modeled contribution per edge, when available):"
+                    forM_ links \(from, to) -> do
+                        let reason = Map.lookup (StatementId from) witnesses >>= Map.lookup (StatementId to)
+                        line
+                            ( "  #"
+                                ++ show from
+                                ++ " -> #"
+                                ++ show to
+                                ++ ": "
+                                ++ T.unpack (snd (describeDependencyWitness reason))
+                            )
+                let observed =
+                        [ (sid, barrier)
+                        | sid <- path
+                        , barrier <- Map.findWithDefault [] (StatementId sid) barriers
+                        ]
+                unless (null observed) do
+                    line "Barrier actions observed on path statements (not edge attributions):"
+                    forM_ observed \(sid, barrier) ->
+                        line
+                            ( "  #"
+                                ++ show sid
+                                ++ ": "
+                                ++ show (barrierReason barrier)
+                                ++ " ("
+                                ++ T.unpack (scopeLabel (barrierScope barrier))
+                                ++ ")"
+                            )
+        line
+            "This is the conservative input graph under static session defaults, not a reduction trace."
+        line "No oracle was run. This does not decide whether deletion would be accepted."
 
 {- | Print the conservative input graph, or the real induced backward slice.
 Graphviz is not invoked by Occam. Unless @fullEdges@ holds, the emitted
@@ -465,8 +476,9 @@ edges are the transitive reduction of the visible graph: reachability (and
 therefore every backward slice) is preserved, while edges already implied
 by a longer dependency path are omitted so the drawing stays readable.
 -}
-dumpDependencyGraph :: Logger -> SQLDialect -> FilePath -> Maybe Int -> Bool -> IO ()
-dumpDependencyGraph logger dialect inputFile root fullEdges = do
+dumpDependencyGraph ::
+    Logger -> SQLDialect -> FilePath -> Maybe Int -> Bool -> Maybe FilePath -> IO ()
+dumpDependencyGraph logger dialect inputFile root fullEdges outPath = do
     (statements, graph, barriers, _) <- readDependencySnapshot logger dialect inputFile
     forM_ root \sid -> requireStatement logger "root" sid statements
     let visible =
@@ -480,28 +492,29 @@ dumpDependencyGraph logger dialect inputFile root fullEdges = do
             if fullEdges then visibleEdges else reduceStatementDependencies visibleEdges
         -- Numeric statement IDs never contain any input text.
         nodeId sid = "s" <> T.pack (show sid)
-        line row = BS.putStr (TE.encodeUtf8 (row <> "\n"))
-    line "digraph occam_dependencies {"
-    line "  graph [rankdir=LR, charset=\"UTF-8\", nodesep=0.35, ranksep=0.75];"
-    line "  node [shape=box, fontsize=10];"
-    forM_ (IntMap.toAscList (IntMap.restrictKeys statements visible)) \(sid, stmt) -> do
-        let observed = Map.findWithDefault [] (StatementId sid) barriers
-            barrierLines =
-                [ "Barrier: "
-                    <> T.pack (show (barrierReason barrier))
-                    <> " ("
-                    <> scopeLabel (barrierScope barrier)
-                    <> ")"
-                | barrier <- observed
-                ]
-            label = dotLabel (statementLabel stmt : dotPreviewLines stmt ++ barrierLines)
-            barrierAttrs = if null observed then "" else ", style=filled, fillcolor=\"#fff3cd\""
-            rootAttrs = if root == Just sid then ", peripheries=2" else ""
-        line ("  " <> nodeId sid <> " [label=" <> label <> barrierAttrs <> rootAttrs <> "];")
-    forM_ (IntMap.toAscList drawnEdges) \(sid, dependencies) ->
-        forM_ (IntSet.toAscList dependencies) \dep ->
-            line ("  " <> nodeId sid <> " -> " <> nodeId dep <> ";")
-    line "}"
+    writeReport logger [inputFile] outPath \handle -> do
+        let line = writeLine handle
+        line "digraph occam_dependencies {"
+        line "  graph [rankdir=LR, charset=\"UTF-8\", nodesep=0.35, ranksep=0.75];"
+        line "  node [shape=box, fontsize=10];"
+        forM_ (IntMap.toAscList (IntMap.restrictKeys statements visible)) \(sid, stmt) -> do
+            let observed = Map.findWithDefault [] (StatementId sid) barriers
+                barrierLines =
+                    [ "Barrier: "
+                        <> T.pack (show (barrierReason barrier))
+                        <> " ("
+                        <> scopeLabel (barrierScope barrier)
+                        <> ")"
+                    | barrier <- observed
+                    ]
+                label = dotLabel (statementLabel stmt : dotPreviewLines stmt ++ barrierLines)
+                barrierAttrs = if null observed then "" else ", style=filled, fillcolor=\"#fff3cd\""
+                rootAttrs = if root == Just sid then ", peripheries=2" else ""
+            line ("  " <> nodeId sid <> " [label=" <> label <> barrierAttrs <> rootAttrs <> "];")
+        forM_ (IntMap.toAscList drawnEdges) \(sid, dependencies) ->
+            forM_ (IntSet.toAscList dependencies) \dep ->
+                line ("  " <> nodeId sid <> " -> " <> nodeId dep <> ";")
+        line "}"
 
 {- | Emit an exact-byte backward or forward SQL slice derived from the static
 dependency graph with global barriers relaxed so dump boilerplate does not glue
@@ -672,15 +685,22 @@ readMigrationFiles logger dialect inputFiles = case NE.nonEmpty inputFiles of
     where
         migration path sql parsed = MigrationFile (T.pack path) sql (parsedUnits parsed) True
 
+writeLine :: Handle -> T.Text -> IO ()
+writeLine handle row = BS.hPut handle (TE.encodeUtf8 (row <> "\n"))
+
 writeBytesDestination :: Logger -> [FilePath] -> Maybe FilePath -> BS.ByteString -> IO ()
-writeBytesDestination _ _ Nothing content = BS.putStr content
-writeBytesDestination _ _ (Just "-") content = BS.putStr content
-writeBytesDestination logger inputFiles (Just path) content = do
-    forM_ inputFiles \inputFile -> do
-        input <- canonicalInputPath inputFile
-        _ <- resolveSeparateOutput logger input path
-        pure ()
-    writeAtomicBytes path content
+writeBytesDestination logger inputFiles outPath content =
+    writeReport logger inputFiles outPath (`BS.hPut` content)
+
+writeReport :: Logger -> [FilePath] -> Maybe FilePath -> (Handle -> IO ()) -> IO ()
+writeReport logger inputFiles destination write = do
+    let path = fromMaybe "-" destination
+    when (path /= "-") do
+        output <- canonicalFile path
+        forM_ inputFiles \inputFile -> do
+            input <- canonicalInputPath inputFile
+            rejectPathCollision logger input output "--out path must differ from the input path"
+    writeDestination logger path write
 
 readParsedSnapshot ::
     Logger ->

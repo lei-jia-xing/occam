@@ -45,6 +45,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Data.Time.Clock (NominalDiffTime)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Numeric (showHex)
@@ -278,6 +279,9 @@ quoteStderr text = "\"" <> T.concatMap escape text <> "\""
     where
         escape '"' = "\\\""
         escape '\\' = "\\\\"
+        escape '\n' = "\\n"
+        escape '\r' = "\\r"
+        escape '\t' = "\\t"
         escape c
             | isPrint c = T.singleton c
             | otherwise = "\\u{" <> T.pack (showHex (ord c) "") <> "}"
@@ -407,7 +411,9 @@ prepareOracleWithContext cfg context sql
             OracleFinished ExitSuccess -> Right details
             OracleFinished _ ->
                 Left ("Initial input does not satisfy the oracle predicate. " <> describe "Oracle command failed")
-            OracleTimedOut -> Left (describe "Initial oracle timed out")
+            OracleTimedOut ->
+                let limit = fromIntegral (oracleTimeoutMicros cfg) / 1000000 :: NominalDiffTime
+                 in Left (describe "Initial oracle timed out" <> " (limit " <> T.pack (show limit) <> ")")
             OracleResetFailed -> Left (describe "Reset command failed")
             OracleIOFailed err -> Left ("Could not execute initial oracle: " <> err)
 

@@ -38,7 +38,9 @@ occam case.sql -d postgresql --oracle './interesting.sh' \
 ```
 
 Your command receives candidate SQL on stdin. Exit zero means “keep this
-candidate”; a nonzero command exit rejects it. If the initial check fails,
+candidate.” A nonzero command exit rejects it. Occam rejects empty or
+whitespace-only `--oracle` and `--reset` commands with exit code 2, including
+commands supplied through `--config`. If the initial check fails,
 Occam reports the exit status and a bounded stderr excerpt (up to 4096 bytes).
 Add `--reset './reset-db.sh'`
 if each attempt needs fresh database state. Occam does not detect a crash
@@ -48,9 +50,14 @@ before using multiple jobs, or the [crash harness](harness/README.md) for
 ready-made predicates and resets.
 
 Both modes take a file or `-` for stdin. Reduced SQL goes to stdout unless
-you set `--out PATH`. With `--in-place`, Occam replaces the input and keeps a
-`.bak` copy; both files retain the original permissions. If the budget runs out before fresh validation succeeds, the input and backup
-are left unchanged. Use `--out PATH` instead to retain a provisional checkpoint.
+you set `--out PATH`. With `--in-place`, Occam replaces the input only when
+the validated SQL has changed. It saves the previous input in `.bak` and
+preserves the original permissions on both files. A run that makes no
+changes leaves any existing backup alone. When requested, Occam writes
+`--stats` before replacing SQL, so a statistics write failure leaves the
+input, backup and SQL destination untouched.
+If the budget runs out before fresh validation succeeds, the input and backup
+are left unchanged. Use `--out PATH` to retain a provisional checkpoint.
 On exit 124, check stderr for the output destination and validation status. A validated checkpoint still means the
 search stopped early. The final oracle attempt count includes the initial
 check and fresh validation, matching `oracle_attempts` in `--stats`.
@@ -62,7 +69,7 @@ fixed oracle-attempt budget can run out earlier.
 
 ```bash
 occam case.sql -d sqlite --explain-slice 7:5
-occam case.sql -d sqlite --dump-deps reduced > deps.dot
+occam case.sql -d sqlite --dump-deps reduced -o deps.dot
 dot -Tsvg deps.dot -o deps.svg
 ```
 
@@ -73,7 +80,8 @@ Use `reduced` for the transitive reduction of the dependency graph
 (reachability preserved, implied edges omitted) so Graphviz drawings stay
 readable; use `--dump-deps full` for every graph edge. Graphviz is an
 optional external renderer. Statement IDs are one-based in the supplied
-script; both commands accept stdin.
+script. Both commands accept stdin and write to stdout by default.
+Use `-o PATH` to save either report to a file.
 
 Arrows run from dependent to prerequisite. `--explain-slice` can show one
 modeled contribution per path edge, e.g. a relation read or write, name
@@ -98,7 +106,10 @@ MariaDB, and potentially destructive DDL. Directory arguments expand `*.sql`
 files in natural order so catalog and transaction state carry across
 migrations. Canonical duplicate paths replay once under the first supplied
 path; explicitly supplied aliases also select that migration.
-`--only FILE` scopes reported findings while still replaying the full sequence. Lint reports dependents visible
+`--only FILE` scopes reported findings while still replaying the full sequence.
+When the counts differ, the text summary shows both (for example,
+`1 reported / 3 replayed`). JSON and SARIF keep the selected count in
+`statements` and the total in `replayed_statements`. Lint reports dependents visible
 from the supplied script; it does not inspect a live catalog, execute SQL,
 or certify that a migration is safe. Parse errors produce a nonzero exit
 status after writing the report; warnings alone do not fail the command
@@ -141,6 +152,11 @@ where needed. Select a read-only statement by its one-based line with
 that operate on the named object, not its readers. Use the dialect's SQL
 identifier quoting and pass the name as one shell argument, for example
 `--object '[Team.Events]'` for a single SQLite name containing a dot.
+A bare selector such as `--object orders` matches across schemas. A qualified
+selector such as `--object public.orders` also matches unqualified operations
+that resolve to that table during replay. Occam models PostgreSQL's default
+`public` schema, SQLite and DuckDB's `main` schema, and supported changes
+to the active namespace.
 Neither operation runs an oracle.
 
 ## Choose search, limits, and output
@@ -152,7 +168,7 @@ Neither operation runs an oracle.
 | Use only statement search or only its singleton audit | `--strategy ddmin-only` or `--strategy audit-only` |
 | Look for a global byte minimum in a defined search domain | `--strategy exact`; see [what exact proves](docs/ARCHITECTURE.md#exact-search-and-its-claims) |
 | Choose what can change | `--scope statements` (default) deletes statements; `--scope syntax` also simplifies them; `--scope syntax+columns` also removes linked columns and values |
-| Anonymize identifiers & literals for bug reports | `--anonymize` (best-effort, oracle-verified renaming after reduction; values may remain, so review before sharing) |
+| Anonymize identifiers & literals for bug reports | `--anonymize` tries oracle-verified renaming after reduction. Comments stay intact and values may remain. Review the output before sharing. |
 | Change the statement search order | `--statement-order ranked` also tries subset candidates; `full` defaults to `bisect` |
 | Bound work and record what happened | `--timeout` per check (default 10 s), `--budget` total wall time, `--max-oracle-executions` physical calls, `--stats FILE` JSON |
 | Use a checked-in configuration | `--config FILE` (JSON; e.g. `config/generated/profiles/`); CLI overrides it; use `"scope": "syntax+columns"` for syntax and column reduction |

@@ -54,7 +54,7 @@ import Data.Aeson.Key qualified as AesonKey
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types (Parser)
 import Data.ByteString (ByteString)
-import Data.Char (isDigit, toLower)
+import Data.Char (isDigit, isSpace, toLower)
 import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -568,6 +568,12 @@ data ValidatedOptions = ValidatedOptions
 validateCliOptions :: RawOptions -> Either ConfigError ValidatedOptions
 validateCliOptions opts@RawOptions {..} = do
     dialect <- maybe (Left ConfigMissingDialect) Right rawDialect
+    forM_ [("--oracle", rawOracleCmd), ("--reset", rawResetCmd)] \(flag, command) ->
+        when (maybe False (all isSpace) command) $
+            Left (ConfigOther (flag <> " requires a non-blank command"))
+    forM_ [("--out", rawOut), ("--stats", rawStatsFile)] \(flag, path) ->
+        when (path == Just "") $
+            Left (ConfigOther (flag <> " requires a file path or '-' for stdout"))
     when (rawWarningsAsErrors && isNothing rawLintFormat) $
         Left (ConfigMutuallyExclusive "--warnings-as-errors requires --lint")
     report <- dependencyReport opts
@@ -581,39 +587,21 @@ validateCliOptions opts@RawOptions {..} = do
         color = getSpecified rawColor
 
     -- 1. Mutually exclusive flags
-    let forbidAll mode =
-            when
-                ( resultOracle
-                    || inPlace
-                    || rawDumpFacts
-                    || rawDumpFactsFkOn
-                    || any isJust [rawOracleCmd, rawResetCmd, rawOut, rawStatsFile, rawTraceFile]
-                )
-                $ Left
-                    ( ConfigMutuallyExclusive
-                        (reportFlag mode <> " cannot be combined with oracle, output, or fact-dump options")
-                    )
-        forbidNonStatic mode =
-            when
-                ( resultOracle
-                    || inPlace
-                    || rawDumpFacts
-                    || rawDumpFactsFkOn
-                    || any isJust [rawOracleCmd, rawResetCmd, rawStatsFile, rawTraceFile]
-                )
-                $ Left
-                    ( ConfigMutuallyExclusive
-                        (reportFlag mode <> " cannot be combined with oracle, in-place, stats, trace, or fact-dump options")
-                    )
-    forM_ report \mode -> do
-        when rawAnonymize $
-            Left (ConfigMutuallyExclusive (reportFlag mode <> " cannot be combined with --anonymize"))
-        case mode of
-            ExplainSlice _ -> forbidAll mode
-            DumpDependencies _ _ -> forbidAll mode
-            StaticSlice {} -> forbidNonStatic mode
-            LintSQL {} -> forbidNonStatic mode
-            ImpactSQL {} -> forbidNonStatic mode
+    forM_ report \mode ->
+        forM_
+            [ ("--anonymize", rawAnonymize)
+            , ("--oracle", isJust rawOracleCmd)
+            , ("--result-oracle", resultOracle)
+            , ("--reset", isJust rawResetCmd)
+            , ("--in-place", inPlace)
+            , ("--stats", isJust rawStatsFile)
+            , ("--trace-out", isJust rawTraceFile)
+            , ("--dump-facts", rawDumpFacts)
+            , ("--dump-facts-fk-on", rawDumpFactsFkOn)
+            ]
+            \(flag, active) ->
+                when active $
+                    Left (ConfigMutuallyExclusive (reportFlag mode <> " cannot be combined with " <> flag))
     when (rawDumpFacts && rawAnonymize) $
         Left (ConfigMutuallyExclusive "--anonymize requires a reduction run")
     when (rawDumpFacts && isJust rawTraceFile) $

@@ -11,11 +11,14 @@ module Occam.Dependency.Define (
     installPgDefault,
     installInFreeSqliteSlot,
     processDefineTable,
+    definedTableKey,
     processDefineView,
     processDefineIndex,
+    definedIndexKeys,
     triggerBodyDeps,
     sequenceWriteDeps,
     processDefineTrigger,
+    scopeTrigger,
     processDefineSequence,
     processDefineType,
     processDefineDomain,
@@ -1542,6 +1545,13 @@ resolveIndexInputs catalog keys def
         def
     | otherwise = def {indexShape = OpaqueIndex}
 
+definedIndexKeys :: SessionState -> Catalog -> [RelationKey] -> IndexDef -> [IndexKey]
+definedIndexKeys session catalog tableKeys definition =
+    case (indexRef definition, indexSchemaPlacement definition, tableKeys) of
+        (NamedIndex (Name [part]), IndexTableSchema, [tableKey]) ->
+            [tableSchemaIndexKey session tableKey part]
+        _ -> resolveIndexKeys session catalog (indexRef definition)
+
 -- | Install an index and associate it with its resolved table.
 processDefineIndex :: ScanState -> StatementId -> IndexDef -> State Eval ()
 processDefineIndex scan sid raw = do
@@ -1551,10 +1561,7 @@ processDefineIndex scan sid raw = do
         tableKeys = resolveRelationKeys session catalog (indexTable raw)
         definition = resolveIndexInputs catalog tableKeys raw
         inputs = if indexShape definition == OpaqueIndex then [] else indexColumns definition
-        indexKeys = case (indexRef definition, indexSchemaPlacement definition, tableKeys) of
-            (NamedIndex (Name [part]), IndexTableSchema, [tableKey]) ->
-                [tableSchemaIndexKey session tableKey part]
-            _ -> resolveIndexKeys session catalog (indexRef definition)
+        indexKeys = definedIndexKeys session catalog tableKeys definition
         tableDeps =
             Set.unions
                 [ relationReadDeps session catalog tableKey ReadData inputs False

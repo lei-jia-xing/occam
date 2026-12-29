@@ -5,6 +5,7 @@ module Occam.AtomicFile (
     writeAtomicBytes,
     writeAtomicBytesWithPermissionsOf,
     writeAtomicLazyBytes,
+    writeAtomicWith,
     isSpecialDevice,
 ) where
 
@@ -15,7 +16,14 @@ import Data.ByteString.Lazy qualified as BSL
 import Data.Char (toLower)
 import System.Directory (createDirectoryIfMissing, removeFile, renameFile)
 import System.FilePath (takeDirectory, takeFileName)
-import System.IO (Handle, hClose, openBinaryTempFile, openBinaryTempFileWithDefaultPermissions)
+import System.IO (
+    Handle,
+    IOMode (WriteMode),
+    hClose,
+    openBinaryTempFile,
+    openBinaryTempFileWithDefaultPermissions,
+    withBinaryFile,
+ )
 #ifdef mingw32_HOST_OS
 import System.Directory (copyPermissions)
 #else
@@ -31,9 +39,7 @@ isSpecialDevice path =
 
 -- | Atomically write strict bytes to @path@ via temp-file rename (direct write on OS special devices).
 writeAtomicBytes :: FilePath -> BS.ByteString -> IO ()
-writeAtomicBytes path content
-    | isSpecialDevice path = BS.writeFile path content
-    | otherwise = writeAtomicWith path (`BS.hPut` content)
+writeAtomicBytes path content = writeAtomicWith path (`BS.hPut` content)
 
 -- | Write privately, then give the replacement the source file's permissions.
 writeAtomicBytesWithPermissionsOf :: FilePath -> FilePath -> BS.ByteString -> IO ()
@@ -50,12 +56,13 @@ writeAtomicBytesWithPermissionsOf source path content =
 
 -- | Atomically write lazy bytes to @path@ via temp-file rename (direct write on OS special devices).
 writeAtomicLazyBytes :: FilePath -> BSL.ByteString -> IO ()
-writeAtomicLazyBytes path content
-    | isSpecialDevice path = BSL.writeFile path content
-    | otherwise = writeAtomicWith path (`BSL.hPut` content)
+writeAtomicLazyBytes path content = writeAtomicWith path (`BSL.hPut` content)
 
+-- | Stream a file without exposing partial content to readers of the destination.
 writeAtomicWith :: FilePath -> (Handle -> IO ()) -> IO ()
-writeAtomicWith = replaceAtomicFile openBinaryTempFileWithDefaultPermissions (const (pure ()))
+writeAtomicWith path
+    | isSpecialDevice path = withBinaryFile path WriteMode
+    | otherwise = replaceAtomicFile openBinaryTempFileWithDefaultPermissions (const (pure ())) path
 
 replaceAtomicFile ::
     (FilePath -> String -> IO (FilePath, Handle)) ->

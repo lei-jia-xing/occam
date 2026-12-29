@@ -149,6 +149,26 @@ tests =
                 "rejected validation suppresses the byte interval"
                 Nothing
                 metrics.statementDeletionBounds
+        , testCase "an oracle timeout is not misreported as exhaustion of the shared call budget" $ do
+            result <- runFinalProbe (evaluationConfig False Nothing (Just 1)) (pure OracleTimedOut)
+            let metrics = result.metrics
+            assertEqual "first probe ran, second was not admitted" 1 metrics.validationObservations
+            assertEqual
+                "the observed oracle failure takes precedence"
+                EvaluationValidationFailed
+                metrics.runStatus
+            assertEqual
+                "failed validation establishes no claim"
+                MinimalityNotEstablished
+                metrics.minimalityClaim
+        , testCase "the shared wall-clock limit can interrupt final validation" $ do
+            result <-
+                runFinalProbe (evaluationConfig False (Just 500000) Nothing) $
+                    threadDelay 5000000 >> pure (OracleFinished ExitSuccess)
+            let metrics = result.metrics
+            assertEqual "one final probe was interrupted" 1 metrics.validationObservations
+            assertEqual "shared deadline, not an oracle rejection" EvaluationTimeout metrics.runStatus
+            assertBool "interrupted validation is not a proof" (not metrics.validationPassed)
         , testCase "coarse-to-fine search checkpoints a structural edit within finite budget" $ do
             let initial = "INSERT INTO t VALUES (123456);\nSELECT x FROM t WHERE x = 42;\n"
                 candidate = "INSERT INTO t VALUES (123456);\nSELECT x FROM t;\n"
@@ -724,6 +744,27 @@ tests =
                 (Nothing :: Maybe FamilyTag)
                 (decode "\"syntax:list:remove-values_row\"")
         ]
+
+-- Keep the reduction and audit independent of the final probe under test.
+runFinalProbe :: EvaluationConfig -> IO OracleObservation -> IO EvaluationResult
+runFinalProbe config finalProbe =
+    let sql = "SELECT 1;"
+        observe started _ = started >> pure (observationDetails (OracleFinished ExitSuccess))
+        validate started _ = started >> observationDetails <$> finalProbe
+     in runEvaluationRequestWithNativeValidation 50000 observe validate $
+            EvaluationRequest
+                { onProgress = const (pure ())
+                , metricsPolicy = Nothing
+                , config = config
+                , dialect = SQLite
+                , oracleConfig = ()
+                , preflightObservation = Just (OracleFinished ExitSuccess)
+                , logger = nullLogger
+                , initialSQL = sql
+                , checkpoint = ""
+                , collectCurve = False
+                , action = \_ _ _ -> pure (ReductionActionResult sql (Just (ReductionEvidence sql True)))
+                }
 
 evaluationConfig :: Bool -> Maybe Int -> Maybe Int -> EvaluationConfig
 evaluationConfig cacheEnabled wallBudget callBudget =

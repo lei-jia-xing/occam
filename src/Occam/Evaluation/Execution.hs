@@ -15,9 +15,7 @@ module Occam.Evaluation.Execution (
 ) where
 
 import Control.Exception.Safe (SomeException, finally, mask_, try)
-import Control.Monad (guard, unless, when)
-import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Trans.Maybe (runMaybeT)
+import Control.Monad (unless, when)
 import Data.Aeson (Value, object, toJSON, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -30,6 +28,7 @@ import Occam.Evaluation.Types (
     EvaluationObserver,
     EvaluationPoint (..),
     EvaluationProgress (..),
+    EvaluationStatus (..),
     ReductionAction,
     ReductionActionResult (..),
     Ticks,
@@ -284,25 +283,27 @@ executeAuditPhase env state pool reporter auditInput = do
                 ]
 
 -- | Validation phase: repeat the final check twice within the shared limits.
-runValidationPhase :: EvalEnv -> IORef EvalState -> ByteString -> Bool -> Int -> IO Bool
+runValidationPhase :: EvalEnv -> IORef EvalState -> ByteString -> Bool -> Int -> IO EvaluationStatus
 runValidationPhase env state finalSQL skipValidation callLimit
-    | skipValidation = pure False
+    | skipValidation = pure EvaluationValidationIncomplete
     | otherwise = do
         first <- validateOnce env state callLimit finalSQL
         second <- validateOnce env state callLimit finalSQL
-        pure (first == Just OracleAccepted && second == Just OracleAccepted)
+        -- A later limit must not hide a check that already failed.
+        pure (if first == EvaluationCompleted then second else first)
 
-validateOnce :: EvalEnv -> IORef EvalState -> Int -> ByteString -> IO (Maybe OracleOutcome)
-validateOnce env state callLimit candidate = runMaybeT do
-    prior <- liftIO $ evalValidationObs <$> readIORef state
-    guard (prior < callLimit)
-    start <- liftIO ticks
+validateOnce :: EvalEnv -> IORef EvalState -> Int -> ByteString -> IO EvaluationStatus
+validateOnce env state callLimit candidate = do
+    prior <- evalValidationObs <$> readIORef state
+    start <- ticks
     let remainingMicros = (`div` 1000) . subtract start <$> envTotalDeadline env
-    guard (maybe True (> 0) remainingMicros)
-    liftIO $ executeValidationAttempt env state candidate start remainingMicros
+    case remainingMicros of
+        _ | prior >= callLimit -> pure EvaluationExecutionBudget
+        Just remaining | remaining <= 0 -> pure EvaluationTimeout
+        _ -> executeValidationAttempt env state candidate start remainingMicros
 
 executeValidationAttempt ::
-    EvalEnv -> IORef EvalState -> ByteString -> Ticks -> Maybe Ticks -> IO OracleOutcome
+    EvalEnv -> IORef EvalState -> ByteString -> Ticks -> Maybe Ticks -> IO EvaluationStatus
 executeValidationAttempt env state candidate start remainingMicros = do
     modifyEvalState state (\s -> s {evalValidationObs = evalValidationObs s + 1})
     let observe =
@@ -319,11 +320,11 @@ executeValidationAttempt env state candidate start remainingMicros = do
         (\s -> s {evalValidationSeconds = evalValidationSeconds s + seconds start end})
     recordValidationAttempt state result
 
-recordValidationAttempt :: IORef EvalState -> Maybe OracleObservationDetails -> IO OracleOutcome
+recordValidationAttempt :: IORef EvalState -> Maybe OracleObservationDetails -> IO EvaluationStatus
 recordValidationAttempt state Nothing = do
     modifyEvalState state (\s -> s {evalValidationErrors = evalValidationErrors s + 1})
     recordValidationOutcome state OracleTimedOut
-    pure OracleInconclusive
+    pure EvaluationTimeout
 recordValidationAttempt state (Just profile) = do
     let observation = detailedObservation profile
         micros = fromIntegral
@@ -336,13 +337,13 @@ recordValidationAttempt state (Just profile) = do
             }
     recordValidationOutcome state observation
     case observationOutcome observation of
-        OracleAccepted -> pure OracleAccepted
+        OracleAccepted -> pure EvaluationCompleted
         OracleRejected -> do
             modifyEvalState state (\s -> s {evalValidationRejected = True})
-            pure OracleRejected
+            pure EvaluationValidationFailed
         OracleInconclusive -> do
             modifyEvalState state (\s -> s {evalValidationErrors = evalValidationErrors s + 1})
-            pure OracleInconclusive
+            pure EvaluationValidationFailed
 
 -- | Atomically record worker observation metrics.
 recordReductionObservation :: IORef EvalState -> OracleObservationDetails -> IO ()

@@ -335,19 +335,18 @@ explainSliceTests =
                 ["-d", "sqlite", "--explain-slice", "1:1", "-"]
                 "-- comment only"
                 "input contains no SQL statements"
-        , testCase "the diagnostic rejects execution and output options even when config supplies them" $
+        , testCase "the diagnostic rejects execution options even when config supplies them" $
             withCLIInput "SELECT 1;" $ \input output -> do
                 let args = [input, "-d", "sqlite", "--explain-slice", "1:1"]
                 forM_
-                    [ ["--oracle", "false"]
-                    , ["--result-oracle"]
-                    , ["--out", output]
-                    , ["--stats", output]
-                    , ["--in-place"]
-                    , ["--dump-facts"]
+                    [ ("--oracle", ["false"])
+                    , ("--result-oracle", [])
+                    , ("--stats", [output])
+                    , ("--in-place", [])
+                    , ("--dump-facts", [])
                     ]
-                    \extra ->
-                        usage (args ++ extra) "" "--explain-slice cannot be combined"
+                    \(flag, extra) ->
+                        usage (args ++ [flag] ++ extra) "" ("--explain-slice cannot be combined with " ++ flag)
                 withCLIInput "{\"oracle\":\"false\"}" $ \config _ ->
                     usage (args ++ ["--config", config]) "" "--explain-slice cannot be combined"
                 assertEqual "no output file was created" False =<< doesFileExist output
@@ -506,15 +505,14 @@ dumpDependenciesTests =
                 "SELECT 1;"
                 "--dump-deps cannot be combined with --explain-slice"
             forM_
-                [ ["--oracle", "false"]
-                , ["--reset", "false"]
-                , ["--result-oracle"]
-                , ["--out", "-"]
-                , ["--stats", "-"]
-                , ["--in-place"]
-                , ["--dump-facts"]
+                [ ("--oracle", ["false"])
+                , ("--reset", ["false"])
+                , ("--result-oracle", [])
+                , ("--stats", ["-"])
+                , ("--in-place", [])
+                , ("--dump-facts", [])
                 ]
-                \other -> usage (args ++ other) "SELECT 1;" "--dump-deps cannot be combined"
+                \(flag, extra) -> usage (args ++ [flag] ++ extra) "SELECT 1;" ("--dump-deps cannot be combined with " ++ flag)
             withCLIInput "{\"oracle\":\"false\"}" $ \config _ ->
                 usage (args ++ ["--config", config]) "SELECT 1;" "--dump-deps cannot be combined"
         ]
@@ -978,6 +976,13 @@ staticSliceAndLintTests =
                     assertEqual err ExitSuccess code
                     assertEqual ("slice for " <> name) definition out
             check "sqlite" "[Team.Events]" "CREATE TABLE [Team.Events] (id INT);\n"
+            check "sqlite" "main.[Team.Events]" "CREATE TABLE [Team.Events] (id INT);\n"
+            check "duckdb" "main.users" "CREATE TABLE users (id INT);\n"
+            check "postgresql" "public.\"Users\"" "CREATE TABLE \"Users\" (id INT);\n"
+            check
+                "postgresql"
+                "public.users"
+                "CREATE TABLE public.users(id INT);\nALTER TABLE users ADD COLUMN login TEXT;\nINSERT INTO users(id) VALUES (1);\n"
             check
                 "clickhouse"
                 "`Team.Events`"
@@ -1411,6 +1416,12 @@ staticSliceAndLintTests =
                 assertEqual ltErr ExitSuccess ltCode
                 assertContains "text lint qualifies target file" (f3 ++ ":1:1: warning [destructive-ddl]") ltOut
                 assertContains "detects live view from earlier file" "view public.v_orders" ltOut
+                assertContains "counts distinguish reporting from replay" "1 reported / 5 replayed" ltOut
+                (jsonCode, jsonReport, jsonErr) <-
+                    runOccamCLI [migDir, "-d", "postgresql", "--lint", "json", "--only", "003_drop.sql"]
+                assertEqual jsonErr ExitSuccess jsonCode
+                assertContains "reported statement count" "\"statements\":1" jsonReport
+                assertContains "full replay count" "\"replayed_statements\":5" jsonReport
                 assertBool "suppresses legacy finding outside --only" (not ("legacy_tmp" `isInfixOf` ltOut))
                 -- Strict exit policy uses the emitted report, not warnings in other migrations.
                 forM_ [("002_views.sql", ExitSuccess), ("003_drop.sql", ExitFailure 1)] $ \(file, expected) -> do
@@ -1428,6 +1439,7 @@ staticSliceAndLintTests =
                 assertEqual stErr ExitSuccess stCode
                 assertContains "stdin SARIF flags warning" "\"level\":\"warning\"" stOut
                 assertContains "stdin SARIF records live view" "public.v_orders" stOut
+                assertContains "SARIF includes full replay count" "\"replayed_statements\":5" stOut
                 assertContains "stdin SARIF uses stdin URI" "\"uri\":\"stdin:\"" stOut
                 assertBool "stdin SARIF excludes legacy_tmp" (not ("legacy_tmp" `isInfixOf` stOut))
                 -- 3. Directory input without --only lints all files with per-file SARIF URIs.
@@ -1737,7 +1749,7 @@ staticSliceAndLintTests =
                         assertContains "reports --anonymize conflict" "cannot be combined with --anonymize" badErr
         , testCase "--anonymize warns once when replacements are rejected or coverage is skipped" $ do
             let args = ["-", "-d", "sqlite", "--result-oracle", "--anonymize", "--strategy", "audit-only"]
-                warning = "Anonymization may be incomplete; review output before sharing"
+                warning = "Anonymization may be incomplete"
                 rejectedSql = "SELECT 'private_value' AS sensitive;"
                 skippedSql =
                     "CREATE TABLE t(x TEXT); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t VALUES ('private_body'); END; INSERT INTO t VALUES ('public_seed'); SELECT count(*) FROM t;"
@@ -1749,6 +1761,13 @@ staticSliceAndLintTests =
             (rejectedCode, rejectedOut, rejectedErr) <- runOccamCLIWithStdin args rejectedSql
             assertEqual rejectedErr ExitSuccess rejectedCode
             checkWarning "private_value" rejectedOut rejectedErr
+            assertContains "plain summary warning" ("Warning " ++ warning) rejectedErr
+            assertBool rejectedErr (not ("WARN [anonymize]" `isInfixOf` rejectedErr))
+            (commentsCode, commentsOut, commentsErr) <-
+                runOccamCLIWithStdin args "-- private_contact\nSELECT 1;"
+            assertEqual commentsErr ExitSuccess commentsCode
+            checkWarning "private_contact" commentsOut commentsErr
+            assertContains "comment disclosure" "unchanged comments" commentsErr
             (jsonCode, jsonOut, jsonErr) <- runOccamCLIWithStdin (args ++ ["--log-format", "json"]) rejectedSql
             assertEqual jsonErr ExitSuccess jsonCode
             checkWarning "private_value" jsonOut jsonErr
@@ -1770,6 +1789,10 @@ staticSliceAndLintTests =
                 "accepted string replaced"
                 ("'s0'" `isInfixOf` acceptedOut && not ("private_value" `isInfixOf` acceptedOut))
             assertBool "no incomplete warning for accepted coverage" (not (warning `isInfixOf` acceptedErr))
+            (literalCode, _, literalErr) <-
+                runOccamCLIWithStdin args "SELECT count(*) FROM (SELECT '-- no comment' AS v);"
+            assertEqual literalErr ExitSuccess literalCode
+            assertBool literalErr (not ("unchanged comments" `isInfixOf` literalErr))
             (quietCode, quietOut, quietErr) <- runOccamCLIWithStdin (args ++ ["--quiet"]) rejectedSql
             assertEqual quietErr ExitSuccess quietCode
             assertContains "quiet still returns verified SQL" "private_value" quietOut
@@ -1890,6 +1913,40 @@ tests =
     testGroup
         "CLI predicate contract"
         [ traceCliTests
+        , testCase "reject blank oracle and reset commands after merging configuration" $
+            withCLIInput "SELECT 1;" $ \input output ->
+                withCLIInput "{\"oracle\":\"  \"}" $ \config _ -> do
+                    let args = [input, "-d", "sqlite"]
+                    forM_
+                        [ ("--oracle", ["--oracle", ""])
+                        , ("--oracle", ["-c", " \t\n"])
+                        , ("--oracle", ["--config", config])
+                        , ("--reset", ["-c", "true", "--reset", "  "])
+                        ]
+                        \(flag, options) -> do
+                            (code, out, err) <- runOccamCLI (args ++ ["--in-place", "--trace-out", output] ++ options)
+                            assertEqual err (ExitFailure 2, "") (code, out)
+                            assertContains "name the blank command" flag err
+                    assertEqual "no trace started" False =<< doesFileExist output
+                    assertEqual "no backup created" False =<< doesFileExist (input ++ ".bak")
+                    assertEqual "input untouched" "SELECT 1;" =<< BS.readFile input
+                    (ok, sql, logs) <- runOccamCLI (args ++ ["--config", config, "-c", "true"])
+                    assertEqual logs (ExitSuccess, "") (ok, sql)
+        , testCase "dependency reports support --out, stdout and input collision checks" $
+            withCLIInput "CREATE TABLE t(x); SELECT * FROM t;" $ \input output ->
+                forM_ [["--explain-slice", "2:1"], ["--dump-deps", "reduced", "--root", "2"]] \mode -> do
+                    let args = [input, "-d", "sqlite"] ++ mode
+                    (code, reference, err) <- runOccamCLI args
+                    assertEqual err ExitSuccess code
+                    assertBool "report is nonempty" (not (null reference))
+                    assertEqual "explicit stdout" (ExitSuccess, reference, "") =<< runOccamCLI (args ++ ["-o", "-"])
+                    assertEqual "report written to file" (ExitSuccess, "", "")
+                        =<< runOccamCLI (args ++ ["--out", output])
+                    assertEqual "same bytes" (TE.encodeUtf8 (T.pack reference)) =<< BS.readFile output
+                    (collision, _, msg) <-
+                        runOccamCLI (args ++ ["-o", takeDirectory input </> "." </> takeFileName input])
+                    assertEqual msg (ExitFailure 2) collision
+                    assertEqual "input preserved" "CREATE TABLE t(x); SELECT * FROM t;" =<< BS.readFile input
         , testCase "initial predicate rejection reports bounded stderr and exit code" $ do
             (code, _, err) <-
                 runOccamCLIWithStdin ["-", "-d", "sqlite", "-c", "printf 'bad setup' >&2; exit 37"] "SELECT 1;"
@@ -1897,9 +1954,11 @@ tests =
             assertContains "predicate status" "exited with code 37" err
             assertContains "predicate stderr" "bad setup" err
             (localizedCode, _, localizedErr) <-
-                runOccamCLIWithStdin ["-", "-d", "sqlite", "-c", "printf '中文\\033[31m' >&2; exit 37"] "SELECT 1;"
+                runOccamCLIWithStdin
+                    ["-", "-d", "sqlite", "-c", "printf '中文\\nnext\\tfield\\r\\033[31m' >&2; exit 37"]
+                    "SELECT 1;"
             assertEqual localizedErr (ExitFailure 1) localizedCode
-            assertContains "printable Unicode" "中文" localizedErr
+            assertContains "readable whitespace escapes and Unicode" "中文\\nnext\\tfield\\r" localizedErr
             assertContains "escaped ANSI escape" "\\u{1b}[31m" localizedErr
             assertBool "raw control in diagnostic" ('\ESC' `notElem` localizedErr)
             (resetCode, _, resetErr) <-
@@ -1909,10 +1968,14 @@ tests =
             assertEqual resetErr (ExitFailure 1) resetCode
             assertContains "reset status" "Reset command exited with code 41" resetErr
             assertContains "reset stderr" "bad reset" resetErr
-            (timeoutCode, _, timeoutErr) <-
-                runOccamCLIWithStdin ["-", "-d", "sqlite", "-c", "sleep 2", "--timeout", "1"] "SELECT 1;"
-            assertEqual timeoutErr (ExitFailure 1) timeoutCode
-            assertContains "timeout" "Oracle command timed out" timeoutErr
+            forM_ [("Oracle", ["-c", "sleep 2"]), ("Reset", ["-c", "true", "--reset", "sleep 2"])] \(label, flags) -> do
+                (timeoutCode, _, timeoutErr) <-
+                    runOccamCLIWithStdin (["-", "-d", "sqlite", "--timeout", "0.2"] ++ flags) "SELECT 1;"
+                assertEqual timeoutErr (ExitFailure 1) timeoutCode
+                assertContains
+                    "timeout and configured limit"
+                    (label ++ " command timed out (limit 0.2s)")
+                    timeoutErr
             (largeCode, _, largeErr) <-
                 runOccamCLIWithStdin
                     ["-", "-d", "sqlite", "-c", "awk 'BEGIN { for(i=0;i<100000;i++) printf \"x\" }' >&2; exit 37"]
@@ -2233,6 +2296,7 @@ tests =
                         (code, sql, err) <-
                             runOccamCLIWithStdin (["-", "-d", "sqlite", "--result-oracle", "--stats", statsFile] ++ flags) input
                         assertEqual err (ExitSuccess, expected) (code, sql)
+                        assertBool err (not ("1 stmts" `isInfixOf` err))
                         assertBool
                             err
                             (label `isInfixOf` err && "→ stdout" `isInfixOf` err && not ("-0.0%" `isInfixOf` err))
@@ -2302,6 +2366,32 @@ tests =
                 assertEqual err (ExitFailure 124, sql) (code, out)
                 forM_ ["Stopped oracle budget exhausted", result, "Checkpoint", "→ stdout"] $ \part ->
                     assertBool err (part `isInfixOf` err)
+        , testCase "a shared limit reached during final validation saves a provisional checkpoint" $
+            withCLIInput "" $ \statsFile output -> do
+                (code, out, err) <-
+                    runOccamCLIWithStdin
+                        [ "-"
+                        , "-d"
+                        , "sqlite"
+                        , "--result-oracle"
+                        , "--max-oracle-executions"
+                        , "3"
+                        , "-o"
+                        , output
+                        , "--stats"
+                        , statsFile
+                        ]
+                        "SELECT 1;\nSELECT 2;\nSELECT 3;\n"
+                assertEqual err (ExitFailure 124, "") (code, out)
+                assertContains "incomplete validation" "Stopped oracle budget exhausted · validation incomplete" err
+                assertEqual "saved the accepted checkpoint" "SELECT 3;\n" =<< BS.readFile output
+                encoded <- BS.readFile statsFile
+                case eitherDecodeStrict' encoded of
+                    Right stats -> do
+                        assertEqual "reported limit" EvaluationExecutionBudget (cliStatus stats)
+                        assertEqual "one validation fit" 1 (cliMetrics stats).validationObservations
+                        assertEqual "provisional" False (cliMetrics stats).validationPassed
+                    Left why -> assertFailure why
         , testCase "a rejected validation never advertises an unwritten destination" $
             withCLIInput "" $ \calls output -> do
                 let acceptOnce = "cat >/dev/null; test ! -s " ++ show calls ++ " && printf x >> " ++ show calls
@@ -2694,6 +2784,48 @@ tests =
                 assertEqual ("--out input must exit 2: " ++ err) (ExitFailure 2) code
                 inputAfter <- BS.readFile input
                 assertEqual "input file changed" "SELECT 1; SELECT 2;" inputAfter
+        , testCase "unchanged in-place runs keep the last recoverable backup" $
+            withCLIInput "SELECT 1;\nSELECT 2;\n" $ \input _ -> do
+                let backup = input ++ ".bak"
+                    run = runOccamCLI [input, "-d", "sqlite", "--result-oracle", "-i"]
+                (code, _, err) <- run
+                assertEqual err ExitSuccess code
+                flip finally (removeFile backup) do
+                    (again, _, msg) <- run
+                    assertEqual msg ExitSuccess again
+                    assertEqual "verified result" "SELECT 2;\n" =<< BS.readFile input
+                    assertEqual "original retained" "SELECT 1;\nSELECT 2;\n" =<< BS.readFile backup
+        , testCase "write errors name the destination and failed stats leave SQL and backups alone" $
+            withCLIInput "SELECT 1;\nSELECT 2;\n" $ \input output -> do
+                let backup = input ++ ".bak"
+                    dir = input ++ ".dir"
+                    args = [input, "-d", "sqlite", "-q"]
+                    reduce = ["--result-oracle"]
+                BS.writeFile backup "older input"
+                BS.writeFile output "older output"
+                createDirectory dir
+                flip finally (removeFile backup >> removeDirectoryRecursive dir) do
+                    forM_
+                        [ reduce ++ ["-o", dir]
+                        , reduce ++ ["--stats", dir, "-i"]
+                        , reduce ++ ["--stats", dir, "-o", output]
+                        , reduce ++ ["--trace-out", dir]
+                        , ["--lint", "text", "-o", dir]
+                        , ["--dump-deps", "full", "-o", dir]
+                        ]
+                        \flags -> do
+                            (code, out, err) <- runOccamCLI (args ++ flags)
+                            assertEqual err (ExitFailure 1, "") (code, out)
+                            assertContains "write error" ("error: cannot write '" ++ dir ++ "'") err
+                            assertEqual "one concise diagnostic" 1 (length (lines err))
+                    (code, _, err) <- runOccamCLI (args ++ reduce ++ ["--log-format", "json", "-o", dir])
+                    assertEqual err (ExitFailure 1) code
+                    case eitherDecodeStrict' (TE.encodeUtf8 (T.pack err)) of
+                        Right Object {} -> assertContains "JSON write error" "cannot write" err
+                        _ -> assertFailure err
+                    assertEqual "input preserved" "SELECT 1;\nSELECT 2;\n" =<< BS.readFile input
+                    assertEqual "backup preserved" "older input" =<< BS.readFile backup
+                    assertEqual "output preserved" "older output" =<< BS.readFile output
         , testCase "CLI preserves original and existing backup on incomplete validation" $
             withCLIInput "SELECT 1;\nSELECT 2;\nSELECT 3;\n" $ \input _ -> do
                 let backup = input ++ ".bak"
@@ -2705,6 +2837,8 @@ tests =
                                 [input, "-d", "sqlite", "-c", "grep -q 'SELECT 3'", "--max-oracle-executions", limit, "--in-place"]
                         assertEqual err (ExitFailure 124) code
                         assertContains "unchanged notice" "input and backup unchanged" err
+                        let afterCandidate = dropWhile (not . isInfixOf "Candidate") (dropWhile (not . isInfixOf "Stopped") (lines err))
+                        assertBool err (any (isInfixOf "input and backup unchanged") afterCandidate)
                         BS.readFile input >>= assertEqual "input bytes" "SELECT 1;\nSELECT 2;\nSELECT 3;\n"
                         BS.readFile backup >>= assertEqual "backup bytes" "existing backup"
         , testCase "CLI preserves input and backup permissions for in-place output" $
