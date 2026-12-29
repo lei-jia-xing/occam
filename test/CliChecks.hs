@@ -2432,8 +2432,12 @@ tests =
             (code2, out2, err2) <-
                 runOccamCLIWithStdin ["-", "-d", "mysql", "-c", keepAll] fencedSQL
             assertEqual err2 (ExitSuccess, fencedSQL) (code2, out2)
-            assertBool err2 ("Barrier global fence at #2 (line 3): SyntaxErrorBarrier" `isInfixOf` err2)
-            assertBool err2 ("verify --dialect mysql or SQL syntax at line 3" `isInfixOf` err2)
+            assertBool
+                err2
+                ("Barrier global fence in reduced SQL at #2 (line 3): SyntaxErrorBarrier" `isInfixOf` err2)
+            assertBool
+                err2
+                ("verify --dialect mysql or SQL syntax at line 3 of the reduced SQL" `isInfixOf` err2)
             assertBool err2 ("--explain-slice 3:2" `isInfixOf` err2)
             -- --log-format json keeps stderr machine-readable without text Barrier/Hint banners.
             (codeJ, outJ, errJ) <-
@@ -2451,6 +2455,30 @@ tests =
                 assertBool
                     (strat ++ " should not suggest --no-unrestricted: " ++ errS)
                     (not ("--no-unrestricted" `isInfixOf` errS))
+        , testCase "retention hint uses the reduced SQL statement IDs" $ do
+            let original =
+                    "CREATE TABLE products(id INT PRIMARY KEY, price INT);\n"
+                        <> "INSERT INTO products VALUES(1,17);\n"
+                        <> "SELECT 99;\n"
+                        <> "SELECT price FROM products;\n"
+            (code, reduced, err) <-
+                runOccamCLIWithStdin ["-", "-d", "sqlite", "--result-oracle"] original
+            assertEqual err ExitSuccess code
+            assertBool reduced (not ("SELECT 99;" `isInfixOf` reduced))
+            assertContains "hint names the reduced SQL" "inspect the reduced SQL with --explain-slice 3:1" err
+            let explainArgs = ["-", "-d", "sqlite", "--explain-slice", "3:1"]
+            (reducedCode, reducedExplain, reducedErr) <- runOccamCLIWithStdin explainArgs reduced
+            assertEqual reducedErr ExitSuccess reducedCode
+            assertContains
+                "reduced root retains the table"
+                "Statement #1 is retained in the static backward slice of root #3."
+                reducedExplain
+            (originalCode, originalExplain, originalErr) <- runOccamCLIWithStdin explainArgs original
+            assertEqual originalErr ExitSuccess originalCode
+            assertContains
+                "same IDs on original are unrelated"
+                "Statement #1 is outside the static backward slice of root #3."
+                originalExplain
         , testCase "budget exit distinguishes saved checkpoints from failed reductions" $ do
             let sql = "CREATE TABLE t(a); INSERT INTO t VALUES(1); SELECT a FROM t;"
             forM_ [("1", "validation not run"), ("3", "validation incomplete"), ("4", "validation passed")] $ \(limit, result) -> do

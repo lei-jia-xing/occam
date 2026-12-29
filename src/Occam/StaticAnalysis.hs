@@ -1684,7 +1684,7 @@ buildStallDiagnostics StallDiagnosticsInput {..} =
                 let shown = take 3 sdiGlobalBarriers
                     extra = length sdiGlobalBarriers - length shown
                     suffix = if extra > 0 then " (+" <> T.pack (show extra) <> " more)" else ""
-                 in Just ("global fence at " <> T.intercalate "; " (map formatHit shown) <> suffix)
+                 in Just ("global fence in reduced SQL at " <> T.intercalate "; " (map formatHit shown) <> suffix)
 
         formatHit GlobalBarrierHit {..} =
             "#"
@@ -1716,11 +1716,15 @@ buildStallDiagnostics StallDiagnosticsInput {..} =
             StallCompleted -> ""
 
         suggestions =
-            [ "verify --dialect " <> sdiDialect <> " or SQL syntax at line " <> T.pack (show ln)
+            [ "verify --dialect "
+                <> sdiDialect
+                <> " or SQL syntax at line "
+                <> T.pack (show ln)
+                <> " of the reduced SQL"
             | reportBarriers
             , Just ln <- [syntaxErrorLine]
             ]
-                ++ [ "inspect retention with --explain-slice "
+                ++ [ "inspect the reduced SQL with --explain-slice "
                         <> T.pack (show rootId)
                         <> ":"
                         <> T.pack (show targetId)

@@ -1617,12 +1617,12 @@ tests =
                                 }
                 assertEqual
                     "barrier note names statement ID, line, and reason"
-                    (Just "global fence at #2 (line 4): UnknownDDLBarrier")
+                    (Just "global fence in reduced SQL at #2 (line 4): UnknownDDLBarrier")
                     (sdBarrierNote fenceDiag)
                 assertEqual
                     "hint note lists --explain-slice, --scope syntax, and --no-unrestricted removal"
                     ( Just
-                        "inspect retention with --explain-slice 3:2; try --scope syntax to shrink inside remaining statements; remove --no-unrestricted to allow ddmin fallback past conservative fences"
+                        "inspect the reduced SQL with --explain-slice 3:2; try --scope syntax to shrink inside remaining statements; remove --no-unrestricted to allow ddmin fallback past conservative fences"
                     )
                     (sdHintNote fenceDiag)
                 -- Strategies that do not support --unrestricted (exact, audit-only, ddmin-only) omit --no-unrestricted hints.
@@ -1639,7 +1639,7 @@ tests =
                 assertEqual
                     "hint note omits --no-unrestricted when strategy does not support --unrestricted"
                     ( Just
-                        "inspect retention with --explain-slice 3:2; try --scope syntax to shrink inside remaining statements"
+                        "inspect the reduced SQL with --explain-slice 3:2; try --scope syntax to shrink inside remaining statements"
                     )
                     (sdHintNote exactFenceDiag)
                 -- All-syntax-error script suggests checking --dialect and omits --scope syntax.
@@ -1653,11 +1653,11 @@ tests =
                                 }
                 assertEqual
                     "syntax error barrier note"
-                    (Just "global fence at #1 (line 1): SyntaxErrorBarrier")
+                    (Just "global fence in reduced SQL at #1 (line 1): SyntaxErrorBarrier")
                     (sdBarrierNote synDiag)
                 assertEqual
                     "syntax error hint checks dialect without suggesting --scope syntax"
-                    (Just "verify --dialect mysql or SQL syntax at line 1")
+                    (Just "verify --dialect mysql or SQL syntax at line 1 of the reduced SQL")
                     (sdHintNote synDiag)
                 -- More than 3 global barriers caps output with (+N more) and timeout suggests budget + jobs.
                 let manyHits =
@@ -1679,7 +1679,7 @@ tests =
                 assertEqual
                     "barrier note caps at 3 entries with overflow count"
                     ( Just
-                        "global fence at #1 (line 1): UnknownDDLBarrier; #2 (line 2): UnknownStatementBarrier; #3 (line 3): UnknownSessionEffectBarrier (+1 more)"
+                        "global fence in reduced SQL at #1 (line 1): UnknownDDLBarrier; #2 (line 2): UnknownStatementBarrier; #3 (line 3): UnknownSessionEffectBarrier (+1 more)"
                     )
                     (sdBarrierNote manyDiag)
                 assertBool
