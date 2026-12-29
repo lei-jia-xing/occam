@@ -392,6 +392,7 @@ test-suite occam-test
     BatchRunnerChecks.Replay
     BatchRunnerChecks.Support
     BenchmarkMetricsChecks
+    BuiltinMetadataChecks
     CacheChecks
     CliChecks
     ColumnChecks

@@ -1032,3 +1032,92 @@ Unknown global effects establish a persistent fence (see [Architecture](ARCHITEC
 - **Global / opaque fences**: privileges/roles, routine DDL/`CALL`/procedural `DO` blocks, unsupported session/transaction settings and unmodeled `SET`/`RESET`, partial/default namespace changes, `COPY`/bulk/external-I/O forms (including `VACUUM INTO`), partitioned/multi-table `INSERT` forms, persistent `CREATE VIEW ... TO` routing, unproved table functions/computed row expansion, database/type-level metadata (`COMMENT ON DATABASE`/`TYPE`, `REINDEX DATABASE`/`SYSTEM`), and option-bearing `CREATE DATABASE`.
 - **Scoped parse-only fences**: `CREATE POLICY`, `DROP POLICY`/`RULE`, relation/schema `COMMENT ON`, table `VACUUM`, `REINDEX TABLE`, `EXCHANGE TABLES`, `ALTER`, and `DROP` metadata statements emit `ReadSchema` and narrow `RelationScope`/`SchemaScope` barriers when targets resolve, isolating unrelated tables during backward slicing.
 - Strict dialect grammar validation ensures constructs invalid for the active dialect emit `SyntaxErrorBarrier` on that statement unit without corrupting neighboring unit boundaries.
+
+
+### Developer-only builtin metadata drift audit
+
+The static registry remains authoritative for Occam's decisions. Engine catalogs
+provide review evidence about function shape and optimizer stability, **not**
+proof of purity, dependency completeness, or syntax support. Catalog names can
+be absent because they are special SQL syntax, implemented as macros, or
+build-dependent extensions. One name may have several different overloads.
+The audit groups distinct kind/stability pairs under each name and reports
+disagreements without changing any classification. It deliberately does not
+automatically fail for such disagreements.
+
+Build the existing test runner and obtain its binary:
+
+```sh
+cabal build test:occam-test
+audit=$(cabal list-bin test:occam-test)
+```
+
+For DuckDB 2.0.1, use a clean in-memory instance of the matching binary with
+extension autoload, installation, and external access disabled:
+
+```sh
+set -o pipefail
+duckdb -init /dev/null -no-agent -noheader -list -separator "$(printf '\t')" :memory: <<'SQL' | "$audit" --builtin-metadata duckdb
+SET autoload_known_extensions=false;
+SET autoinstall_known_extensions=false;
+SET enable_external_access=false;
+SELECT 'duckdb', version();
+SELECT DISTINCT function_name,
+       CASE function_type WHEN 'aggregate' THEN 'ordinary-aggregate'
+                          WHEN 'table_macro' THEN 'table-macro'
+                          ELSE function_type END,
+       CASE stability WHEN 'CONSISTENT' THEN 'immutable'
+                      WHEN 'CONSISTENT_WITHIN_QUERY' THEN 'statement'
+                      WHEN 'VOLATILE' THEN 'volatile'
+                      ELSE 'unknown' END
+FROM duckdb_functions() WHERE internal ORDER BY 1, 2, 3;
+SQL
+```
+
+For PostgreSQL 18.0, the corresponding query below is for a developer's
+explicitly selected, pristine **disposable** local PostgreSQL 18.0 fixture.
+It can run with a preconfigured local fixture connection. The audit does not
+start or connect to a database itself. Do not run against application databases.
+
+```sql
+SELECT 'postgresql', current_setting('server_version_num');
+COPY (
+    SELECT p.proname,
+           CASE p.prokind
+               WHEN 'a' THEN CASE a.aggkind
+                   WHEN 'n' THEN 'ordinary-aggregate'
+                   WHEN 'o' THEN 'ordered-aggregate'
+                   WHEN 'h' THEN 'ordered-aggregate'
+               END
+               WHEN 'w' THEN 'window'
+               WHEN 'p' THEN 'procedure'
+               ELSE CASE WHEN p.proretset THEN 'table' ELSE 'scalar' END
+           END,
+           CASE p.provolatile WHEN 'i' THEN 'immutable'
+                              WHEN 's' THEN 'statement'
+                              WHEN 'v' THEN 'volatile' ELSE 'unknown' END
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    LEFT JOIN pg_catalog.pg_aggregate a ON a.aggfnoid = p.oid
+    WHERE n.nspname = 'pg_catalog'
+    ORDER BY 1, 2, 3
+) TO STDOUT;
+```
+
+Use unaligned, tuples-only, tab-separated client output (`psql -X -qAt -F
+"$(printf '\t')" -v ON_ERROR_STOP=1`) and pipe that output to
+`"$audit" --builtin-metadata postgresql`. The version header must be
+`postgresql<TAB>180000` or `duckdb<TAB>v2.0.1` respectively; subsequent
+rows contain name, kind, and stability separated by tabs. Supply the complete
+successful catalog export, not a filtered sample. This locks the
+comparison to the documented registry baseline. Update the pin deliberately
+when updating that baseline. Names absent from the input are reported as
+unlisted rather than declared invalid SQL.
+
+The normalized stability labels simply convey PostgreSQL's
+[`provolatile`](https://www.postgresql.org/docs/18/catalog-pg-proc.html)
+and DuckDB's [`stability`](https://duckdb.org/docs/2.0/sql/meta/duckdb_table_functions)
+flags. In particular, immutability/consistency is not evidence of no hidden
+reads. PostgreSQL ordered-set/hypothetical aggregates differ from ordinary
+aggregates in what modifier syntax they admit. Actual semantic changes still
+require independent source review and regression tests.

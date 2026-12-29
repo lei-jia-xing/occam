@@ -3,6 +3,7 @@ module Main (main) where
 import BatchReportChecks qualified
 import BatchRunnerChecks qualified
 import BenchmarkMetricsChecks qualified
+import BuiltinMetadataChecks qualified
 import CacheChecks qualified
 import CliChecks qualified
 import ColumnChecks qualified
@@ -41,10 +42,14 @@ import TraceChecks qualified
 
 main :: IO ()
 main = do
-    native <- getArgs >>= either die pure . NativeEngineChecks.selectNative
-    if native
-        then NativeEngineChecks.run
-        else defaultMain . tests . FrontendSeedChecks.tests =<< FrontendSeedChecks.loadCorpus
+    args <- getArgs
+    case args of
+        ["--builtin-metadata", engine] -> BuiltinMetadataChecks.run engine
+        _ -> do
+            native <- either die pure (NativeEngineChecks.selectNative args)
+            if native
+                then NativeEngineChecks.run
+                else defaultMain . tests . FrontendSeedChecks.tests =<< FrontendSeedChecks.loadCorpus
 
 tests :: TestTree -> TestTree
 tests frontendSeedTests =
@@ -54,6 +59,7 @@ tests frontendSeedTests =
         , frontendChecks frontendSeedTests
         , SemanticAlignmentChecks.tests
         , NativeEngineChecks.contractTests
+        , BuiltinMetadataChecks.tests
         , CliChecks.tests
         , CacheChecks.tests
         , DialectAndControlChecks.dialectProfileTests
