@@ -1,5 +1,6 @@
 module PropertyChecks (tests) where
 
+import Control.Monad (replicateM)
 import Data.Graph qualified as Graph
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
@@ -28,13 +29,21 @@ import Occam.Core (
  )
 import Occam.Dependency (DependencyGraph (..), buildGraph)
 import Occam.Reducer (closeSet)
-import Occam.Slicer (backwardSlice, closeFromBoundary, reduceStatementDependencies, successorIndex)
+import Occam.Slicer (
+    backwardSlice,
+    closeFromBoundary,
+    forwardSliceMany,
+    reduceStatementDependencies,
+    successorIndex,
+ )
 import Test.QuickCheck (
     Arbitrary (..),
     Property,
     chooseInt,
+    conjoin,
     counterexample,
     elements,
+    once,
     oneof,
     resize,
     vectorOf,
@@ -179,6 +188,22 @@ prop_backwardSliceSoundness (SmallFactGraph rawFacts) =
             )
             (null mismatches)
 
+-- A forward slice is the transpose of independently computed backward reachability.
+prop_forwardSliceDuality :: SmallFactGraph -> Property
+prop_forwardSliceDuality (SmallFactGraph rawFacts) =
+    let graph = buildFactGraph rawFacts
+        predecessors = backwardReachabilityOracle graph
+        asInts = IntSet.fromList . map unStatementId . Set.toList
+        roots = map Set.fromList (subsequences (Set.toList (graphStmts graph)))
+        mismatches =
+            [ (selected, expected, actual)
+            | selected <- roots
+            , let expected = Map.keysSet (Map.filter (not . Set.disjoint selected) predecessors)
+                  actual = forwardSliceMany (asInts selected) graph
+            , actual /= asInts expected
+            ]
+     in counterexample (show (mismatches, graphEdges graph)) (null mismatches)
+
 -- Prop 2b: Set closure exactly matches reachability for every valid root subset
 prop_closeSetReachability :: SmallFactGraph -> Property
 prop_closeSetReachability (SmallFactGraph rawFacts) =
@@ -239,6 +264,15 @@ tests =
             "Prop 2b: Set closure matches reachability for every valid root subset"
             prop_closeSetReachability
         , testProperty
+            "Forward slices are the transpose of independent backward reachability"
+            prop_forwardSliceDuality
+        , testProperty
             "Statement transitive reduction matches independent graph reachability"
             prop_statementTransitiveReduction
+        , testProperty "Statement transitive reduction agrees on every five-node DAG" $
+            once $
+                conjoin
+                    [ prop_statementTransitiveReduction rows
+                    | rows <- sequence [replicateM (sid - 1) [False, True] | sid <- [1 .. 5]]
+                    ]
         ]

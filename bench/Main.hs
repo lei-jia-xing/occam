@@ -7,6 +7,8 @@ import Control.Monad (forM, forM_, unless)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
+import Data.IntMap.Strict qualified as IntMap
+import Data.IntSet qualified as IntSet
 import Data.List (intercalate, stripPrefix, unsnoc)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -87,7 +89,7 @@ import Occam.Reducer (
     statementAuditWithLogger,
     statementAuditWithParser,
  )
-import Occam.Slicer (backwardSlice)
+import Occam.Slicer (backwardSlice, reduceStatementDependencies)
 import Paths_occam qualified
 import ResultBaseline (
     runAstBatchingBaseline,
@@ -342,6 +344,18 @@ parsedWorkload parsed = sum (map unitWork (parsedUnits parsed))
 
 graphWorkload :: DependencyGraph -> Int
 graphWorkload graph = Map.foldl' (\total deps -> total + Set.size deps) 0 (graphEdges graph)
+
+-- Measure graph reduction itself, without parsing SQL or writing DOT.
+-- Chains have no redundant edges, windows have repeated transitive edges,
+-- and a wide fan-in retains every independent predecessor.
+dagReductionWorkload :: IntMap.IntMap IntSet.IntSet -> Int
+dagReductionWorkload =
+    IntMap.foldl' (\total preds -> total + IntSet.size preds) 0 . reduceStatementDependencies
+
+dagShape :: Int -> (Int -> [Int]) -> IntMap.IntMap IntSet.IntSet
+dagShape size predecessors =
+    IntMap.fromDistinctAscList
+        [(sid, IntSet.fromDistinctAscList (predecessors sid)) | sid <- [1 .. size]]
 
 -- | Strict byte-sum checksum over spliced chunks.
 byteChecksum :: ByteString -> Int
@@ -602,6 +616,19 @@ runTimingBenchmarks = do
                     , bcompare "$NF == \"64\" && $(NF-1) == \"backward-slice\"" $
                         bench "512" $
                             whnf (Set.size . flip backwardSlice graph512) target512
+                    ]
+                , bgroup
+                    "transitive-reduction"
+                    [ bgroup
+                        (show size)
+                        [ bench "chain" $ whnf dagReductionWorkload (dagShape size (\sid -> [sid - 1 | sid > 1]))
+                        , bench "window" $ whnf dagReductionWorkload (dagShape size (\sid -> [max 1 (sid - 4) .. sid - 1]))
+                        , bench "long-span" $
+                            whnf dagReductionWorkload (dagShape size (\sid -> if sid > 2 then [1, sid - 1] else [1 | sid == 2]))
+                        , bench "wide-fan-in" $
+                            whnf dagReductionWorkload (dagShape size (\sid -> if sid == size then [1 .. sid - 1] else []))
+                        ]
+                    | size <- [64, 512, 2048]
                     ]
                 , bgroup
                     "close-set"

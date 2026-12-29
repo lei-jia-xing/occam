@@ -31,6 +31,14 @@ Both check the exact endpoint, the minimality claim, and two fresh validations.
 `make microbench` includes native cache key eligibility and raw versus prepared
 cache lookups for 4 KiB, 32 KiB, and 128 KiB keys.
 
+The `dag.transitive-reduction` microbenchmarks measure in-memory graph
+reduction separately from SQL parsing, native execution and DOT rendering.
+At each size they compare a chain, a narrow window of transitive edges,
+a long-span redundant edge alongside each chain edge, and a wide fan-in
+of independent prerequisites. Run them with
+`cabal bench --benchmark-options='-p transitive-reduction'`.
+No analysis state is retained between invocations.
+
 ### GHC cost-centre flame graph
 
 Run `make flamegraph` from the pinned development environment. It builds

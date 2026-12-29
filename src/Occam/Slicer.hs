@@ -74,26 +74,39 @@ successorIndex = IntMap.foldlWithKey' addEdges IntMap.empty
 forwardSliceMany :: IntSet -> DependencyGraph -> IntSet
 forwardSliceMany roots graph = visitReachable (successorIndex (graphFastEdges graph)) roots roots
 
-{- | Transitive reduction of the statement DAG: every edge points to a smaller
-statement ID. Stop each search at the target and never traverse past it.
+{- | Transitive reduction of the statement DAG: each edge points to a smaller
+statement ID. Sweep direct predecessors and the reachable frontier together
+in descending order. A direct predecessor already reached from a larger one
+is redundant. Because every edge points backwards, processed vertices cannot
+re-enter the frontier. The frontier is local to one node and stops at its
+earliest direct predecessor.
 -}
 reduceStatementDependencies :: IntMap IntSet -> IntMap IntSet
 reduceStatementDependencies edges = IntMap.map keepDirect edges
     where
-        keepDirect predecessors =
-            IntSet.filter
-                (\target -> not (reachable target IntSet.empty (above target predecessors)))
-                predecessors
+        keepDirect predecessors
+            | IntSet.size predecessors <= 1 = predecessors
+            | otherwise = select IntSet.empty predecessors IntSet.empty
+            where
+                earliest = IntSet.findMin predecessors
 
-        above target = IntSet.toDescList . snd . IntSet.split target
+                select !kept candidates frontier = case IntSet.maxView candidates of
+                    Nothing -> kept
+                    Just (target, remaining)
+                        -- The last target needs no further traversal if
+                        -- it was already discovered.
+                        | IntSet.null remaining && IntSet.member target frontier -> kept
+                        | otherwise -> case IntSet.maxView frontier of
+                            Just (reached, pending)
+                                | reached > target -> select kept candidates (advance reached pending)
+                                | reached == target -> select kept remaining (advance reached pending)
+                            _ -> select (IntSet.insert target kept) remaining (advance target frontier)
 
-        reachable _ _ [] = False
-        reachable target seen (node : pending)
-            | IntSet.member node seen = reachable target seen pending
-            | otherwise =
-                let earlier = IntMap.findWithDefault IntSet.empty node edges
-                 in IntSet.member target earlier
-                        || reachable target (IntSet.insert node seen) (above target earlier ++ pending)
+                advance node pending =
+                    let earlier = IntMap.findWithDefault IntSet.empty node edges
+                        (_, atEarliest, later) = IntSet.splitMember earliest earlier
+                        relevant = if atEarliest then IntSet.insert earliest later else later
+                     in IntSet.union pending relevant
 
 -- | Close a subset of an already closed set by scanning its deleted vertices.
 closeFromBoundary :: IntMap IntSet -> IntMap IntSet -> IntSet -> IntSet -> IntSet

@@ -418,6 +418,70 @@ dumpDependenciesTests =
                 assertContains "real USING key dependency" "s7 -> s5;" restricted
                 assertContains "root is marked without changing edges" "peripheries=2" restricted
                 assertContains "byte range and preview" "#5 [118,134)\\nUPDATE b SET k=1" restricted
+        , testCase "static impact and explanations agree with full and reduced DOT across dialects" $ do
+            forM_ ["sqlite", "postgresql", "duckdb", "mysql", "mariadb", "clickhouse"] $ \dialect -> do
+                let storage = if dialect == "clickhouse" then " ENGINE=Memory" else ""
+                    ty = if dialect == "clickhouse" then "Int32" else "INT"
+                    sql =
+                        unlines
+                            [ "CREATE TABLE a(x " <> ty <> ")" <> storage <> ";"
+                            , "CREATE TABLE b(x " <> ty <> ")" <> storage <> ";"
+                            , "INSERT INTO a VALUES(1);"
+                            , "CREATE VIEW v AS SELECT x FROM a;"
+                            , "SELECT x FROM v;"
+                            , "SELECT x FROM b;"
+                            , "SELECT 1;"
+                            ]
+                    run flags = do
+                        (code, output, err) <- runOccamCLIWithStdin (["-d", dialect] ++ flags ++ ["-"]) sql
+                        assertEqual (dialect <> ": " <> err) ExitSuccess code
+                        assertEqual (dialect <> " stderr") "" err
+                        pure output
+                    readLocation = withObject "location" (.: "statement")
+                    fieldLocation field o = o .: field >>= readLocation
+                    decodeImpact =
+                        withObject "impact" $ \o -> do
+                            changes <- o .: "changes" >>= mapM (withObject "change" (fieldLocation "location"))
+                            dependencies <-
+                                o .: "possible_dependencies"
+                                    >>= mapM
+                                        ( withObject "dependency" $ \d ->
+                                            (,,) <$> fieldLocation "location" d <*> fieldLocation "change" d <*> fieldLocation "via" d
+                                        )
+                            pure (changes, dependencies)
+                full <- run ["--dump-deps", "full"]
+                reduced <- run ["--dump-deps", "reduced"]
+                let direct = Set.fromList (edgePairs (edges full))
+                    reach = reachablePairs (edges full)
+                assertEqual dialect (nodes full) (nodes reduced)
+                assertEqual dialect reach (reachablePairs (edges reduced))
+                impact <- run ["--impact", "json"]
+                (changes, dependencies) <-
+                    either assertFailure pure (eitherDecodeStrict' (BSC.pack impact) >>= parseEither decodeImpact)
+                assertEqual dialect [1, 2, 4] changes
+                let expectedAffected = Set.fromList [src | (src, dst) <- Set.toList reach, dst `elem` changes]
+                assertEqual dialect expectedAffected (Set.fromList [src | (src, _, _) <- dependencies])
+                forM_ dependencies $ \(src, root, via) -> do
+                    assertBool (dialect <> " witness is a direct dependency") (Set.member (src, via) direct)
+                    assertBool
+                        (dialect <> " change is reachable through the witness")
+                        (via == root || Set.member (via, root) reach)
+                    explanation <- run ["--explain-slice", show src <> ":" <> show root]
+                    assertContains dialect ("Statement #" <> show root <> " is retained") explanation
+                    let pathEdges =
+                            [ (read (drop 1 from), read (init (drop 1 to)))
+                            | row <- lines explanation
+                            , from@('#' : _) : "->" : to@('#' : _) : _ <- [words row]
+                            ]
+                    case pathEdges of
+                        [] -> assertFailure (dialect <> " missing path edges")
+                        (first, _) : _ -> do
+                            assertEqual dialect src first
+                            assertEqual dialect root (snd (last pathEdges))
+                            assertBool dialect (all (`Set.member` direct) pathEdges)
+                            assertEqual dialect (map snd (init pathEdges)) (map fst (drop 1 pathEdges))
+                explanation <- run ["--explain-slice", "7:1"]
+                assertContains dialect "outside the static backward slice" explanation
         , testCase "effective barrier labels the firing statement and never the edges" $ do
             dot <-
                 success
