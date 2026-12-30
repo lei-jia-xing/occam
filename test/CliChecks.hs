@@ -5,7 +5,7 @@ module CliChecks (tests) where
 import Control.Exception (SomeException, bracket, finally, try)
 import Control.Monad (filterM, forM_, unless, when)
 import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.:))
-import Data.Aeson.Types (parseEither)
+import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Char (isSpace)
@@ -1484,6 +1484,54 @@ staticSliceAndLintTests =
                     runOccamCLIWithStdin (["-d", "sqlite", "-", "--warnings-as-errors"] ++ actions) "SELECT 1;"
                 assertEqual err (ExitFailure 2, "") (code, out)
                 assertContains "reject lint-only switch" "--warnings-as-errors requires --lint" err
+        , testCase "--only discloses parse errors in replay context without counting them as findings" $ do
+            let broken = "SELECT 1;\nSELECT INTERVAL '1' DAY TO 7;"
+            withCLIInput broken $ \before _ ->
+                withCLIInput "SELECT 1;" $ \target _ ->
+                    withCLIInput broken $ \after _ -> do
+                        let args fmt = [before, target, after, "-d", "postgresql", "--lint", fmt]
+                            run fmt options expected = do
+                                (code, out, err) <- runOccamCLI (args fmt ++ options)
+                                assertEqual err expected code
+                                pure out
+                            scoped = ["--only", target, "--warnings-as-errors"]
+                        out <- run "text" scoped ExitSuccess
+                        assertContains
+                            "only selected findings count"
+                            "1 reported / 5 replayed: 0 error(s), 0 warning(s), 0 info."
+                            out
+                        forM_ [before, after] $ \file ->
+                            assertContains "qualified context error" ("Replay context is incomplete: " ++ file ++ ":2:") out
+                        assertBool "no clean claim" (not ("No static risks found" `isInfixOf` out))
+                        let decodeContext = withObject "report properties" $ \o -> do
+                                notes <- o .: "context_parse_errors"
+                                mapM
+                                    ( withObject "note" $ \n ->
+                                        n .: "location"
+                                            >>= withObject "location" (\l -> (,,) <$> l .: "file" <*> l .: "statement" <*> l .: "line")
+                                    )
+                                    notes
+                            decodeReport :: String -> Value -> Parser ([(FilePath, Int, Int)], [Value])
+                            decodeReport fmt
+                                | fmt == "json" = withObject "lint" $ \o -> (,) <$> decodeContext (Object o) <*> o .: "findings"
+                                | otherwise = withObject "SARIF" $ \o -> do
+                                    [r] <- o .: "runs"
+                                    withObject "run" (\v -> (,) <$> (v .: "properties" >>= decodeContext) <*> v .: "results") r
+                        forM_ ["json", "sarif"] $ \fmt -> do
+                            let inspect options code = do
+                                    report <- run fmt options code
+                                    either assertFailure pure (eitherDecodeStrict' (BSC.pack report) >>= parseEither (decodeReport fmt))
+                            (contexts, findings) <- inspect scoped ExitSuccess
+                            assertEqual
+                                "file-local errors, in replay order"
+                                [(before, 2, 2), (after, 2, 2)]
+                                contexts
+                            assertEqual "no selected findings" [] findings
+                            (remaining, selected) <- inspect ["--only", before] (ExitFailure 1)
+                            assertEqual "selected error not duplicated in context" [(after, 2, 2)] remaining
+                            assertEqual "one selected error" 1 (length selected)
+                            allFiles <- run fmt [] (ExitFailure 1)
+                            assertBool "no unselected context" (not ("context_parse_errors" `isInfixOf` allFiles))
         , testCase "ordered migration directories and files work naturally with --lint, --only, and --slice" $ do
             tempBase <- getTemporaryDirectory
             (sentinel, h) <- openTempFile tempBase "occam-mig-"

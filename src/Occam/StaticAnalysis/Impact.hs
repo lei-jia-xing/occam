@@ -43,23 +43,22 @@ import Occam.Dependency (
     analyzeStatementsForLintDetailed,
     analyzeStatementsWithWitnesses,
  )
-import Occam.Facts (StatementUnit (..))
-import Occam.Frontend.Diagnostic (ParseError (parseErrorMessage))
 import Occam.Parser.Facts (barrierReasonName, barrierScopeName)
 import Occam.Parser.Types (SQLDialect, dialectName)
 import Occam.StaticAnalysis (
+    ContextNote (..),
     DependentObject (..),
     FindingLocation (..),
     MigrationFile,
     ReplayLayout (rlGlobalUnits, rlOrigins),
-    StatementOrigin (soIsTarget, soLocalUnit),
+    StatementOrigin (soIsTarget),
     buildReplayLayout,
     dependentKindText,
     describeDependencyWitness,
     displayFileLabel,
     opTargetNames,
-    originErrorLocation,
     originLocation,
+    originParseErrors,
  )
 
 -- Each attempted operation comes from a typed CatalogOp, not parsed SQL text.
@@ -106,13 +105,6 @@ instance ToJSON ImpactDependency where
                 , "via" .= via
                 , "reason" .= object ["kind" .= kind, "message" .= description]
                 ]
-
-data ContextNote = ContextNote !FindingLocation !Text
-    deriving (Eq, Show)
-
-instance ToJSON ContextNote where
-    toJSON (ContextNote location message) =
-        object ["location" .= location, "message" .= message]
 
 data ImpactBoundary = ImpactBoundary !FindingLocation !Text !Text !(Maybe Text)
     deriving (Eq, Show)
@@ -238,10 +230,7 @@ analyzeImpact dialect initialSession files =
             , Just loc <- [location sid]
             ]
         parseErrors =
-            [ ContextNote (originErrorLocation origin err) (parseErrorMessage err)
-            | origin <- IntMap.elems origins
-            , Just err <- [unitParseError (soLocalUnit origin)]
-            ]
+            originParseErrors (IntMap.elems origins)
 
 schemaOperation :: CatalogOp -> Maybe SchemaOperation
 schemaOperation op = case op of

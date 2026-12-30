@@ -8,6 +8,8 @@ module Occam.StaticAnalysis (
     buildReplayLayout,
     originLocation,
     originErrorLocation,
+    ContextNote (..),
+    originParseErrors,
     opTargetNames,
     dependentKindText,
     describeDependencyWitness,
@@ -335,6 +337,20 @@ instance ToJSON CoverageGap where
     toJSON CoverageGap {..} =
         object ["location" .= coverageLocation, "reasons" .= coverageReasons]
 
+data ContextNote = ContextNote !FindingLocation !Text
+    deriving (Eq, Show)
+
+instance ToJSON ContextNote where
+    toJSON (ContextNote location message) =
+        object ["location" .= location, "message" .= message]
+
+originParseErrors :: [StatementOrigin] -> [ContextNote]
+originParseErrors origins =
+    [ ContextNote (originErrorLocation origin err) (parseErrorMessage err)
+    | origin <- origins
+    , Just err <- [unitParseError (soLocalUnit origin)]
+    ]
+
 -- | Complete static risk report for one or more SQL scripts.
 data LintReport = LintReport
     { lintDialect :: !SQLDialect
@@ -342,6 +358,7 @@ data LintReport = LintReport
     -- ^ Statements selected for reporting.
     , lintReplayedStatements :: !Int
     -- ^ All statements in the ordered inputs, including context outside @--only@.
+    , lintContextParseErrors :: ![ContextNote]
     , lintSummary :: !LintSummary
     , lintFindings :: ![StaticFinding]
     , lintUnmodeledStatements :: ![Int]
@@ -359,12 +376,17 @@ instance ToJSON LintReport where
               , "summary" .= lintSummary
               , "findings" .= lintFindings
               ]
-                ++ lintCoverageProperties lintUnmodeledStatements lintUnmodeledLocations lintUnmodeledDetails
+                ++ lintCoverageProperties
+                    lintContextParseErrors
+                    lintUnmodeledStatements
+                    lintUnmodeledLocations
+                    lintUnmodeledDetails
             )
 
-lintCoverageProperties :: [Int] -> [FindingLocation] -> [CoverageGap] -> [Pair]
-lintCoverageProperties statements locations gaps =
+lintCoverageProperties :: [ContextNote] -> [Int] -> [FindingLocation] -> [CoverageGap] -> [Pair]
+lintCoverageProperties contextErrors statements locations gaps =
     ["unmodeled_statements" .= statements]
+        ++ ["context_parse_errors" .= contextErrors | not (null contextErrors)]
         ++ ["unmodeled_locations" .= locations | not (null locations)]
         ++ ["unmodeled_details" .= gaps | not (null gaps)]
 
@@ -761,6 +783,7 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
     LintReport
         { lintDialect = dialect
         , lintStatements = length units
+        , lintContextParseErrors = []
         , lintReplayedStatements = length units
         , lintSummary = summarizeFindings findings
         , lintFindings = findings
@@ -819,6 +842,7 @@ analyzeStaticRisksMulti dialect initialSession files =
     LintReport
         { lintDialect = dialect
         , lintStatements = length targetOrigins
+        , lintContextParseErrors = originParseErrors (filter (not . soIsTarget) (IntMap.elems origins))
         , lintReplayedStatements = IntMap.size origins
         , lintSummary = summarizeFindings findings
         , lintFindings = findings
@@ -1206,11 +1230,11 @@ describeDependencyWitness = \case
 -- | Render a 'LintReport' as concise single-line diagnostics.
 renderLintText :: LintReport -> Text
 renderLintText LintReport {..} =
-    T.unlines (diagnostics ++ coverage)
+    T.unlines (diagnostics ++ coverage ++ context)
     where
         hasUnmodeled = not (null lintUnmodeledStatements) || not (null lintUnmodeledLocations)
         diagnostics
-            | null lintFindings && not hasUnmodeled =
+            | null lintFindings && not hasUnmodeled && null lintContextParseErrors =
                 ["No static risks found (" <> statementCount <> ")."]
             | otherwise = map formatFinding lintFindings ++ [summaryLine]
         coverage =
@@ -1218,6 +1242,16 @@ renderLintText LintReport {..} =
                 <> T.intercalate "; " (map formatGap lintUnmodeledDetails)
                 <> "."
             | not (null lintUnmodeledDetails)
+            ]
+        context =
+            [ "Replay context is incomplete: "
+                <> maybe "" ((<> ":") . displayFileLabel) locFile
+                <> T.pack (show locStartLine)
+                <> ":"
+                <> T.pack (show locStartCol)
+                <> ": "
+                <> T.unwords (T.words message)
+            | ContextNote FindingLocation {..} message <- lintContextParseErrors
             ]
         formatGap CoverageGap {..} =
             let FindingLocation {..} = coverageLocation
@@ -1290,7 +1324,11 @@ renderLintSarif rawArtifactUri LintReport {..} =
                               , "statements" .= lintStatements
                               , "replayed_statements" .= lintReplayedStatements
                               ]
-                                ++ lintCoverageProperties lintUnmodeledStatements lintUnmodeledLocations lintUnmodeledDetails
+                                ++ lintCoverageProperties
+                                    lintContextParseErrors
+                                    lintUnmodeledStatements
+                                    lintUnmodeledLocations
+                                    lintUnmodeledDetails
                             )
                     ]
                ]

@@ -111,8 +111,10 @@ When the counts differ, the text summary shows both (for example,
 `1 reported / 3 replayed`). JSON and SARIF keep the selected count in
 `statements` and the total in `replayed_statements`. Lint reports dependents visible
 from the supplied script; it does not inspect a live catalog, execute SQL,
-or certify that a migration is safe. Parse errors produce a nonzero exit
-status after writing the report; warnings alone do not fail the command
+or certify that a migration is safe. Parse errors in unselected replay files
+are reported separately as incomplete context (`context_parse_errors` in the
+JSON report and SARIF run properties); they do not count as selected findings
+or affect exit status. Selected parse errors produce a nonzero exit status after writing the report; warnings alone do not fail the command
 unless you opt in with `--warnings-as-errors` (e.g. for migration CI).
 The switch leaves diagnostics and their severities unchanged and only checks
 the emitted report, including any `--only` filtering.
