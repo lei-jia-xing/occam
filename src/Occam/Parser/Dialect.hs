@@ -40,7 +40,7 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Occam.Core.Semantics (BeginPolicy (..), ViewSourceBinding (..))
+import Occam.Core.Semantics (BeginPolicy (..), SavepointReleasePolicy (..), ViewSourceBinding (..))
 import Occam.Frontend.Parser.Dialect.ClickHouse (clickhouseGrammar)
 import Occam.Frontend.Parser.Dialect.DuckDB (duckdbGrammar)
 import Occam.Frontend.Parser.Dialect.MariaDB (mariadbGrammar)
@@ -146,6 +146,7 @@ data SemanticsProfile = SemanticsProfile
     , semSequenceTransactional :: !Bool
     , semImplicitDdlCommit :: !Bool
     , semBeginPolicy :: !BeginPolicy
+    , semSavepointRelease :: !SavepointReleasePolicy
     , semTransactionsSupported :: !Bool
     , semPragmaForeignKeyPolicy :: !PragmaForeignKeyPolicy
     , semNamespaceRule :: !NamespaceRule
@@ -348,6 +349,7 @@ postgresqlProfile =
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
                 , semBeginPolicy = BeginWarn
+                , semSavepointRelease = ReleaseSavepointSuffix
                 , semTransactionsSupported = True
                 , semPragmaForeignKeyPolicy = PragmaForeignKeySessionChecks
                 , semNamespaceRule = NamespaceSearchPath
@@ -416,6 +418,9 @@ mysqlSharedSemantics =
         , semSequenceTransactional = False
         , semImplicitDdlCommit = True
         , semBeginPolicy = BeginCommitActive
+        , -- https://dev.mysql.com/doc/refman/8.4/en/savepoint.html
+          -- https://mariadb.com/docs/server/reference/sql-statements/transactions/savepoint
+          semSavepointRelease = ReleaseNamedSavepoint
         , semTransactionsSupported = True
         , semPragmaForeignKeyPolicy = PragmaForeignKeySessionChecks
         , semNamespaceRule = NamespaceOneLevel
@@ -571,6 +576,7 @@ sqliteProfile =
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
                 , semBeginPolicy = BeginError
+                , semSavepointRelease = ReleaseSavepointSuffix
                 , semTransactionsSupported = True
                 , semPragmaForeignKeyPolicy = PragmaForeignKeySqlite
                 , semNamespaceRule = NamespaceNone
@@ -661,6 +667,7 @@ duckdbProfile =
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
                 , semBeginPolicy = BeginError
+                , semSavepointRelease = ReleaseSavepointSuffix
                 , semTransactionsSupported = True
                 , semPragmaForeignKeyPolicy = PragmaForeignKeySessionChecks
                 , semNamespaceRule = NamespaceTwoPartDuckDB
@@ -754,6 +761,7 @@ clickhouseProfile =
                 , semSequenceTransactional = False
                 , semImplicitDdlCommit = False
                 , semBeginPolicy = BeginWarn
+                , semSavepointRelease = ReleaseSavepointSuffix
                 , semTransactionsSupported = False
                 , semPragmaForeignKeyPolicy = PragmaForeignKeySessionChecks
                 , semNamespaceRule = NamespaceOneLevel

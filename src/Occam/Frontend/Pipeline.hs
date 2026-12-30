@@ -180,6 +180,7 @@ sessionInit options =
         , Core.sessionCurrentUser =
             fmap (sessionConfigIdent rules) (serverCurrentUser server)
         , Core.sessionAutocommit = serverAutocommit server
+        , Core.sessionSavepointRelease = semSavepointRelease (dialectSemantics profile)
         , Core.sessionSettingsSurviveRollback = dialect `elem` [MySQL, MariaDB, DuckDB]
         , Core.sessionForeignKeyChecks =
             fromMaybe

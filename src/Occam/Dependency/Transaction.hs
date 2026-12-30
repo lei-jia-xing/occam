@@ -76,6 +76,7 @@ import Occam.Core.Semantics (
     BarrierScope (GlobalScope, TransactionStateScope),
     BeginPolicy (..),
     DefaultRelationSchema (DuckDBMain, PostgreSQLPublic, SQLiteMain),
+    SavepointReleasePolicy (..),
     ScopedBarrier (..),
     SessionValue (..),
     TxEffect (..),
@@ -468,7 +469,9 @@ rollbackTo sid name state =
                             , scanTransactions = frame1 : rest
                             }
 
--- | Remove a savepoint and all newer savepoints of the current frame.
+{- | Release according to the dialect: either the named savepoint alone or
+the named savepoint and all newer savepoints in the frame.
+-}
 releaseSavepoint :: StatementId -> Ident -> ScanState -> ScanState
 releaseSavepoint sid name state =
     case scanTransactions state of
@@ -476,10 +479,17 @@ releaseSavepoint sid name state =
         frame : rest ->
             case break ((== name) . savepointName) (frameSavepoints frame) of
                 (_, []) -> state
-                (_, _released : older) ->
-                    let frame1 = frame {frameSavepoints = older}
+                (newer, _released : older) ->
+                    let remaining = case sessSavepointRelease (scanSession state) of
+                            ReleaseNamedSavepoint -> newer ++ older
+                            ReleaseSavepointSuffix -> older
+                        outerRelease =
+                            sessSavepointRelease (scanSession state) == ReleaseSavepointSuffix
+                                && not (frameExplicit frame)
+                                && null remaining
+                        frame1 = frame {frameSavepoints = remaining}
                         state1 = state {scanTransactions = frame1 : rest}
-                     in if not (frameExplicit frame) && null older
+                     in if outerRelease
                             then commitFrame sid state1
                             else state1
 

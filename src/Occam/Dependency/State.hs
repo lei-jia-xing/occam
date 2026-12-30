@@ -176,6 +176,7 @@ import Occam.Core.Semantics (
     BarrierReason (..),
     BarrierScope (..),
     DefaultRelationSchema (DuckDBMain),
+    SavepointReleasePolicy,
     ScopedBarrier (..),
     SearchPathEntry (..),
     SemanticFacts,
@@ -206,6 +207,7 @@ data SessionState = SessionState
     , sessSessionUser :: !(Maybe Ident)
     -- ^ SQL session_user, changed by SET SESSION AUTHORIZATION.
     , sessAutocommit :: !Bool
+    , sessSavepointRelease :: !SavepointReleasePolicy
     , sessSettingsSurviveRollback :: !Bool
     , sessVariables :: !(Map Text SessionValue)
     , sessForeignKeyChecks :: !Bool
@@ -281,6 +283,7 @@ sessionFromInit SessionInit {..} =
         , sessAuthenticatedUser = sessionCurrentUser
         , sessSessionUser = sessionCurrentUser
         , sessAutocommit = sessionAutocommit
+        , sessSavepointRelease = sessionSavepointRelease
         , sessSettingsSurviveRollback = sessionSettingsSurviveRollback
         , sessVariables = Map.map SessionText sessionVariables
         , sessForeignKeyChecks = sessionForeignKeyChecks

@@ -4943,6 +4943,11 @@ checks =
         assertBool
             "TRUNCATE depends on the table definition"
             (has (StatementId 1) (dependenciesFor (StatementId 2) graph))
+    , testCase "releasing an earlier savepoint preserves newer MySQL-family savepoints" $ do
+        forM_ [(MySQL, True), (MariaDB, True), (PostgreSQL, False), (SQLite, False)] $ \(dialect, retained) -> do
+            graph <-
+                analyze dialect "BEGIN; SAVEPOINT a; SAVEPOINT b; RELEASE SAVEPOINT a; ROLLBACK TO SAVEPOINT b;"
+            assertEqual (show dialect) retained (has (StatementId 3) (dependenciesFor (StatementId 5) graph))
     , testCase "savepoint rollback restores reaching writes and session settings fence state" $ do
         let sql =
                 BSC.unlines

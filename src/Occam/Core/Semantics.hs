@@ -8,6 +8,7 @@ module Occam.Core.Semantics (
     postgresHistoryColumns,
     ViewSourceBinding (..),
     SessionInit (..),
+    SavepointReleasePolicy (..),
     AlterColumnPhasePolicy (..),
     SessionScope (..),
     SessionValue (..),
@@ -133,6 +134,10 @@ data AlterColumnPhasePolicy
       AlterColumnPhasesMySQLConservative
     deriving (Eq, Show)
 
+-- | Whether releasing a savepoint also releases later savepoints.
+data SavepointReleasePolicy = ReleaseNamedSavepoint | ReleaseSavepointSuffix
+    deriving (Eq, Show)
+
 -- | Initial session configuration captured before analyzing statements in a SQL seed.
 data SessionInit = SessionInit
     { sessionNamespacePrefix :: ![Ident]
@@ -141,6 +146,7 @@ data SessionInit = SessionInit
     -- ^ Schema for otherwise unqualified permanent relations.
     , sessionCurrentUser :: !(Maybe Ident)
     , sessionAutocommit :: !Bool
+    , sessionSavepointRelease :: !SavepointReleasePolicy
     , sessionSettingsSurviveRollback :: !Bool
     -- ^ A rollback restores local overrides but not connection settings.
     , sessionForeignKeyChecks :: !Bool

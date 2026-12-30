@@ -44,6 +44,7 @@ import Occam.Core (
     NameRef (..),
     ReadFact (..),
     RenameOp (..),
+    SavepointReleasePolicy (..),
     SemanticFacts (..),
     SessionInit (..),
     StatementId (..),
@@ -158,6 +159,7 @@ defaultSessionInit =
         , sessionDefaultRelationSchema = Nothing
         , sessionCurrentUser = Nothing
         , sessionAutocommit = True
+        , sessionSavepointRelease = ReleaseSavepointSuffix
         , sessionSettingsSurviveRollback = False
         , sessionForeignKeyChecks = True
         , sessionVariables = Map.empty
