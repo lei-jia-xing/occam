@@ -161,6 +161,7 @@ import Occam.Proposals (buildRelaxedGraph, relaxableGlobalBarrier)
 import Occam.Reducer.Statement (cutRemovedStatementInts)
 import Occam.Slicer (
     backwardSliceManyFast,
+    forwardSliceIndexed,
     forwardSliceMany,
     shortestDependencyPath,
     successorIndex,
@@ -926,6 +927,7 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
         -- Use the barrier-free graph for downstream statement attribution so
         -- unrelated SET or procedural statements do not fabricate impact.
         relaxedGraph = buildRelaxedGraph initialSession stmtList graph
+        successors = successorIndex (graphFastEdges relaxedGraph)
         singleOrigins =
             IntMap.fromList
                 [ (sid, stmtSpan (unitStatement unit))
@@ -953,7 +955,7 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
                             singleRelated
                             unit
                             graph
-                            relaxedGraph
+                            successors
                             lintDetails
                 )
                 units
@@ -985,6 +987,7 @@ analyzeStaticRisksMulti dialect initialSession files =
         globalStmts = map unitStatement globalUnits
         (graph, _, lintDetails) = analyzeStatementsForLintDetailed initialSession globalUnits
         relaxedGraph = buildRelaxedGraph initialSession globalStmts graph
+        successors = successorIndex (graphFastEdges relaxedGraph)
         (targetOrigins, contextOrigins) = partition (soIsTarget . snd) (IntMap.toAscList origins)
 
         relatedOrigins gids =
@@ -1022,7 +1025,7 @@ analyzeStaticRisksMulti dialect initialSession files =
                         relatedOrigins
                         (soLocalUnit origin)
                         graph
-                        relaxedGraph
+                        successors
                         lintDetails
                 )
                 targetOrigins
@@ -1082,10 +1085,10 @@ buildUnitFindings ::
     ([Int] -> [FindingLocation]) ->
     StatementUnit ->
     DependencyGraph ->
-    DependencyGraph ->
+    IntMap.IntMap IntSet ->
     LintDetails ->
     [StaticFinding]
-buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRelated unit graph relaxedGraph lintDetails =
+buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRelated unit graph successors lintDetails =
     parseFindings
         ++ unverifiedAlterFindings
         ++ txForbiddenFindings
@@ -1230,7 +1233,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
         ops = maybe [] factOps (Map.lookup globalStmtId (graphFacts graph))
         dependents =
             IntSet.toAscList $
-                IntSet.delete globalSid (forwardSliceMany (IntSet.singleton globalSid) relaxedGraph)
+                IntSet.delete globalSid (forwardSliceIndexed successors (IntSet.singleton globalSid))
         liveObjs =
             [ DependentObject (depKind d) (nameText (depName d))
             | d <- Map.findWithDefault [] globalStmtId (lintLiveDependents lintDetails)

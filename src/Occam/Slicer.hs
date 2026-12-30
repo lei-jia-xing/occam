@@ -8,6 +8,7 @@ module Occam.Slicer (
     successorIndex,
     shortestDependencyPath,
     forwardSliceMany,
+    forwardSliceIndexed,
     reduceStatementDependencies,
 ) where
 
@@ -74,7 +75,11 @@ successorIndex = IntMap.foldlWithKey' addEdges IntMap.empty
 
 -- | Roots and the transitive set of statements that depend on them.
 forwardSliceMany :: IntSet -> DependencyGraph -> IntSet
-forwardSliceMany roots graph = visitReachable (successorIndex (graphFastEdges graph)) roots roots
+forwardSliceMany roots graph = forwardSliceIndexed (successorIndex (graphFastEdges graph)) roots
+
+-- | Reuse a successor index for multiple forward slices of the same graph.
+forwardSliceIndexed :: IntMap IntSet -> IntSet -> IntSet
+forwardSliceIndexed successors roots = visitReachable successors roots roots
 
 {- | Transitive reduction of the statement DAG: each edge points to a smaller
 statement ID. Sweep direct predecessors and the reachable frontier together
