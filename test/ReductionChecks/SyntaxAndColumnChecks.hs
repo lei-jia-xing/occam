@@ -114,6 +114,35 @@ checks =
                     "trailing clause shifts and the later literal retain candidate order"
                     (limitIdx < orderIdx && orderIdx < literalIdx)
             _ -> assertFailure "the oracle did not observe the ordered trailing-clause states"
+    , testCase "Syntax refresh retains session-dependent operator precedence" $ do
+        let prefix = "SET SESSION sql_mode='PIPES_AS_CONCAT'; SELECT "
+            original = prefix <> "1 + 2 || 3 LIMIT 10;"
+            withoutLimit = prefix <> "1 + 2 || 3;"
+            correct = prefix <> "2 || 3;"
+            wrong = prefix <> "1 + 2;"
+            accepted = [original, withoutLimit, correct, wrong]
+        forM_ [MySQL, MariaDB] \dialect -> do
+            pool <- outcomePool $ \candidate ->
+                pure (if candidate `elem` accepted then OracleAccepted else OracleRejected)
+            assertEqual
+                (show dialect <> " preserves the original parse context after a clause edit")
+                correct
+                =<< syntaxOnly dialect pool original
+    , testCase "Syntax refresh replays the mode after an accepted SET edit" $ do
+        let oldPrefix = "SET SESSION sql_mode='PIPES_AS_CONCAT'; SELECT "
+            newPrefix = "SET SESSION sql_mode=''; SELECT "
+            original = oldPrefix <> "1 + 2 || 3;"
+            changedMode = newPrefix <> "1 + 2 || 3;"
+            correct = newPrefix <> "1 + 2;"
+            wrong = newPrefix <> "2 || 3;"
+            accepted = [original, changedMode, correct, wrong]
+        forM_ [MySQL, MariaDB] \dialect -> do
+            pool <- outcomePool $ \candidate ->
+                pure (if candidate `elem` accepted then OracleAccepted else OracleRejected)
+            assertEqual
+                (show dialect <> " uses the updated mode after shrinking SET")
+                correct
+                =<< syntaxOnly dialect pool original
     , testCase "Dirty syntax prioritizes transitive dependents and confirms unrelated statements" $ do
         let unrelated = TE.encodeUtf8 "-- café\r\nSELECT 7 WHERE 1;\r\n"
             cleanShort = TE.encodeUtf8 "-- café\r\nSELECT 7;\r\n"

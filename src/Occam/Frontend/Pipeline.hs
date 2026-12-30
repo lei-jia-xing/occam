@@ -49,7 +49,12 @@ import Occam.Frontend.Context (
  )
 import Occam.Frontend.Edits (StatementEditPlan (..), statementEditPlan)
 import Occam.Frontend.Lexer (LexError (..), SpannedToken)
-import Occam.Frontend.Parser (ParseError, configureSqlMode, parseSplitUnits)
+import Occam.Frontend.Parser (
+    ParseError,
+    configureSqlMode,
+    parseSplitUnits,
+    statementChangesGrammarContext,
+ )
 import Occam.Frontend.Semantics (isRoutineDDL, statementSemantics)
 import Occam.Frontend.Semantics.Nested (checkDuckDBCteOwners, checkPostgreSQLCteOwners, hasCopyCte)
 import Occam.Frontend.Span (
@@ -339,6 +344,7 @@ buildUnits options profile sql hasLexError context = go 0 1 []
                             , unitParseError = parseErr
                             , unitOpaqueRegions = either (const []) opaqueRegions (pendingResult unit)
                             , unitCannotProduceResult = cannotProduceResult
+                            , unitChangesGrammarContext = statementChangesGrammarContext profile (pendingResult unit)
                             }
                     columnInput = case analysis of
                         Nothing -> OpaqueUnit statement

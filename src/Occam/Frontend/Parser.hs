@@ -9,6 +9,7 @@ module Occam.Frontend.Parser (
     parseScriptUnits,
     parseSplitUnits,
     configureSqlMode,
+    statementChangesGrammarContext,
     module Occam.Frontend.AST,
 ) where
 
@@ -17,7 +18,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Char (isAsciiUpper, isDigit)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -135,7 +136,8 @@ parseSplitStatements profile =
         go _ [] = []
         go !mode (unit : rest) =
             let parsed = parseUnitStatement (withPipesMode mode profile) unit
-             in (unit, parsed) : go (afterStatement profile mode parsed) rest
+                nextMode = fromMaybe mode (pipesModeTransition profile (fmap (fmap locValue) parsed))
+             in (unit, parsed) : go nextMode rest
 
 {- | An absent configuration means the dialect default. A configured value
 is the session's comma-separated mode list, not a SQL expression.
@@ -146,6 +148,16 @@ configureSqlMode server profile
     , Just modes <- Map.lookup "sql_mode" (serverVariables server) =
         withPipesMode (pipesMode profile modes) profile
     | otherwise = profile
+
+{- | Whether a parsed statement can change the grammar of following units.
+Reuse the same transition as ordered parsing, even if the new mode equals
+the current mode. Unknown parse/opaque transitions are not independent.
+-}
+statementChangesGrammarContext :: DialectProfile -> Either ParseError Statement -> Bool
+statementChangesGrammarContext profile parsed = case symbolicOperators profile of
+    MySQLSymbolicOperators _ -> isJust (pipesModeTransition profile (Just <$> parsed))
+    SharedSymbolicOperators -> False
+    PostgreSQLSymbolicOperators -> False
 
 symbolicOperators :: DialectProfile -> SymbolicOperatorStyle
 symbolicOperators = exprSymbolicOperators . gramExpr . dialectGrammar
@@ -169,30 +181,33 @@ pipesMode profile raw
             ["PIPES_AS_CONCAT", "ANSI"]
                 ++ if dialectId profile == MariaDB then ["DB2", "MAXDB", "MSSQL", "ORACLE", "POSTGRESQL"] else []
 
-afterStatement ::
-    DialectProfile -> MySQLPipesMode -> Either ParseError (Maybe (Located Statement)) -> MySQLPipesMode
-afterStatement profile old = \case
-    Left _ -> PipesModeUnknown
-    Right Nothing -> old
-    Right (Just (L _ stmt)) -> case stmt of
-        StatementOpaqueExecutableComment -> PipesModeUnknown
-        StatementOpaqueMySQLPipes -> PipesModeUnknown
-        StatementMariaDBAnonymousBlock -> PipesModeUnknown
-        StatementCall _ -> PipesModeUnknown
-        StatementExecute _ -> PipesModeUnknown
-        StatementSet (L _ st) -> foldl' (afterSet profile (setScope st)) old (setItems st)
-        _ -> old
+-- Nothing preserves the preceding mode; Just records a transition, including
+-- an unknown one. This is also the capability used for local reparsing.
+pipesModeTransition ::
+    DialectProfile -> Either ParseError (Maybe Statement) -> Maybe MySQLPipesMode
+pipesModeTransition profile = \case
+    Left _ -> Just PipesModeUnknown
+    Right Nothing -> Nothing
+    Right (Just stmt) -> case stmt of
+        StatementOpaqueExecutableComment -> Just PipesModeUnknown
+        StatementOpaqueMySQLPipes -> Just PipesModeUnknown
+        StatementMariaDBAnonymousBlock -> Just PipesModeUnknown
+        StatementCall _ -> Just PipesModeUnknown
+        StatementExecute _ -> Just PipesModeUnknown
+        StatementSet (L _ st) -> foldl' (afterSet profile (setScope st)) Nothing (setItems st)
+        _ -> Nothing
 
-afterSet :: DialectProfile -> SetScope -> MySQLPipesMode -> Located SetItem -> MySQLPipesMode
-afterSet profile scope old (L _ item)
+afterSet ::
+    DialectProfile -> SetScope -> Maybe MySQLPipesMode -> Located SetItem -> Maybe MySQLPipesMode
+afterSet profile scope prior (L _ item)
     | setsSessionMode scope (setItemTarget item) =
-        case setItemValue item of
+        Just $ case setItemValue item of
             [L _ (ExprLiteral (Literal LitString raw))]
                 | Just ('\'', rest) <- BSC.uncons raw
                 , Just (value, '\'') <- BSC.unsnoc rest ->
                     pipesMode profile (TE.decodeUtf8 value)
             _ -> PipesModeUnknown
-    | otherwise = old
+    | otherwise = prior
 
 setsSessionMode :: SetScope -> SetTarget -> Bool
 setsSessionMode scope target = case target of

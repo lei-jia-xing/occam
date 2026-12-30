@@ -196,6 +196,7 @@ parseModifiedUnit context category oldUnit edits = runMaybeT do
         liftIO $
             parseSQLTimed (syntaxStore context) (kindOfOptions singleOptions) singleOptions newRaw
     singleUnit <- hoistMaybe (singleParsedUnit parsed)
+    guard (not (unitChangesGrammarContext singleUnit))
     let renamed =
             singleUnit
                 { unitStatement = (unitStatement singleUnit) {stmtId = stmtId (unitStatement oldUnit)}
@@ -235,6 +236,8 @@ updateSyntaxBatchSnapshot ::
 updateSyntaxBatchSnapshot context category currentUnits index currentBundles batch acceptedBytes = do
     incremental <- runMaybeT do
         guard (category /= EditColumn)
+        -- A standalone parse cannot reconstruct the preceding session transitions.
+        guard (not (any unitChangesGrammarContext currentUnits))
         let sortedEdits = sortOn parserEditStart batch
         guard (validBatch sortedEdits)
         (freshUnits, freshIndex, unitDeltasRev) <-

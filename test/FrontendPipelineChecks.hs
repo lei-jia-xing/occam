@@ -482,6 +482,23 @@ pipelineBehaviorTests =
             case parseFrontend (defaultParseOptions SQLite) (BS.pack [0xff, 0xfe]) of
                 Left (ParserError ParserInvalidUtf8 _) -> pure ()
                 other -> assertFailure ("expected ParserInvalidUtf8, got " <> show other)
+        , testCase "Grammar context transitions follow the ordered parser" do
+            let sql =
+                    "SELECT 1; SET GLOBAL sql_mode='PIPES_AS_CONCAT'; SET sql_mode=''; "
+                        <> "SET sql_mode=@m; SELECT 1 || 0; CALL p(); SELECT FROM; "
+                        <> "SET sql_mode='PIPES_AS_CONCAT'; SELECT 1 + 2 || 3;"
+            forM_ [MySQL, MariaDB] \dialect -> do
+                parsed <- expectRight (parseFrontend (defaultParseOptions dialect) sql)
+                assertEqual
+                    "known or unknown transitions, even when setting the default mode"
+                    [False, False, True, True, True, True, True, True, False]
+                    (map unitChangesGrammarContext (parsedUnits parsed))
+            forM_ [PostgreSQL, SQLite, DuckDB, ClickHouse] \dialect -> do
+                parsed <- expectRight (parseFrontend (defaultParseOptions dialect) "SELECT 1; SELECT FROM;")
+                assertEqual
+                    "no session-dependent grammar"
+                    [False, False]
+                    (map unitChangesGrammarContext (parsedUnits parsed))
         , testCase "isolates middle parse errors and lexical-error suffixes with exact spans" do
             let sql = "SELECT 1; SELECT FROM; SELECT 'unterminated"
             parsed <- expectRight (parseFrontend (defaultParseOptions SQLite) sql)

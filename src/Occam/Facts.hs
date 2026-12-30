@@ -32,6 +32,8 @@ data StatementUnit = StatementUnit
     , unitOpaqueRegions :: ![OpaqueBody]
     -- ^ Pilot-reported raw grammar regions, not a complete opacity inventory.
     , unitCannotProduceResult :: !Bool
+    , unitChangesGrammarContext :: !Bool
+    -- ^ The parser emits a transition for subsequent statements, even if unknown.
     }
     deriving (Eq, Show)
 
