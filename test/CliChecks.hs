@@ -1856,6 +1856,91 @@ staticSliceAndLintTests =
                         jOut
                     assertContains "JSON emits dropped-object-reference" "\"code\":\"dropped-object-reference\"" jOut
                     assertContains "JSON emits table dependent kind" "\"kind\":\"table\"" jOut
+                    let jsonRelated = withObject "report" $ \report -> do
+                            findings <- report .: "findings" :: Parser [Value]
+                            concat
+                                <$> traverse
+                                    ( withObject "finding" $ \finding -> do
+                                        rule <- finding .: "code"
+                                        refs <- finding .: "related_locations"
+                                        traverse
+                                            ( withObject "related" $ \ref ->
+                                                (,,,,,) rule
+                                                    <$> ref .: "file"
+                                                    <*> ref .: "line"
+                                                    <*> ref .: "column"
+                                                    <*> ref .: "start_byte"
+                                                    <*> ref .: "end_byte"
+                                            )
+                                            refs
+                                    )
+                                    findings
+                        sarifRelated = withObject "sarif" $ \top -> do
+                            runs <- top .: "runs" :: Parser [Value]
+                            concat
+                                <$> traverse
+                                    ( withObject "run" $ \run -> do
+                                        results <- run .: "results" :: Parser [Value]
+                                        concat
+                                            <$> traverse
+                                                ( withObject "result" $ \result -> do
+                                                    rule <- result .: "ruleId"
+                                                    refs <- result .: "relatedLocations"
+                                                    traverse
+                                                        ( withObject "related" $ \ref -> do
+                                                            location <- ref .: "physicalLocation"
+                                                            withObject
+                                                                "physicalLocation"
+                                                                ( \physical -> do
+                                                                    uri <- physical .: "artifactLocation" >>= withObject "artifactLocation" (.: "uri")
+                                                                    region <- physical .: "region"
+                                                                    withObject
+                                                                        "region"
+                                                                        ( \r -> do
+                                                                            line <- r .: "startLine"
+                                                                            col <- r .: "startColumn"
+                                                                            start <- r .: "byteOffset"
+                                                                            len <- r .: "byteLength"
+                                                                            pure (rule, uri, line, col, start, start + len)
+                                                                        )
+                                                                        region
+                                                                )
+                                                                location
+                                                        )
+                                                        refs
+                                                )
+                                                results
+                                    )
+                                    runs
+                        jsonRefs = eitherDecodeStrict' (BSC.pack jOut) >>= parseEither jsonRelated
+                        sarifRefs = eitherDecodeStrict' (BSC.pack sOut) >>= parseEither sarifRelated
+                        jsonDecoded :: Either String [(String, FilePath, Int, Int, Int, Int)]
+                        jsonDecoded = jsonRefs
+                    assertEqual "JSON and SARIF retain identical source coordinates" jsonDecoded sarifRefs
+                    case jsonDecoded of
+                        Left err -> assertFailure err
+                        Right locations -> do
+                            assertBool
+                                "dropped column origin retains its earlier file and line"
+                                ( any
+                                    ( \(rule, path, line, col, start, end) ->
+                                        rule == "dropped-object-reference"
+                                            && path == f2
+                                            && line == 1
+                                            && col == 1
+                                            && start == 0
+                                            && end > start
+                                    )
+                                    locations
+                                )
+                            assertBool
+                                "transaction opener retains its original second line"
+                                ( any
+                                    ( \(rule, path, line, col, start, end) ->
+                                        rule == "transaction-forbidden" && path == f2 && line == 2 && col == 1 && start > 0 && end > start
+                                    )
+                                    locations
+                                )
         , testCase
             "--anonymize alpha-renames via CLI, preserves result oracle, and rejects static inspection flags"
             $ do

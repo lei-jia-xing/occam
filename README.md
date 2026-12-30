@@ -125,6 +125,11 @@ SARIF include `unmodeled_details` with source locations, stable reason codes
 and their descriptions. These explain existing conservative boundaries, not
 new lint findings; they do not change the exit status.
 
+JSON findings include `related_locations` for modeled related statements,
+including earlier replay context outside `--only`. SARIF exposes these as
+`relatedLocations` so editors and CI can navigate to the original source.
+The legacy `related_statements` IDs remain local to the finding's file.
+
 For offline migration impact review, select the changed migrations while
 keeping the complete ordered scripts as context:
 

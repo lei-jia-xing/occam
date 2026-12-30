@@ -53,6 +53,7 @@ import Occam.StaticAnalysis (
     LintSummary (..),
     MigrationFile (..),
     MultiSliceResult (..),
+    RelatedLocation (..),
     SliceDirection (..),
     SliceLineRef (..),
     StallDiagnostics (..),
@@ -64,6 +65,7 @@ import Occam.StaticAnalysis (
     analyzeStaticRisksMulti,
     buildStallDiagnostics,
     collectGlobalBarriers,
+    findingRelatedStatements,
     renderLintSarif,
     renderLintText,
     selectLineStatements,
@@ -1910,6 +1912,14 @@ tests =
                         assertBool
                             "message cites cross-file opener"
                             ("opened at 001_tx.sql:#1" `T.isInfixOf` findingMessage f)
+                        assertEqual "cross-file legacy IDs remain empty" [] (findingRelatedStatements f)
+                        case findingRelatedLocations f of
+                            [RelatedLocation location False] -> do
+                                assertEqual "opener source file" (Just "001_tx.sql") (locFile location)
+                                assertEqual "opener source statement" 1 (locStatement location)
+                                assertEqual "opener source line" 1 (locStartLine location)
+                                assertEqual "opener source byte" 0 (locStartByte location)
+                            other -> assertFailure ("expected one cross-file related location, got " ++ show other)
                     other -> assertFailure ("expected single cross-file implicit commit finding, got " ++ show other)
                 -- Wrong-directory query must not fall back to matching another directory's basename.
                 assertBool
@@ -1935,11 +1945,15 @@ tests =
                             , MigrationFile "002_ddl.sql" multiDdl (parsedUnits pmd) True
                             ]
                 case lintFindings multiReport of
-                    [f] ->
+                    [f] -> do
                         assertEqual
                             "same-file opener uses local statement id, not global id 3"
                             [1]
                             (findingRelatedStatements f)
+                        case findingRelatedLocations f of
+                            [RelatedLocation location True] ->
+                                assertEqual "same-file opener retains file" (Just "002_ddl.sql") (locFile location)
+                            other -> assertFailure ("expected one same-file related location, got " ++ show other)
                     other -> assertFailure ("expected single implicit-commit finding, got " ++ show other)
         , testCase
             "staticSliceMultiSQL slices across ordered files with exact bytes and file-qualified lines"

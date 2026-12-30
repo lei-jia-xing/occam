@@ -19,6 +19,8 @@ module Occam.StaticAnalysis (
     FindingLocation (..),
     DependentObject (..),
     StaticFinding (..),
+    RelatedLocation (..),
+    findingRelatedStatements,
     LintSummary (..),
     LintReport (..),
     CoverageGap (..),
@@ -276,6 +278,18 @@ dependentKindText = \case
     DepDomain -> "domain"
     DepMacro -> "macro"
 
+{- | A source location associated with a finding. File identity is retained
+separately from its display path because replay can contain repeated paths.
+-}
+data RelatedLocation = RelatedLocation
+    { relatedLocation :: !FindingLocation
+    , relatedSameFile :: !Bool
+    }
+    deriving (Eq, Show)
+
+instance ToJSON RelatedLocation where
+    toJSON = toJSON . relatedLocation
+
 -- | Single diagnostic produced by static migration/SQL analysis.
 data StaticFinding = StaticFinding
     { findingSeverity :: !FindingSeverity
@@ -284,12 +298,17 @@ data StaticFinding = StaticFinding
     , findingLocation :: !FindingLocation
     , findingTargets :: ![Text]
     , findingDependents :: ![DependentObject]
-    , findingRelatedStatements :: ![Int]
+    , findingRelatedLocations :: ![RelatedLocation]
     }
     deriving (Eq, Show)
 
+-- | Legacy IDs are local to the finding's source file.
+findingRelatedStatements :: StaticFinding -> [Int]
+findingRelatedStatements =
+    map (locStatement . relatedLocation) . filter relatedSameFile . findingRelatedLocations
+
 instance ToJSON StaticFinding where
-    toJSON StaticFinding {..} =
+    toJSON finding@StaticFinding {..} =
         object
             [ "severity" .= findingSeverity
             , "code" .= findingCode
@@ -297,7 +316,8 @@ instance ToJSON StaticFinding where
             , "location" .= findingLocation
             , "targets" .= findingTargets
             , "dependents" .= findingDependents
-            , "related_statements" .= findingRelatedStatements
+            , "related_statements" .= findingRelatedStatements finding
+            , "related_locations" .= findingRelatedLocations
             ]
 
 -- | Aggregate finding counts across a lint report.
@@ -808,6 +828,17 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
         -- Use the barrier-free graph for downstream statement attribution so
         -- unrelated SET or procedural statements do not fabricate impact.
         relaxedGraph = buildRelaxedGraph initialSession stmtList graph
+        singleOrigins =
+            IntMap.fromList
+                [ (sid, stmtSpan (unitStatement unit))
+                | unit <- units
+                , let sid = unStatementId (stmtId (unitStatement unit))
+                ]
+        singleRelated gids =
+            [ RelatedLocation (makeLocationWithFile Nothing source gid span') True
+            | gid <- gids
+            , Just span' <- [IntMap.lookup gid singleOrigins]
+            ]
         formatSingleRef sidInt = "#" <> T.pack (show sidInt)
         formatSingleOpener openId = " opened at statement #" <> T.pack (show openId)
         findings =
@@ -821,7 +852,7 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
                             sidInt
                             formatSingleOpener
                             formatSingleRef
-                            id
+                            singleRelated
                             unit
                             graph
                             relaxedGraph
@@ -857,11 +888,10 @@ analyzeStaticRisksMulti dialect initialSession files =
         relaxedGraph = buildRelaxedGraph initialSession globalStmts graph
         targetOrigins = [(gid, origin) | (gid, origin) <- IntMap.toAscList origins, soIsTarget origin]
 
-        localRelated origin gids =
-            [ soLocalStatementId other
+        relatedOrigins origin gids =
+            [ RelatedLocation (originLocation other) (soFileIndex other == soFileIndex origin)
             | otherGid <- gids
             , Just other <- [IntMap.lookup otherGid origins]
-            , soFileIndex other == soFileIndex origin
             ]
 
         formatRef origin otherGid = case IntMap.lookup otherGid origins of
@@ -890,7 +920,7 @@ analyzeStaticRisksMulti dialect initialSession files =
                         gid
                         (formatOpener origin)
                         (formatRef origin)
-                        (localRelated origin)
+                        (relatedOrigins origin)
                         (soLocalUnit origin)
                         graph
                         relaxedGraph
@@ -960,7 +990,7 @@ buildUnitFindings ::
     Int ->
     (Int -> Text) ->
     (Int -> Text) ->
-    ([Int] -> [Int]) ->
+    ([Int] -> [RelatedLocation]) ->
     StatementUnit ->
     DependencyGraph ->
     DependencyGraph ->
@@ -989,7 +1019,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
                         , findingLocation = makeLocationWithFile mFile source localSid (Span s e)
                         , findingTargets = []
                         , findingDependents = []
-                        , findingRelatedStatements = []
+                        , findingRelatedLocations = []
                         }
                     ]
         unverifiedAlterFindings =
@@ -1000,7 +1030,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
                 , findingLocation = stmtLoc
                 , findingTargets = []
                 , findingDependents = []
-                , findingRelatedStatements = []
+                , findingRelatedLocations = []
                 }
             | Just message <- [Map.lookup globalStmtId (lintUnverifiedAlters lintDetails)]
             ]
@@ -1022,7 +1052,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
                         , findingLocation = stmtLoc
                         , findingTargets = []
                         , findingDependents = []
-                        , findingRelatedStatements = related
+                        , findingRelatedLocations = related
                         }
                     ]
         implicitCommitFindings = case Map.lookup globalStmtId (lintImplicitCommits lintDetails) of
@@ -1041,7 +1071,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
                         , findingLocation = stmtLoc
                         , findingTargets = []
                         , findingDependents = []
-                        , findingRelatedStatements = related
+                        , findingRelatedLocations = related
                         }
                     ]
         invalidRefreshFindings =
@@ -1080,7 +1110,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
                     , findingLocation = stmtLoc
                     , findingTargets = [targetText]
                     , findingDependents = []
-                    , findingRelatedStatements = related
+                    , findingRelatedLocations = related
                     }
         droppedRefFindings =
             [ mkDroppedRefFinding hit
@@ -1106,7 +1136,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
                     , findingLocation = stmtLoc
                     , findingTargets = [targetName]
                     , findingDependents = []
-                    , findingRelatedStatements = mapRelated [removalSid]
+                    , findingRelatedLocations = mapRelated [removalSid]
                     }
         ops = maybe [] factOps (Map.lookup globalStmtId (graphFacts graph))
         dependents =
@@ -1124,7 +1154,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
 mkDestructiveFinding ::
     FindingLocation ->
     (Int -> Text) ->
-    ([Int] -> [Int]) ->
+    ([Int] -> [RelatedLocation]) ->
     DestructiveKind ->
     [Name] ->
     [BreakingAlter] ->
@@ -1140,7 +1170,7 @@ mkDestructiveFinding loc formatRef mapRelated kind targets actions liveObjs depe
         , findingLocation = loc
         , findingTargets = targetTexts
         , findingDependents = liveObjs
-        , findingRelatedStatements = mapRelated dependents
+        , findingRelatedLocations = mapRelated dependents
         }
     where
         severity =
@@ -1354,37 +1384,38 @@ renderLintSarif rawArtifactUri LintReport {..} =
                 , "shortDescription" .= object ["text" .= desc]
                 , "defaultConfiguration" .= object ["level" .= lvl]
                 ]
-        findingToSarif StaticFinding {..} =
-            let FindingLocation {..} = findingLocation
-                byteLen = max 0 (locEndByte - locStartByte)
-                findingUri = maybe artifactUri normalizeSarifUri locFile
-             in object
-                    [ "ruleId" .= findingCode
-                    , "level" .= sarifLevel findingSeverity
-                    , "message" .= object ["text" .= findingMessage]
-                    , "locations"
-                        .= [ object
-                                [ "physicalLocation"
-                                    .= object
-                                        [ "artifactLocation" .= object ["uri" .= findingUri]
-                                        , "region"
-                                            .= object
-                                                [ "startLine" .= locStartLine
-                                                , "startColumn" .= locStartCol
-                                                , "byteOffset" .= locStartByte
-                                                , "byteLength" .= byteLen
-                                                ]
-                                        ]
-                                ]
-                           ]
-                    , "properties"
-                        .= object
-                            [ "statement" .= locStatement
-                            , "targets" .= findingTargets
-                            , "dependents" .= findingDependents
-                            , "related_statements" .= findingRelatedStatements
+        physicalLocation FindingLocation {..} =
+            object
+                [ "artifactLocation" .= object ["uri" .= maybe artifactUri normalizeSarifUri locFile]
+                , "region"
+                    .= object
+                        [ "startLine" .= locStartLine
+                        , "startColumn" .= locStartCol
+                        , "byteOffset" .= locStartByte
+                        , "byteLength" .= max 0 (locEndByte - locStartByte)
+                        ]
+                ]
+        findingToSarif finding@StaticFinding {..} =
+            object
+                [ "ruleId" .= findingCode
+                , "level" .= sarifLevel findingSeverity
+                , "message" .= object ["text" .= findingMessage]
+                , "locations" .= [object ["physicalLocation" .= physicalLocation findingLocation]]
+                , "relatedLocations"
+                    .= [ object
+                            [ "id" .= relatedId
+                            , "physicalLocation" .= physicalLocation relatedLocation
                             ]
-                    ]
+                       | (relatedId, RelatedLocation {..}) <- zip [1 :: Int ..] findingRelatedLocations
+                       ]
+                , "properties"
+                    .= object
+                        [ "statement" .= locStatement findingLocation
+                        , "targets" .= findingTargets
+                        , "dependents" .= findingDependents
+                        , "related_statements" .= findingRelatedStatements finding
+                        ]
+                ]
 
 builtinSarifRules :: [(Text, (Text, Text))]
 builtinSarifRules =
