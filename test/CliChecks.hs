@@ -3,7 +3,7 @@
 module CliChecks (tests) where
 
 import Control.Exception (SomeException, bracket, finally, try)
-import Control.Monad (filterM, forM_, unless, when)
+import Control.Monad (filterM, forM_, unless, when, (>=>))
 import Data.Aeson (FromJSON (..), Value (..), eitherDecodeStrict', withObject, (.:))
 import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString qualified as BS
@@ -1595,6 +1595,79 @@ staticSliceAndLintTests =
                             assertEqual "one selected error" 1 (length selected)
                             allFiles <- run fmt [] (ExitFailure 1)
                             assertBool "no unselected context" (not ("context_parse_errors" `isInfixOf` allFiles))
+        , testCase
+            "--only discloses semantic coverage gaps in replay context without changing selected status"
+            $ do
+                let unknownDML = "UPDATE (t JOIN u USING(id)) SET t.v=1;"
+                withCLIInput ("CREATE TABLE t(id INT,v INT);\nCREATE TABLE u(id INT);\n" <> unknownDML) $ \before _ ->
+                    withCLIInput "UPDATE t SET v=2;" $ \target _ ->
+                        withCLIInput (unknownDML <> "\nSELECT FROM;") $ \after _ -> do
+                            let args fmt = [before, target, after, "-d", "mariadb", "--lint", fmt, "--warnings-as-errors"]
+                                run fmt options expected = do
+                                    (code, out, err) <- runOccamCLI (args fmt ++ options)
+                                    assertEqual err expected code
+                                    pure out
+                                scoped = ["--only", target]
+                            (pureCode, pureOut, pureErr) <-
+                                runOccamCLI
+                                    [before, target, "-d", "mariadb", "--lint", "text", "--only", target, "--warnings-as-errors"]
+                            assertEqual pureErr ExitSuccess pureCode
+                            assertContains
+                                "semantic-only context is incomplete"
+                                "Replay context is incomplete for unmodeled statements:"
+                                pureOut
+                            assertBool "no clean claim without parse errors" (not ("No static risks found" `isInfixOf` pureOut))
+                            out <- run "text" scoped ExitSuccess
+                            assertContains
+                                "zero selected risks"
+                                "1 reported / 6 replayed: 0 error(s), 0 warning(s), 0 info."
+                                out
+                            assertContains
+                                "context gap before"
+                                (before ++ ":#3 (data modification effects are not fully modeled)")
+                                out
+                            assertContains
+                                "context gap after"
+                                (after ++ ":#1 (data modification effects are not fully modeled)")
+                                out
+                            assertContains "parse error also disclosed" ("Replay context is incomplete: " ++ after ++ ":2:") out
+                            assertBool "no clean claim" (not ("No static risks found" `isInfixOf` out))
+                            let decodeGaps field = withObject "report properties" $ \o -> do
+                                    gaps <- o .: field
+                                    mapM
+                                        ( withObject "gap" $ \g -> do
+                                            (file, statement, line) <-
+                                                g .: "location"
+                                                    >>= withObject "location" (\l -> (,,) <$> l .: "file" <*> l .: "statement" <*> l .: "line")
+                                            reasons <- g .: "reasons"
+                                            codes <- mapM (withObject "reason" (.: "code")) reasons
+                                            pure (file, statement, line, codes)
+                                        )
+                                        gaps
+                                properties "json" = pure
+                                properties _ = withObject "SARIF" $ \o -> do
+                                    [r] <- o .: "runs"
+                                    withObject "run" (.: "properties") r
+                                decode fmt field report =
+                                    either assertFailure pure $
+                                        eitherDecodeStrict' (BSC.pack report)
+                                            >>= parseEither (properties fmt >=> decodeGaps field)
+                                expectedBefore = (before, 3 :: Int, 3 :: Int, ["unknown-dml"] :: [String])
+                                expectedAfter = (after, 1, 1, ["unknown-dml"])
+                            forM_ ["json", "sarif"] $ \fmt -> do
+                                report <- run fmt scoped ExitSuccess
+                                gaps <- decode fmt "context_unmodeled_details" report
+                                assertEqual "context includes prior and subsequent gaps" [expectedBefore, expectedAfter] gaps
+                                assertBool "parse error context remains separate" ("context_parse_errors" `isInfixOf` report)
+                                assertBool "no selected gap details" (not ("\"unmodeled_details\"" `isInfixOf` report))
+                                selected <- run fmt ["--only", before] ExitSuccess
+                                selectedGaps <- decode fmt "unmodeled_details" selected
+                                remaining <- decode fmt "context_unmodeled_details" selected
+                                assertEqual "selected gap separately reported" [expectedBefore] selectedGaps
+                                assertEqual "only other gap in context" [expectedAfter] remaining
+                                _ <- run fmt ["--only", after] (ExitFailure 1)
+                                allFiles <- run fmt [] (ExitFailure 1)
+                                assertBool "no context gap in full report" (not ("context_unmodeled_details" `isInfixOf` allFiles))
         , testCase "ordered migration directories and files work naturally with --lint, --only, and --slice" $ do
             tempBase <- getTemporaryDirectory
             (sentinel, h) <- openTempFile tempBase "occam-mig-"

@@ -61,7 +61,7 @@ import Data.Char (
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
-import Data.List (isSuffixOf)
+import Data.List (isSuffixOf, partition)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing, mapMaybe)
@@ -365,6 +365,7 @@ data LintReport = LintReport
     , lintReplayedStatements :: !Int
     -- ^ All statements in the ordered inputs, including context outside @--only@.
     , lintContextParseErrors :: ![ContextNote]
+    , lintContextCoverageGaps :: ![CoverageGap]
     , lintSummary :: !LintSummary
     , lintFindings :: ![StaticFinding]
     , lintUnmodeledStatements :: ![Int]
@@ -384,15 +385,18 @@ instance ToJSON LintReport where
               ]
                 ++ lintCoverageProperties
                     lintContextParseErrors
+                    lintContextCoverageGaps
                     lintUnmodeledStatements
                     lintUnmodeledLocations
                     lintUnmodeledDetails
             )
 
-lintCoverageProperties :: [ContextNote] -> [Int] -> [FindingLocation] -> [CoverageGap] -> [Pair]
-lintCoverageProperties contextErrors statements locations gaps =
+lintCoverageProperties ::
+    [ContextNote] -> [CoverageGap] -> [Int] -> [FindingLocation] -> [CoverageGap] -> [Pair]
+lintCoverageProperties contextErrors contextGaps statements locations gaps =
     ["unmodeled_statements" .= statements]
         ++ ["context_parse_errors" .= contextErrors | not (null contextErrors)]
+        ++ ["context_unmodeled_details" .= contextGaps | not (null contextGaps)]
         ++ ["unmodeled_locations" .= locations | not (null locations)]
         ++ ["unmodeled_details" .= gaps | not (null gaps)]
 
@@ -864,6 +868,7 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
         { lintDialect = dialect
         , lintStatements = length units
         , lintContextParseErrors = []
+        , lintContextCoverageGaps = []
         , lintReplayedStatements = length units
         , lintSummary = summarizeFindings findings
         , lintFindings = findings
@@ -933,7 +938,8 @@ analyzeStaticRisksMulti dialect initialSession files =
     LintReport
         { lintDialect = dialect
         , lintStatements = length targetOrigins
-        , lintContextParseErrors = originParseErrors (filter (not . soIsTarget) (IntMap.elems origins))
+        , lintContextParseErrors = originParseErrors (map snd contextOrigins)
+        , lintContextCoverageGaps = originGaps contextOrigins
         , lintReplayedStatements = IntMap.size origins
         , lintSummary = summarizeFindings findings
         , lintFindings = findings
@@ -946,7 +952,7 @@ analyzeStaticRisksMulti dialect initialSession files =
         globalStmts = map unitStatement globalUnits
         (graph, _, lintDetails) = analyzeStatementsForLintDetailed initialSession globalUnits
         relaxedGraph = buildRelaxedGraph initialSession globalStmts graph
-        targetOrigins = [(gid, origin) | (gid, origin) <- IntMap.toAscList origins, soIsTarget origin]
+        (targetOrigins, contextOrigins) = partition (soIsTarget . snd) (IntMap.toAscList origins)
 
         relatedOrigins gids =
             [ originLocation other
@@ -989,21 +995,11 @@ analyzeStaticRisksMulti dialect initialSession files =
                 targetOrigins
 
         unmodeledLocs = map coverageLocation gaps
-        gaps =
+        gaps = originGaps targetOrigins
+        originGaps selected =
             [ gap
-            | (gid, origin) <- targetOrigins
-            , Just gap <-
-                [ coverageGap
-                    ( makeLocationWithFile
-                        (Just (soFilePath origin))
-                        (soSourceIndex origin)
-                        (soLocalStatementId origin)
-                        (stmtSpan (unitStatement (soLocalUnit origin)))
-                    )
-                    (StatementId gid)
-                    graph
-                    lintDetails
-                ]
+            | (gid, origin) <- selected
+            , Just gap <- [coverageGap (originLocation origin) (StatementId gid) graph lintDetails]
             ]
 
 -- Report only the facts already treated as coverage gaps. Barrier details
@@ -1324,7 +1320,7 @@ renderLintText LintReport {..} =
     where
         hasUnmodeled = not (null lintUnmodeledStatements) || not (null lintUnmodeledLocations)
         diagnostics
-            | null lintFindings && not hasUnmodeled && null lintContextParseErrors =
+            | null lintFindings && not hasUnmodeled && null lintContextParseErrors && null lintContextCoverageGaps =
                 ["No static risks found (" <> statementCount <> ")."]
             | otherwise = map formatFinding lintFindings ++ [summaryLine]
         coverage =
@@ -1343,6 +1339,11 @@ renderLintText LintReport {..} =
                 <> T.unwords (T.words message)
             | ContextNote FindingLocation {..} message <- lintContextParseErrors
             ]
+                ++ [ "Replay context is incomplete for unmodeled statements: "
+                        <> T.intercalate "; " (map formatGap lintContextCoverageGaps)
+                        <> "."
+                   | not (null lintContextCoverageGaps)
+                   ]
         formatGap CoverageGap {..} =
             let FindingLocation {..} = coverageLocation
              in maybe "" ((<> ":") . displayFileLabel) locFile
@@ -1416,6 +1417,7 @@ renderLintSarif rawArtifactUri LintReport {..} =
                               ]
                                 ++ lintCoverageProperties
                                     lintContextParseErrors
+                                    lintContextCoverageGaps
                                     lintUnmodeledStatements
                                     lintUnmodeledLocations
                                     lintUnmodeledDetails
