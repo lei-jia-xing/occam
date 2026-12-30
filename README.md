@@ -152,6 +152,18 @@ anywhere in the supplied replay produce exit 1 after the report; fatal input
 errors (such as invalid UTF-8) fail before a report is produced. Possible
 dependencies alone do not fail the command.
 
+To inspect why a location is retained by the actual selected static slice, use
+
+```bash
+occam migrations/ -d postgresql --slice backward --object public.orders --explain-at 001_init.sql:12
+```
+
+This writes a text explanation instead of SQL, using exactly the same roots
+and relaxed dependency graph as the slice. It shows membership and one
+dependency path for each statement covering the requested line. It does not
+run an oracle or establish runtime necessity; `--explain-slice ROOT:STATEMENT`
+continues to inspect the separate conservative single-file graph.
+
 A static slice retains the original SQL for selected statements and their
 graph dependencies (`backward`) or dependents (`forward`). With multiple
 input files, the output adds `-- source:` headers and statement boundaries

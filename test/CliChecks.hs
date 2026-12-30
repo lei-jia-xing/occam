@@ -767,6 +767,69 @@ staticSliceAndLintTests =
                 runOccamCLIWithStdin ["-d", "postgresql", "--slice", "backward", "--line", "6", "-"] sql
             assertEqual err ExitSuccess code
             assertEqual "retains both scopes and drops the unrelated table" (setup <> query) (stripEnd out)
+        , testCase "actual slice explanation distinguishes conservative and relaxed membership" $ do
+            let sql =
+                    "CREATE FUNCTION touch() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;\n"
+                        <> "CREATE TABLE parent (id INT PRIMARY KEY);\n"
+                        <> "CREATE TABLE orders (id INT, p INT REFERENCES parent(id));\n"
+                        <> "CREATE VIEW v_orders AS SELECT id FROM orders;\n"
+                args direction lineNo =
+                    ["-d", "postgresql", "--slice", direction, "--object", "orders", "--explain-at", lineNo, "-"]
+            (code, out, err) <- runOccamCLIWithStdin (args "backward" "1") sql
+            assertEqual err ExitSuccess code
+            assertContains "relaxed global fence is not retained" "not retained in this slice" out
+            (parentCode, parentOut, parentErr) <- runOccamCLIWithStdin (args "backward" "2") sql
+            assertEqual parentErr ExitSuccess parentCode
+            assertContains "parent remains retained" ": retained in this slice" parentOut
+            assertContains "actual dependency path" " -> " parentOut
+            (forwardCode, forwardOut, forwardErr) <- runOccamCLIWithStdin (args "forward" "4") sql
+            assertEqual forwardErr ExitSuccess forwardCode
+            assertContains "view remains retained" ": retained in this slice" forwardOut
+            assertContains "forward traversal shows reversed arrow" " <- " forwardOut
+            (strictCode, strictOut, strictErr) <-
+                runOccamCLIWithStdin ["-d", "postgresql", "--explain-slice", "3:1", "-"] sql
+            assertEqual strictErr ExitSuccess strictCode
+            assertContains
+                "conservative mode remains separate"
+                "is retained in the static backward slice"
+                strictOut
+        , testCase "actual slice explanation follows multiple roots to all statements on a line" $ do
+            let sql =
+                    "CREATE TABLE a(x); CREATE TABLE b(y); CREATE TABLE noise(z);\n"
+                        <> "SELECT x FROM a;\n"
+                        <> "SELECT y FROM b;"
+            (code, out, err) <-
+                runOccamCLIWithStdin
+                    ["-d", "sqlite", "--slice", "backward", "--line", "2", "--line", "3", "--explain-at", "1", "-"]
+                    sql
+            assertEqual err ExitSuccess code
+            assertEqual
+                "both roots contribute a dependency"
+                2
+                (length (filter (": retained in this slice" `isInfixOf`) (lines out)))
+            assertEqual
+                "unrelated statement on the same line is excluded"
+                1
+                (length (filter (": not retained in this slice" `isInfixOf`) (lines out)))
+        , testCase "actual slice explanation resolves multi-file source coordinates" $
+            withCLIInput "CREATE TABLE t(a INTEGER);\n" $ \first _ ->
+                withCLIInput "SELECT a FROM t;\n" $ \second _ -> do
+                    (code, out, err) <-
+                        runOccamCLI
+                            [ first
+                            , second
+                            , "-d"
+                            , "sqlite"
+                            , "--slice"
+                            , "backward"
+                            , "--line"
+                            , second ++ ":1"
+                            , "--explain-at"
+                            , first ++ ":1"
+                            ]
+                    assertEqual err ExitSuccess code
+                    assertContains "selected dependency is retained" ": retained in this slice" out
+                    assertContains "actual dependency path crosses files" " -> " out
         , testCase "backward and forward --slice emit exact SQL using --object and --line" $ do
             let sql =
                     "CREATE FUNCTION touch() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;\n"

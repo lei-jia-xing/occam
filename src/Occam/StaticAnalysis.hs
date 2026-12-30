@@ -36,6 +36,7 @@ module Occam.StaticAnalysis (
     displayFileLabel,
     staticSliceSQL,
     staticSliceMultiSQL,
+    explainStaticSliceMultiSQL,
     analyzeStaticRisks,
     analyzeStaticRisksDetailed,
     analyzeStaticRisksMulti,
@@ -158,7 +159,12 @@ import Occam.Parser.Dialect (dialectProfile)
 import Occam.Parser.Types (SQLDialect, defaultParseOptions, defaultServerConfig, dialectName)
 import Occam.Proposals (buildRelaxedGraph, relaxableGlobalBarrier)
 import Occam.Reducer.Statement (cutRemovedStatementInts)
-import Occam.Slicer (backwardSliceManyFast, forwardSliceMany)
+import Occam.Slicer (
+    backwardSliceManyFast,
+    forwardSliceMany,
+    shortestDependencyPath,
+    successorIndex,
+ )
 import Occam.Version (version)
 import System.FilePath (equalFilePath, isPathSeparator, normalise, takeFileName)
 
@@ -582,12 +588,13 @@ staticSliceMultiSQL ::
     [Text] ->
     Either Text MultiSliceResult
 staticSliceMultiSQL dialect initialSession files direction lineRefs objects = do
-    lineRoots <- resolveLineRoots
-    objectRoots <- resolveObjectRoots
-    let allRoots = IntSet.union lineRoots objectRoots
-        keptGlobal = case direction of
-            SliceBackward -> backwardSliceManyFast allRoots relaxedGraph
-            SliceForward -> forwardSliceMany allRoots relaxedGraph
+    SlicePlan
+        { spLayout = ReplayLayout {rlFileEntries = fileEntries}
+        , spKept = keptGlobal
+        , spBarriers = barriers
+        } <-
+        planStaticSlice dialect initialSession files direction lineRefs objects
+    let
         (keptByFile, combinedSQL) = case fileEntries of
             [(_, mf, pairs)] ->
                 let keptEntries = maybe [] pure (sliceEntry keptGlobal (0 :: Int, mf, pairs))
@@ -624,57 +631,6 @@ staticSliceMultiSQL dialect initialSession files direction lineRefs objects = do
             , msrSqliteRollbackNotes = sqliteRollbackNotes
             }
     where
-        ReplayLayout {rlGlobalUnits = globalUnits, rlFileEntries = fileEntries} = buildReplayLayout files
-        globalStmts = map unitStatement globalUnits
-        (graph, barriers) = analyzeStatementsWithBarriers initialSession globalUnits
-        (relaxedGraph, resolved)
-            | null objects = (buildRelaxedGraph initialSession globalStmts graph, Map.empty)
-            | otherwise = buildRelaxedGraphWithTargets initialSession graph
-
-        resolveLineRoots = fmap IntSet.unions (traverse resolveOneLine lineRefs)
-
-        resolveOneLine (SliceLineOnly lineNo) = case fileEntries of
-            [(_, mf, pairs)] -> selectLinesInFile mf pairs lineNo
-            [] -> Left "no input SQL file supplied"
-            _ -> Left "--line requires FILE:LINE when slicing multiple files"
-        resolveOneLine (SliceFileLine query lineNo) = do
-            (_, mf, pairs) <- matchIndexedFile "--line" (T.pack query) fileEntries
-            selectLinesInFile mf pairs lineNo
-
-        selectLinesInFile mf pairs lineNo =
-            case selectLineStatements (mfBytes mf) [lineNo] (map snd pairs) of
-                Left missing ->
-                    let scopeLabel =
-                            case files of
-                                [_] -> ""
-                                _ -> " in " <> displayFileLabel (mfPath mf)
-                     in Left
-                            ( "no statement covers line(s)"
-                                <> scopeLabel
-                                <> ": "
-                                <> T.intercalate ", " (map (T.pack . show) missing)
-                            )
-                Right localMatched ->
-                    let localToGlobal =
-                            IntMap.fromList [(unStatementId (stmtId st), gid) | (gid, st) <- pairs]
-                     in Right
-                            ( IntSet.fromList
-                                [ gid
-                                | localSid <- IntSet.toList localMatched
-                                , Just gid <- [IntMap.lookup localSid localToGlobal]
-                                ]
-                            )
-
-        resolveObjectRoots
-            | null objects = Right IntSet.empty
-            | otherwise = case selectTargets dialect objects relaxedGraph resolved of
-                Right found -> Right found
-                Left missing ->
-                    Left
-                        ( "no statement defines, alters, targets, or drops object(s): "
-                            <> T.intercalate ", " missing
-                        )
-
         sliceEntry keptGlobal (_, mf, pairs) =
             let keptPairs = filter (\(gid, _) -> IntSet.member gid keptGlobal) pairs
              in if null keptPairs
@@ -709,6 +665,130 @@ staticSliceMultiSQL dialect initialSession files direction lineRefs objects = do
             Nothing -> bs
             Just (_, 0x0A) -> bs
             Just _ -> BS.snoc bs 0x0A
+
+-- | The exact graph and root set used by static slicing, including relaxed fences.
+data SlicePlan = SlicePlan
+    { spLayout :: !ReplayLayout
+    , spGraph :: !DependencyGraph
+    , spRoots :: !IntSet
+    , spKept :: !IntSet
+    , spBarriers :: !(Map StatementId [ScopedBarrier])
+    }
+
+planStaticSlice ::
+    SQLDialect ->
+    SessionInit ->
+    [MigrationFile] ->
+    SliceDirection ->
+    [SliceLineRef] ->
+    [Text] ->
+    Either Text SlicePlan
+planStaticSlice dialect initialSession files direction lineRefs objects = do
+    lineRoots <- fmap IntSet.unions (traverse (resolveSliceLine "--line" layout) lineRefs)
+    objectRoots <- resolveObjectRoots
+    let roots = IntSet.union lineRoots objectRoots
+        kept = case direction of
+            SliceBackward -> backwardSliceManyFast roots relaxedGraph
+            SliceForward -> forwardSliceMany roots relaxedGraph
+    pure (SlicePlan layout relaxedGraph roots kept barriers)
+    where
+        layout@ReplayLayout {rlGlobalUnits = globalUnits} = buildReplayLayout files
+        globalStmts = map unitStatement globalUnits
+        (graph, barriers) = analyzeStatementsWithBarriers initialSession globalUnits
+        (relaxedGraph, resolved)
+            | null objects = (buildRelaxedGraph initialSession globalStmts graph, Map.empty)
+            | otherwise = buildRelaxedGraphWithTargets initialSession graph
+
+        resolveObjectRoots
+            | null objects = Right IntSet.empty
+            | otherwise = case selectTargets dialect objects relaxedGraph resolved of
+                Right found -> Right found
+                Left missing ->
+                    Left
+                        ( "no statement defines, alters, targets, or drops object(s): "
+                            <> T.intercalate ", " missing
+                        )
+
+resolveSliceLine :: Text -> ReplayLayout -> SliceLineRef -> Either Text IntSet
+resolveSliceLine flag ReplayLayout {rlFileEntries = fileEntries} = resolveSliceLineInternal
+    where
+        resolveSliceLineInternal (SliceLineOnly lineNo) = case fileEntries of
+            [(_, mf, pairs)] -> selectLinesInFile mf pairs lineNo
+            [] -> Left "no input SQL file supplied"
+            _ -> Left (flag <> " requires FILE:LINE when slicing multiple files")
+        resolveSliceLineInternal (SliceFileLine query lineNo) = do
+            (_, mf, pairs) <- matchIndexedFile flag (T.pack query) fileEntries
+            selectLinesInFile mf pairs lineNo
+
+        selectLinesInFile mf pairs lineNo =
+            case selectLineStatements (mfBytes mf) [lineNo] (map snd pairs) of
+                Left missing ->
+                    let scopeLabel =
+                            case fileEntries of
+                                [_] -> ""
+                                _ -> " in " <> displayFileLabel (mfPath mf)
+                     in Left
+                            ( "no statement covers line(s)"
+                                <> scopeLabel
+                                <> ": "
+                                <> T.intercalate ", " (map (T.pack . show) missing)
+                            )
+                Right localMatched ->
+                    let localToGlobal =
+                            IntMap.fromList [(unStatementId (stmtId st), gid) | (gid, st) <- pairs]
+                     in Right
+                            ( IntSet.fromList
+                                [ gid
+                                | localSid <- IntSet.toList localMatched
+                                , Just gid <- [IntMap.lookup localSid localToGlobal]
+                                ]
+                            )
+
+{- | Explain actual static slice membership. The witness follows only real edges
+of the selected relaxed graph, not the independently available conservative graph.
+-}
+explainStaticSliceMultiSQL ::
+    SQLDialect ->
+    SessionInit ->
+    [MigrationFile] ->
+    SliceDirection ->
+    [SliceLineRef] ->
+    [Text] ->
+    SliceLineRef ->
+    Either Text Text
+explainStaticSliceMultiSQL dialect initialSession files direction lineRefs objects target = do
+    SlicePlan {spLayout = layout, spGraph = graph, spRoots = roots, spKept = kept} <-
+        planStaticSlice dialect initialSession files direction lineRefs objects
+    targets <- resolveSliceLine "--explain-at" layout target
+    let edges = case direction of
+            SliceBackward -> graphFastEdges graph
+            SliceForward -> successorIndex (graphFastEdges graph)
+        label gid = case IntMap.lookup gid (rlOrigins layout) of
+            Just origin ->
+                let loc = originLocation origin
+                 in maybe "" ((<> ":") . displayFileLabel) (locFile loc)
+                        <> T.pack (show (locStartLine loc))
+                        <> ":"
+                        <> T.pack (show (locStartCol loc))
+            Nothing -> "#" <> T.pack (show gid)
+        explain gid
+            | IntSet.notMember gid kept = [label gid <> ": not retained in this slice"]
+            | IntSet.member gid roots = [label gid <> ": selected root"]
+            | otherwise = case shortestDependencyPath edges roots gid of
+                Nothing -> [label gid <> ": retained (path unavailable)"]
+                Just path ->
+                    [ label gid <> ": retained in this slice"
+                    , "  " <> T.intercalate arrow (map label path)
+                    ]
+        arrow = case direction of
+            SliceBackward -> " -> "
+            SliceForward -> " <- "
+    pure $
+        T.unlines $
+            [ "Actual static slice (dependency arrows point to prerequisites; relaxed global barriers)."
+            , "Paths show modeled dependency edges, not individual edge reasons or proof of runtime necessity. No oracle was run."
+            ]
+                ++ concatMap explain (IntSet.toAscList targets)
 
 {- | Scope @--lint@ reporting to the matching subset of files while keeping all
 ordered migration files in the catalog replay. When @queries@ is empty, every

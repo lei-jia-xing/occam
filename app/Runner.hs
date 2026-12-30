@@ -183,7 +183,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
         case report of
             ExplainSlice request -> explainSliceRetention logger valDialect valInputFile request valOut
             DumpDependencies root mode -> dumpDependencyGraph logger valDialect valInputFile root (mode == DumpFull) valOut
-            StaticSlice direction lineRefs objects ->
+            StaticSlice direction lineRefs objects explainAt ->
                 sliceStaticSQL
                     logger
                     valDialect
@@ -191,6 +191,7 @@ runOccamWithLogger logger useColor opts@ValidatedOptions {..} = do
                     direction
                     lineRefs
                     objects
+                    explainAt
                     valOut
             LintSQL fmt onlyFiles warningsAsErrors ->
                 lintStaticSQL

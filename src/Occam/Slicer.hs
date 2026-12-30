@@ -6,6 +6,7 @@ module Occam.Slicer (
     backwardSliceManyFast,
     closeFromBoundary,
     successorIndex,
+    shortestDependencyPath,
     forwardSliceMany,
     reduceStatementDependencies,
 ) where
@@ -15,6 +16,7 @@ import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
+import Data.Sequence qualified as Seq
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Occam.Core.Types (StatementId (..))
@@ -129,3 +131,29 @@ visitReachable edges initialVisited roots = go initialVisited (IntSet.toList roo
              in if IntSet.null newNodes
                     then go visited rest
                     else go (visited `IntSet.union` newNodes) (IntSet.foldl' (flip (:)) rest newNodes)
+
+{- | Breadth-first search; increasing statement IDs break ties within each
+adjacency list. Predecessors stored in @parents@ form a genuine witness.
+-}
+shortestDependencyPath :: IntMap IntSet -> IntSet -> Int -> Maybe [Int]
+shortestDependencyPath edges roots target = walk (Seq.fromList (IntSet.toAscList roots)) (IntMap.fromSet id roots)
+    where
+        walk !pending !parents = case Seq.viewl pending of
+            Seq.EmptyL -> Nothing
+            node Seq.:< remaining
+                | node == target -> reconstruct parents target []
+                | otherwise ->
+                    let (more, nextParents) =
+                            IntSet.foldl'
+                                (add node)
+                                (remaining, parents)
+                                (IntMap.findWithDefault IntSet.empty node edges)
+                     in walk more nextParents
+        add parent (pending, parents) node
+            | IntMap.member node parents = (pending, parents)
+            | otherwise = (pending Seq.|> node, IntMap.insert node parent parents)
+        reconstruct parents node later
+            | IntSet.member node roots = Just (node : later)
+            | otherwise = do
+                parent <- IntMap.lookup node parents
+                reconstruct parents parent (node : later)

@@ -40,7 +40,6 @@ import Data.List (find, sortOn)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
-import Data.Sequence qualified as Seq
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -89,7 +88,7 @@ import Occam.Reducer (
     ReductionConfig (..),
     statementSearchPolicyName,
  )
-import Occam.Slicer (backwardSliceFast, reduceStatementDependencies)
+import Occam.Slicer (backwardSliceFast, reduceStatementDependencies, shortestDependencyPath)
 import Occam.StaticAnalysis (
     LintReport (..),
     LintSummary (..),
@@ -101,6 +100,7 @@ import Occam.StaticAnalysis (
     analyzeStaticRisksMulti,
     describeDependencyWitness,
     displayFileLabel,
+    explainStaticSliceMultiSQL,
     renderLintSarif,
     renderLintText,
     sameFileKey,
@@ -407,7 +407,7 @@ explainSliceRetention logger dialect inputFile (SliceRequest root target) outPat
     requireStatement logger "statement" target statements
     writeReport logger [inputFile] outPath \handle -> do
         let line = writeLine handle . T.pack
-        case shortestDependencyPath (graphFastEdges graph) root target of
+        case shortestDependencyPath (graphFastEdges graph) (IntSet.singleton root) target of
             Nothing ->
                 line
                     ( "Statement #"
@@ -528,27 +528,42 @@ sliceStaticSQL ::
     SliceDirection ->
     [SliceLineRef] ->
     [T.Text] ->
+    Maybe SliceLineRef ->
     Maybe FilePath ->
     IO ()
-sliceStaticSQL logger dialect rawInputs direction lineRefs objects outPath = do
+sliceStaticSQL logger dialect rawInputs direction lineRefs objects explainAt outPath = do
     (inputFiles, aliases) <- expandMigrationInputs logger rawInputs
     (initialSession, files) <- readMigrationFiles logger dialect inputFiles
     let resolveLine = \case
             SliceFileLine path lineNo -> SliceFileLine (resolveMigrationAlias aliases path) lineNo
             lineRef -> lineRef
-    result <-
-        either (failCliPath logger) pure $
-            staticSliceMultiSQL dialect initialSession files direction (map resolveLine lineRefs) objects
-    when (msrRelaxedGlobalBarriers result > 0) $
-        hPutStrLn
-            stderr
-            ( "note: relaxed "
-                ++ show (msrRelaxedGlobalBarriers result)
-                ++ " statement(s) with global effects while slicing; review output if session settings or procedural bodies matter."
-            )
-    forM_ (msrSqliteRollbackNotes result) $
-        hPutStrLn stderr . ("note: " ++) . T.unpack
-    writeBytesDestination logger inputFiles outPath (msrCombinedSQL result)
+    case explainAt of
+        Just target -> do
+            report <-
+                either (failCliPath logger) pure $
+                    explainStaticSliceMultiSQL
+                        dialect
+                        initialSession
+                        files
+                        direction
+                        (map resolveLine lineRefs)
+                        objects
+                        (resolveLine target)
+            writeReport logger inputFiles outPath (\handle -> writeLine handle (T.dropEnd 1 report))
+        Nothing -> do
+            result <-
+                either (failCliPath logger) pure $
+                    staticSliceMultiSQL dialect initialSession files direction (map resolveLine lineRefs) objects
+            when (msrRelaxedGlobalBarriers result > 0) $
+                hPutStrLn
+                    stderr
+                    ( "note: relaxed "
+                        ++ show (msrRelaxedGlobalBarriers result)
+                        ++ " statement(s) with global effects while slicing; review output if session settings or procedural bodies matter."
+                    )
+            forM_ (msrSqliteRollbackNotes result) $
+                hPutStrLn stderr . ("note: " ++) . T.unpack
+            writeBytesDestination logger inputFiles outPath (msrCombinedSQL result)
 
 {- | Run static migration and dependency risk checks without executing SQL.
 Replays ordered SQL files and directories so live catalog and transaction state
@@ -804,29 +819,3 @@ dotLabel lines' = "\"" <> T.intercalate "\\n" (map (T.concatMap escape) lines') 
         escape '"' = "\\\""
         escape '\\' = "\\\\"
         escape c = T.singleton c
-
-{- | Breadth-first search; increasing statement IDs break ties within each
-adjacency list. Predecessors stored in @parents@ form a genuine witness.
--}
-shortestDependencyPath :: IntMap.IntMap IntSet.IntSet -> Int -> Int -> Maybe [Int]
-shortestDependencyPath edges root target = walk (Seq.singleton root) (IntMap.singleton root root)
-    where
-        walk !pending !parents = case Seq.viewl pending of
-            Seq.EmptyL -> Nothing
-            node Seq.:< remaining
-                | node == target -> reconstruct parents target []
-                | otherwise ->
-                    let (more, nextParents) =
-                            IntSet.foldl'
-                                (add node)
-                                (remaining, parents)
-                                (IntMap.findWithDefault IntSet.empty node edges)
-                     in walk more nextParents
-        add parent (pending, parents) node
-            | IntMap.member node parents = (pending, parents)
-            | otherwise = (pending Seq.|> node, IntMap.insert node parent parents)
-        reconstruct parents node later
-            | node == root = Just (root : later)
-            | otherwise = do
-                parent <- IntMap.lookup node parents
-                reconstruct parents parent (node : later)

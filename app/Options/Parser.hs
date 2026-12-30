@@ -329,6 +329,13 @@ baseOptionsParser =
                         "With --slice, select statements that act on NAME. Bare names match across schemas. Use --line for readers. Repeatable."
                 )
             )
+        <*> optional
+            ( strOption
+                ( long "explain-at"
+                    <> metavar "LINE|FILE:LINE"
+                    <> help "With --slice, explain actual retention of statements at this location instead of emitting SQL"
+                )
+            )
         <*> lintFormatParser
         <*> impactFormatParser
         <*> many

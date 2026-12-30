@@ -235,6 +235,7 @@ data RawOptions = RawOptions
     , rawSliceDirection :: !(Maybe SliceDirection)
     , rawSliceLines :: ![String]
     , rawSliceObjects :: ![String]
+    , rawExplainAt :: !(Maybe String)
     , rawLintFormat :: !(Maybe LintFormat)
     , rawImpactFormat :: !(Maybe ImpactFormat)
     , rawReportOnly :: ![FilePath]
@@ -284,6 +285,7 @@ defaultRawOptions =
         , rawSliceDirection = Nothing
         , rawSliceLines = []
         , rawSliceObjects = []
+        , rawExplainAt = Nothing
         , rawLintFormat = Nothing
         , rawImpactFormat = Nothing
         , rawReportOnly = []
@@ -337,7 +339,7 @@ parseSliceDirection _ = Left (ConfigOther "--slice expects backward or forward")
 data DependencyReport
     = ExplainSlice !SliceRequest
     | DumpDependencies !(Maybe Int) !DumpDepsMode
-    | StaticSlice !SliceDirection ![SliceLineRef] ![Text]
+    | StaticSlice !SliceDirection ![SliceLineRef] ![Text] !(Maybe SliceLineRef)
     | LintSQL !LintFormat ![FilePath] !Bool
     | ImpactSQL !ImpactFormat ![FilePath]
     deriving (Eq, Show)
@@ -576,6 +578,8 @@ validateCliOptions opts@RawOptions {..} = do
             Left (ConfigOther (flag <> " requires a file path or '-' for stdout"))
     when (rawWarningsAsErrors && isNothing rawLintFormat) $
         Left (ConfigMutuallyExclusive "--warnings-as-errors requires --lint")
+    when (isJust rawExplainAt && isNothing rawSliceDirection) $
+        Left (ConfigMutuallyExclusive "--explain-at requires --slice")
     report <- dependencyReport opts
     let verbose = getSpecified rawVerbose
         quiet = getSpecified rawQuiet
@@ -715,13 +719,14 @@ dependencyReport RawOptions {..} =
                     Left (ConfigMutuallyExclusive "--root requires --dump-deps")
                 unless (null rawReportOnly) $
                     Left (ConfigMutuallyExclusive "--only requires --lint or --impact")
-                lineRefs <- traverse parseSliceLineRef rawSliceLines
+                lineRefs <- traverse (parseSliceLineRef "--line") rawSliceLines
                 let objects = map T.pack rawSliceObjects
                 when (null lineRefs && null objects) $
                     Left (ConfigMutuallyExclusive "--slice requires at least one --object or --line")
                 when (not (null rawExtraInputFiles) && any isBareLine lineRefs) $
                     Left (ConfigOther "--line requires FILE:LINE when slicing multiple files")
-                Right (Just (StaticSlice direction lineRefs objects))
+                explainAt <- traverse (parseSliceLineRef "--explain-at") rawExplainAt
+                Right (Just (StaticSlice direction lineRefs objects explainAt))
             | Just fmt <- rawLintFormat -> do
                 when (isJust rawGraphRoot) $
                     Left (ConfigMutuallyExclusive "--root requires --dump-deps")
@@ -766,8 +771,8 @@ dependencyReport RawOptions {..} =
             SliceLineOnly _ -> True
             SliceFileLine {} -> False
 
-parseSliceLineRef :: String -> Either ConfigError SliceLineRef
-parseSliceLineRef raw = case positiveStatementId raw of
+parseSliceLineRef :: Text -> String -> Either ConfigError SliceLineRef
+parseSliceLineRef flag raw = case positiveStatementId raw of
     Just lineNo -> Right (SliceLineOnly lineNo)
     Nothing ->
         let (prefixWithColon, suffix) = T.breakOnEnd ":" (T.pack raw)
@@ -779,7 +784,7 @@ parseSliceLineRef raw = case positiveStatementId raw of
                 _ ->
                     Left
                         ( ConfigNumericBounds
-                            "--line expects a positive one-based LINE or FILE:LINE"
+                            (flag <> " expects a positive one-based LINE or FILE:LINE")
                         )
 
 parseSliceRequest :: String -> Either ConfigError SliceRequest
