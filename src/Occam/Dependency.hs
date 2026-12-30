@@ -19,6 +19,7 @@ module Occam.Dependency (
     analyzeStatements,
     analyzeStatementsWithBarriers,
     analyzeStatementsWithWitnesses,
+    captureRelaxedWitnesses,
     DependencyWitness (..),
     analyzeStatementsForLint,
     analyzeStatementsForLintDetailed,
@@ -29,7 +30,7 @@ module Occam.Dependency (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (unless, (>=>))
+import Control.Monad (foldM, unless, (>=>))
 import Control.Monad.Trans.State.Strict (State, execState, modify', state)
 import Data.IntMap.Lazy (IntMap)
 import Data.IntMap.Lazy qualified as IntMap
@@ -342,7 +343,7 @@ The optional diagnostics do not attribute individual edges to reasons.
 analyzeStatementsWithBarriers ::
     SessionInit -> [StatementUnit] -> (DependencyGraph, Map StatementId [ScopedBarrier])
 analyzeStatementsWithBarriers initialSession units =
-    let (graph, details) = buildGraphWithDetails CaptureBarriers initialSession (statementFacts units)
+    let (graph, details) = buildGraphWithDetails StrictPolicy CaptureBarriers initialSession (statementFacts units)
      in (graph, detailedBarriers details)
 
 {- | Replay the same strict graph, collecting distinct observed contributions
@@ -354,8 +355,38 @@ analyzeStatementsWithWitnesses ::
     Map StatementId (Set StatementId) ->
     (DependencyGraph, Map StatementId (Map StatementId [DependencyWitness]))
 analyzeStatementsWithWitnesses initialSession units requests =
-    let (graph, details) = buildGraphWithDetails (CaptureWitnesses requests) initialSession (statementFacts units)
+    let (graph, details) =
+            buildGraphWithDetails StrictPolicy (CaptureWitnesses requests) initialSession (statementFacts units)
      in (graph, detailedWitnesses details)
+
+{- | Replay only the prefix needed to observe contributions to the requested
+edges of an already built relaxed graph. No second graph is retained, and the
+same scan must emit the graph's exact dependencies throughout this prefix.
+-}
+captureRelaxedWitnesses ::
+    SessionInit ->
+    DependencyGraph ->
+    Map StatementId (Set StatementId) ->
+    Either Text (Map StatementId (Map StatementId [DependencyWitness]))
+captureRelaxedWitnesses initialSession graph requests =
+    case Map.lookupMax nonemptyRequests of
+        Nothing -> Right Map.empty
+        Just (lastDependent, _) ->
+            detailedWitnesses . snd
+                <$> foldM
+                    replay
+                    (initialScanState initialSession, emptyDetails)
+                    (takeWhile ((<= lastDependent) . fst) (Map.toAscList (graphFacts graph)))
+    where
+        nonemptyRequests = Map.filter (not . Set.null) requests
+        replay (prior, details) input@(sid, _) =
+            let (!next, deps, _, _, _, !captured) =
+                    scanStatement RelaxedPolicy (CaptureWitnesses nonemptyRequests) prior details input
+                expected = Map.findWithDefault Set.empty sid (graphEdges graph)
+             in if deps == expected
+                    then Right (next, captured)
+                    else
+                        Left "Observed edge contributions unavailable: replay does not agree with the selected slice graph."
 
 -- | Kind of live catalog object referencing a target of @DROP@, @ALTER@, @RENAME@, or @TRUNCATE@.
 data DependentKind
@@ -450,7 +481,7 @@ analyzeStatementsForLintDetailed ::
     [StatementUnit] ->
     (DependencyGraph, Map StatementId [ScopedBarrier], LintDetails)
 analyzeStatementsForLintDetailed initialSession units =
-    let (graph, details) = buildGraphWithDetails CaptureLint initialSession (statementFacts units)
+    let (graph, details) = buildGraphWithDetails StrictPolicy CaptureLint initialSession (statementFacts units)
      in ( graph
         , detailedBarriers details
         , detailedLint details
@@ -464,7 +495,7 @@ statementFacts units =
 
 -- | Construct a dependency graph from extracted statement facts.
 buildGraph :: SessionInit -> [(StatementId, SemanticFacts)] -> DependencyGraph
-buildGraph initialSession stmtFacts = fst (buildGraphWithDetails StrictGraph initialSession stmtFacts)
+buildGraph initialSession stmtFacts = fst (buildGraphWithDetails StrictPolicy CaptureNone initialSession stmtFacts)
 
 {- | Opaque blocks, unmodeled storage routes and execution modes can
 change the outcome of other statements. Keep their replay chains in static slices.
@@ -485,7 +516,8 @@ buildRelaxedGraph :: SessionInit -> [Statement] -> DependencyGraph -> Dependency
 buildRelaxedGraph initialSession statements graph =
     fst $
         buildGraphWithDetails
-            RelaxedGraph
+            RelaxedPolicy
+            CaptureNone
             initialSession
             [ (stmtId stmt, facts)
             | stmt <- statements
@@ -498,7 +530,8 @@ replay as the slice. Other graph users do not need to retain this index.
 buildRelaxedGraphWithTargets ::
     SessionInit -> DependencyGraph -> (DependencyGraph, Map StatementId (Set Name))
 buildRelaxedGraphWithTargets initialSession graph =
-    let (relaxed, details) = buildGraphWithDetails CaptureTargets initialSession (Map.toAscList (graphFacts graph))
+    let (relaxed, details) =
+            buildGraphWithDetails RelaxedPolicy CaptureTargets initialSession (Map.toAscList (graphFacts graph))
      in (relaxed, detailedTargets details)
 
 -- Only name the operation's direct targets. A read, trigger or cascade can
@@ -596,12 +629,14 @@ cascadeWrites initialSession units =
         -- Facts need the catalog, not a retained graph or per-statement
         -- IntSets. Keep only the scan state and emitted diagnostics.
         capture (prior, details) input =
-            let (!next, _, _, _, _, !captured) = scanStatement CaptureCascades prior details input
+            let (!next, _, _, _, _, !captured) = scanStatement StrictPolicy CaptureCascades prior details input
              in (next, captured)
 
-data ScanMode
-    = StrictGraph
-    | RelaxedGraph
+data GraphPolicy = StrictPolicy | RelaxedPolicy
+    deriving (Eq)
+
+data CaptureMode
+    = CaptureNone
     | CaptureTargets
     | CaptureCascades
     | CaptureBarriers
@@ -621,14 +656,15 @@ emptyDetails :: CapturedDetails
 emptyDetails = CapturedDetails Map.empty Map.empty emptyLintDetails Map.empty Map.empty
 
 buildGraphWithDetails ::
-    ScanMode ->
+    GraphPolicy ->
+    CaptureMode ->
     SessionInit ->
     [(StatementId, SemanticFacts)] ->
     (DependencyGraph, CapturedDetails)
-buildGraphWithDetails capture initialSession stmtFacts =
+buildGraphWithDetails policy capture initialSession stmtFacts =
     let (finalState, fastEdges, barrierEdgeCount, barrierStmtCount, barrierActionCount, details) =
             foldl'
-                (step capture)
+                (step policy capture)
                 (initialScanState initialSession, IntMap.empty, 0, 0, 0, emptyDetails)
                 stmtFacts
         !edgeCount = sum (map IntSet.size (IntMap.elems fastEdges))
@@ -653,12 +689,13 @@ buildGraphWithDetails capture initialSession stmtFacts =
         )
 
 step ::
-    ScanMode ->
+    GraphPolicy ->
+    CaptureMode ->
     (ScanState, IntMap IntSet, Int, Int, Int, CapturedDetails) ->
     (StatementId, SemanticFacts) ->
     (ScanState, IntMap IntSet, Int, Int, Int, CapturedDetails)
-step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActionCount, details) input@(sid, _) =
-    let (state8, deps, newBarrierEdges, hasBarrier, barrierActions, details') = scanStatement capture priorState details input
+step policy capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActionCount, details) input@(sid, _) =
+    let (state8, deps, newBarrierEdges, hasBarrier, barrierActions, details') = scanStatement policy capture priorState details input
         !fastDeps = IntSet.fromDistinctAscList (map unStatementId (Set.toAscList deps))
         edges' = IntMap.insert (unStatementId sid) fastDeps edges
      in ( state8
@@ -670,12 +707,13 @@ step capture (priorState, edges, barrierEdgeCount, barrierStmtCount, barrierActi
         )
 
 scanStatement ::
-    ScanMode ->
+    GraphPolicy ->
+    CaptureMode ->
     ScanState ->
     CapturedDetails ->
     (StatementId, SemanticFacts) ->
     (ScanState, Set StatementId, Int, Bool, Int, CapturedDetails)
-scanStatement capture priorState details (sid, facts) =
+scanStatement policy capture priorState details (sid, facts) =
     let
         (state1, _) = ensureFrame priorState
         (state2, preTxDeps) = applyTxEffects sid (factPreTx facts) state1
@@ -695,7 +733,7 @@ scanStatement capture priorState details (sid, facts) =
         -- proof invalidation still see opaque changes, and replay can
         -- discover additional (non-relaxable) barriers of its own.
         (suppressed, emitted)
-            | capture == RelaxedGraph || capture == CaptureTargets =
+            | policy == RelaxedPolicy =
                 partition relaxableGlobalBarrier effectiveBarriers
             | otherwise = ([], effectiveBarriers)
         eval1 =

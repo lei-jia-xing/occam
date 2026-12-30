@@ -9,6 +9,7 @@ import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
 import Data.Char (isSpace)
+import Data.Either (isLeft, isRight)
 import Data.List (isInfixOf, isPrefixOf, subsequences)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust)
@@ -28,6 +29,9 @@ import Occam.Dependency (
     analyzeStatements,
     analyzeStatementsWithBarriers,
     analyzeStatementsWithWitnesses,
+    buildRelaxedGraph,
+    buildRelaxedGraphWithTargets,
+    captureRelaxedWitnesses,
  )
 import Occam.Evaluation (
     EvaluationConfig (..),
@@ -36,6 +40,7 @@ import Occam.Evaluation (
     MinimalityClaim (..),
     StatementDeletionBounds (..),
  )
+import Occam.Facts (StatementUnit (unitStatement))
 import Occam.Oracle.Sqlite (generateSqliteContractTimeout, sqliteContractOracleTimeout)
 import Occam.Parser (ParsedSQL (..), SQLDialect (..), defaultParseOptions, dialectName, parseSQL)
 import Occam.Slicer (backwardSlice)
@@ -847,6 +852,11 @@ staticSliceAndLintTests =
             (code, out, err) <- runOccamCLIWithStdin (args "backward" "1") sql
             assertEqual err ExitSuccess code
             assertContains "relaxed global fence is not retained" "not retained in this slice" out
+            assertBool "excluded statement has no path evidence" (not (" -> " `isInfixOf` out))
+            (rootCode, rootOut, rootErr) <- runOccamCLIWithStdin (args "backward" "3") sql
+            assertEqual rootErr ExitSuccess rootCode
+            assertContains "selected root" "selected root" rootOut
+            assertBool "root identity has no path evidence" (not (" -> " `isInfixOf` rootOut))
             (parentCode, parentOut, parentErr) <- runOccamCLIWithStdin (args "backward" "2") sql
             assertEqual parentErr ExitSuccess parentCode
             assertContains "parent remains retained" ": retained in this slice" parentOut
@@ -855,6 +865,7 @@ staticSliceAndLintTests =
             assertEqual forwardErr ExitSuccess forwardCode
             assertContains "view remains retained" ": retained in this slice" forwardOut
             assertContains "forward traversal shows reversed arrow" " <- " forwardOut
+            assertContains "edge evidence still points to prerequisite" "<stdin>:4:1 -> <stdin>:3:1:" forwardOut
             (strictCode, strictOut, strictErr) <-
                 runOccamCLIWithStdin ["-d", "postgresql", "--explain-slice", "3:1", "-"] sql
             assertEqual strictErr ExitSuccess strictCode
@@ -862,6 +873,68 @@ staticSliceAndLintTests =
                 "conservative mode remains separate"
                 "is retained in the static backward slice"
                 strictOut
+        , testCase "actual slice witness replay uses relaxed edges, without inventing a strict contribution" $ do
+            let sql =
+                    "CREATE FUNCTION touch() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;\n"
+                        <> "CREATE TABLE t(a INT);\nINSERT INTO t VALUES(1);\nSELECT a,touch() FROM t;"
+                sid = StatementId
+                requests = Map.fromList [(sid 2, Set.singleton (sid 1)), (sid 4, Set.singleton (sid 3))]
+                reasons captured from to = fromMaybe [] (Map.lookup (sid from) captured >>= Map.lookup (sid to))
+            parsed <- parseSQL (defaultParseOptions PostgreSQL) sql >>= either (assertFailure . show) pure
+            let session = parsedInitialSession parsed
+                units = parsedUnits parsed
+                (strict, strictReasons) = analyzeStatementsWithWitnesses session units requests
+                relaxed = buildRelaxedGraph session (map unitStatement units) strict
+                (relaxedWithTargets, _) = buildRelaxedGraphWithTargets session strict
+            assertEqual "strict capture does not alter the graph" (analyzeStatements session units) strict
+            assertEqual "both relaxed policies use the same graph" relaxed relaxedWithTargets
+            assertBool
+                "strict fence is a real edge"
+                (Set.member (sid 1) (Map.findWithDefault Set.empty (sid 2) (graphEdges strict)))
+            assertBool
+                "relaxed global fence absent"
+                (Set.notMember (sid 1) (Map.findWithDefault Set.empty (sid 2) (graphEdges relaxed)))
+            captured <-
+                either (assertFailure . T.unpack) pure (captureRelaxedWitnesses session relaxed requests)
+            assertEqual "dropped edge has no observed reasons" [] (reasons captured 2 1)
+            case reasons captured 4 3 of
+                [RelationReadWitness _ _ columns] -> assertBool "actual retained read" (Ident "a" `elem` columns)
+                other -> assertFailure ("unexpected relaxed reasons: " ++ show other)
+            assertBool
+                "strict retains conservative contribution"
+                (BarrierHistoryWitness `elem` reasons strictReasons 4 3)
+            assertBool
+                "reject replay against a different graph"
+                (isLeft (captureRelaxedWitnesses session strict requests))
+            assertEqual
+                "empty requests do not replay even a different graph"
+                (Right Map.empty)
+                (captureRelaxedWitnesses session strict Map.empty)
+            assertBool
+                "requests stop before later policy divergence"
+                (isRight (captureRelaxedWitnesses session strict (Map.singleton (sid 1) (Set.singleton (sid 99)))))
+            out <-
+                success
+                    ["-d", "postgresql", "--slice", "backward", "--line", "4", "--explain-at", "3", "-"]
+                    (BSC.unpack sql)
+            assertContains
+                "actual read reason with true source coordinates"
+                "<stdin>:4:1 -> <stdin>:3:1: modeled relation read:"
+                out
+            assertBool
+                "relaxed contribution hidden"
+                (not ("conservative barrier or session history" `isInfixOf` out))
+            strictOut <- success ["-d", "postgresql", "--explain-slice", "4:3", "-"] (BSC.unpack sql)
+            assertContains "strict explanation unchanged" "; conservative barrier or session history" strictOut
+        , testCase "actual slice explains all observed contributions when a conservative edge survives" $ do
+            let sql =
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a INT);\n"
+                        <> "INSERT INTO t(a) VALUES(1);\n"
+                        <> "SELECT t.a,s.seq FROM t JOIN sqlite_sequence s ON s.name='t';"
+            out <- success ["-d", "sqlite", "--slice", "backward", "--line", "3", "--explain-at", "2", "-"] sql
+            assertContains "exact actual path edge" "<stdin>:3:1 -> <stdin>:2:1: modeled relation read:" out
+            assertContains "non-relaxable barrier on that edge" "; conservative barrier or session history" out
+            assertContains "no proof claim" "not proof of runtime necessity" out
         , testCase "actual slice explanation follows multiple roots to all statements on a line" $ do
             let sql =
                     "CREATE TABLE a(x); CREATE TABLE b(y); CREATE TABLE noise(z);\n"
@@ -880,6 +953,8 @@ staticSliceAndLintTests =
                 "unrelated statement on the same line is excluded"
                 1
                 (length (filter (": not retained in this slice" `isInfixOf`) (lines out)))
+            assertContains "first matching root evidence" "<stdin>:2:1 -> <stdin>:1:1:" out
+            assertContains "second matching root evidence" "<stdin>:3:1 -> <stdin>:1:20:" out
         , testCase "actual slice explanation resolves multi-file source coordinates" $
             withCLIInput "CREATE TABLE t(a INTEGER);\n" $ \first _ ->
                 withCLIInput "SELECT a FROM t;\n" $ \second _ -> do
@@ -899,6 +974,10 @@ staticSliceAndLintTests =
                     assertEqual err ExitSuccess code
                     assertContains "selected dependency is retained" ": retained in this slice" out
                     assertContains "actual dependency path crosses files" " -> " out
+                    assertContains
+                        "edge evidence uses original file coords"
+                        (second ++ ":1:1 -> " ++ first ++ ":1:1: modeled relation read:")
+                        out
         , testCase "backward and forward --slice emit exact SQL using --object and --line" $ do
             let sql =
                     "CREATE FUNCTION touch() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;\n"
@@ -2373,6 +2452,12 @@ staticSliceAndLintTests =
                                 False
                                 (anonymizeCompleted (cliMetrics parsedStats))
         ]
+    where
+        success args sql = do
+            (code, out, err) <- runOccamCLIWithStdin args sql
+            assertEqual err ExitSuccess code
+            assertEqual "diagnostic stderr is empty" "" err
+            pure out
 
 tests :: TestTree
 tests =

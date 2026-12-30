@@ -65,7 +65,7 @@ import Data.IntSet qualified as IntSet
 import Data.List (isSuffixOf, partition)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isNothing, mapMaybe)
+import Data.Maybe (fromMaybe, isNothing, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -141,6 +141,7 @@ import Occam.Dependency (
     analyzeStatementsWithBarriers,
     breakingAlterChange,
     buildRelaxedGraphWithTargets,
+    captureRelaxedWitnesses,
     emptyLintDetails,
  )
 import Occam.Facts (StatementUnit (..))
@@ -756,23 +757,54 @@ explainStaticSliceMultiSQL dialect initialSession files direction lineRefs objec
                         <> ":"
                         <> T.pack (show (locStartCol loc))
             Nothing -> "#" <> T.pack (show gid)
+        paths =
+            [ (gid, path)
+            | gid <- IntSet.toAscList targets
+            , IntSet.member gid kept
+            , IntSet.notMember gid roots
+            , Just path <- [shortestDependencyPath edges roots gid]
+            ]
+        links path = case direction of
+            SliceBackward -> zip path (drop 1 path)
+            SliceForward -> zip (drop 1 path) path
+        requests =
+            Map.fromListWith
+                Set.union
+                [ (StatementId from, Set.singleton (StatementId to))
+                | (_, path) <- paths
+                , (from, to) <- links path
+                ]
+        pathByTarget = IntMap.fromList paths
+        arrow = case direction of
+            SliceBackward -> " -> "
+            SliceForward -> " <- "
+        captured = captureRelaxedWitnesses initialSession graph requests
         explain gid
             | IntSet.notMember gid kept = [label gid <> ": not retained in this slice"]
             | IntSet.member gid roots = [label gid <> ": selected root"]
-            | otherwise = case shortestDependencyPath edges roots gid of
+            | otherwise = case IntMap.lookup gid pathByTarget of
                 Nothing -> [label gid <> ": retained (path unavailable)"]
                 Just path ->
                     [ label gid <> ": retained in this slice"
                     , "  " <> T.intercalate arrow (map label path)
                     ]
-        arrow = case direction of
-            SliceBackward -> " -> "
-            SliceForward -> " <- "
+                        ++ case captured of
+                            Left _ -> []
+                            Right witnesses -> map (explainEdge witnesses) (links path)
+        explainEdge witnesses (from, to) =
+            "    "
+                <> label from
+                <> " -> "
+                <> label to
+                <> ": "
+                <> renderDependencyWitnesses
+                    (fromMaybe [] (Map.lookup (StatementId from) witnesses >>= Map.lookup (StatementId to)))
     pure $
         T.unlines $
             [ "Actual static slice (dependency arrows point to prerequisites; relaxed global barriers)."
-            , "Paths show modeled dependency edges, not individual edge reasons or proof of runtime necessity. No oracle was run."
+            , "Observed edge contributions are partial, not proof of runtime necessity. No oracle was run."
             ]
+                ++ either pure (const []) captured
                 ++ concatMap explain (IntSet.toAscList targets)
 
 {- | Scope @--lint@ reporting to the matching subset of files while keeping all

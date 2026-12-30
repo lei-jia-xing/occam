@@ -161,8 +161,9 @@ occam migrations/ -d postgresql --slice backward --object public.orders --explai
 
 This writes a text explanation instead of SQL, using exactly the same roots
 and relaxed dependency graph as the slice. It shows membership and one
-dependency path for each statement covering the requested line. It does not
-run an oracle or establish runtime necessity; `--explain-slice ROOT:STATEMENT`
+dependency path for each statement covering the requested line, with partial
+observed contributions from the same relaxed graph policy. These are captured
+only for the requested paths; it does not run an oracle or establish runtime necessity; `--explain-slice ROOT:STATEMENT`
 continues to inspect the separate conservative single-file graph.
 
 A static slice retains the original SQL for selected statements and their
