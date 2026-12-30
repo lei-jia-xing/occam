@@ -111,6 +111,43 @@ tests =
             assertBool "preserves preamble comment" ("-- header comment" `BSC.isInfixOf` out)
             assertBool "excludes unrelated logs" (not ("logs" `BSC.isInfixOf` out))
             assertBool "excludes downstream view in backward mode" (not ("v_orders" `BSC.isInfixOf` out))
+        , testCase "lint checks intrinsic errors in unconditional SQLite table declarations" $ do
+            let check sql expected = do
+                    parsed <- parseOrFail SQLite sql
+                    let units = parsedUnits parsed
+                        session = parsedInitialSession parsed
+                        (graph, _, details) = analyzeStatementsForLintDetailed session units
+                        file = MigrationFile "ddl.sql" sql units
+                        single = analyzeStaticRisksDetailed SQLite session sql units graph details
+                        multi = analyzeStaticRisksMulti SQLite session [file True]
+                        excluded = analyzeStaticRisksMulti SQLite session [file False]
+                        messages report =
+                            [ (findingSeverity f, findingMessage f)
+                            | f <- lintFindings report
+                            , findingCode f == "invalid-table-declaration"
+                            ]
+                    assertEqual "parsed" (replicate (length units) Nothing) (map unitParseError units)
+                    assertEqual "unselected declaration" [] (messages excluded)
+                    forM_ [single, multi] $ \report ->
+                        assertEqual (BSC.unpack sql) (map (SeverityWarning,) expected) (messages report)
+            check "CREATE TABLE t(id INT, \"ID\" TEXT);" ["SQLite table declaration repeats a column"]
+            check
+                "CREATE TABLE t(a INT PRIMARY KEY,b INT PRIMARY KEY);"
+                ["SQLite table declaration repeats the primary key"]
+            check "CREATE TABLE t(a INT) WITHOUT ROWID;" ["SQLite WITHOUT ROWID table needs a primary key"]
+            check "CREATE TABLE t(a INT,UNIQUE(missing));" ["SQLite table key names a missing column"]
+            check
+                "CREATE TABLE t(a INT,b AS (a+1),PRIMARY KEY(b));"
+                ["SQLite primary key names a generated column"]
+            check "CREATE TABLE t(a AS (1));" ["SQLite table needs a physical column"]
+            forM_
+                [ "CREATE TABLE t(a INTEGER PRIMARY KEY) WITHOUT ROWID;"
+                , "CREATE TABLE t(a INT,b AS (a+1),UNIQUE(b));"
+                , "CREATE TABLE IF NOT EXISTS t(a INT) WITHOUT ROWID;"
+                , "CREATE TABLE t AS SELECT 1 AS a,2 AS a;"
+                , "CREATE VIRTUAL TABLE docs USING fts5(body);"
+                ]
+                (`check` [])
         , testCase "lint coverage reasons are attached to existing dialect facts, not guessed from SQL text" $ do
             let check dialect sql expected = do
                     parsed <- parseOrFail dialect sql
@@ -2287,6 +2324,53 @@ tests =
                             "joined MySQL DELIMITER slice reparses into 3 valid statements"
                             [Nothing, Nothing, Nothing]
                             (map unitParseError (parsedUnits reparsed))
+        , testCase "lint reports ignored SQLite foreign-key assignments only within a transaction" $ do
+            let before = "PRAGMA foreign_keys=ON;\nBEGIN;\n"
+                target =
+                    "PRAGMA foreign_keys;\n"
+                        <> "PRAGMA main.foreign_keys(OFF);\n"
+                        <> "COMMIT;\n"
+                        <> "PRAGMA foreign_keys=ON;\n"
+                        <> "SAVEPOINT migrate;\n"
+                        <> "PRAGMA foreign_keys=1;\n"
+                        <> "RELEASE migrate;\n"
+                        <> "PRAGMA foreign_keys=OFF;\n"
+                after = "BEGIN;\nPRAGMA foreign_keys=ON;\nROLLBACK;\n"
+            pBefore <- parseOrFail SQLite before
+            pTarget <- parseOrFail SQLite target
+            pAfter <- parseOrFail SQLite after
+            let report =
+                    analyzeStaticRisksMulti
+                        SQLite
+                        (parsedInitialSession pBefore)
+                        [ MigrationFile "before.sql" before (parsedUnits pBefore) False
+                        , MigrationFile "target.sql" target (parsedUnits pTarget) True
+                        , MigrationFile "after.sql" after (parsedUnits pAfter) False
+                        ]
+                findings = lintFindings report
+            assertEqual "selected ignored assignments" [2, 6] (map (locStatement . findingLocation) findings)
+            assertEqual "warning codes" (replicate 2 "ignored-foreign-key-pragma") (map findingCode findings)
+            assertEqual "severity" (replicate 2 SeverityWarning) (map findingSeverity findings)
+            assertEqual
+                "each ignored assignment relates to its transaction opener"
+                [[(Just "before.sql", 2)], [(Just "target.sql", 5)]]
+                (map (map (\loc -> (locFile loc, locStatement loc)) . findingRelatedLocations) findings)
+        , testCase "lint does not claim ignored foreign-key assignments after uncertain transaction effects" $ do
+            forM_
+                [ "CREATE TABLE t(id INT UNIQUE); BEGIN; INSERT OR ROLLBACK INTO t VALUES(1); PRAGMA foreign_keys=ON;"
+                , "BEGIN; SELECT FROM; PRAGMA foreign_keys=ON;"
+                ]
+                $ \sql -> do
+                    parsed <- parseOrFail SQLite sql
+                    let report =
+                            analyzeStaticRisksMulti
+                                SQLite
+                                (parsedInitialSession parsed)
+                                [MigrationFile "uncertain.sql" sql (parsedUnits parsed) True]
+                    assertEqual
+                        "no definitive warning when replay may not retain the transaction"
+                        []
+                        (filter ((== "ignored-foreign-key-pragma") . findingCode) (lintFindings report))
         , testCase "lint flags transaction-forbidden statements in PG and SQLite without false positives" $ do
             let pgTxSQL =
                     "CREATE TABLE p (id INT) PARTITION BY RANGE (id);\n"

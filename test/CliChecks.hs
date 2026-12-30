@@ -1801,6 +1801,19 @@ staticSliceAndLintTests =
             assertEqual "no stdout when action missing" "" mOut
             assertContains "missing action lists reduce flags" "no action specified" mErr
             assertContains "missing action hint mentions static flags" "--slice, --lint" mErr
+        , testCase
+            "SQLite lint renders PRAGMA and declaration warnings across formats"
+            $ do
+                let sql = "BEGIN; PRAGMA foreign_keys=ON; COMMIT; CREATE TABLE invalid(x INT) WITHOUT ROWID;"
+                forM_ ["text", "json", "sarif"] $ \fmt -> do
+                    let args = ["-d", "sqlite", "--lint", fmt, "-"]
+                    (code, out, err) <- runOccamCLIWithStdin args sql
+                    assertEqual err ExitSuccess code
+                    assertContains "ignored foreign-key assignment" "ignored-foreign-key-pragma" out
+                    assertContains "invalid table declaration" "invalid-table-declaration" out
+                    (strictCode, strictOut, strictErr) <- runOccamCLIWithStdin (args ++ ["--warnings-as-errors"]) sql
+                    assertEqual strictErr (ExitFailure 1) strictCode
+                    assertEqual "strict report is unchanged" out strictOut
         , testCase "--warnings-as-errors only changes exit status, across lint formats" $ do
             let infoSQL = "CREATE TABLE t(a INT); DROP TABLE t;"
             forM_

@@ -196,7 +196,7 @@ import Occam.Dependency.Resolve (
  )
 import Occam.Dependency.Resolve qualified as Resolve
 import Occam.Dependency.Schema (SchemaContents (..), schemaContents)
-import Occam.Dependency.Session (applySessionEffects)
+import Occam.Dependency.Session (applySessionEffects, ignoresSqliteForeignKeys)
 import Occam.Dependency.State (
     BarrierKey (..),
     Catalog (..),
@@ -445,6 +445,7 @@ data LintDetails = LintDetails
     { lintImplicitCommits :: !(Map StatementId (Maybe StatementId))
     , lintLiveDependents :: !(Map StatementId [LiveDependent])
     , lintTxForbidden :: !(Map StatementId TxForbiddenHit)
+    , lintIgnoredForeignKeyPragmas :: !(Map StatementId StatementId)
     , lintInvalidConcurrentRefreshes :: !(Map StatementId [InvalidConcurrentRefresh])
     , lintDroppedObjectRefs :: !(Map StatementId [DroppedObjectRef])
     , lintUnverifiedAlters :: !(Map StatementId Text)
@@ -453,7 +454,16 @@ data LintDetails = LintDetails
 
 -- | Empty 'LintDetails' with no recorded findings.
 emptyLintDetails :: LintDetails
-emptyLintDetails = LintDetails Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty
+emptyLintDetails =
+    LintDetails
+        { lintImplicitCommits = Map.empty
+        , lintLiveDependents = Map.empty
+        , lintTxForbidden = Map.empty
+        , lintIgnoredForeignKeyPragmas = Map.empty
+        , lintInvalidConcurrentRefreshes = Map.empty
+        , lintDroppedObjectRefs = Map.empty
+        , lintUnverifiedAlters = Map.empty
+        }
 
 {- | Analyze the graph together with emitted barrier actions, DDL implicit
 commits executed while a transaction or autocommit-off session is active, and
@@ -956,6 +966,15 @@ scanStatement policy capture priorState details (sid, facts) =
             if capture == CaptureLint && txActiveForForbidden
                 then (`TxForbiddenHit` implicitOpener) <$> factTxForbidden facts
                 else Nothing
+        -- Abstain if rollback or opaque effects may invalidate the modeled transaction.
+        ignoredForeignKeyPragmaHere
+            | capture == CaptureLint
+            , isNothing uncertainBefore
+            , any (ignoresSqliteForeignKeys eval1') (factSession facts)
+            , Just opener <- evalTransactionBoundary eval1'
+            , catalogOpaqueDdlHorizon (evalCatalog eval1') < Just opener =
+                Just opener
+            | otherwise = Nothing
         liveDepsHere =
             if capture == CaptureLint
                 then collectLiveDependents (scanSession state3) (scanCatalog state3) (factOps facts)
@@ -1005,7 +1024,11 @@ scanStatement policy capture priorState details (sid, facts) =
                     lint6 = case [msg | ScopedBarrier _ SQLiteAlterValidationBarrier (Just msg) <- evalBarriers eval3] of
                         msg : _ -> lint5 {lintUnverifiedAlters = Map.insert sid msg (lintUnverifiedAlters lint5)}
                         [] -> lint5
-                 in withBarriers {detailedLint = lint6}
+                    lint7 = case ignoredForeignKeyPragmaHere of
+                        Just opener ->
+                            lint6 {lintIgnoredForeignKeyPragmas = Map.insert sid opener (lintIgnoredForeignKeyPragmas lint6)}
+                        Nothing -> lint6
+                 in withBarriers {detailedLint = lint7}
             | CaptureWitnesses _ <- capture
             , Just witnessed <- finalWitnesses =
                 let reasons = Map.restrictKeys (capturedWitnesses witnessed) deps

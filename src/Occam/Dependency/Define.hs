@@ -11,6 +11,7 @@ module Occam.Dependency.Define (
     installPgDefault,
     installInFreeSqliteSlot,
     processDefineTable,
+    sqliteTableDeclarationProblem,
     definedTableKey,
     processDefineView,
     processDefineIndex,

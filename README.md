@@ -113,11 +113,13 @@ occam migrations/ -d postgresql --slice backward --object public.orders
 ```
 
 Lint reports parser errors, modeled implicit DDL commits in MySQL and
-MariaDB, and potentially destructive DDL. Directory arguments expand all
-top-level `*.sql` files in natural order so catalog and transaction state carry
-across migrations. Use a directory only when this is your intended replay
-sequence (for example, a directory of forward migrations). Occam does not infer migration framework conventions or
-skip rollback scripts. For a directory containing `*.up.sql` and `*.down.sql`
+MariaDB, ignored SQLite foreign-key PRAGMA assignments inside a transaction,
+invalid unconditional SQLite table declarations, and potentially destructive
+DDL. Directory arguments expand all top-level `*.sql` files in natural order
+so catalog and transaction state carry across migrations. Use a directory only
+when this is your intended replay sequence (for example, a directory of forward
+migrations). Occam does not infer migration framework conventions or skip
+rollback scripts. For a directory containing `*.up.sql` and `*.down.sql`
 pairs, pass the forward files in the migration tool's order instead:
 
 ```bash

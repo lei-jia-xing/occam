@@ -100,7 +100,7 @@ import Occam.Core.Schema (
     SequenceDef (sequenceName),
     SequenceWrite (sequenceWriteTarget),
     StatisticsDef (statsName, statsTable),
-    TableDef (tableName),
+    TableDef (tableIfNotExists, tableName),
     TriggerRef (..),
     TypeDef (typeName),
     ViewDef (viewName),
@@ -147,6 +147,7 @@ import Occam.Dependency (
     captureRelaxedWitnesses,
     emptyLintDetails,
  )
+import Occam.Dependency.Define (sqliteTableDeclarationProblem)
 import Occam.Facts (StatementUnit (..))
 import Occam.Frontend.Context (
     IdentifierClass (IdentRelation),
@@ -1131,8 +1132,10 @@ buildUnitFindings ::
     [StaticFinding]
 buildUnitFindings dialect mFile source localSid globalSid formatOpener formatRef mapRelated unit graph successors lintDetails =
     parseFindings
+        ++ invalidTableDeclarations
         ++ unverifiedAlterFindings
         ++ txForbiddenFindings
+        ++ ignoredForeignKeyPragmaFindings
         ++ implicitCommitFindings
         ++ invalidRefreshFindings
         ++ droppedRefFindings
@@ -1155,6 +1158,21 @@ buildUnitFindings dialect mFile source localSid globalSid formatOpener formatRef
                         , findingRelatedLocations = []
                         }
                     ]
+        invalidTableDeclarations =
+            [ StaticFinding
+                { findingSeverity = SeverityWarning
+                , findingCode = "invalid-table-declaration"
+                , findingMessage = detail
+                , findingLocation = stmtLoc
+                , findingTargets = [renderReportName dialect (tableName def)]
+                , findingDependents = []
+                , findingRelatedLocations = []
+                }
+            | DefineTableOp def <- ops
+            , -- An existing table outside the replay can skip this declaration.
+            not (tableIfNotExists def)
+            , Just detail <- [sqliteTableDeclarationProblem def]
+            ]
         unverifiedAlterFindings =
             [ StaticFinding
                 { findingSeverity = SeverityInfo
@@ -1188,6 +1206,21 @@ buildUnitFindings dialect mFile source localSid globalSid formatOpener formatRef
                         , findingRelatedLocations = related
                         }
                     ]
+        ignoredForeignKeyPragmaFindings =
+            [ StaticFinding
+                { findingSeverity = SeverityWarning
+                , findingCode = "ignored-foreign-key-pragma"
+                , findingMessage =
+                    "SQLite ignores PRAGMA foreign_keys assignments in transactions; replay shows an active transaction"
+                        <> formatOpener opener
+                        <> "; move the assignment outside the transaction"
+                , findingLocation = stmtLoc
+                , findingTargets = []
+                , findingDependents = []
+                , findingRelatedLocations = mapRelated [opener]
+                }
+            | Just (StatementId opener) <- [Map.lookup globalStmtId (lintIgnoredForeignKeyPragmas lintDetails)]
+            ]
         implicitCommitFindings = case Map.lookup globalStmtId (lintImplicitCommits lintDetails) of
             Nothing -> []
             Just opener ->
@@ -1558,6 +1591,7 @@ renderLintSarif rawArtifactUri LintReport {..} =
 builtinSarifRules :: [(Text, (Text, Text))]
 builtinSarifRules =
     [ ("parse-error", ("SQL syntax error under target dialect", "error"))
+    , ("invalid-table-declaration", ("Invalid SQLite table declaration", "warning"))
     ,
         ( "unverified-alter"
         ,
@@ -1568,6 +1602,10 @@ builtinSarifRules =
     ,
         ( "transaction-forbidden"
         , ("Statement cannot execute inside an active transaction block", "warning")
+        )
+    ,
+        ( "ignored-foreign-key-pragma"
+        , ("SQLite ignores PRAGMA foreign_keys assignments inside a transaction", "warning")
         )
     , ("implicit-ddl-commit", ("DDL forces an implicit commit inside an active transaction", "warning"))
     ,

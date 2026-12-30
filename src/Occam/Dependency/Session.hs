@@ -2,6 +2,7 @@
 module Occam.Dependency.Session (
     applySessionEffects,
     applySessionEffect,
+    ignoresSqliteForeignKeys,
     setSearchPath,
     setSessionUser,
     setCurrentUser,
@@ -43,6 +44,11 @@ import Occam.Dependency.State (
     effectiveSessionUser,
  )
 
+-- | SQLite accepts a foreign_keys assignment during a transaction but ignores it.
+ignoresSqliteForeignKeys :: Eval -> SessionEffect -> Bool
+ignoresSqliteForeignKeys eval (SetSqliteForeignKeys _) = evalTransactionActive eval
+ignoresSqliteForeignKeys _ _ = False
+
 -- | Apply a statement's ordered 'SessionEffect' list, recording dependencies and whether session state changed.
 applySessionEffects :: StatementId -> [SessionEffect] -> Eval -> (Eval, Bool)
 applySessionEffects _ effects eval =
@@ -67,8 +73,8 @@ applySessionEffects _ effects eval =
             | otherwise = eval'
      in (ordered, evalSessionTouched eval')
     where
-        applyEffect current (SetSqliteForeignKeys _)
-            | evalTransactionActive current =
+        applyEffect current effect
+            | ignoresSqliteForeignKeys current effect =
                 addDeps (boundaryDeps current) current
         applyEffect current (SelectDuckSchema target) =
             let session = evalSession current
