@@ -383,6 +383,7 @@ data AlterGrammar = AlterGrammar
     , alterTableStoragePartition :: !Support
     , alterTablePartitionInherit :: !Support
     , alterTableConstraintValidation :: !Support
+    , alterTableRenameConstraint :: !Support
     , alterTableCheckIfNotExists :: !Support
     , alterTableOwnerTo :: !Support
     , alterTableSetLogged :: !Support
@@ -1200,6 +1201,7 @@ defaultBaseGrammar =
                 , alterTableStoragePartition = Unsupported
                 , alterTablePartitionInherit = Unsupported
                 , alterTableConstraintValidation = Unsupported
+                , alterTableRenameConstraint = Unsupported
                 , alterTableCheckIfNotExists = Unsupported
                 , alterTableOwnerTo = Unsupported
                 , alterTableSetLogged = Unsupported

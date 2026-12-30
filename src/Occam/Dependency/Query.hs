@@ -23,6 +23,7 @@ module Occam.Dependency.Query (
     relationSlotDeps,
     PgClassClaim (..),
     pgClassClaims,
+    pgClassNamespaceKnown,
     pgClassClaimCertain,
     constraintIndexDeps,
     releaseGeneratedObjects,
@@ -531,6 +532,33 @@ pgClassClaimCertain (PgPossibleIndexClaim _) = False
 pgClassClaimCertain (PgPossibleKeyConstraintClaim _) = False
 pgClassClaimCertain _ = True
 
+{- | A namespace with no unresolved relation-created pg_class names.
+Shared by exact slot-moving operations; unknown generated names cannot
+prove a destination free.
+-}
+pgClassNamespaceKnown :: Catalog -> Ident -> Bool
+pgClassNamespaceKnown catalog schema =
+    not (any unresolvedNamespace (Map.toList (catalogRelations catalog)))
+    where
+        unresolvedNamespace (RelationKey temporary (Name parts), rel) =
+            not temporary
+                && ( Set.member (Name [schema]) (relCreationFallbacks rel)
+                        || case parts of
+                            [actual, _]
+                                | actual == schema ->
+                                    relOpaqueLike rel
+                                        || not (Set.null (relCreationFallbacks rel))
+                                        || not (Set.null (relOwnedSequenceColumns rel))
+                                        || any unknownKey (Set.toList (relConstraints rel))
+                            _ -> False
+                   )
+        unknownKey key = case Map.lookup key (catalogConstraints catalog) of
+            Just st
+                | constraintPgBacking st == UnprovenPgIndexBacking -> True
+                | OtherConstraint {} <- constraintValue st -> True
+                | otherwise -> False
+            Nothing -> True
+
 pgClassClaims :: SessionState -> Catalog -> RelationKey -> [(PgClassClaim, Set StatementId)]
 pgClassClaims session catalog slot@(RelationKey temporary name) =
     [ (PgRelationClaim slot, relationDefinitionDeps catalog slot)
@@ -552,6 +580,7 @@ pgClassClaims session catalog slot@(RelationKey temporary name) =
            ]
         ++ [ ( claim
              , origins (constraintDefinition st) (constraintRestoredBy st)
+                <> Set.fromList [sid | Just (CoupledName sid) <- [releasedRelationName catalog slot]]
              )
            | Just part <- [nameLast name]
            , key <- Set.toList (Map.findWithDefault Set.empty part (catalogPgBackingNames catalog))

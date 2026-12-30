@@ -100,6 +100,7 @@ postgresqlGrammar =
                 , alterTablePartitionInherit = Native
                 , -- https://www.postgresql.org/docs/18/sql-altertable.html
                   alterTableConstraintValidation = Native
+                , alterTableRenameConstraint = Native
                 , alterTableOwnerTo = ParseOnly
                 , alterTableSetLogged = ParseOnly
                 , alterTableSetSchema = Native

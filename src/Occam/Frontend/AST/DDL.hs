@@ -752,6 +752,7 @@ data AlterAction
     | AlterAddIndex !(Maybe (Located NamePart)) ![Located IndexKeyPart]
     | AlterDropColumn !Bool !(Located NamePart) !(Maybe DropBehavior)
     | AlterRenameColumn !(Located NamePart) !(Located NamePart)
+    | AlterRenameConstraint !(Located NamePart) !(Located NamePart)
     | AlterRenameTable !(Located Name)
     | AlterModifyColumn ![Located ColumnDef] !(Maybe (Located ColumnPosition))
     | AlterChangeColumn !(Located NamePart) !(Located ColumnDef) !(Maybe (Located ColumnPosition))

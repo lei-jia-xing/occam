@@ -26,7 +26,7 @@ module Occam.Dependency.Alter (
     processAlterStatistics,
 ) where
 
-import Control.Monad (when)
+import Control.Monad (guard, when)
 import Control.Monad.Trans.State.Strict (State, get, modify')
 import Data.Foldable qualified as Foldable
 import Data.Map.Strict qualified as Map
@@ -91,6 +91,7 @@ import Occam.Core.Semantics (
 import Occam.Core.Types (StatementId)
 import Occam.Dependency.Barrier (
     domainTouchKeys,
+    indexTouchKeys,
     relationTouchKeys,
     sequenceTouchKeys,
     statsTouchKeys,
@@ -116,6 +117,7 @@ import Occam.Dependency.Drop (
     removeRelationCascade,
  )
 import Occam.Dependency.Query (
+    PgClassClaim (PgKeyConstraintClaim),
     allForeignKeys,
     childrenOf,
     constraintColumnsOf,
@@ -135,9 +137,12 @@ import Occam.Dependency.Query (
     indexRelationKey,
     installConstraints,
     knownIndex,
+    namedPgBackingIndex,
     ownedReleaseDeps,
     ownedSequencesForColumn,
     partitionChildrenOf,
+    pgClassClaims,
+    pgClassNamespaceKnown,
     reachableRelations,
     recordForeignKeyRemovals,
     referencedParentColumns,
@@ -186,6 +191,7 @@ import Occam.Dependency.State (
     IndexKey (..),
     IndexState (..),
     OwnedKey (..),
+    PgConstraintBacking (..),
     RelationKey (..),
     RelationNameEvent (CoupledName),
     RelationState (..),
@@ -655,6 +661,18 @@ setPlannedColumnOrder session alter finalOrder =
 
 -- | Apply ALTER TABLE changes to each unambiguous target and record dependencies.
 processAlterTable :: ScanState -> StatementId -> AlterTable -> State Eval ()
+processAlterTable _ sid alter
+    | [RenameConstraint from to] <- alterTableChanges alter =
+        modify' (renamePgTableConstraint sid (alterTableTarget alter) from to)
+processAlterTable _ _ alter
+    | any isRenameConstraint (alterTableChanges alter) =
+        modify'
+            ( addBarrier
+                (ScopedBarrier GlobalScope UnknownAlterBarrier (Just "compound constraint rename is not modeled"))
+            )
+    where
+        isRenameConstraint RenameConstraint {} = True
+        isRenameConstraint _ = False
 processAlterTable scan sid alter = do
     eval <- get
     let session = evalSession eval
@@ -822,6 +840,99 @@ processAlterTable scan sid alter = do
         cascades (DropColumn dropRequest) = columnDropMode dropRequest == DropCascade
         cascades (DropConstraint _ mode _) = mode == DropCascade
         cascades _ = False
+
+{- | Rename a directly named constraint without guessing generated names or
+inherited constraints. A directly named key owns a pg_class slot under
+its constraint name; keep the existing key identity and move that slot.
+-}
+renamePgTableConstraint :: StatementId -> NameRef -> Ident -> Ident -> Eval -> Eval
+renamePgTableConstraint sid ref from to eval =
+    case plan of
+        Nothing ->
+            addBarrier
+                ( ScopedBarrier
+                    GlobalScope
+                    UnknownAlterBarrier
+                    (Just "unresolved or blocked PostgreSQL constraint rename")
+                )
+                ( eval
+                    { evalPgMayAbort = sessDefaultRelationSchema session == Just PostgreSQLPublic || evalPgMayAbort eval
+                    }
+                )
+        Just (owner, relation, identity, state, backing) ->
+            let renamedState = state {constraintValue = renameConstraintName to (constraintValue state)}
+                updated =
+                    insertRelation
+                        owner
+                        (relation {relSchemaWrites = Set.insert sid (relSchemaWrites relation)})
+                        (putConstraintState identity renamedState catalog)
+                dependencies =
+                    relationAllDeps session catalog owner
+                        <> relationConstraintDeps catalog relation
+                        <> relationTargetDeps session catalog owner ref
+                result =
+                    (addTouches (relationTouchKeys owner) (addDeps dependencies eval))
+                        { evalCatalog = updated
+                        }
+             in case backing of
+                    Nothing -> result
+                    Just (oldIndex, newIndex, newSlot) ->
+                        let released = releaseNamedObject session sid (OwnedIndex oldIndex) updated
+                            named = recordRelationNameEvent newSlot (CoupledName sid) released
+                            prior =
+                                ownedReleaseDeps session catalog (OwnedIndex newIndex)
+                                    <> ownedReleaseDeps session catalog (OwnedIndex oldIndex)
+                         in ( addTouches
+                                (indexTouchKeys oldIndex (Just owner) ++ indexTouchKeys newIndex (Just owner))
+                                (addDeps prior result)
+                            )
+                                { evalCatalog = named
+                                }
+    where
+        session = evalSession eval
+        catalog = evalCatalog eval
+        plan = do
+            guard (sessDefaultRelationSchema session == Just PostgreSQLPublic)
+            guard (from /= to && isNothing (catalogOpaqueDdlHorizon catalog))
+            [owner] <- pure (resolveRelationKeys session catalog ref)
+            relation <- lookupRelation catalog owner
+            guard (relKind relation == TableRelation && isJust (relDefinition relation))
+            guard
+                (isJust (declaredColumnOrder relation) && not (relOpaqueLike relation) && not (relFromQuery relation))
+            guard
+                ( Set.null (relCreationFallbacks relation)
+                    && Set.null (relInheritParents relation)
+                    && Set.null (relPartitionParents relation)
+                    && null (childrenOf session catalog owner)
+                )
+            states <-
+                traverse
+                    (\ck -> (ck,) <$> Map.lookup ck (catalogConstraints catalog))
+                    (Set.toList (relConstraints relation))
+            -- A generated constraint name might collide with the destination.
+            guard (all (isJust . constraintNameIdent . constraintValue . snd) states)
+            [(identity, state)] <-
+                pure (filter ((== Just from) . constraintNameIdent . constraintValue . snd) states)
+            guard (constraintStateTable state == owner && isJust (constraintDefinition state))
+            guard (all ((/= Just to) . constraintNameIdent . constraintValue . snd) states)
+            backing <- case (constraintPgBacking state, constraintValue state) of
+                (NoPgIndexBacking, CheckConstraint {}) -> Just Nothing
+                (NoPgIndexBacking, ForeignKeyConstraint {}) -> Just Nothing
+                (NamedPgIndexBacking, PrimaryKeyConstraint {}) -> Just <$> namedBacking owner identity state
+                (NamedPgIndexBacking, UniqueConstraint {}) -> Just <$> namedBacking owner identity state
+                _ -> Nothing
+            pure (owner, relation, identity, state, backing)
+        namedBacking owner identity state = do
+            RelationKey False (Name [schema, _]) <- pure owner
+            guard (Map.null (catalogSequenceFallbacks catalog) && pgClassNamespaceKnown catalog schema)
+            oldIndex@(NamedIndexKey oldName) <- namedPgBackingIndex session state
+            let newIndex = tableSchemaIndexKey session owner to
+            NamedIndexKey newName <- pure newIndex
+            let oldSlot = indexRelationKey session oldName
+                newSlot = indexRelationKey session newName
+            guard (map fst (pgClassClaims session catalog oldSlot) == [PgKeyConstraintClaim identity])
+            guard (null (pgClassClaims session catalog newSlot))
+            pure (oldIndex, newIndex, newSlot)
 
 -- A constraint can reject the ALTER while scanning old rows, regardless
 -- of the policy requested for future writes. Keep the last proven schema
@@ -1646,8 +1757,9 @@ applyAlterChange session sid key current change =
             applyAddConstraint session sid key current constraint
         DropConstraint name mode _ ->
             applyDropConstraint session key current name (mode == DropCascade)
-        RenameConstraint from to ->
-            updateNamedConstraint session current from (renameConstraintName to)
+        -- A PostgreSQL constraint rename is a standalone statement. Its
+        -- backing slot and identity must be validated before any mutation.
+        RenameConstraint {} -> current
         ValidateConstraint name ->
             updateNamedConstraint session current name validateConstraintValue
         DropIndexChange name ->

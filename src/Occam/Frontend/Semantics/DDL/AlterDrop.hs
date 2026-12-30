@@ -547,6 +547,11 @@ alterChange ctx visitor table actionSpan stmt action =
         -- ADD keep the old constraint; the catalog transition is shared.
         AST.AlterAddConstraint _ (L _ tc) -> addConstraint tc (constraintFromTable ctx Nothing tc)
         AST.AlterAddNotValid (L _ tc) -> addConstraint tc (constraintFromTable ctx Nothing tc >>= notValid)
+        AST.AlterRenameConstraint (L _ from) (L _ to) ->
+            ( [Core.RenameConstraint (canonicalIdent ctx IdentOther from) (canonicalIdent ctx IdentOther to)]
+            , []
+            , []
+            )
         AST.AlterValidateConstraint (L _ name) ->
             ([Core.ValidateConstraint (canonicalIdent ctx IdentOther name)], [], [])
         AST.AlterAddIndex mName keys ->

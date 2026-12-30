@@ -4433,6 +4433,89 @@ checks =
                         <> "; SELECT 42;"
             graph <- analyzeParsed PostgreSQL script
             assertEqual (show name) fenced (graphHasGlobalBarrier graph)
+    , testCase "PostgreSQL named CHECK and foreign-key renames preserve constraint identity" $ do
+        forM_
+            [
+                ( "CREATE TABLE t(a INT, CONSTRAINT old_c CHECK(a>0));"
+                , 2
+                )
+            ,
+                ( "CREATE TABLE p(a INT, CONSTRAINT pk PRIMARY KEY(a)); CREATE TABLE t(a INT, CONSTRAINT old_c FOREIGN KEY(a) REFERENCES p(a));"
+                , 3
+                )
+            ]
+            $ \(setup, renameSid) -> do
+                graph <-
+                    analyzeParsed PostgreSQL $
+                        setup <> " ALTER TABLE t RENAME CONSTRAINT old_c TO new_c; ALTER TABLE t DROP CONSTRAINT new_c;"
+                let ops =
+                        [change | AlterTableOp op <- opsFor (StatementId renameSid) graph, change <- alterTableChanges op]
+                assertEqual "typed rename action" [RenameConstraint (Ident "old_c") (Ident "new_c")] ops
+                assertBool
+                    "ordinary named rename and subsequent drop need no global fence"
+                    (not (graphHasGlobalBarrier graph))
+                assertBool
+                    "drop depends on renamed identity"
+                    (has (StatementId renameSid) (dependenciesFor (StatementId (renameSid + 1)) graph))
+    , testCase "PostgreSQL named key rename moves its backing index slot" $ do
+        forM_ ["PRIMARY KEY", "UNIQUE"] $ \kind -> do
+            graph <-
+                analyzeParsed PostgreSQL $
+                    BSC.unlines
+                        [ "CREATE SCHEMA s;"
+                        , "CREATE TABLE s.t(a INT, CONSTRAINT old_key " <> kind <> "(a));"
+                        , "ALTER TABLE s.t RENAME CONSTRAINT old_key TO new_key;"
+                        , "CREATE TABLE s.old_key(a INT);"
+                        , "CREATE TABLE IF NOT EXISTS s.new_key(a INT);"
+                        ]
+            assertBool
+                "old slot release depends on rename"
+                (has (StatementId 3) (dependenciesFor (StatementId 4) graph))
+            assertBool
+                "new slot occupancy depends on rename"
+                (has (StatementId 3) (dependenciesFor (StatementId 5) graph))
+            assertBool
+                "exact ordinary backing slot rename needs no global fence"
+                (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL rollback restores the previous named backing index slot" $ do
+        graph <-
+            analyzeParsed PostgreSQL $
+                BSC.unlines
+                    [ "CREATE SCHEMA s;"
+                    , "CREATE TABLE s.t(a INT, CONSTRAINT old_key UNIQUE(a));"
+                    , "BEGIN;"
+                    , "ALTER TABLE s.t RENAME CONSTRAINT old_key TO new_key;"
+                    , "ROLLBACK;"
+                    , "CREATE TABLE IF NOT EXISTS s.old_key(a INT);"
+                    , "CREATE TABLE s.new_key(a INT);"
+                    , "SELECT a FROM s.new_key;"
+                    ]
+        let restored = dependenciesFor (StatementId 6) graph
+        assertBool "the original backing declaration occupies its old slot" (has (StatementId 2) restored)
+        assertBool "the restored occupancy retains rollback" (has (StatementId 5) restored)
+        assertBool
+            "the new slot can be created after rollback"
+            (has (StatementId 7) (dependenciesFor (StatementId 8) graph))
+        assertBool "ordinary restoration needs no global fence" (not (graphHasGlobalBarrier graph))
+    , testCase "PostgreSQL unknown and colliding constraint renames are fenced" $ do
+        forM_
+            [ "CREATE TABLE t(a INT, CONSTRAINT c CHECK(a>0), CONSTRAINT d CHECK(a<10)); ALTER TABLE t RENAME CONSTRAINT c TO d;"
+            , "CREATE TABLE t(a INT, CONSTRAINT c CHECK(a>0)); ALTER TABLE t RENAME CONSTRAINT missing TO d;"
+            , "CREATE TABLE t(a INT, CONSTRAINT c CHECK(a>0)); CREATE TABLE child() INHERITS(t); ALTER TABLE t RENAME CONSTRAINT c TO d;"
+            , "CREATE TABLE t(a INT, CONSTRAINT c UNIQUE(a)); CREATE TABLE u(a INT); CREATE INDEX d ON u(a); ALTER TABLE t RENAME CONSTRAINT c TO d;"
+            ]
+            $ \sql -> do
+                graph <- analyzeParsed PostgreSQL sql
+                assertBool "rename is not guessed" (graphHasGlobalBarrier graph)
+    , testCase "PostgreSQL table constraint rename syntax is standalone and dialect-specific" $ do
+        let rejected dialect sql = do
+                parsed <- parseSQL (defaultParseOptions dialect) sql
+                case parsed of
+                    Right result | [unit] <- parsedUnits result -> assertBool (show (dialect, sql)) (isJust (unitParseError unit))
+                    _ -> assertFailure (show dialect)
+        forM_ [DuckDB, SQLite, MySQL, MariaDB, ClickHouse] $ \dialect ->
+            rejected dialect "ALTER TABLE t RENAME CONSTRAINT c TO d;"
+        rejected PostgreSQL "ALTER TABLE t RENAME CONSTRAINT c TO d, DROP CONSTRAINT d;"
     , testCase "PostgreSQL table validation syntax stays dialect and constraint specific" $ do
         let rejected dialect sql = do
                 parsed <- parseSQL (defaultParseOptions dialect) sql

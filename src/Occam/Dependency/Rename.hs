@@ -79,6 +79,7 @@ import Occam.Dependency.Query (
     namedPgBackingIndex,
     ownedSequencesForRelation,
     pgClassClaims,
+    pgClassNamespaceKnown,
     reachableRelations,
     relationAllDeps,
     relationAndAncestors,
@@ -119,7 +120,6 @@ import Occam.Dependency.State (
     IndexKey (..),
     IndexState (..),
     OwnedKey (..),
-    PgConstraintBacking (..),
     RelationKey (..),
     RelationNameEvent (..),
     RelationState (..),
@@ -290,7 +290,7 @@ processPgOwnerSchemaMove sid eval ref destination =
                             && Map.notMember destination (catalogDomains catalog)
                        )
                 )
-            guard (not (any (unresolvedNamespace targetSchema) (Map.toList (catalogRelations catalog))))
+            guard (pgClassNamespaceKnown catalog targetSchema)
             guard (not (any (Set.member (Name [targetSchema]) . typeStateFallbacks) (catalogTypes catalog)))
             guard (not (any (Set.member (Name [targetSchema]) . domainStateFallbacks) (catalogDomains catalog)))
             let ownedIndexes = relationOwnedIndexes catalog old relation
@@ -310,25 +310,6 @@ processPgOwnerSchemaMove sid eval ref destination =
                         && (from == to || null (pgClassClaims session catalog to))
             guard (all exact members && Set.size (Set.fromList (map snd slots)) == length slots)
             pure (old, new, indexes, sequences, keys, slots)
-
-        unresolvedNamespace schema (RelationKey temporary (Name parts), rel) =
-            not temporary
-                && ( Set.member (Name [schema]) (relCreationFallbacks rel)
-                        || case parts of
-                            [actual, _]
-                                | actual == schema ->
-                                    relOpaqueLike rel
-                                        || not (Set.null (relCreationFallbacks rel))
-                                        || not (Set.null (relOwnedSequenceColumns rel))
-                                        || any unknownKey (Set.toList (relConstraints rel))
-                            _ -> False
-                   )
-        unknownKey key = case Map.lookup key (catalogConstraints catalog) of
-            Just st
-                | constraintPgBacking st == UnprovenPgIndexBacking -> True
-                | OtherConstraint {} <- constraintValue st -> True
-                | otherwise -> False
-            Nothing -> True
 
         keyMove from to key = do
             st <- Map.lookup key (catalogConstraints catalog)

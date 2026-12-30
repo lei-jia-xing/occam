@@ -448,6 +448,7 @@ parseOtherAlter = do
         standaloneOption = wordIn ["ALGORITHM", "LOCK"]
         isPgStandaloneRename (L _ (AlterRenameTable _)) = True
         isPgStandaloneRename (L _ (AlterRenameColumn _ _)) = True
+        isPgStandaloneRename (L _ (AlterRenameConstraint _ _)) = True
         isPgStandaloneRename (L _ AlterSetSchema {}) = True
         isPgStandaloneRename _ = False
 
@@ -862,6 +863,11 @@ parseAlterDrop = evalContT do
 
 parseAlterRename :: P AlterAction
 parseAlterRename = evalContT do
+    allowConstraint <- lift (allowSupport (alterTableRenameConstraint . gramAlter))
+    when allowConstraint $
+        onWord
+            "CONSTRAINT"
+            (AlterRenameConstraint <$> parseNamePart <*> (expectWordCI "TO" *> parseNamePart))
     onWord "COLUMN" renameCol
     onWord "TO" (AlterRenameTable <$> parseName)
     lift renameCol
