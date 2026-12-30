@@ -641,7 +641,7 @@ data JoinKind
 {- | DuckDB ASOF JOIN: a bare ASOF has the same direction as ASOF INNER.
 ClickHouse instead uses its ordinary join direction with 'JoinStrictAsof'.
 -}
-data AsofJoinDirection = AsofInner | AsofLeft | AsofRight
+data AsofJoinDirection = AsofInner | AsofLeft | AsofRight | AsofFull | AsofSemi | AsofAnti
     deriving (Eq, Ord, Show)
 
 {- | Explicit ClickHouse matching policy, separate from the join direction.
@@ -677,6 +677,8 @@ joinRightInput :: JoinClause -> JoinRightInput
 joinRightInput j = case (joinKind j, joinTarget j) of
     (JoinSemi, JoinTargetTable rhs) -> JoinMatchOnlyTable rhs
     (JoinAnti, JoinTargetTable rhs) -> JoinMatchOnlyTable rhs
+    (JoinAsof AsofSemi, JoinTargetTable rhs) -> JoinMatchOnlyTable rhs
+    (JoinAsof AsofAnti, JoinTargetTable rhs) -> JoinMatchOnlyTable rhs
     (_, JoinTargetTable rhs) -> JoinOutputTable rhs
     (_, JoinTargetArray exprs) -> JoinArrayExpressions exprs
 

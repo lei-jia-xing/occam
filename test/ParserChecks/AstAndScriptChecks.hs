@@ -2139,7 +2139,7 @@ duckdbAsofJoinTests :: TestTree
 duckdbAsofJoinTests =
     testGroup
         "DuckDB ASOF JOIN"
-        [ testCase "bare and explicit inner stay distinct from left and right outer" $
+        [ testCase "bare and explicit inner stay distinct from outer directions" $
             forM_
                 [ ("ASOF", AsofInner)
                 , ("ASOF INNER", AsofInner)
@@ -2147,6 +2147,8 @@ duckdbAsofJoinTests =
                 , ("ASOF LEFT OUTER", AsofLeft)
                 , ("ASOF RIGHT", AsofRight)
                 , ("ASOF RIGHT OUTER", AsofRight)
+                , ("ASOF FULL", AsofFull)
+                , ("ASOF FULL OUTER", AsofFull)
                 ]
                 \(op, direction) -> do
                     let clause = op <> " JOIN b AS r ON a.ts>=r.ts"
@@ -2161,6 +2163,19 @@ duckdbAsofJoinTests =
                                 (JoinOutputTable _, Just (JoinOn (L onSpan _))) -> assertSlice sql onSpan "a.ts>=r.ts"
                                 other -> assertFailure (show other)
                         other -> assertFailure (show other)
+        , testCase "ASOF SEMI and ANTI retain match-only right inputs and exact spans" $
+            forM_ [("SEMI", AsofSemi), ("ANTI", AsofAnti)] \(op, direction) -> do
+                let clause = "ASOF " <> op <> " JOIN b AS r ON a.ts>=r.ts"
+                    sql = "SELECT a.ts FROM a " <> clause <> ";"
+                ref <- expectSingleFromRef =<< parseSelect duckdbProfile sql
+                case tableRefJoins ref of
+                    [L sp j] -> do
+                        assertEqual "typed direction" (JoinAsof direction) (joinKind j)
+                        assertSlice sql sp clause
+                        case (joinRightInput j, joinConstraint j) of
+                            (JoinMatchOnlyTable _, Just (JoinOn (L onSpan _))) -> assertSlice sql onSpan "a.ts>=r.ts"
+                            other -> assertFailure (show other)
+                    other -> assertFailure (show other)
         , testCase "USING is retained as ordered keys and preserves the written identifier spans" $ do
             let sql = "SELECT r.ts FROM a ASOF LEFT JOIN b AS r USING (id,\"ts\");"
             ref <- expectSingleFromRef =<< parseSelect duckdbProfile sql
@@ -2169,7 +2184,7 @@ duckdbAsofJoinTests =
                     assertSlice sql idSp "id"
                     assertSlice sql tsSp "\"ts\""
                 other -> assertFailure (show other)
-        , testCase "invalid operator placement is distinct from unmodeled ASOF variants" $
+        , testCase "invalid operator placement remains rejected" $
             forM_
                 [ ("ASOF OUTER", ParseUnexpectedToken, "OUTER")
                 , ("ASOF INNER OUTER", ParseUnexpectedToken, "OUTER")
@@ -2178,9 +2193,8 @@ duckdbAsofJoinTests =
                 , ("NATURAL ASOF", ParseUnexpectedToken, "ASOF")
                 , ("ASOF NATURAL", ParseUnexpectedToken, "NATURAL")
                 , ("ASOF CROSS", ParseUnexpectedToken, "CROSS")
-                , ("ASOF FULL OUTER", ParseUnsupported, "FULL")
-                , ("ASOF SEMI", ParseUnsupported, "SEMI")
-                , ("ASOF ANTI", ParseUnsupported, "ANTI")
+                , ("ASOF SEMI OUTER", ParseUnexpectedToken, "OUTER")
+                , ("ASOF ANTI OUTER", ParseUnexpectedToken, "OUTER")
                 ]
                 \(op, kind, at) -> do
                     let sql = "SELECT * FROM a " <> op <> " JOIN b ON a.ts>=b.ts;"

@@ -313,11 +313,10 @@ parseDuckDBAsofKind :: P JoinKind
 parseDuckDBAsofKind = evalContT do
     onWord "JOIN" (pure (JoinAsof AsofInner))
     onWord "INNER" (expectWordCI "JOIN" $> JoinAsof AsofInner)
-    forM_ [("LEFT", AsofLeft), ("RIGHT", AsofRight)] \(keyword, direction) ->
+    forM_ [("LEFT", AsofLeft), ("RIGHT", AsofRight), ("FULL", AsofFull)] \(keyword, direction) ->
         onWord keyword (matchWordCI "OUTER" *> expectWordCI "JOIN" $> JoinAsof direction)
-    forM_ ["FULL", "SEMI", "ANTI"] \keyword ->
-        onWordTok keyword \tok ->
-            throwParse ParseUnsupported (locSpan tok) "this DuckDB ASOF JOIN direction is not modeled"
+    forM_ [("SEMI", AsofSemi), ("ANTI", AsofAnti)] \(keyword, direction) ->
+        onWord keyword (expectWordCI "JOIN" $> JoinAsof direction)
     lift (unexpectedHere "expected ASOF JOIN direction or JOIN")
 
 parseArrayJoinItems :: Bool -> P [Located ArrayJoinItem]

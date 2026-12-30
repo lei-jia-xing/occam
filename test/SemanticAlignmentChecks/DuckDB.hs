@@ -447,6 +447,25 @@ duckdbSliceTests replay =
                         [[Number 12]]
             check "CREATE MACRO val() AS (SELECT sum(i) FROM t);" "SELECT val() AS i"
             check "CREATE MACRO val() AS TABLE SELECT i FROM t;" "SELECT * FROM val()"
+        , testCase "ASOF FULL, SEMI and ANTI keep matching inputs without exposing match-only columns" do
+            let setup =
+                    [ "CREATE TABLE trades(ts INT,v INT);"
+                    , "INSERT INTO trades VALUES(0,10),(1,11),(2,12);"
+                    , "CREATE TABLE prices(ts INT,v INT);"
+                    , "INSERT INTO prices VALUES(1,101),(3,103);"
+                    , "UPDATE prices SET ts=2 WHERE ts=1;"
+                    , "CREATE TABLE unused(i INT);"
+                    ]
+                check query = checkSlice (setup ++ [query]) [1, 2, 3, 4, 5, 7]
+            check
+                "SELECT t.v,r.v FROM trades t ASOF FULL OUTER JOIN prices r ON t.ts>=r.ts ORDER BY t.v NULLS LAST,r.v;"
+                [[Number 10, Null], [Number 11, Null], [Number 12, Number 101], [Null, Number 103]]
+            check
+                "SELECT v FROM trades t ASOF SEMI JOIN prices r ON t.ts>=r.ts ORDER BY v;"
+                [[Number 12]]
+            check
+                "SELECT v FROM trades t ASOF ANTI JOIN prices r ON t.ts>=r.ts ORDER BY v;"
+                [[Number 10], [Number 11]]
         , testCase "container IN keeps columns, NULL semantics and the contains macro" do
             checkSlice
                 [ "CREATE TABLE allowed(ids INTEGER[]);"
