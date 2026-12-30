@@ -41,11 +41,10 @@ The read-only `--explain-slice` and `--dump-deps` commands stop at this
 static graph. Their IDs refer to the current input, and their edges point
 from dependent to prerequisite. They do not run a predicate, use a native
 result trace, or reconstruct the reducer's actual search. For a chosen
-path, an optional replay records one observed typed dependency contribution
-per requested edge at its emission site. This does not change the graph;
-uninstrumented edges remain unattributed. Ordinary graph construction does
-not collect these witnesses. Barrier labels still describe statements, not
-individual edge causes.
+path, replay records distinct observed contributions per edge. This does not
+change the graph; some edges remain unattributed. Ordinary graph construction
+does not collect these witnesses. Barrier labels describe statements, not
+edge causes.
 
 ### From proposals to a validated output
 
