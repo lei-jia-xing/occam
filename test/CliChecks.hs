@@ -737,6 +737,33 @@ impactTests =
                         case decoded of
                             Right ([_] :: [Value], [_] :: [Value], False) -> pure ()
                             other -> assertFailure (show other)
+        , testCase "migration lint and query-only impact report their limits" $
+            withCLIInput "CREATE TABLE t(a INT); CREATE VIEW v AS SELECT a FROM t;" $ \setup _ ->
+                withCLIInput "ALTER TABLE t RENAME TO renamed;" $ \change _ ->
+                    withCLIInput "SELECT a FROM t; SELECT a FROM v;" $ \queries _ -> do
+                        let args = [setup, change, queries, "-d", "postgresql"]
+                        (lintCode, lintOut, lintErr) <-
+                            runOccamCLI (args ++ ["--lint", "text", "--only", change])
+                        assertEqual lintErr ExitSuccess lintCode
+                        assertContains
+                            "prior reference is not claimed to be broken"
+                            "modeled references before attempt: view public.v"
+                            lintOut
+                        assertContains "later dependencies are possible" "possible later dependents: " lintOut
+                        (code, out, err) <- runOccamCLI (args ++ ["--impact", "text", "--only", queries])
+                        assertEqual err ExitSuccess code
+                        assertContains
+                            "no modeled selected change"
+                            "No modeled schema-change attempts in the selected input."
+                            out
+                        assertContains "actionable alternate command" "Use --lint text" out
+                        (jCode, json, jErr) <- runOccamCLI (args ++ ["--impact", "json", "--only", queries])
+                        assertEqual jErr ExitSuccess jCode
+                        assertContains "no selected changes in JSON" "\"changes\":[]" json
+                        (strictCode, strictOut, strictErr) <-
+                            runOccamCLI (args ++ ["--lint", "text", "--only", queries, "--warnings-as-errors"])
+                        assertEqual strictErr (ExitFailure 1) strictCode
+                        assertContains "lint checks references to the old name" "Reference to renamed relation t" strictOut
         , testCase "selected changes can also depend on earlier selected changes" $ do
             let sql = "CREATE TABLE t(a INT);\nCREATE VIEW v AS SELECT a FROM t;\nSELECT a FROM v;"
                 args = ["-d", "postgresql", "--impact", "text", "-"]
@@ -852,10 +879,12 @@ staticSliceAndLintTests =
             (code, out, err) <- runOccamCLIWithStdin (args "backward" "1") sql
             assertEqual err ExitSuccess code
             assertContains "relaxed global fence is not retained" "not retained in this slice" out
+            assertContains "excluded statement preview" "CREATE FUNCTION touch()" out
             assertBool "excluded statement has no path evidence" (not (" -> " `isInfixOf` out))
             (rootCode, rootOut, rootErr) <- runOccamCLIWithStdin (args "backward" "3") sql
             assertEqual rootErr ExitSuccess rootCode
             assertContains "selected root" "selected root" rootOut
+            assertContains "selected root preview" "selected root  CREATE TABLE orders" rootOut
             assertBool "root identity has no path evidence" (not (" -> " `isInfixOf` rootOut))
             (parentCode, parentOut, parentErr) <- runOccamCLIWithStdin (args "backward" "2") sql
             assertEqual parentErr ExitSuccess parentCode
@@ -864,6 +893,8 @@ staticSliceAndLintTests =
             (forwardCode, forwardOut, forwardErr) <- runOccamCLIWithStdin (args "forward" "4") sql
             assertEqual forwardErr ExitSuccess forwardCode
             assertContains "view remains retained" ": retained in this slice" forwardOut
+            assertContains "root preview" "<stdin>:3:1  CREATE TABLE orders" forwardOut
+            assertContains "view preview" "<stdin>:4:1  CREATE VIEW v_orders" forwardOut
             assertContains "forward traversal shows reversed arrow" " <- " forwardOut
             assertContains "edge evidence still points to prerequisite" "<stdin>:4:1 -> <stdin>:3:1:" forwardOut
             (strictCode, strictOut, strictErr) <-
@@ -935,6 +966,20 @@ staticSliceAndLintTests =
             assertContains "exact actual path edge" "<stdin>:3:1 -> <stdin>:2:1: modeled relation read:" out
             assertContains "non-relaxable barrier on that edge" "; conservative barrier or session history" out
             assertContains "no proof claim" "not proof of runtime necessity" out
+        , testCase "actual slice explains distinct base statements behind one view read" $ do
+            let sql =
+                    "CREATE TABLE orders(id INT, cents INT);\n"
+                        <> "CREATE TABLE customers(id INT, region TEXT);\n"
+                        <> "INSERT INTO orders VALUES(1, 2400);\n"
+                        <> "INSERT INTO customers VALUES(1, 'North');\n"
+                        <> "CREATE VIEW sales AS SELECT region, cents FROM orders JOIN customers USING(id);\n"
+                        <> "SELECT region, cents FROM sales;"
+                explain lineNo = success ["-d", "sqlite", "--slice", "backward", "--line", "6", "--explain-at", lineNo, "-"] sql
+            forM_ [("3", "INSERT INTO orders"), ("4", "INSERT INTO customers"), ("5", "CREATE VIEW sales")] \(lineNo, preview) -> do
+                out <- explain lineNo
+                assertContains "retained path root preview" "<stdin>:6:1  SELECT region, cents FROM sales" out
+                assertContains "retained path target preview" ("<stdin>:" ++ lineNo ++ ":1  " ++ preview) out
+                assertContains "same observed relation read" "modeled relation read: main.sales" out
         , testCase "actual slice explanation follows multiple roots to all statements on a line" $ do
             let sql =
                     "CREATE TABLE a(x); CREATE TABLE b(y); CREATE TABLE noise(z);\n"
@@ -3172,11 +3217,13 @@ tests =
             forM_
                 [ "-d DIALECT"
                 , "--result-oracle"
+                , "not query text"
                 , "--oracle"
                 , "--dump-deps"
                 , "--warnings-as-errors"
                 , "--impact"
                 , "--explain-slice"
+                , "--explain-at"
                 , "--list-dialects"
                 , "--help-all"
                 , "--scope"

@@ -24,11 +24,18 @@ printf 'CREATE TABLE t(x);\nINSERT INTO t VALUES (7);\nSELECT 99;\nSELECT x FROM
   occam - -d sqlite --result-oracle
 ```
 
-The built-in oracle runs the whole script in memory. It compares column names,
-ordered rows, and value types. Statements after the last result set must also
-run successfully. Use a deterministic `ORDER BY` when result order matters.
+The built-in oracle runs the whole script against an in-memory database.
+It compares the last result set's column names, ordered rows, and value
+types. Later statements must also run successfully. Use a deterministic
+`ORDER BY` when result order matters.
 SQLite starts with foreign keys off unless the script enables them with
 `PRAGMA foreign_keys = ON`.
+
+By default, reduction deletes statements. The `--scope syntax` and
+`--scope syntax+columns` options also allow rewriting statements, including
+the final SELECT. Equal results for this script do not imply equivalent
+queries on other data. To keep an application query fixed and shrink only
+its setup data, use the [fixture-reduction example](harness/README.md#reduce-a-fixture-without-changing-the-application-query).
 
 **Keep a crash or another behavior** (your own predicate):
 
@@ -47,8 +54,11 @@ if each attempt needs fresh database state. Occam does not detect a crash
 or isolate your database for you. See the
 [execution contract](docs/ARCHITECTURE.md#oracle-and-process-contract)
 before using multiple jobs, or the [crash harness](harness/README.md) for
-ready-made predicates and resets. To keep application queries outside the SQL
-being reduced, see the [fixture-reduction example](harness/README.md#reduce-a-fixture-without-changing-the-application-query).
+ready-made predicates and resets.
+
+Both modes need a writable temporary directory (`TMPDIR` on Unix), even
+when using an in-memory database and stdin/stdout. Occam uses temporary
+working directories, not persistent reduction state.
 
 Both modes take a file or `-` for stdin. Reduced SQL goes to stdout unless
 you set `--out PATH`. With `--in-place`, Occam replaces the input only when
@@ -228,6 +238,23 @@ time/execution budget exhaustion (keeps the last accepted checkpoint).
 
 ## Install
 
+### Linux x86-64 binary
+
+The prebuilt binary requires glibc and GMP, but no Haskell toolchain.
+Download the Linux x86-64 archive and its matching `.sha256` file from
+[GitHub Releases](https://github.com/lei-jia-xing/occam/releases). In a fresh
+directory containing only those two files, verify the download before installing:
+
+```bash
+sha256sum --check *.tar.gz.sha256 &&
+  tar -xzf *.tar.gz &&
+  install -Dm755 occam "$HOME/.local/bin/occam"
+```
+
+Run `~/.local/bin/occam --version` to check the install. Add `~/.local/bin`
+to your `PATH` to run it as `occam`. Generate shell completions with
+`occam --completion=bash` (or `zsh` or `fish`).
+
 ### Nix
 
 ```bash
@@ -242,24 +269,19 @@ shared libraries for the native result oracles. For NixOS or Home Manager, use
 
 ### Arch Linux
 
-Install [`occam-bin`](https://aur.archlinux.org/packages/occam-bin) from the AUR
-using an AUR helper (such as `yay` or `paru`) or manually with `makepkg`:
+Install [`occam-bin`](https://aur.archlinux.org/packages/occam-bin) with an
+AUR helper such as `yay -S occam-bin`, or build the package with `makepkg`:
 
 ```bash
-yay -S occam-bin
-# Or manually from the AUR git repository:
 git clone https://aur.archlinux.org/occam-bin.git
 cd occam-bin
 makepkg -si
 ```
 
-The package repackages the prebuilt x86-64 Linux
-[release artifact](https://github.com/lei-jia-xing/occam/releases) (mirrored in
-[`packaging/aur/occam-bin/`](packaging/aur/occam-bin/)). Install the optional
-`sqlite` or `duckdb` package for the corresponding native result oracle.
-The old `occam-git` source recipe is no longer maintained.
+The package installs the release binary and shell completions. Install Arch's
+`sqlite` or `duckdb` package if you need that engine's result oracle.
 
-### Cabal or Stack
+### Build from source with Cabal or Stack
 
 Occam uses GHC2024. Use GHC **9.12.1 or newer** (`base >= 4.21`) and
 `cabal-install` **3.12.1.0 or newer** for the Cabal commands, or use the Stack
@@ -272,14 +294,17 @@ cabal install exe:occam
 stack install
 ```
 
-See [stack.yaml](stack.yaml) for the resolver.
-For result preservation with Cabal, Stack, or the standalone release binary,
-make the corresponding SQLite or DuckDB shared library available on the library
-path or set `OCCAM_SQLITE_LIB` or `OCCAM_DUCKDB_LIB` to the library file. On
-Linux, SQLite discovery also checks `../lib/libsqlite3.so` relative to the
-directory of `sqlite3` on `PATH`. Static `--lint` and `--slice` do not require
-either native result-oracle library.
-Use `make install-completions` or `occam --completion bash|zsh|fish` for shells.
+The Stack resolver is in [stack.yaml](stack.yaml). From the checkout,
+`make install-completions` builds Occam and installs its shell completions.
+
+### Native result oracles
+
+With the standalone binary or a source install, `--result-oracle` needs the
+matching SQLite or DuckDB shared library. On Linux, SQLite discovery also
+checks `../lib/libsqlite3.so` relative to the directory of `sqlite3` on
+`PATH`. If Occam cannot find your library, point `OCCAM_SQLITE_LIB` or
+`OCCAM_DUCKDB_LIB` at the library file. Static commands such as `--lint` and
+`--slice` need neither library.
 
 ## Develop and verify
 

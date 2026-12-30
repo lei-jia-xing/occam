@@ -34,6 +34,8 @@ module Occam.StaticAnalysis (
     selectLintTargets,
     sameFileKey,
     displayFileLabel,
+    displayText,
+    statementPreview,
     staticSliceSQL,
     staticSliceMultiSQL,
     explainStaticSliceMultiSQL,
@@ -798,18 +800,22 @@ explainStaticSliceMultiSQL dialect initialSession files direction lineRefs objec
                 ]
         pathByTarget = IntMap.fromList paths
         arrow = case direction of
-            SliceBackward -> " -> "
-            SliceForward -> " <- "
+            SliceBackward -> "  -> "
+            SliceForward -> "  <- "
+        preview gid =
+            maybe
+                ""
+                (("  " <>) . statementPreview . unitStatement . soLocalUnit)
+                (IntMap.lookup gid (rlOrigins layout))
         captured = captureRelaxedWitnesses initialSession graph requests
         explain gid
-            | IntSet.notMember gid kept = [label gid <> ": not retained in this slice"]
-            | IntSet.member gid roots = [label gid <> ": selected root"]
+            | IntSet.notMember gid kept = [label gid <> ": not retained in this slice" <> preview gid]
+            | IntSet.member gid roots = [label gid <> ": selected root" <> preview gid]
             | otherwise = case IntMap.lookup gid pathByTarget of
-                Nothing -> [label gid <> ": retained (path unavailable)"]
+                Nothing -> [label gid <> ": retained (path unavailable)" <> preview gid]
                 Just path ->
-                    [ label gid <> ": retained in this slice"
-                    , "  " <> T.intercalate arrow (map label path)
-                    ]
+                    [label gid <> ": retained in this slice"]
+                        ++ zipWith (\prefix node -> prefix <> label node <> preview node) ("  " : repeat arrow) path
                         ++ case captured of
                             Left _ -> []
                             Right witnesses -> map (explainEdge witnesses) (links path)
@@ -880,6 +886,17 @@ displayFileLabel :: Text -> Text
 displayFileLabel path
     | path == "-" || T.null path = "<stdin>"
     | otherwise = path
+
+-- | Replace terminal controls and format characters in displayed text.
+displayText :: Text -> Text
+displayText = T.map (\c -> if isControl c || generalCategory c == Format then '�' else c)
+
+-- | Compact SQL preview shared by dependency graphs and explanations.
+statementPreview :: Statement -> Text
+statementPreview stmt =
+    let preview = T.unwords (T.words (TE.decodeUtf8With lenientDecode (stmtRaw stmt)))
+        (prefix, suffix) = T.splitAt 96 preview
+     in displayText (prefix <> if T.null suffix then "" else "…")
 
 {- | Compute actionable static migration and DDL risks for a single SQL script:
 syntax errors, MySQL/MariaDB implicit DDL commits inside active transactions,
@@ -1306,7 +1323,7 @@ mkDestructiveFinding dialect loc formatRef mapRelated kind targets actions liveO
             if null liveObjs
                 then ""
                 else
-                    " (breaks/references: "
+                    " (modeled references before attempt: "
                         <> T.intercalate
                             ", "
                             [dependentKindText (depObjKind o) <> " " <> depObjName o | o <- liveObjs]
@@ -1315,7 +1332,7 @@ mkDestructiveFinding dialect loc formatRef mapRelated kind targets actions liveO
             if null dependents
                 then ""
                 else
-                    " (later dependents: "
+                    " (possible later dependents: "
                         <> T.intercalate ", " (map formatRef dependents)
                         <> ")"
         destructiveVerb = \case
@@ -1359,9 +1376,8 @@ describeDependencyWitness = \case
     BarrierHistoryWitness -> ("conservative_barrier", "conservative barrier or session history")
     ReplayHistoryWitness -> ("conservative_replay", "conservative replay history")
     where
-        display = T.map (\c -> if isControl c || generalCategory c == Format then '�' else c)
         boundRelation ref =
-            (if nameRefTemp ref then "temporary " else "") <> display (nameText (nameRefName ref))
+            (if nameRefTemp ref then "temporary " else "") <> displayText (nameText (nameRefName ref))
         readLabel ReadSchema = "schema"
         readLabel ReadData = "data"
         readLabel ReadRowCount = "row count"
@@ -1373,7 +1389,7 @@ describeDependencyWitness = \case
         writeLabel MergeWrite {} = "merge"
         writeLabel TruncateWrite {} = "truncate"
         columnLabel _ [] = ""
-        columnLabel label columns = "; " <> label <> ": " <> T.intercalate ", " (map (display . identText) columns)
+        columnLabel label columns = "; " <> label <> ": " <> T.intercalate ", " (map (displayText . identText) columns)
 
 -- | Display partial observed contributions without suggesting completeness.
 renderDependencyWitnesses :: [DependencyWitness] -> Text

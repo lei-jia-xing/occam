@@ -27,10 +27,7 @@ import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
 import Data.Char (
-    GeneralCategory (Format),
     digitToInt,
-    generalCategory,
-    isControl,
     isDigit,
     toLower,
  )
@@ -43,7 +40,6 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, diffUTCTime)
 import Occam.AtomicFile (writeAtomicBytes, writeAtomicBytesWithPermissionsOf, writeAtomicWith)
 import Occam.Core (
@@ -99,12 +95,14 @@ import Occam.StaticAnalysis (
     analyzeStaticRisksDetailed,
     analyzeStaticRisksMulti,
     displayFileLabel,
+    displayText,
     explainStaticSliceMultiSQL,
     renderDependencyWitnesses,
     renderLintSarif,
     renderLintText,
     sameFileKey,
     selectLintTargets,
+    statementPreview,
     staticSliceMultiSQL,
  )
 import Occam.StaticAnalysis.Impact (
@@ -778,12 +776,6 @@ statementLabel stmt =
             <> T.pack (show end)
             <> ")"
 
-statementPreview :: Statement -> T.Text
-statementPreview stmt =
-    let preview = T.unwords (T.words (TE.decodeUtf8With lenientDecode (stmtRaw stmt)))
-        (prefix, suffix) = T.splitAt 96 preview
-     in displayText (prefix <> if T.null suffix then "" else "…")
-
 {- | The DOT preview, wrapped to short lines so nodes stay compact. The
 total content matches 'statementPreview'; only line breaks differ.
 -}
@@ -798,9 +790,6 @@ wrapPreviewLines width (word : rest) = go word rest
         go cur (next : more)
             | T.length cur + 1 + T.length next <= width = go (cur <> " " <> next) more
             | otherwise = cur : go next more
-
-displayText :: T.Text -> T.Text
-displayText = T.map (\c -> if isControl c || generalCategory c == Format then '�' else c)
 
 scopeLabel :: BarrierScope -> T.Text
 scopeLabel = \case

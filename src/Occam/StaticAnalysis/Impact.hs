@@ -297,7 +297,7 @@ renderImpactText ImpactReport {..} =
         [ "Migration impact (" <> dialectName impactDialect <> ")"
         , "Modeled schema-change attempts (not execution or final schema):"
         ]
-            ++ section (concatMap renderChange impactChanges)
+            ++ changeSection
             ++ ["Modeled later references to removed or renamed objects:"]
             ++ section (map renderReference impactReferences)
             ++ ["Possible later dependencies (one graph witness per statement; partial edge attribution):"]
@@ -311,6 +311,12 @@ renderImpactText ImpactReport {..} =
             ++ [ "Offline model of supplied scripts only; unseen objects and unmodeled effects remain unknown. No execution or committed schema is verified."
                ]
     where
+        changeSection
+            | null impactChanges =
+                [ "  No modeled schema-change attempts in the selected input."
+                , "  Use --lint text to check selected statements for static risks, including references to removed or renamed objects."
+                ]
+            | otherwise = concatMap renderChange impactChanges
         section [] = ["  None recorded."]
         section ls = ls
         renderChange (ImpactChange loc operations refs) =

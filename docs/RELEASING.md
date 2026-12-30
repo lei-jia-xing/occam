@@ -31,6 +31,9 @@ uploads `occam-vMAJOR.MINOR.PATCH-linux-x86_64.tar.gz` plus its `.sha256`
 sidecar. The release stays a draft until both uploaded digests match, and it
 never overwrites published assets.
 
+After publication, [update and validate the Arch package](../packaging/aur/occam-bin/README.md#update-for-a-new-release).
+Release Please does not update the AUR recipe or its copy in this repository.
+
 ## Recovery
 
 If build or upload fails, run **Release** manually from `main` with the

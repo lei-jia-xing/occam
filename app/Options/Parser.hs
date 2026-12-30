@@ -142,7 +142,7 @@ baseOptionsParser =
             "result-oracle"
             "no-result-oracle"
             Nothing
-            "Preserve query results with SQLite or DuckDB"
+            "Keep the last result set on this input (SQLite or DuckDB)"
             "Disable the result oracle"
             (getSpecified (rawResultOracle defaultRawOptions))
         <*> switchSpecifiedBoth
@@ -456,7 +456,7 @@ scopeParser =
         ( long "scope"
             <> metavar "LEVEL"
             <> help
-                "statements (default), syntax (also rewrite statements), syntax+columns (also drop linked columns)"
+                "statements (default), syntax (also rewrite statements, including the final SELECT), syntax+columns (also drop linked columns)"
             <> completeWith ["statements", "syntax", "syntax+columns"]
         )
         <|> pure id
@@ -493,11 +493,11 @@ quickHelp =
         [ usage
         , "Use - for stdin. Reduced SQL goes to stdout unless you choose a file."
         , "Reduce (choose one):"
-        , "  --result-oracle       Keep the last result set (SQLite or DuckDB)"
+        , "  --result-oracle       Keep last result set, not query text (SQLite/DuckDB)"
         , "  -c, --oracle COMMAND  Feed SQL to COMMAND on stdin; exit 0 keeps it"
         , ""
         , "Inspect instead (no SQL execution):"
-        , "  --slice DIR           Exact slice (backward|forward) via --object/--line"
+        , "  --slice DIR           backward|forward via --object/--line; --explain-at LINE"
         , "  --lint FORMAT         Check syntax/DDL risks (text|json|sarif)"
         , "  --impact FORMAT       Review migration impact (text|json)"
         , "  --warnings-as-errors  With --lint, fail on warnings too"
