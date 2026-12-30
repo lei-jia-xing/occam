@@ -33,7 +33,7 @@ mysqlSharedPureFuncs =
             \json_merge json_merge_patch json_merge_preserve json_objectagg json_overlaps \
             \json_pretty json_quote json_remove json_replace json_schema_valid json_search \
             \json_set json_storage_free json_storage_size json_type json_unquote json_valid \
-            \last_day locate make_set makedate maketime md5 microsecond mid minute month \
+            \last_day locate log2 make_set makedate maketime md5 median microsecond mid minute month \
             \monthname name_const nullif oct ord period_add period_diff point polygon quarter \
             \quote regexp_instr regexp_like regexp_replace regexp_substr reverse right row rpad \
             \rtrim sec_to_time second sha sha1 sha2 soundex space sqrt srid st_asbinary \
@@ -41,11 +41,15 @@ mysqlSharedPureFuncs =
             \st_disjoint st_distance st_envelope st_equals st_geomfromtext st_geomfromwkb \
             \st_intersection st_intersects st_isclosed st_isempty st_issimple st_isvalid \
             \st_length st_numgeometries st_numinteriorrings st_overlaps st_relate st_srid \
-            \st_symdifference st_touches st_union st_within str_to_date strcmp subdate \
+            \st_symdifference st_touches st_union st_within std str_to_date strcmp subdate \
             \substring_index subtime time time_format time_to_sec timediff timestamp \
             \timestampadd timestampdiff to_base64 to_days to_seconds ucase uncompress \
             \uncompressed_length unhex updatexml vector week weekday weekofyear weight_string \
             \year yearweek"
+
+mysqlSharedAggFuncs :: Set ByteString
+mysqlSharedAggFuncs =
+    sharedAnsiAggFuncs <> wordsSet "group_concat median std"
 
 mysqlSharedVolatileFuncs :: Set ByteString
 mysqlSharedVolatileFuncs =
@@ -78,7 +82,7 @@ mysqlBuiltins =
                 "benchmark get_lock is_free_lock is_used_lock master_pos_wait \
                 \release_all_locks release_lock sleep source_pos_wait \
                 \wait_for_executed_gtid_set wait_until_sql_thread_after_gtids"
-        , catAggregateFuncs = sharedAnsiAggFuncs
+        , catAggregateFuncs = mysqlSharedAggFuncs
         , catWindowFuncs = sharedAnsiWindowFuncs
         , catAggregateCombinatorBases = Set.empty
         , catSupportsAggregateCombinators = False
@@ -109,7 +113,7 @@ mariadbBuiltins =
             wordsSet
                 "benchmark get_lock is_free_lock is_used_lock master_gtid_wait \
                 \master_pos_wait release_all_locks release_lock sleep"
-        , catAggregateFuncs = sharedAnsiAggFuncs
+        , catAggregateFuncs = mysqlSharedAggFuncs
         , catWindowFuncs = sharedAnsiWindowFuncs
         , catAggregateCombinatorBases = Set.empty
         , catSupportsAggregateCombinators = False

@@ -365,7 +365,7 @@ clickhouseBuiltins =
         , catExternalIOPrefixes = ["ai", "dictget", "joinget"]
         , catVolatileReadOnlyPrefixes = []
         , catSessionEffect = wordsSet "arrayjoin sleep sleepeachrow throwif aggthrow"
-        , catAggregateFuncs = sharedAnsiAggFuncs
+        , catAggregateFuncs = sharedAnsiAggFuncs <> wordsSet "group_concat median std"
         , catWindowFuncs = sharedAnsiWindowFuncs <> wordsSet "denserank laginframe leadinframe percentrank"
         , catAggregateCombinatorBases =
             wordsSet

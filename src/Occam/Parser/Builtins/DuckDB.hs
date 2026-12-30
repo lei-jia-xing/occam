@@ -150,10 +150,10 @@ duckdbBuiltins =
                     "approx_count_distinct approx_quantile approx_top_k arbitrary arg_max \
                     \arg_max_null arg_max_nulls_last arg_min arg_min_null arg_min_nulls_last \
                     \argmax argmin array_agg bitstring_agg count_if count_star countif entropy \
-                    \favg first fsum geomean geometric_mean histogram histogram_exact \
+                    \favg first fsum geomean geometric_mean group_concat histogram histogram_exact \
                     \json_group_array json_group_object kahan_sum kurtosis kurtosis_pop last \
-                    \list listagg mad max_by min_by mode product quantile quantile_cont \
-                    \quantile_disc reservoir_quantile sem skewness sum_no_overflow sumkahan \
+                    \list listagg mad max_by median min_by mode product quantile quantile_cont \
+                    \quantile_disc reservoir_quantile sem skewness std sum_no_overflow sumkahan \
                     \weighted_avg wavg"
         , catWindowFuncs = sharedAnsiWindowFuncs <> wordsSet "fill rank_dense"
         , catAggregateCombinatorBases = Set.empty

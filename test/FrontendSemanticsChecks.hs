@@ -1477,6 +1477,27 @@ builtinFunctionSemanticsTests =
                     DuckDB
                     "SELECT list_transform(xs, x -> x + 1), first_value(x IGNORE NULLS) OVER (), TODAY() FROM t;"
                 checkNoBarrier ClickHouse "SELECT sumIf(x, p), quantileExactState(0.5)(x), now() FROM t;"
+        , testCase "PostgreSQL vendor-only function names retain unknown effects" do
+            forM_
+                [ "SELECT median(x) FROM t;"
+                , "SELECT log2(x) FROM t;"
+                , "SELECT std(x) FROM t;"
+                , "SELECT substring_index(s, '.', 1) FROM t;"
+                , "SELECT substr_count(s, '.') FROM t;"
+                , "SELECT isinf(x) FROM t;"
+                , "SELECT isnan(x) FROM t;"
+                , "SELECT group_concat(s) FROM t;"
+                ]
+                $ \sql -> do
+                    facts <- parseSingleFacts PostgreSQL sql
+                    assertEqual (BSC.unpack sql) [UnknownStatementBarrier] (map barrierReason (factBarriers facts))
+            forM_
+                [ "SELECT stddev(x), percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM t;"
+                , "SELECT log(2, x), log10(x), isfinite(d), split_part(s, '.', 1) FROM t;"
+                ]
+                $ \sql -> do
+                    facts <- parseSingleFacts PostgreSQL sql
+                    assertEqual (BSC.unpack sql) [] (factBarriers facts)
         , testCase "catalog lookups and SQL text arguments can read unmentioned objects" do
             forM_
                 [ (DuckDB, "SELECT pg_get_viewdef(1);")

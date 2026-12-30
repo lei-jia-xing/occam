@@ -140,6 +140,14 @@ tests =
                 "PostgreSQL"
                 (Right (Map.singleton "UPPER" (Set.singleton (Scalar, Immutable))))
                 (parse PostgreSQL ("postgresql\t180000\n" <> row))
+        , testCase "PostgreSQL aggregate membership excludes non-native shared names" do
+            let names = catAggregateFuncs (dialectBuiltinCatalog PostgreSQL)
+            assertBool
+                "vendor aliases are not PostgreSQL aggregates"
+                (all (`Set.notMember` names) ["group_concat", "median", "std"])
+            assertBool
+                "native aggregate names retained"
+                (all (`Set.member` names) ["stddev", "percentile_cont", "string_agg"])
         , testCase "table generator absence is a review candidate, not a purity inference" do
             let observations = Map.singleton "pg_get_keywords" (Set.singleton (Table, Statement))
                 lines' = report PostgreSQL observations

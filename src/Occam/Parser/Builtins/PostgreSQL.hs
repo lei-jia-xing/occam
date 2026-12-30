@@ -28,7 +28,7 @@ postgresqlBuiltins =
                     \enum_last enum_range erf erfc family format generate_series \
                     \generate_subscripts get_bit get_byte get_current_ts_config grouping \
                     \height host hostmask icu_unicode_version inet_merge \
-                    \inet_same_family initcap isempty isfinite isinf isnan json_agg \
+                    \inet_same_family initcap isempty isfinite json_agg \
                     \json_array_length json_arrayagg json_build_array json_build_object \
                     \json_object_agg json_objectagg json_populate_record json_scalar \
                     \json_serialize json_strip_nulls json_to_record json_typeof \
@@ -50,7 +50,7 @@ postgresqlBuiltins =
                     \regexp_split_to_array regexp_substr row row_to_json scale set_bit \
                     \set_byte setweight sha224 sha256 sha384 sha512 \
                     \split_part starts_with string_agg string_to_array strip strpos \
-                    \substr_count substring_index text_to_tsvector timestamp_cmp to_ascii \
+                    \text_to_tsvector timestamp_cmp to_ascii \
                     \to_char to_date to_hex to_json to_jsonb to_number to_timestamp to_tsquery \
                     \to_tsvector trim_array trim_scale ts_headline ts_rank ts_rank_cd \
                     \tsquery_phrase tsvector_to_array unicode_assigned \
