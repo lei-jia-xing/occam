@@ -1863,7 +1863,8 @@ tests =
                     "text output qualifies findings and coverage with file paths"
                     ( "migrations/003_alter.sql:1:1: warning [destructive-ddl]" `T.isInfixOf` textOut
                         && "migrations/004_query.sql:2:28: error [parse-error]" `T.isInfixOf` textOut
-                        && "migrations/003_alter.sql:#2" `T.isInfixOf` textOut
+                        && "migrations/003_alter.sql:2:1: Static coverage is incomplete for unmodeled statement #2"
+                            `T.isInfixOf` textOut
                     )
                 let extractUris = withObject "sarif" $ \top -> do
                         runs <- top .: "runs"

@@ -47,7 +47,8 @@ if each attempt needs fresh database state. Occam does not detect a crash
 or isolate your database for you. See the
 [execution contract](docs/ARCHITECTURE.md#oracle-and-process-contract)
 before using multiple jobs, or the [crash harness](harness/README.md) for
-ready-made predicates and resets.
+ready-made predicates and resets. To keep application queries outside the SQL
+being reduced, see the [fixture-reduction example](harness/README.md#reduce-a-fixture-without-changing-the-application-query).
 
 Both modes take a file or `-` for stdin. Reduced SQL goes to stdout unless
 you set `--out PATH`. With `--in-place`, Occam replaces the input only when
@@ -102,10 +103,19 @@ occam migrations/ -d postgresql --slice backward --object public.orders
 ```
 
 Lint reports parser errors, modeled implicit DDL commits in MySQL and
-MariaDB, and potentially destructive DDL. Directory arguments expand `*.sql`
-files in natural order so catalog and transaction state carry across
-migrations. Canonical duplicate paths replay once under the first supplied
-path; explicitly supplied aliases also select that migration.
+MariaDB, and potentially destructive DDL. Directory arguments expand all
+top-level `*.sql` files in natural order so catalog and transaction state carry
+across migrations. Use a directory only when this is your intended replay
+sequence (for example, a directory of forward migrations). Occam does not infer migration framework conventions or
+skip rollback scripts. For a directory containing `*.up.sql` and `*.down.sql`
+pairs, pass the forward files in the migration tool's order instead:
+
+```bash
+occam migrations/001_init.up.sql migrations/002_add_index.up.sql -d postgresql --lint text
+```
+
+Canonical duplicate paths replay once under the first supplied path; explicitly
+supplied aliases also select that migration.
 `--only FILE` scopes reported findings while still replaying the full sequence.
 When the counts differ, the text summary shows both (for example,
 `1 reported / 3 replayed`). JSON and SARIF keep the selected count in
@@ -120,8 +130,8 @@ The switch leaves diagnostics and their severities unchanged and only checks
 the emitted report, including any `--only` filtering.
 The JSON `unmodeled_statements` array lists one-based IDs of statements
 whose effects lint cannot assess (for example, opaque procedural blocks).
-Text output explains why each statement has incomplete coverage. JSON and
-SARIF include `unmodeled_details` with source locations, stable reason codes
+Text output gives each statement's source location and explains why its coverage
+is incomplete. JSON and SARIF include `unmodeled_details` with source locations, stable reason codes
 and their descriptions. These explain existing conservative boundaries, not
 new lint findings; they do not change the exit status.
 

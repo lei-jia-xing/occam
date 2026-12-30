@@ -16,6 +16,58 @@ Occam communicates with external test harnesses using standard POSIX stream and 
 
 **Timeout ownership.** `occam-harness oracle` disables its own client timeout by default (`--timeout 0`). Under Occam, leave it disabled and let Occam's `--timeout` kill the whole process group. Occam starts its timer before reset, so an internal oracle timeout that fires first would turn an inconclusive candidate into a rejection. Pass `--timeout` only for standalone use.
 
+
+### Reduce a fixture without changing the application query
+
+An external predicate can keep an application query and its assertion fixed
+while reducing only the SQL that initializes its data. For example, a join
+counts an order twice because it has two matching tags. Save this trusted
+synthetic input as `fixture.sql`:
+
+```sql
+CREATE TABLE orders(id INTEGER PRIMARY KEY);
+INSERT INTO orders VALUES(1),(2),(3);
+CREATE TABLE order_tags(order_id INTEGER, tag TEXT);
+INSERT INTO order_tags VALUES(1,'a'),(1,'b'),(2,'x');
+CREATE TABLE unrelated(x INT);
+INSERT INTO unrelated VALUES(42);
+```
+
+Save the unchanged queries and assertion as `check.py`. This uses Python's
+standard SQLite module and does not need the crash harness or a database server.
+
+```python
+import sqlite3
+import sys
+
+with sqlite3.connect(":memory:") as db:
+    db.executescript(sys.stdin.read())
+    actual = db.execute(
+        "SELECT count(*) FROM orders o JOIN order_tags t ON t.order_id=o.id "
+        "WHERE t.tag IN ('a','b')"
+    ).fetchone()
+    expected = db.execute(
+        "SELECT count(DISTINCT o.id) FROM orders o JOIN order_tags t ON t.order_id=o.id "
+        "WHERE t.tag IN ('a','b')"
+    ).fetchone()
+
+sys.exit(0 if actual == (2,) and expected == (1,) else 1)
+```
+
+From the directory containing both files:
+
+```bash
+python3 check.py < fixture.sql
+occam fixture.sql -d sqlite --scope syntax --oracle 'python3 check.py' -o small.sql
+python3 check.py < small.sql
+```
+
+Each check opens a fresh in-memory database. The two queries are outside
+the candidate SQL, so Occam cannot replace them with a simpler query that
+returns the same result. SQL errors reject a candidate. This example also
+allows schema simplification; use statement-only scope or check any required
+schema constraints in the predicate if they are part of the regression.
+
 ---
 
 ## 2. Crash Evidence and Logs

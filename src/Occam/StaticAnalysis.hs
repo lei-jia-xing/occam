@@ -1362,49 +1362,37 @@ renderLintText LintReport {..} =
             | null lintFindings && not hasUnmodeled && null lintContextParseErrors && null lintContextCoverageGaps =
                 ["No static risks found (" <> statementCount <> ")."]
             | otherwise = map formatFinding lintFindings ++ [summaryLine]
-        coverage =
-            [ "Static coverage is incomplete for unmodeled statements: "
-                <> T.intercalate "; " (map formatGap lintUnmodeledDetails)
-                <> "."
-            | not (null lintUnmodeledDetails)
-            ]
+        coverage = map (formatGap "Static coverage is incomplete") lintUnmodeledDetails
         context =
             [ "Replay context is incomplete: "
-                <> maybe "" ((<> ":") . displayFileLabel) locFile
+                <> formatLocation location
+                <> ": "
+                <> T.unwords (T.words message)
+            | ContextNote location message <- lintContextParseErrors
+            ]
+                ++ map (formatGap "Replay context is incomplete") lintContextCoverageGaps
+        formatLocation FindingLocation {..} =
+            maybe "" ((<> ":") . displayFileLabel) locFile
                 <> T.pack (show locStartLine)
                 <> ":"
                 <> T.pack (show locStartCol)
+        formatGap label CoverageGap {..} =
+            formatLocation coverageLocation
                 <> ": "
-                <> T.unwords (T.words message)
-            | ContextNote FindingLocation {..} message <- lintContextParseErrors
-            ]
-                ++ [ "Replay context is incomplete for unmodeled statements: "
-                        <> T.intercalate "; " (map formatGap lintContextCoverageGaps)
-                        <> "."
-                   | not (null lintContextCoverageGaps)
-                   ]
-        formatGap CoverageGap {..} =
-            let FindingLocation {..} = coverageLocation
-             in maybe "" ((<> ":") . displayFileLabel) locFile
-                    <> "#"
-                    <> T.pack (show locStatement)
-                    <> " ("
-                    <> T.intercalate "; " (map coverageMessage coverageReasons)
-                    <> ")"
+                <> label
+                <> " for unmodeled statement #"
+                <> T.pack (show (locStatement coverageLocation))
+                <> " ("
+                <> T.intercalate "; " (map coverageMessage coverageReasons)
+                <> ")."
         formatFinding StaticFinding {..} =
-            let FindingLocation {..} = findingLocation
-                filePrefix = maybe "" ((<> ":") . displayFileLabel) locFile
-                singleLineMsg = T.unwords (T.words findingMessage)
-             in filePrefix
-                    <> T.pack (show locStartLine)
-                    <> ":"
-                    <> T.pack (show locStartCol)
-                    <> ": "
-                    <> severityText findingSeverity
-                    <> " ["
-                    <> findingCode
-                    <> "]: "
-                    <> singleLineMsg
+            formatLocation findingLocation
+                <> ": "
+                <> severityText findingSeverity
+                <> " ["
+                <> findingCode
+                <> "]: "
+                <> T.unwords (T.words findingMessage)
         severityText = \case
             SeverityError -> "error"
             SeverityWarning -> "warning"

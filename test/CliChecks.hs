@@ -1515,7 +1515,7 @@ staticSliceAndLintTests =
                     assertEqual indexErr ExitSuccess indexCode
                     assertContains
                         (name ++ " is not deterministic")
-                        "Static coverage is incomplete for unmodeled statements: #2"
+                        "Static coverage is incomplete for unmodeled statement #2"
                         indexOut
                     assertBool
                         (name ++ " does not claim clean coverage")
@@ -1532,11 +1532,11 @@ staticSliceAndLintTests =
                 , ("SELECT 1; SELECT 2;", "No static risks found (2 statements).\n")
                 ,
                     ( "DO $$ BEGIN NULL; END $$;"
-                    , "1 statement: 0 error(s), 0 warning(s), 0 info.\nStatic coverage is incomplete for unmodeled statements: #1 (statement effects are not fully modeled).\n"
+                    , "1 statement: 0 error(s), 0 warning(s), 0 info.\n1:1: Static coverage is incomplete for unmodeled statement #1 (statement effects are not fully modeled).\n"
                     )
                 ,
                     ( "DO $$ BEGIN NULL; END $$; SELECT 1;"
-                    , "2 statements: 0 error(s), 0 warning(s), 0 info.\nStatic coverage is incomplete for unmodeled statements: #1 (statement effects are not fully modeled).\n"
+                    , "2 statements: 0 error(s), 0 warning(s), 0 info.\n1:1: Static coverage is incomplete for unmodeled statement #1 (statement effects are not fully modeled).\n"
                     )
                 ]
                 $ \(sql, expected) -> do
@@ -1544,12 +1544,12 @@ staticSliceAndLintTests =
                     assertEqual err ExitSuccess code
                     assertEqual "statement count" expected out
         , testCase "--lint separates unmodeled statements from risk findings" $ do
-            let sql = "SELECT 1;\nDO $$ BEGIN NULL; END $$;\nSET statement_timeout=0;\nSELECT 2;"
+            let sql = "SELECT 1;\n\n  DO $$ BEGIN NULL; END $$;\nSET statement_timeout=0;\nSELECT 2;"
             (textCode, out, textErr) <- runOccamCLIWithStdin ["-d", "postgresql", "--lint", "text", "-"] sql
             assertEqual textErr ExitSuccess textCode
             assertContains
                 "identifies the opaque statement"
-                "Static coverage is incomplete for unmodeled statements: #2 (statement effects are not fully modeled)."
+                "3:3: Static coverage is incomplete for unmodeled statement #2 (statement effects are not fully modeled)."
                 out
             assertBool "does not claim a clean analysis" (not ("No static risks found" `isInfixOf` out))
             (jsonCode, jOut, jsonErr) <- runOccamCLIWithStdin ["-d", "postgresql", "--lint", "json", "-"] sql
@@ -1572,7 +1572,7 @@ staticSliceAndLintTests =
             assertEqual textErr ExitSuccess textCode
             assertContains
                 "coverage identifies the unknown DML only"
-                "Static coverage is incomplete for unmodeled statements: #3 (data modification effects are not fully modeled)."
+                "3:1: Static coverage is incomplete for unmodeled statement #3 (data modification effects are not fully modeled)."
                 out
             assertBool "no clean-coverage claim" (not ("No static risks found" `isInfixOf` out))
             (jsonCode, jOut, jsonErr) <- runOccamCLIWithStdin ["-d", "mariadb", "--lint", "json", "-"] sql
@@ -1773,7 +1773,7 @@ staticSliceAndLintTests =
             "--only discloses semantic coverage gaps in replay context without changing selected status"
             $ do
                 let unknownDML = "UPDATE (t JOIN u USING(id)) SET t.v=1;"
-                withCLIInput ("CREATE TABLE t(id INT,v INT);\nCREATE TABLE u(id INT);\n" <> unknownDML) $ \before _ ->
+                withCLIInput ("CREATE TABLE t(id INT,v INT);\nCREATE TABLE u(id INT);\n\n  " <> unknownDML) $ \before _ ->
                     withCLIInput "UPDATE t SET v=2;" $ \target _ ->
                         withCLIInput (unknownDML <> "\nSELECT FROM;") $ \after _ -> do
                             let args fmt = [before, target, after, "-d", "mariadb", "--lint", fmt, "--warnings-as-errors"]
@@ -1788,7 +1788,7 @@ staticSliceAndLintTests =
                             assertEqual pureErr ExitSuccess pureCode
                             assertContains
                                 "semantic-only context is incomplete"
-                                "Replay context is incomplete for unmodeled statements:"
+                                "Replay context is incomplete for unmodeled statement"
                                 pureOut
                             assertBool "no clean claim without parse errors" (not ("No static risks found" `isInfixOf` pureOut))
                             out <- run "text" scoped ExitSuccess
@@ -1798,14 +1798,25 @@ staticSliceAndLintTests =
                                 out
                             assertContains
                                 "context gap before"
-                                (before ++ ":#3 (data modification effects are not fully modeled)")
+                                ( before
+                                    ++ ":4:3: Replay context is incomplete for unmodeled statement #3 (data modification effects are not fully modeled)"
+                                )
                                 out
                             assertContains
                                 "context gap after"
-                                (after ++ ":#1 (data modification effects are not fully modeled)")
+                                ( after
+                                    ++ ":1:1: Replay context is incomplete for unmodeled statement #1 (data modification effects are not fully modeled)"
+                                )
                                 out
                             assertContains "parse error also disclosed" ("Replay context is incomplete: " ++ after ++ ":2:") out
                             assertBool "no clean claim" (not ("No static risks found" `isInfixOf` out))
+                            selectedText <- run "text" ["--only", before] ExitSuccess
+                            assertContains
+                                "selected gap uses the same source coordinates"
+                                ( before
+                                    ++ ":4:3: Static coverage is incomplete for unmodeled statement #3 (data modification effects are not fully modeled)"
+                                )
+                                selectedText
                             let decodeGaps field = withObject "report properties" $ \o -> do
                                     gaps <- o .: field
                                     mapM
@@ -1826,7 +1837,7 @@ staticSliceAndLintTests =
                                     either assertFailure pure $
                                         eitherDecodeStrict' (BSC.pack report)
                                             >>= parseEither (properties fmt >=> decodeGaps field)
-                                expectedBefore = (before, 3 :: Int, 3 :: Int, ["unknown-dml"] :: [String])
+                                expectedBefore = (before, 3 :: Int, 4 :: Int, ["unknown-dml"] :: [String])
                                 expectedAfter = (after, 1, 1, ["unknown-dml"])
                             forM_ ["json", "sarif"] $ \fmt -> do
                                 report <- run fmt scoped ExitSuccess
