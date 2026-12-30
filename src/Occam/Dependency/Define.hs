@@ -218,6 +218,7 @@ import Occam.Dependency.State (
     DefaultSequenceAccess (..),
     DefaultSequenceBinding (..),
     DefinitionState (..),
+    DependencyWitness (..),
     DomainState (..),
     Eval (..),
     IndexKey (..),
@@ -237,6 +238,7 @@ import Occam.Dependency.State (
     addDeps,
     addTouch,
     addTouches,
+    addWitnessedDeps,
     ambiguousMutation,
     clearRelationObjects,
     configuredSearchPath,
@@ -319,14 +321,23 @@ definedTableKey session definition =
 
 -- | Dependencies required before replacing a table definition.
 tableDefinitionDeps ::
-    SessionState -> Catalog -> RelationKey -> TableDef -> Maybe RelationState -> Set StatementId
+    SessionState ->
+    Catalog ->
+    RelationKey ->
+    TableDef ->
+    Maybe RelationState ->
+    (Set StatementId, Set StatementId)
 tableDefinitionDeps session catalog key definition existing =
-    existingDeps
+    ( existingDeps
         `Set.union` createReleaseDeps catalog key
         `Set.union` constraintIndexDeps session catalog key (tableConstraints definition)
         `Set.union` relationObjectDeps session catalog key
-        `Set.union` creationSchemaDeps session catalog key (NameRef (tableName definition) (tableTemporary definition))
+        `Set.union` schemaDeps
+    , schemaDeps
+    )
     where
+        schemaDeps =
+            creationSchemaDeps session catalog key (NameRef (tableName definition) (tableTemporary definition))
         existingDeps = case existing of
             Nothing -> Set.empty
             Just old
@@ -1022,14 +1033,15 @@ processDefineTable scan sid definition =
                            , parent /= key
                            , duckDBReleasedParentStillAbsent scan catalog parent
                            ]
+            (definitionDeps, schemaDeps) = tableDefinitionDeps session catalog key definition existing
             deps =
-                tableDefinitionDeps session catalog key definition existing
+                definitionDeps
                     `Set.union` droppedKeys
                     `Set.union` parentDeps
             eval1 =
                 addTouches
                     (concatMap relationTouchKeys (key : boundDuckParents))
-                    (addDeps deps evalReads)
+                    (addWitnessedDeps deps [(SchemaBindingWitness, schemaDeps)] evalReads)
             missingSources = snd . classifySources (resolveRelationKeys session catalog) catalog
             unresolved = missingSources (tableSources definition)
             missingLikeSources = missingSources likeReads
@@ -1408,17 +1420,19 @@ processDefineView sid definition =
                     readFact {readMode = ReadSchema}
                 | otherwise = readFact
             existingDeps = maybe Set.empty (const (relationAllDeps session catalog key)) existing
+            schemaDeps = creationSchemaDeps session catalog key viewRef
             eval1 =
                 addTouches
                     (relationTouchKeys key)
-                    ( addDeps
+                    ( addWitnessedDeps
                         ( existingDeps
                             `Set.union` createReleaseDeps catalog key
                             `Set.union` relationObjectDeps session catalog key
-                            `Set.union` creationSchemaDeps session catalog key viewRef
+                            `Set.union` schemaDeps
                             `Set.union` typeDeps
                             `Set.union` outputDeps
                         )
+                        [(SchemaBindingWitness, schemaDeps)]
                         evalReads
                     )
             (sources, unresolved) = classifySources (resolveSource session catalog) catalog (viewSources definition)

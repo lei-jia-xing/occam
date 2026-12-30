@@ -98,9 +98,9 @@ import Occam.StaticAnalysis (
     SliceLineRef (..),
     analyzeStaticRisksDetailed,
     analyzeStaticRisksMulti,
-    describeDependencyWitness,
     displayFileLabel,
     explainStaticSliceMultiSQL,
+    renderDependencyWitnesses,
     renderLintSarif,
     renderLintText,
     sameFileKey,
@@ -438,16 +438,16 @@ explainSliceRetention logger dialect inputFile (SliceRequest root target) outPat
                                 Set.union
                                 [(StatementId from, Set.singleton (StatementId to)) | (from, to) <- links]
                         (_, witnesses) = analyzeStatementsWithWitnesses (parsedInitialSession parsed) (parsedUnits parsed) requests
-                    line "Dependency witnesses (one modeled contribution per edge, when available):"
+                    line "Dependency witnesses (observed contributions, not necessarily exhaustive):"
                     forM_ links \(from, to) -> do
-                        let reason = Map.lookup (StatementId from) witnesses >>= Map.lookup (StatementId to)
+                        let reasons = fromMaybe [] (Map.lookup (StatementId from) witnesses >>= Map.lookup (StatementId to))
                         line
                             ( "  #"
                                 ++ show from
                                 ++ " -> #"
                                 ++ show to
                                 ++ ": "
-                                ++ T.unpack (snd (describeDependencyWitness reason))
+                                ++ T.unpack (renderDependencyWitnesses reasons)
                             )
                 let observed =
                         [ (sid, barrier)

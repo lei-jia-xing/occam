@@ -13,6 +13,7 @@ module Occam.StaticAnalysis (
     opTargetNames,
     dependentKindText,
     describeDependencyWitness,
+    renderDependencyWitnesses,
     MultiSliceResult (..),
     FindingSeverity (..),
     DestructiveKind (..),
@@ -1269,10 +1270,9 @@ mkDestructiveFinding loc formatRef mapRelated kind targets actions liveObjs depe
 {- | Stable reason code and human-readable description for one observed
 static edge contribution. Shared by the explanation and impact reports.
 -}
-describeDependencyWitness :: Maybe DependencyWitness -> (Text, Text)
+describeDependencyWitness :: DependencyWitness -> (Text, Text)
 describeDependencyWitness = \case
-    Nothing -> ("unattributed", "unattributed static dependency")
-    Just (RelationReadWitness ref mode columns) ->
+    RelationReadWitness ref mode columns ->
         ( "relation_read"
         , "modeled relation read: "
             <> boundRelation ref
@@ -1281,7 +1281,7 @@ describeDependencyWitness = \case
             <> columnLabel "requested columns" columns
             <> ")"
         )
-    Just (RelationWriteWitness ref kind columns) ->
+    RelationWriteWitness ref kind columns ->
         ( "relation_write"
         , "modeled relation write: "
             <> boundRelation ref
@@ -1290,12 +1290,14 @@ describeDependencyWitness = \case
             <> columnLabel "written columns" columns
             <> ")"
         )
-    Just (RelationNameWitness ref) ->
+    RelationNameWitness ref ->
         ("relation_name", "modeled name binding history for " <> boundRelation ref)
-    Just TransactionWitness -> ("transaction_context", "transaction context")
-    Just ConservativeTransactionWitness -> ("conservative_transaction", "conservative transaction history")
-    Just BarrierHistoryWitness -> ("conservative_barrier", "conservative barrier or session history")
-    Just ReplayHistoryWitness -> ("conservative_replay", "conservative replay history")
+    SchemaBindingWitness -> ("schema_binding", "modeled schema binding history")
+    AttachmentHistoryWitness -> ("attachment_history", "modeled attachment or catalog alias history")
+    TransactionWitness -> ("transaction_context", "transaction context")
+    ConservativeTransactionWitness -> ("conservative_transaction", "conservative transaction history")
+    BarrierHistoryWitness -> ("conservative_barrier", "conservative barrier or session history")
+    ReplayHistoryWitness -> ("conservative_replay", "conservative replay history")
     where
         display = T.map (\c -> if isControl c || generalCategory c == Format then '�' else c)
         boundRelation ref =
@@ -1312,6 +1314,11 @@ describeDependencyWitness = \case
         writeLabel TruncateWrite {} = "truncate"
         columnLabel _ [] = ""
         columnLabel label columns = "; " <> label <> ": " <> T.intercalate ", " (map (display . identText) columns)
+
+-- | Display partial observed contributions without suggesting completeness.
+renderDependencyWitnesses :: [DependencyWitness] -> Text
+renderDependencyWitnesses [] = "unattributed static dependency"
+renderDependencyWitnesses reasons = T.intercalate "; " (map (snd . describeDependencyWitness) reasons)
 
 -- | Render a 'LintReport' as concise single-line diagnostics.
 renderLintText :: LintReport -> Text

@@ -83,10 +83,10 @@ optional external renderer. Statement IDs are one-based in the supplied
 script. Both commands accept stdin and write to stdout by default.
 Use `-o PATH` to save either report to a file.
 
-Arrows run from dependent to prerequisite. `--explain-slice` can show one
-modeled contribution per path edge, e.g. a relation read or write, name
-binding, or transaction history. These are collected only for the requested path; some
-edges remain unattributed. A barrier label is a separate observation at a
+Arrows run from dependent to prerequisite. `--explain-slice` can show several
+observed contributions per path edge, e.g. a relation read or write, name
+binding, or transaction history. These are partial and collected only for
+the requested path; some edges remain unattributed. A barrier label is a separate observation at a
 statement, not by itself the cause of an edge. Neither command runs an
 oracle or describes an actual reduction attempt: an absent edge or path does
 not mean deletion will pass.
@@ -139,10 +139,12 @@ occam migrations/ -d postgresql --impact json --only 003_drop.sql -o impact.json
 
 The impact report distinguishes modeled schema-change attempts and visible
 references before each attempt, modeled later references to removed or renamed
-objects, and possible later dependencies with one graph witness and a
-modeled reason where available. The deterministic witness prefers the most
-recent reachable direct predecessor; it is not a proof of runtime necessity
-or an inventory of all possible causes. Transaction
+objects, and possible later dependencies with one graph witness and its
+observed contributions where available. The JSON `observed_reasons` array
+can contain multiple reasons for one edge; an empty array means no reason was
+captured. The deterministic witness prefers the most recent reachable direct
+predecessor; the observed contributions are partial, not a proof of runtime
+necessity or an inventory of all possible causes. Transaction
 context and conservative boundaries describe the entire replay, including
 unselected files. A reported change need not have succeeded or been committed;
 this is not a final schema diff, an exhaustive impact inventory, or a safety

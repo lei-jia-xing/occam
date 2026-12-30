@@ -345,14 +345,14 @@ analyzeStatementsWithBarriers initialSession units =
     let (graph, details) = buildGraphWithDetails CaptureBarriers initialSession (statementFacts units)
      in (graph, detailedBarriers details)
 
-{- | Replay the same strict graph, collecting one observed modeled reason
-for requested edges only. Absence of a reason does not remove an edge.
+{- | Replay the same strict graph, collecting distinct observed contributions
+for requested edges only. A missing contribution does not remove an edge.
 -}
 analyzeStatementsWithWitnesses ::
     SessionInit ->
     [StatementUnit] ->
     Map StatementId (Set StatementId) ->
-    (DependencyGraph, Map StatementId (Map StatementId DependencyWitness))
+    (DependencyGraph, Map StatementId (Map StatementId [DependencyWitness]))
 analyzeStatementsWithWitnesses initialSession units requests =
     let (graph, details) = buildGraphWithDetails (CaptureWitnesses requests) initialSession (statementFacts units)
      in (graph, detailedWitnesses details)
@@ -613,7 +613,7 @@ data CapturedDetails = CapturedDetails
     { detailedCascades :: !(Map StatementId [DataWrite])
     , detailedBarriers :: !(Map StatementId [ScopedBarrier])
     , detailedLint :: !LintDetails
-    , detailedWitnesses :: !(Map StatementId (Map StatementId DependencyWitness))
+    , detailedWitnesses :: !(Map StatementId (Map StatementId [DependencyWitness]))
     , detailedTargets :: !(Map StatementId (Set Name))
     }
 
@@ -1431,7 +1431,15 @@ finalizeStatement sid eval sessionTouched readsSessionConfig priorState resoluti
                 }
         hasBarrier = not (null declared) || sessionTouched
         barrierActions = length declared + if sessionTouched then 1 else 0
-        witnesses = captureWitnesses [(BarrierHistoryWitness, barrierDeps)] (evalWitnessCapture eval)
+        witnesses =
+            captureWitnesses
+                [ (BarrierHistoryWitness, barrierDeps)
+                ,
+                    ( AttachmentHistoryWitness
+                    , attachedSchemaDeps `Set.union` duckAliasDeps `Set.union` detachedShadowDeps
+                    )
+                ]
+                (evalWitnessCapture eval)
      in (allDeps, state', barrierEdges, hasBarrier, barrierActions, witnesses)
 
 resolveAttachedMetadataOps :: SessionState -> [CatalogOp] -> ([CatalogOp], Bool)

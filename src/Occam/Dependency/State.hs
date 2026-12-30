@@ -465,6 +465,8 @@ data DependencyWitness
     = RelationReadWitness !NameRef !ReadMode ![Ident]
     | RelationWriteWitness !NameRef !WriteKind ![Ident]
     | RelationNameWitness !NameRef
+    | SchemaBindingWitness
+    | AttachmentHistoryWitness
     | TransactionWitness
     | ConservativeTransactionWitness
     | BarrierHistoryWitness
@@ -474,7 +476,7 @@ data DependencyWitness
 -- Only requested prerequisites of this statement can acquire a witness.
 data WitnessCapture = WitnessCapture
     { requestedWitnesses :: !(Set StatementId)
-    , capturedWitnesses :: !(Map StatementId DependencyWitness)
+    , capturedWitnesses :: !(Map StatementId [DependencyWitness])
     }
 
 -- | Per-statement dependency result and working copies of catalog/session state.
@@ -590,8 +592,8 @@ addDeps deps eval
     | Set.null (evalDeps eval) = eval {evalDeps = deps}
     | otherwise = eval {evalDeps = Set.union deps (evalDeps eval)}
 
-{- | Keep one deterministic observed contribution per requested edge, even
-when another contribution already supplied the same prerequisite.
+{- | Preserve distinct observed contributions in deterministic emission order.
+This is only a partial attribution of the requested edges.
 -}
 captureWitnesses ::
     [(DependencyWitness, Set StatementId)] -> Maybe WitnessCapture -> Maybe WitnessCapture
@@ -601,9 +603,13 @@ captureWitnesses contributions (Just capture) =
     where
         record acc (reason, deps) =
             Set.foldl'
-                (\current sid -> Map.insertWith (\_ old -> old) sid reason current)
+                (flip (Map.alter (Just . appendReason . fromMaybe [])))
                 acc
                 (Set.intersection (requestedWitnesses capture) deps)
+            where
+                appendReason reasons
+                    | reason `elem` reasons = reasons
+                    | otherwise = reasons ++ [reason]
 
 {- | Preserve the original dependency union. Witness contributions are only
 evaluated in diagnostic mode, never by ordinary graph construction.

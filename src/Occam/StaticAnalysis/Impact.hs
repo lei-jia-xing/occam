@@ -9,7 +9,7 @@ import Data.Aeson (ToJSON (..), object, (.=))
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -59,6 +59,7 @@ import Occam.StaticAnalysis (
     opTargetNames,
     originLocation,
     originParseErrors,
+    renderDependencyWitnesses,
  )
 
 -- Each attempted operation comes from a typed CatalogOp, not parsed SQL text.
@@ -93,18 +94,21 @@ instance ToJSON ImpactReference where
 -- The predecessor is one actual graph edge on a path to the chosen root.
 -- This is a conservative possibility, not evidence of a broken reference.
 data ImpactDependency
-    = ImpactDependency !FindingLocation !FindingLocation !FindingLocation !(Maybe DependencyWitness)
+    = ImpactDependency !FindingLocation !FindingLocation !FindingLocation ![DependencyWitness]
     deriving (Eq, Show)
 
 instance ToJSON ImpactDependency where
-    toJSON (ImpactDependency location root via witness) =
-        let (kind, description) = describeDependencyWitness witness
-         in object
-                [ "location" .= location
-                , "change" .= root
-                , "via" .= via
-                , "reason" .= object ["kind" .= kind, "message" .= description]
-                ]
+    toJSON (ImpactDependency location root via witnesses) =
+        object
+            [ "location" .= location
+            , "change" .= root
+            , "via" .= via
+            , "observed_reasons"
+                .= [ object ["kind" .= kind, "message" .= description]
+                   | witness <- witnesses
+                   , let (kind, description) = describeDependencyWitness witness
+                   ]
+            ]
 
 data ImpactBoundary = ImpactBoundary !FindingLocation !Text !Text !(Maybe Text)
     deriving (Eq, Show)
@@ -206,7 +210,7 @@ analyzeImpact dialect initialSession files =
                 loc
                 change
                 via
-                (Map.lookup (StatementId gid) witnesses >>= Map.lookup (StatementId prior))
+                (fromMaybe [] (Map.lookup (StatementId gid) witnesses >>= Map.lookup (StatementId prior)))
             | (gid, (_, Just (root, prior))) <- IntMap.toAscList paths
             , Just loc <- [location gid]
             , Just change <- [location root]
@@ -293,7 +297,7 @@ renderImpactText ImpactReport {..} =
             ++ section (concatMap renderChange impactChanges)
             ++ ["Modeled later references to removed or renamed objects:"]
             ++ section (map renderReference impactReferences)
-            ++ ["Possible later dependencies (one graph witness per statement):"]
+            ++ ["Possible later dependencies (one graph witness per statement; partial edge attribution):"]
             ++ section (map renderDependency impactDependencies)
             ++ ["Transaction context in supplied replay:"]
             ++ section (map renderNote impactTransactions)
@@ -337,7 +341,7 @@ renderImpactText ImpactReport {..} =
                 <> "; via "
                 <> label via
                 <> "; "
-                <> snd (describeDependencyWitness witness)
+                <> renderDependencyWitnesses witness
         renderBoundary (ImpactBoundary loc reason scope detail) =
             "  " <> label loc <> ": " <> reason <> " (" <> scope <> ")" <> maybe "" (": " <>) detail
         renderNote (ContextNote loc note) = "  " <> label loc <> ": " <> note

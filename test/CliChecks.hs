@@ -11,7 +11,7 @@ import Data.ByteString.Char8 qualified as BSC
 import Data.Char (isSpace)
 import Data.List (isInfixOf, isPrefixOf, subsequences)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -226,7 +226,7 @@ explainSliceTests =
                 [target]
                 (Map.keys (Map.findWithDefault Map.empty root witnesses))
             case Map.lookup root witnesses >>= Map.lookup target of
-                Just (RelationReadWitness _ _ columns) -> assertBool "requested column in typed read" (Ident "a" `elem` columns)
+                Just [RelationReadWitness _ _ columns] -> assertBool "requested column in typed read" (Ident "a" `elem` columns)
                 other -> assertFailure ("expected modeled relation read, got " ++ show other)
             out <- success ["-d", "sqlite", "--explain-slice", "3:2", "-"] (BSC.unpack sql)
             assertContains "read witness shown" "#3 -> #2: modeled relation read:" out
@@ -238,35 +238,104 @@ explainSliceTests =
             assertContains "name binding witness shown" "#4 -> #3: modeled name binding history" name
             tx <- success ["-d", "postgresql", "--explain-slice", "3:1", "-"] "BEGIN; SELECT 1; COMMIT;"
             assertContains "transaction witness shown" "#3 -> #1: transaction context" tx
-        , testCase "transaction and barrier witnesses preserve strict graph; other edges remain unattributed" $ do
+        , testCase "schema and attachment witnesses preserve strict graph; other edges remain unattributed" $ do
             forM_
-                [ ("BEGIN; SELECT 1; COMMIT;", StatementId 3, Just TransactionWitness)
-                , ("SELECT 1; SELECT INTERVAL '1' DAY TO 7;", StatementId 2, Just BarrierHistoryWitness)
-                , ("CREATE SCHEMA s; CREATE TABLE s.t(a INT);", StatementId 2, Nothing)
+                [ (PostgreSQL, "BEGIN; SELECT 1; COMMIT;", StatementId 3, [TransactionWitness])
+                , (PostgreSQL, "SELECT 1; SELECT INTERVAL '1' DAY TO 7;", StatementId 2, [BarrierHistoryWitness])
+                , (PostgreSQL, "CREATE SCHEMA s; CREATE TABLE s.t(a INT);", StatementId 2, [SchemaBindingWitness])
+                ,
+                    ( SQLite
+                    , "ATTACH DATABASE ':memory:' AS aux; CREATE TABLE aux.t(a INT);"
+                    , StatementId 2
+                    , [AttachmentHistoryWitness]
+                    )
+                ,
+                    ( DuckDB
+                    , "ATTACH ':memory:' AS aux; CREATE TABLE aux.t(a INT);"
+                    , StatementId 2
+                    , [AttachmentHistoryWitness]
+                    )
+                , (PostgreSQL, "CREATE TABLE t(a INT); CREATE INDEX idx ON t(a);", StatementId 2, [])
                 ]
-                $ \(sql, root, expected) -> do
+                $ \(dialect, sql, root, expected) -> do
                     let target = StatementId 1
-                    parsedResult <- parseSQL (defaultParseOptions PostgreSQL) sql
+                    parsedResult <- parseSQL (defaultParseOptions dialect) sql
                     parsed <- either (assertFailure . show) pure parsedResult
                     let session = parsedInitialSession parsed
                         units = parsedUnits parsed
                         (graph, witnesses) = analyzeStatementsWithWitnesses session units (Map.singleton root (Set.singleton target))
+                        observed = fromMaybe [] (Map.lookup root witnesses >>= Map.lookup target)
                     assertEqual "capture preserves graph" (analyzeStatements session units) graph
                     assertBool
                         "requested edge exists"
                         (Set.member target (Map.findWithDefault Set.empty root (graphEdges graph)))
-                    assertEqual
-                        "actual contribution, when instrumented"
-                        expected
-                        (Map.lookup root witnesses >>= Map.lookup target)
+                    if null expected
+                        then assertEqual "unattributed edge" [] observed
+                        else assertBool ("expected contributions in " ++ show observed) (all (`elem` observed) expected)
             out <-
                 success
                     ["-d", "postgresql", "--explain-slice", "2:1", "-"]
                     "CREATE SCHEMA s; CREATE TABLE s.t(a INT);"
             assertContains
-                "unattributed edge survives in the explanation"
-                "#2 -> #1: unattributed static dependency"
+                "schema evidence shown"
+                "#2 -> #1: modeled schema binding history"
                 out
+            unavailable <-
+                success
+                    ["-d", "postgresql", "--explain-slice", "2:1", "-"]
+                    "CREATE TABLE t(a INT); CREATE INDEX idx ON t(a);"
+            assertContains "unattributed edge survives" "#2 -> #1: unattributed static dependency" unavailable
+        , testCase "one edge can have distinct read and conservative barrier contributions" $ do
+            let sql =
+                    "CREATE FUNCTION touch() RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;"
+                        <> "CREATE TABLE t(a INT); INSERT INTO t VALUES(1); SELECT a,touch() FROM t;"
+                root = StatementId 4
+                target = StatementId 3
+            parsedResult <- parseSQL (defaultParseOptions PostgreSQL) sql
+            parsed <- either (assertFailure . show) pure parsedResult
+            let session = parsedInitialSession parsed
+                units = parsedUnits parsed
+                (graph, witnesses) = analyzeStatementsWithWitnesses session units (Map.singleton root (Set.singleton target))
+                observed = fromMaybe [] (Map.lookup root witnesses >>= Map.lookup target)
+            assertEqual "capture preserves graph" (analyzeStatements session units) graph
+            case observed of
+                [RelationReadWitness _ _ columns, BarrierHistoryWitness] ->
+                    assertBool "requested column retained" (Ident "a" `elem` columns)
+                other -> assertFailure ("expected distinct read + barrier contributions, got " ++ show other)
+            out <- success ["-d", "postgresql", "--explain-slice", "4:3", "-"] (BSC.unpack sql)
+            assertContains "read reason" "modeled relation read:" out
+            assertContains "barrier reason on same edge" "; conservative barrier or session history" out
+            impact <- success ["-d", "postgresql", "--impact", "json", "-"] (BSC.unpack sql)
+            let decodeReasons = withObject "impact" $ \o -> do
+                    deps <- o .: "possible_dependencies"
+                    mapM
+                        ( withObject "edge" $ \d -> do
+                            loc <- d .: "location"
+                            statement <- withObject "location" (.: "statement") loc
+                            reasons <- d .: "observed_reasons"
+                            kinds <- mapM (withObject "reason" (.: "kind")) reasons
+                            pure (statement, kinds)
+                        )
+                        deps
+            decoded <-
+                either assertFailure pure (eitherDecodeStrict' (BSC.pack impact) >>= parseEither decodeReasons)
+            assertEqual
+                "machine-readable multiple reasons"
+                (Just ["relation_read", "conservative_barrier"])
+                (lookup (4 :: Int) (decoded :: [(Int, [String])]))
+            noObservation <-
+                success
+                    ["-d", "postgresql", "--impact", "json", "-"]
+                    "CREATE TABLE t(a INT); CREATE INDEX idx ON t(a);"
+            emptyDecoded <-
+                either
+                    assertFailure
+                    pure
+                    (eitherDecodeStrict' (BSC.pack noObservation) >>= parseEither decodeReasons)
+            assertEqual
+                "unattributed edge uses an empty array"
+                (Just ([] :: [String]))
+                (lookup (2 :: Int) emptyDecoded)
         , testCase "a transitive witness follows actual earlier writes" $ do
             let sql =
                     unlines
