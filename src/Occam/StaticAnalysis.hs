@@ -11,6 +11,7 @@ module Occam.StaticAnalysis (
     ContextNote (..),
     originParseErrors,
     opTargetNames,
+    renderReportName,
     dependentKindText,
     describeDependencyWitness,
     renderDependencyWitnesses,
@@ -50,7 +51,7 @@ import Data.Aeson.Types (Pair)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (
-    GeneralCategory (Format),
+    GeneralCategory (Format, LineSeparator, ParagraphSeparator),
     generalCategory,
     isAlpha,
     isAscii,
@@ -155,7 +156,11 @@ import Occam.Frontend.Parser (parseQualifiedName)
 import Occam.Frontend.Pipeline (sessionInit)
 import Occam.Frontend.Span (ByteSpan (..), locValue, partitionPoint)
 import Occam.Frontend.Splitter (SplitUnit (..), splitSQL)
-import Occam.Parser.Dialect (dialectProfile)
+import Occam.Parser.Dialect (
+    DialectProfile (dialectLexical),
+    LexicalProfile (lexBacktickQuotes),
+    dialectProfile,
+ )
 import Occam.Parser.Types (SQLDialect, defaultParseOptions, defaultServerConfig, dialectName)
 import Occam.Proposals (buildRelaxedGraph, relaxableGlobalBarrier)
 import Occam.Reducer.Statement (cutRemovedStatementInts)
@@ -419,13 +424,11 @@ selectTargets dialect queries graph resolved =
         (_ : _) -> Left unresolved
         [] -> Right (IntSet.fromList matched)
     where
-        profile = dialectProfile dialect
-        rules = identifierRulesFor dialect defaultServerConfig
         stmtTargets =
             [ (sid, concatMap opTargetNames (factOps facts))
             | (sid, facts) <- Map.toAscList (graphFacts graph)
             ]
-        resolveOne raw = case parseTarget raw of
+        resolveOne raw = case parseObjectName dialect raw of
             Nothing -> Left raw
             Just target ->
                 let hits =
@@ -437,15 +440,33 @@ selectTargets dialect queries graph resolved =
                  in if null hits then Left raw else Right hits
         qualified (Name (_ : _ : _)) = True
         qualified _ = False
-        parseTarget =
-            either (const Nothing) (nameFromASTWith rules IdentRelation . locValue)
-                . parseQualifiedName profile
-                . TE.encodeUtf8
         (unresolved, matchedGroups) = foldr collect ([], []) queries
         collect q (errs, hits) = case resolveOne q of
             Left err -> (err : errs, hits)
             Right found -> (errs, found : hits)
         matched = concat matchedGroups
+
+-- Use the same normalization for report spellings and object selectors.
+parseObjectName :: SQLDialect -> Text -> Maybe Name
+parseObjectName dialect =
+    either (const Nothing) (nameFromASTWith rules IdentRelation . locValue)
+        . parseQualifiedName (dialectProfile dialect)
+        . TE.encodeUtf8
+    where
+        rules = identifierRulesFor dialect defaultServerConfig
+
+{- | Preserve canonical identifier boundaries and case in public reports.
+Keep an ordinary component bare only if the existing selector reads it back unchanged.
+-}
+renderReportName :: SQLDialect -> Name -> Text
+renderReportName dialect (Name parts) = T.intercalate "." (map renderPart parts)
+    where
+        quote = if lexBacktickQuotes (dialectLexical (dialectProfile dialect)) then "`" else "\""
+        renderPart ident
+            | parseObjectName dialect raw == Just (Name [ident]) = raw
+            | otherwise = quote <> T.replace quote (quote <> quote) raw <> quote
+            where
+                raw = identText ident
 
 {- | Resolve 1-based source line numbers to statements whose UTF-8 span covers each line.
 Returns any line numbers that fall outside every statement on 'Left'.
@@ -946,6 +967,7 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
                 ( \unit ->
                     let sidInt = unStatementId (stmtId (unitStatement unit))
                      in buildUnitFindings
+                            dialect
                             Nothing
                             source
                             sidInt
@@ -1016,6 +1038,7 @@ analyzeStaticRisksMulti dialect initialSession files =
             concatMap
                 ( \(gid, origin) ->
                     buildUnitFindings
+                        dialect
                         (Just (soFilePath origin))
                         (soSourceIndex origin)
                         (soLocalStatementId origin)
@@ -1076,6 +1099,7 @@ summarizeFindings = foldl' step (LintSummary 0 0 0)
             SeverityInfo -> acc {summaryInfo = summaryInfo acc + 1}
 
 buildUnitFindings ::
+    SQLDialect ->
     Maybe Text ->
     SourceIndex ->
     Int ->
@@ -1088,7 +1112,7 @@ buildUnitFindings ::
     IntMap.IntMap IntSet ->
     LintDetails ->
     [StaticFinding]
-buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRelated unit graph successors lintDetails =
+buildUnitFindings dialect mFile source localSid globalSid formatOpener formatRef mapRelated unit graph successors lintDetails =
     parseFindings
         ++ unverifiedAlterFindings
         ++ txForbiddenFindings
@@ -1171,7 +1195,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
             | hit <- Map.findWithDefault [] globalStmtId (lintInvalidConcurrentRefreshes lintDetails)
             ]
         mkInvalidRefreshFinding hit =
-            let targetText = nameText (icrTarget hit)
+            let targetText = renderReportName dialect (icrTarget hit)
                 (msg, related) = case icrReason hit of
                     RefreshConcurrentlyWithNoData ->
                         ( "REFRESH MATERIALIZED VIEW CONCURRENTLY on "
@@ -1212,13 +1236,13 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
             let RemovalInfo {..} = dorRemoval
                 StatementId removalSid = removalStatement
                 (kindNoun, targetName) = case dorColumn of
-                    Nothing -> ("relation", nameText dorTarget)
-                    Just col -> ("column", nameText dorTarget <> "." <> identText col)
+                    Nothing -> ("relation", renderReportName dialect dorTarget)
+                    Just col -> ("column", renderReportName dialect dorTarget <> "." <> renderReportName dialect (Name [col]))
                 (adj, detail) = case removalKind of
                     RemovedByDrop ->
                         ("dropped", "dropped at " <> formatRef removalSid)
                     RemovedByRename ->
-                        let toPart = maybe "" (\dst -> " to " <> nameText dst) removalRenamedTo
+                        let toPart = maybe "" (\dst -> " to " <> renderReportName dialect dst) removalRenamedTo
                          in ("renamed", "renamed" <> toPart <> " at " <> formatRef removalSid)
              in StaticFinding
                     { findingSeverity = SeverityWarning
@@ -1235,15 +1259,16 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
             IntSet.toAscList $
                 IntSet.delete globalSid (forwardSliceIndexed successors (IntSet.singleton globalSid))
         liveObjs =
-            [ DependentObject (depKind d) (nameText (depName d))
+            [ DependentObject (depKind d) (renderReportName dialect (depName d))
             | d <- Map.findWithDefault [] globalStmtId (lintLiveDependents lintDetails)
             ]
         destructiveFindings =
-            [ mkDestructiveFinding stmtLoc formatRef mapRelated kind targets actions liveObjs dependents
+            [ mkDestructiveFinding dialect stmtLoc formatRef mapRelated kind targets actions liveObjs dependents
             | (kind, targets, actions) <- collectDestructiveTargets ops
             ]
 
 mkDestructiveFinding ::
+    SQLDialect ->
     FindingLocation ->
     (Int -> Text) ->
     ([Int] -> [FindingLocation]) ->
@@ -1253,7 +1278,7 @@ mkDestructiveFinding ::
     [DependentObject] ->
     [Int] ->
     StaticFinding
-mkDestructiveFinding loc formatRef mapRelated kind targets actions liveObjs dependents =
+mkDestructiveFinding dialect loc formatRef mapRelated kind targets actions liveObjs dependents =
     StaticFinding
         { findingSeverity = severity
         , findingCode = "destructive-ddl"
@@ -1269,7 +1294,7 @@ mkDestructiveFinding loc formatRef mapRelated kind targets actions liveObjs depe
             if null liveObjs && null dependents
                 then SeverityInfo
                 else SeverityWarning
-        targetTexts = map nameText targets
+        targetTexts = map (renderReportName dialect) targets
         targetList =
             if null targetTexts
                 then ""
@@ -1395,7 +1420,12 @@ renderLintText LintReport {..} =
                 <> " ["
                 <> findingCode
                 <> "]: "
-                <> T.unwords (T.words findingMessage)
+                <> T.map singleLineChar findingMessage
+        -- Preserve ordinary spaces in quoted names; do not let literal line breaks
+        -- split a diagnostic. Structured report fields retain the exact spelling.
+        singleLineChar c
+            | isControl c || generalCategory c `elem` [LineSeparator, ParagraphSeparator] = '�'
+            | otherwise = c
         severityText = \case
             SeverityError -> "error"
             SeverityWarning -> "warning"

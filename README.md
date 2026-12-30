@@ -114,6 +114,10 @@ pairs, pass the forward files in the migration tool's order instead:
 occam migrations/001_init.up.sql migrations/002_add_index.up.sql -d postgresql --lint text
 ```
 
+If the framework stores rollback SQL in the same file or adds transaction
+boundaries, pass the actual execution sequence instead of the raw migration
+files.
+
 Canonical duplicate paths replay once under the first supplied path; explicitly
 supplied aliases also select that migration.
 `--only FILE` scopes reported findings while still replaying the full sequence.
@@ -138,6 +142,12 @@ new lint findings; they do not change the exit status.
 JSON findings include `related_locations` for modeled related statements,
 including earlier replay context outside `--only`. SARIF exposes these as
 `relatedLocations` so editors and CI can navigate to the original source.
+
+Modeled object-name fields in JSON lint and impact reports (and lint SARIF)
+retain canonical spelling with necessary identifier quotes. Single-line lint
+diagnostics replace literal control characters, so use the structured fields
+for exact names. An unqualified name can match several schemas when used with
+`--object`; column references are not object selectors.
 
 For offline migration impact review, select the changed migrations while
 keeping the complete ordered scripts as context:

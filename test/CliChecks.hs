@@ -1272,6 +1272,74 @@ staticSliceAndLintTests =
             assertEqual err (ExitFailure 2) code
             assertEqual "partial object selector emits no slice" "" out
             assertContains "reports unresolved selector" malformed err
+        , testCase "static report target names round-trip through the object selector" $ do
+            let decodeTargets = withObject "lint" $ \report -> do
+                    (findings :: [Value]) <- report .: "findings"
+                    concat <$> mapM (withObject "finding" (.: "targets")) findings
+                decodeImpact = withObject "impact" $ \report -> do
+                    (changes :: [Value]) <- report .: "changes"
+                    operations <- concat <$> mapM (withObject "change" (.: "operations")) changes
+                    concat
+                        <$> mapM
+                            ( withObject "operation" $ \op -> do
+                                action <- op .: "action"
+                                if action == ("drop" :: String) then op .: "targets" else pure []
+                            )
+                            operations
+            forM_
+                [ ("postgresql", "users", "\"Users\"", "\"Users\"")
+                , ("postgresql", "\"a b\"", "\"a  b\"", "\"a  b\"")
+                , ("postgresql", "sales.orders", "\"sales.orders\"", "\"sales.orders\"")
+                , ("postgresql", "decoy", "public.\"Team\"\"Events\"", "public.\"Team\"\"Events\"")
+                , ("mysql", "decoy", "`Team``Events`", "`Team``Events`")
+                , ("mariadb", "decoy", "`team events`", "`team events`")
+                , ("duckdb", "decoy", "\"my schema\".\"my table\"", "\"my schema\".\"my table\"")
+                , ("clickhouse", "decoy", "`team events`", "`team events`")
+                , ("sqlite", "decoy", "[Team.Events]", "`team.events`")
+                , ("postgresql", "decoy", "ordinary", "ordinary")
+                ]
+                $ \(dialect, decoy, target, canonical) -> do
+                    let tableDDL name column =
+                            "CREATE TABLE "
+                                <> name
+                                <> "("
+                                <> column
+                                <> " INT)"
+                                <> (if dialect == "clickhouse" then " ENGINE = MergeTree ORDER BY " <> column else "")
+                                <> ";\n"
+                        kept = tableDDL target "userid" <> "DROP TABLE " <> target <> ";\n"
+                        sql = tableDDL decoy "id" <> kept
+                        run args = do
+                            (code, out, err) <- runOccamCLIWithStdin (["-d", dialect, "-"] ++ args) sql
+                            assertEqual err ExitSuccess code
+                            pure out
+                    forM_ [("--lint", decodeTargets), ("--impact", decodeImpact)] $ \(mode, decoder) -> do
+                        report <- run [mode, "json"]
+                        targets <- either assertFailure pure (eitherDecodeStrict' (BSC.pack report) >>= parseEither decoder)
+                        assertEqual ("canonical report name: " ++ dialect) [canonical] targets
+                        forM_ targets $ \name -> do
+                            sliced <- run ["--slice", "backward", "--object", name]
+                            assertEqual "select the reported object, not the decoy" kept sliced
+                        rendered <- run [mode, "text"]
+                        assertContains "text uses the same object name" canonical rendered
+        , testCase
+            "lint preserves multiline target spelling in structured fields without splitting the text diagnostic"
+            $ do
+                let sql = "CREATE TABLE \"one\ntwo\"(id INT);\nDROP TABLE \"one\ntwo\";\n"
+                    run args = do
+                        (code, out, err) <- runOccamCLIWithStdin (["-d", "postgresql", "-", "--lint"] ++ args) sql
+                        assertEqual err ExitSuccess code
+                        pure out
+                    decodeTargets = withObject "lint" $ \report -> do
+                        (findings :: [Value]) <- report .: "findings"
+                        concat <$> mapM (withObject "finding" (.: "targets")) findings
+                report <- run ["json"]
+                targets <-
+                    either assertFailure pure (eitherDecodeStrict' (BSC.pack report) >>= parseEither decodeTargets)
+                assertEqual "newline remains in the quoted JSON name" ["\"one\ntwo\"" :: String] targets
+                rendered <- run ["text"]
+                assertEqual "one diagnostic plus summary" 2 (length (lines rendered))
+                assertContains "text marks unavailable line break visibly" "\"one�two\"" rendered
         , testCase "DuckDB backward slice keeps the named session variable across rollback and reset" $ do
             let session =
                     "SET VARIABLE \"Tenant\" = 17;\n"

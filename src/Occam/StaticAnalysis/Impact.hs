@@ -19,10 +19,10 @@ import Occam.Core.Schema (
     ColumnAddition (..),
     ColumnDef (columnName),
     ColumnDrop (columnDropName),
+    Name (..),
     RenameOp (..),
     ViewDef (viewMaterialized),
     identText,
-    nameText,
  )
 import Occam.Core.Semantics (
     CatalogOp (..),
@@ -60,6 +60,7 @@ import Occam.StaticAnalysis (
     originLocation,
     originParseErrors,
     renderDependencyWitnesses,
+    renderReportName,
  )
 
 -- Each attempted operation comes from a typed CatalogOp, not parsed SQL text.
@@ -157,25 +158,27 @@ analyzeImpact dialect initialSession files =
                 | (gid, origin) <- IntMap.toAscList origins
                 , soIsTarget origin
                 , Just semantics <- [Map.lookup (StatementId gid) facts]
-                , operations@(_ : _) <- [mapMaybe schemaOperation (factOps semantics)]
+                , operations@(_ : _) <- [mapMaybe (schemaOperation dialect) (factOps semantics)]
                 ]
         changes =
             [ ImpactChange
                 loc
                 operations
-                [ DependentObject (depKind ref) (nameText (depName ref))
+                [ DependentObject (depKind ref) (renderReportName dialect (depName ref))
                 | ref <- Map.findWithDefault [] (StatementId gid) (lintLiveDependents details)
                 ]
             | (gid, operations) <- IntMap.toAscList roots
             , Just loc <- [location gid]
             ]
         references =
-            [ ImpactReference loc removed target kind (nameText <$> removalRenamedTo removal)
+            [ ImpactReference loc removed target kind (renderReportName dialect <$> removalRenamedTo removal)
             | (StatementId sid, refs) <- Map.toAscList (lintDroppedObjectRefs details)
             , ref <- refs
             , let removal = dorRemoval ref
                   StatementId change = removalStatement removal
-                  target = nameText (dorTarget ref) <> maybe "" (("." <>) . identText) (dorColumn ref)
+                  target =
+                    renderReportName dialect (dorTarget ref)
+                        <> maybe "" (("." <>) . renderReportName dialect . Name . pure) (dorColumn ref)
                   kind = case removalKind removal of
                     RemovedByDrop -> "drop"
                     RemovedByRename -> "rename"
@@ -236,8 +239,8 @@ analyzeImpact dialect initialSession files =
         parseErrors =
             originParseErrors (IntMap.elems origins)
 
-schemaOperation :: CatalogOp -> Maybe SchemaOperation
-schemaOperation op = case op of
+schemaOperation :: SQLDialect -> CatalogOp -> Maybe SchemaOperation
+schemaOperation dialect op = case op of
     DefineTableOp {} -> operation "create table" []
     DefineViewOp view -> operation (if viewMaterialized view then "create materialized view" else "create view") []
     DefineIndexOp {} -> operation "create index" []
@@ -265,7 +268,7 @@ schemaOperation op = case op of
     ChangeRuleOp {} -> operation "change rule" []
     _ -> Nothing
     where
-        operation label details = Just (SchemaOperation label (map nameText (opTargetNames op)) details)
+        operation label details = Just (SchemaOperation label (map (renderReportName dialect) (opTargetNames op)) details)
         alterAction = \case
             AddColumn addition -> "add column " <> identText (columnName (columnAdditionDefinition addition))
             DropColumn dropColumn -> "drop column " <> identText (columnDropName dropColumn)
