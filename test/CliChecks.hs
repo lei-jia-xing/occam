@@ -1928,8 +1928,9 @@ staticSliceAndLintTests =
                                         refs <- finding .: "related_locations"
                                         traverse
                                             ( withObject "related" $ \ref ->
-                                                (,,,,,) rule
+                                                (,,,,,,) rule
                                                     <$> ref .: "file"
+                                                    <*> ref .: "statement"
                                                     <*> ref .: "line"
                                                     <*> ref .: "column"
                                                     <*> ref .: "start_byte"
@@ -1951,6 +1952,7 @@ staticSliceAndLintTests =
                                                     refs <- result .: "relatedLocations"
                                                     traverse
                                                         ( withObject "related" $ \ref -> do
+                                                            statement <- ref .: "properties" >>= withObject "properties" (.: "statement")
                                                             location <- ref .: "physicalLocation"
                                                             withObject
                                                                 "physicalLocation"
@@ -1964,7 +1966,7 @@ staticSliceAndLintTests =
                                                                             col <- r .: "startColumn"
                                                                             start <- r .: "byteOffset"
                                                                             len <- r .: "byteLength"
-                                                                            pure (rule, uri, line, col, start, start + len)
+                                                                            pure (rule, uri, statement, line, col, start, start + len)
                                                                         )
                                                                         region
                                                                 )
@@ -1977,7 +1979,7 @@ staticSliceAndLintTests =
                                     runs
                         jsonRefs = eitherDecodeStrict' (BSC.pack jOut) >>= parseEither jsonRelated
                         sarifRefs = eitherDecodeStrict' (BSC.pack sOut) >>= parseEither sarifRelated
-                        jsonDecoded :: Either String [(String, FilePath, Int, Int, Int, Int)]
+                        jsonDecoded :: Either String [(String, FilePath, Int, Int, Int, Int, Int)]
                         jsonDecoded = jsonRefs
                     assertEqual "JSON and SARIF retain identical source coordinates" jsonDecoded sarifRefs
                     case jsonDecoded of
@@ -1986,9 +1988,10 @@ staticSliceAndLintTests =
                             assertBool
                                 "dropped column origin retains its earlier file and line"
                                 ( any
-                                    ( \(rule, path, line, col, start, end) ->
+                                    ( \(rule, path, statement, line, col, start, end) ->
                                         rule == "dropped-object-reference"
                                             && path == f2
+                                            && statement == 1
                                             && line == 1
                                             && col == 1
                                             && start == 0
@@ -1999,8 +2002,14 @@ staticSliceAndLintTests =
                             assertBool
                                 "transaction opener retains its original second line"
                                 ( any
-                                    ( \(rule, path, line, col, start, end) ->
-                                        rule == "transaction-forbidden" && path == f2 && line == 2 && col == 1 && start > 0 && end > start
+                                    ( \(rule, path, statement, line, col, start, end) ->
+                                        rule == "transaction-forbidden"
+                                            && path == f2
+                                            && statement == 2
+                                            && line == 2
+                                            && col == 1
+                                            && start > 0
+                                            && end > start
                                     )
                                     locations
                                 )

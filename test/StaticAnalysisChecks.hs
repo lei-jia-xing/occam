@@ -53,7 +53,6 @@ import Occam.StaticAnalysis (
     LintSummary (..),
     MigrationFile (..),
     MultiSliceResult (..),
-    RelatedLocation (..),
     SliceDirection (..),
     SliceLineRef (..),
     StallDiagnostics (..),
@@ -65,7 +64,6 @@ import Occam.StaticAnalysis (
     analyzeStaticRisksMulti,
     buildStallDiagnostics,
     collectGlobalBarriers,
-    findingRelatedStatements,
     renderLintSarif,
     renderLintText,
     selectLineStatements,
@@ -1220,7 +1218,7 @@ tests =
             assertEqual
                 "only non-temporary DDL inside active tx/autocommit=0 triggers implicit commit"
                 [(4, [1]), (7, [])]
-                [ (locStatement (findingLocation f), findingRelatedStatements f)
+                [ (locStatement (findingLocation f), map locStatement (findingRelatedLocations f))
                 | f <- commits
                 ]
             assertBool
@@ -1504,7 +1502,7 @@ tests =
                         "ALTER DROP COLUMN warns when later statements depend on it"
                         SeverityWarning
                         (findingSeverity d)
-                    assertBool "identifies downstream SELECT" (4 `elem` findingRelatedStatements d)
+                    assertBool "identifies downstream SELECT" (4 `elem` map locStatement (findingRelatedLocations d))
                     assertEqual "target table recorded" ["t"] (findingTargets d)
                 other -> assertFailure ("expected one destructive-ddl finding, got " ++ show other)
             assertBool
@@ -1526,7 +1524,7 @@ tests =
             case destructive of
                 [d] -> do
                     assertEqual "isolated DROP stays info even when SET follows" SeverityInfo (findingSeverity d)
-                    assertEqual "no dependents" [] (findingRelatedStatements d)
+                    assertEqual "no dependents" [] (map locStatement (findingRelatedLocations d))
                 _ -> assertFailure "expected single destructive finding"
 
             let cleanSQL = "CREATE TABLE clean_t (x INT);\n"
@@ -1912,9 +1910,8 @@ tests =
                         assertBool
                             "message cites cross-file opener"
                             ("opened at 001_tx.sql:#1" `T.isInfixOf` findingMessage f)
-                        assertEqual "cross-file legacy IDs remain empty" [] (findingRelatedStatements f)
                         case findingRelatedLocations f of
-                            [RelatedLocation location False] -> do
+                            [location] -> do
                                 assertEqual "opener source file" (Just "001_tx.sql") (locFile location)
                                 assertEqual "opener source statement" 1 (locStatement location)
                                 assertEqual "opener source line" 1 (locStartLine location)
@@ -1932,7 +1929,7 @@ tests =
                         Left _ -> True
                         Right _ -> False
                     )
-                -- Multi-file related_statements must not leak global statement IDs across files.
+                -- Related locations must use source-local statement IDs.
                 let multiTx = "BEGIN;\nSELECT 1;\n"
                     multiDdl = "BEGIN;\nCREATE TABLE t2 (id INT);\n"
                 pmt <- parseOrFail MySQL multiTx
@@ -1949,9 +1946,9 @@ tests =
                         assertEqual
                             "same-file opener uses local statement id, not global id 3"
                             [1]
-                            (findingRelatedStatements f)
+                            (map locStatement (findingRelatedLocations f))
                         case findingRelatedLocations f of
-                            [RelatedLocation location True] ->
+                            [location] ->
                                 assertEqual "same-file opener retains file" (Just "002_ddl.sql") (locFile location)
                             other -> assertFailure ("expected one same-file related location, got " ++ show other)
                     other -> assertFailure ("expected single implicit-commit finding, got " ++ show other)
@@ -2318,7 +2315,7 @@ tests =
             assertEqual
                 "all transaction-forbidden findings point to BEGIN #3"
                 (replicate 8 [3])
-                (map findingRelatedStatements txFindings)
+                (map (map locStatement . findingRelatedLocations) txFindings)
             assertBool
                 "mentions CREATE INDEX CONCURRENTLY"
                 (any (("CREATE INDEX CONCURRENTLY" `T.isInfixOf`) . findingMessage) txFindings)
@@ -2408,7 +2405,7 @@ tests =
             assertEqual
                 "SQLite cites both BEGIN #1 and SAVEPOINT #5 openers"
                 [[1], [5]]
-                (map findingRelatedStatements sqTx)
+                (map (map locStatement . findingRelatedLocations) sqTx)
 
             -- PG parenthesized REINDEX (CONCURRENTLY) inside BEGIN warns; CONCURRENTLY false does not.
             let pgReindexOptsSQL =
@@ -2650,7 +2647,7 @@ tests =
                 case filter ((== "invalid-concurrent-refresh") . findingCode) (lintFindings report) of
                     [finding] -> do
                         assertEqual "target refresh line" 2 (locStatement (findingLocation finding))
-                        assertEqual "related recreation" [1] (findingRelatedStatements finding)
+                        assertEqual "related recreation" [1] (map locStatement (findingRelatedLocations finding))
                         assertBool
                             "population diagnosis"
                             ("requires a populated materialized view" `T.isInfixOf` findingMessage finding)
@@ -2716,7 +2713,7 @@ tests =
                         "f2 cites WITH NO DATA conflict"
                         ("cannot be used with WITH NO DATA" `T.isInfixOf` findingMessage f2)
                     assertBool "f3 cites local REFRESH WITH NO DATA #5" ("#5" `T.isInfixOf` findingMessage f3)
-                    assertEqual "f3 related local statement" [5] (findingRelatedStatements f3)
+                    assertEqual "f3 related local statement" [5] (map locStatement (findingRelatedLocations f3))
                 other -> assertFailure ("expected 3 invalid-concurrent-refresh findings, got " ++ show other)
         , testCase
             "lint reports live dependents for TRUNCATE FK, DROP SCHEMA, DROP SEQUENCE, DROP TYPE, and DROP DOMAIN"

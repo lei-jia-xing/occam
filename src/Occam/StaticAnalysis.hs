@@ -19,8 +19,6 @@ module Occam.StaticAnalysis (
     FindingLocation (..),
     DependentObject (..),
     StaticFinding (..),
-    RelatedLocation (..),
-    findingRelatedStatements,
     LintSummary (..),
     LintReport (..),
     CoverageGap (..),
@@ -284,18 +282,6 @@ dependentKindText = \case
     DepDomain -> "domain"
     DepMacro -> "macro"
 
-{- | A source location associated with a finding. File identity is retained
-separately from its display path because replay can contain repeated paths.
--}
-data RelatedLocation = RelatedLocation
-    { relatedLocation :: !FindingLocation
-    , relatedSameFile :: !Bool
-    }
-    deriving (Eq, Show)
-
-instance ToJSON RelatedLocation where
-    toJSON = toJSON . relatedLocation
-
 -- | Single diagnostic produced by static migration/SQL analysis.
 data StaticFinding = StaticFinding
     { findingSeverity :: !FindingSeverity
@@ -304,17 +290,12 @@ data StaticFinding = StaticFinding
     , findingLocation :: !FindingLocation
     , findingTargets :: ![Text]
     , findingDependents :: ![DependentObject]
-    , findingRelatedLocations :: ![RelatedLocation]
+    , findingRelatedLocations :: ![FindingLocation]
     }
     deriving (Eq, Show)
 
--- | Legacy IDs are local to the finding's source file.
-findingRelatedStatements :: StaticFinding -> [Int]
-findingRelatedStatements =
-    map (locStatement . relatedLocation) . filter relatedSameFile . findingRelatedLocations
-
 instance ToJSON StaticFinding where
-    toJSON finding@StaticFinding {..} =
+    toJSON StaticFinding {..} =
         object
             [ "severity" .= findingSeverity
             , "code" .= findingCode
@@ -322,7 +303,6 @@ instance ToJSON StaticFinding where
             , "location" .= findingLocation
             , "targets" .= findingTargets
             , "dependents" .= findingDependents
-            , "related_statements" .= findingRelatedStatements finding
             , "related_locations" .= findingRelatedLocations
             ]
 
@@ -915,7 +895,7 @@ analyzeStaticRisksDetailed dialect initialSession sql units graph lintDetails =
                 , let sid = unStatementId (stmtId (unitStatement unit))
                 ]
         singleRelated gids =
-            [ RelatedLocation (makeLocationWithFile Nothing source gid span') True
+            [ makeLocationWithFile Nothing source gid span'
             | gid <- gids
             , Just span' <- [IntMap.lookup gid singleOrigins]
             ]
@@ -968,8 +948,8 @@ analyzeStaticRisksMulti dialect initialSession files =
         relaxedGraph = buildRelaxedGraph initialSession globalStmts graph
         targetOrigins = [(gid, origin) | (gid, origin) <- IntMap.toAscList origins, soIsTarget origin]
 
-        relatedOrigins origin gids =
-            [ RelatedLocation (originLocation other) (soFileIndex other == soFileIndex origin)
+        relatedOrigins gids =
+            [ originLocation other
             | otherGid <- gids
             , Just other <- [IntMap.lookup otherGid origins]
             ]
@@ -1000,7 +980,7 @@ analyzeStaticRisksMulti dialect initialSession files =
                         gid
                         (formatOpener origin)
                         (formatRef origin)
-                        (relatedOrigins origin)
+                        relatedOrigins
                         (soLocalUnit origin)
                         graph
                         relaxedGraph
@@ -1070,7 +1050,7 @@ buildUnitFindings ::
     Int ->
     (Int -> Text) ->
     (Int -> Text) ->
-    ([Int] -> [RelatedLocation]) ->
+    ([Int] -> [FindingLocation]) ->
     StatementUnit ->
     DependencyGraph ->
     DependencyGraph ->
@@ -1234,7 +1214,7 @@ buildUnitFindings mFile source localSid globalSid formatOpener formatRef mapRela
 mkDestructiveFinding ::
     FindingLocation ->
     (Int -> Text) ->
-    ([Int] -> [RelatedLocation]) ->
+    ([Int] -> [FindingLocation]) ->
     DestructiveKind ->
     [Name] ->
     [BreakingAlter] ->
@@ -1475,7 +1455,7 @@ renderLintSarif rawArtifactUri LintReport {..} =
                         , "byteLength" .= max 0 (locEndByte - locStartByte)
                         ]
                 ]
-        findingToSarif finding@StaticFinding {..} =
+        findingToSarif StaticFinding {..} =
             object
                 [ "ruleId" .= findingCode
                 , "level" .= sarifLevel findingSeverity
@@ -1485,15 +1465,15 @@ renderLintSarif rawArtifactUri LintReport {..} =
                     .= [ object
                             [ "id" .= relatedId
                             , "physicalLocation" .= physicalLocation relatedLocation
+                            , "properties" .= object ["statement" .= locStatement relatedLocation]
                             ]
-                       | (relatedId, RelatedLocation {..}) <- zip [1 :: Int ..] findingRelatedLocations
+                       | (relatedId, relatedLocation) <- zip [1 :: Int ..] findingRelatedLocations
                        ]
                 , "properties"
                     .= object
                         [ "statement" .= locStatement findingLocation
                         , "targets" .= findingTargets
                         , "dependents" .= findingDependents
-                        , "related_statements" .= findingRelatedStatements finding
                         ]
                 ]
 
