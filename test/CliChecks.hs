@@ -1352,6 +1352,32 @@ staticSliceAndLintTests =
                     assertContains "diagnoses colliding paths" "--out path must differ from the input path" err
                     preserved <- BSC.readFile input
                     assertEqual "preserves original SQL bytes" sql preserved
+        , testCase "PostgreSQL randomized array functions are not deterministic index expressions" $ do
+            forM_
+                [ ("array_shuffle", "array_shuffle(ARRAY[1,2,3])", "array_shuffle(a)")
+                , ("array_sample", "array_sample(ARRAY[1,2,3],1)", "array_sample(a,1)")
+                ]
+                $ \(name, query, expr) -> do
+                    let args = ["-d", "postgresql", "--lint", "text", "-"]
+                    (queryCode, queryOut, queryErr) <- runOccamCLIWithStdin args ("SELECT " <> query <> ";")
+                    assertEqual queryErr ExitSuccess queryCode
+                    assertContains (name ++ " is query-safe") "No static risks found" queryOut
+                    (indexCode, indexOut, indexErr) <-
+                        runOccamCLIWithStdin args ("CREATE TABLE t(a INT[]); CREATE INDEX i ON t ((" <> expr <> "));")
+                    assertEqual indexErr ExitSuccess indexCode
+                    assertContains
+                        (name ++ " is not deterministic")
+                        "Static coverage is incomplete for unmodeled statements: #2"
+                        indexOut
+                    assertBool
+                        (name ++ " does not claim clean coverage")
+                        (not ("No static risks found" `isInfixOf` indexOut))
+            (controlCode, controlOut, controlErr) <-
+                runOccamCLIWithStdin
+                    ["-d", "postgresql", "--lint", "text", "-"]
+                    "CREATE TABLE t(a INT[]); CREATE INDEX i ON t ((abs(a[1])));"
+            assertEqual controlErr ExitSuccess controlCode
+            assertContains "deterministic index control" "No static risks found" controlOut
         , testCase "--lint text uses singular and plural statement counts" $ do
             forM_
                 [ ("SELECT 1;", "No static risks found (1 statement).\n")

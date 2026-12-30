@@ -20,8 +20,8 @@ postgresqlBuiltins =
                 <> wordsSet
                     "abbrev age any_value area array_agg array_append array_cat array_dims \
                     \array_fill array_length array_lower array_ndims array_position \
-                    \array_positions array_prepend array_remove array_replace array_sample \
-                    \array_shuffle array_to_json array_to_string array_upper bit_count \
+                    \array_positions array_prepend array_remove array_replace \
+                    \array_to_json array_to_string array_upper bit_count \
                     \bound_box box broadcast cardinality center circle \
                     \convert convert_from convert_to crc32 crc32c date_add date_bin \
                     \date_part date_subtract date_trunc decode diameter encode enum_first \
@@ -59,9 +59,11 @@ postgresqlBuiltins =
                     \xmlconcat xmlelement xmlforest xmlparse xmlpi xmlroot xmlserialize \
                     \xml_is_well_formed xml_is_well_formed_content \
                     \xml_is_well_formed_document xpath xpath_exists"
-        , catVolatileReadOnly =
+        , -- Random array sample/shuffle: PostgreSQL 18 pg_proc.dat (provolatile=v).
+          -- https://www.postgresql.org/docs/18/functions-array.html
+          catVolatileReadOnly =
             wordsSet
-                "clock_timestamp current_catalog current_database current_date current_query \
+                "array_sample array_shuffle clock_timestamp current_catalog current_database current_date current_query \
                 \current_role current_schema current_schemas current_time current_timestamp \
                 \current_user gen_random_uuid inet_client_addr inet_client_port \
                 \inet_server_addr inet_server_port localtime localtimestamp now \
