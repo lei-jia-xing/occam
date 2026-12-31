@@ -223,7 +223,7 @@ analyzeImpact dialect initialSession files =
         transactions =
             [ ContextNote loc label
             | (StatementId sid, semantics) <- Map.toAscList facts
-            , label <- mapMaybe transactionLabel (factPreTx semantics ++ factPostTx semantics)
+            , label <- transactionLabels semantics
             , Just loc <- [location sid]
             ]
         -- The full replay, not only selected files, determines confidence.
@@ -280,6 +280,13 @@ schemaOperation dialect op = case op of
             AlterColumn name action _ _ _ -> "alter column " <> identText name <> " " <> action
             AlterStorageEngine -> "alter storage engine"
             OtherChange _ -> "other alteration (unmodeled)"
+
+-- The frontend brackets an implicit-commit statement with two boundaries.
+-- Report the pair once; a standalone COMMIT has only a post effect.
+transactionLabels :: SemanticFacts -> [Text]
+transactionLabels semantics = case (factPreTx semantics, factPostTx semantics) of
+    ([TxCommit False], [TxCommit False]) -> ["implicit commit before and after statement"]
+    (before, after) -> mapMaybe transactionLabel (before ++ after)
 
 transactionLabel :: TxEffect -> Maybe Text
 transactionLabel = \case

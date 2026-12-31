@@ -133,7 +133,7 @@ After completion with validation, the claim is
 
 See [Pool](../src/Occam/Pool.hs) and [Cache](../src/Occam/Cache.hs).
 
-- Every search phase uses ordered retirement under the `--jobs N` concurrency cap, which defaults to one. The audit and syntax sweeps build candidate SQL as slots become available.
+- Parallel sweeps retire candidates in order under the `--jobs N` cap (default: one). Exact search probes one candidate at a time, even with `--jobs N`. The audit and syntax sweeps build candidate SQL as slots become available.
 - The scheduler reserves cache entries and execution permits in candidate order before forking. Each window uses the fixed `--jobs` width.
 - Retirement commits the earliest acceptance, surfaces the earliest inconclusive result or budget denial, then cancels and reaps losers. Completed-but-unselected physical work remains billed; killed tasks are counted as cancelled.
 - When a launched candidate has already published a decisive result, the scheduler leaves later slots empty while it retires the earlier candidates in order.

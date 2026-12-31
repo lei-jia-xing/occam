@@ -796,6 +796,30 @@ impactTests =
                 "no false broken reference"
                 "Modeled later references to removed or renamed objects:\n  None recorded."
                 out
+        , testCase "impact distinguishes implicit commit boundaries from explicit COMMIT" $ do
+            let sql = "BEGIN;\nCREATE TABLE t(i INT);\nCREATE TEMPORARY TABLE tmp(i INT);\nCOMMIT;"
+                run dialect format = runOccamCLIWithStdin ["-d", dialect, "--impact", format, "-"] sql
+                messages = withObject "impact" $ \r ->
+                    r .: "transaction_context" >>= mapM (withObject "note" (.: "message"))
+            (code, out, err) <- run "mysql" "text"
+            assertEqual err ExitSuccess code
+            assertContains
+                "implicit DDL boundary located"
+                "<stdin>:2:1 (#2): implicit commit before and after statement"
+                out
+            (jCode, json, jErr) <- run "mysql" "json"
+            assertEqual jErr ExitSuccess jCode
+            assertEqual
+                "permanent DDL has one implicit pair; temporary DDL has none; COMMIT stays explicit"
+                ( Right ["begin transaction", "implicit commit before and after statement", "commit transaction"] ::
+                    Either String [String]
+                )
+                (eitherDecodeStrict' (BSC.pack json) >>= parseEither messages)
+            (pgCode, pgOut, pgErr) <- run "postgresql" "text"
+            assertEqual pgErr ExitSuccess pgCode
+            assertBool
+                "transactional DDL does not introduce an implicit commit"
+                (not ("implicit commit" `isInfixOf` pgOut))
         , testCase "recreated generations do not inherit old removed references" $ do
             let sql =
                     "CREATE TABLE t(a INT); DROP TABLE t; CREATE TABLE t(b INT); ALTER TABLE t ADD COLUMN c INT; SELECT c FROM t;"
