@@ -9,7 +9,7 @@ module Occam.Frontend.Edits.Expr (
     visitWindowSpec,
 ) where
 
-import Control.Monad (forM_, guard, when)
+import Control.Monad (forM_, guard, when, zipWithM_)
 import Data.Bits ((.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -45,6 +45,7 @@ import Occam.Frontend.Edits.Tokens (
     parenPairAt,
     partitionPoint,
     precedingSpace,
+    previousSignificant,
     tiTokens,
     topLevelKeyword,
  )
@@ -545,6 +546,22 @@ visitExpr visitQuery expr@(L sp node) = do
                     addLowYieldExprEdit start end repl L.simplifyIsNull
             visitExpr visitQuery inner
         AST.ExprCase (AST.CaseExpr mOp whens mElse) -> do
+            -- Child positions identify *this* CASE's introducers, even when
+            -- adjacent arms contain nested CASEs or keyword-looking comments.
+            let keywordStart word offset = do
+                    (_, tok) <- previousSignificant ti offset
+                    guard (isWordCI word tok)
+                    pure (spanStart (locSpan tok))
+                beforeChild word child = keywordStart word (fst (absTuple ctx (locSpan child)))
+                whenStarts = map (beforeChild "WHEN" . fst) whens
+                endStart = keywordStart "END" (snd (absTuple ctx sp))
+                afterWhens = maybe endStart (beforeChild "ELSE") mElse
+                removeArm label (Just start) (Just end) = addExprEdit UnwrapExpr start end "" label
+                removeArm _ _ _ = pure ()
+            case whenStarts of
+                _ : _ : _ -> zipWithM_ (removeArm L.removeCaseWhen) whenStarts (drop 1 whenStarts ++ [afterWhens])
+                _ -> pure ()
+            forM_ mElse \elseExpr -> removeArm L.removeCaseElse (beforeChild "ELSE" elseExpr) endStart
             forM_ (exprSpan ctx ti expr) \(start, end) -> do
                 forM_ whens \(_, res) ->
                     forM_ (sliceExpr ctx ti res) \repl ->

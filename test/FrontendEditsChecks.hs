@@ -37,6 +37,51 @@ tests =
     testGroup
         "Pure-Haskell syntax edits (Occam.Frontend.Edits)"
         [ testCase "maps same-line Unicode and CRLF to exact byte boundaries" testUnicodeAndCrlf
+        , testCase "CASE arm deletions preserve other branches and skip the last WHEN" $ do
+            let input =
+                    "SELECT CASE n WHEN 1 THEN CASE WHEN flag THEN 'WHEN' END WHEN 2 THEN 'two' ELSE 'other' END FROM t;"
+                check label expected edits = do
+                    let actual = filter ((== editLabelText label) . parserEditLabel) edits
+                    results <- traverse (applyEdit input) actual
+                    assertEqual "exact candidates" (Set.fromList expected) (Set.fromList results)
+                    mapM_ (assertReparses SQLite input (editLabelText label)) results
+            (_, edits) <- firstUnitEdits SQLite False input
+            check
+                L.removeCaseWhen
+                [ "SELECT CASE n WHEN 2 THEN 'two' ELSE 'other' END FROM t;"
+                , "SELECT CASE n WHEN 1 THEN CASE WHEN flag THEN 'WHEN' END ELSE 'other' END FROM t;"
+                ]
+                edits
+            check
+                L.removeCaseElse
+                ["SELECT CASE n WHEN 1 THEN CASE WHEN flag THEN 'WHEN' END WHEN 2 THEN 'two' END FROM t;"]
+                edits
+        , testCase "ALTER TABLE drops whole actions, never the only action" $ do
+            let input = "ALTER TABLE t ADD COLUMN n numeric(8,2), ADD COLUMN i int, DROP COLUMN j;"
+                targets = filter ((== editLabelText L.removeAlterAction) . parserEditLabel)
+            (_, edits) <- firstUnitEdits PostgreSQL False input
+            results <- traverse (applyEdit input) (targets edits)
+            assertEqual
+                "typmod comma remains inside its action"
+                ( Set.fromList
+                    [ "ALTER TABLE t ADD COLUMN i int, DROP COLUMN j;"
+                    , "ALTER TABLE t ADD COLUMN n numeric(8,2), DROP COLUMN j;"
+                    , "ALTER TABLE t ADD COLUMN n numeric(8,2), ADD COLUMN i int;"
+                    ]
+                )
+                (Set.fromList results)
+            mapM_ (assertReparses PostgreSQL input (editLabelText L.removeAlterAction)) results
+            (_, single) <- firstUnitEdits PostgreSQL False "ALTER TABLE t ADD COLUMN n numeric(8,2);"
+            assertEqual "no empty ALTER" [] (targets single)
+            (_, grouped) <-
+                firstUnitEdits MariaDB False "ALTER TABLE m ENGINE=MERGE UNION=(a,b) INSERT_METHOD LAST;"
+            assertEqual "table options without separating commas stay grouped" [] (targets grouped)
+            let compact = "ALTER TABLE t DROP COLUMN j, DELETE WHERE (1)SETTINGS mutations_sync=2;"
+            (_, compactEdits) <- firstUnitEdits ClickHouse False compact
+            compactResults <- traverse (applyEdit compact) (targets compactEdits)
+            assertBool "dropping the final action separates the surviving name from SETTINGS" $
+                "ALTER TABLE t DROP COLUMN j SETTINGS mutations_sync=2;" `elem` compactResults
+            mapM_ (assertReparses ClickHouse compact (editLabelText L.removeAlterAction)) compactResults
         , testCase "VALUES rows and data types keep exact AST boundaries" testValuesAndTypes
         , testCase "chunked list edits delete contiguous VALUES rows before singles" testChunkedValuesRows
         , testCase "chunked list edits carry comments and preserve Unicode and CRLF" testChunkedCommentsCrlf

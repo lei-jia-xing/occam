@@ -10,6 +10,9 @@ module Occam.Frontend.Edits.Label (
 
     -- * Clause and list removals
     removeColumnConstraint,
+    removeAlterAction,
+    removeCaseWhen,
+    removeCaseElse,
     removeCte,
     removeDistinct,
     removeDistinctOnExpression,
@@ -82,6 +85,7 @@ editLabelText (EditLabel label) = label
 -- | Coarse chunk label for a comma-separated list edit.
 chunkLabel :: EditLabel -> EditLabel
 chunkLabel label
+    | label == removeAlterAction = EditLabel "remove-alter-action-chunk"
     | label == removeCte = EditLabel "remove-cte-chunk"
     | label == removeValuesRow = EditLabel "remove-values_row-chunk"
     | label == removeSelectExpression = EditLabel "remove-select_expression-chunk"
@@ -103,6 +107,11 @@ unwrapDerivedQuery = EditLabel "unwrap-derived-query"
 
 removeColumnConstraint :: EditLabel
 removeColumnConstraint = EditLabel "remove-column_constraint"
+
+removeAlterAction, removeCaseWhen, removeCaseElse :: EditLabel
+removeAlterAction = EditLabel "remove-alter-action"
+removeCaseWhen = EditLabel "remove-case-when"
+removeCaseElse = EditLabel "remove-case-else"
 
 removeCte :: EditLabel
 removeCte = EditLabel "remove-cte"

@@ -7,6 +7,7 @@ module Occam.Frontend.Edits.DDL (
 import Control.Monad (forM_, guard, when)
 import Data.ByteString qualified as BS
 import Data.Foldable (traverse_)
+import Data.Maybe (isJust)
 import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Occam.Facts (ExprTier (..), ParserEditCategory (..))
@@ -25,7 +26,10 @@ import Occam.Frontend.Edits.Core (
     askCtx,
     askSource,
     askTokens,
+    listEditRanges,
     listEdits,
+    mapEmittedEdits,
+    separateDeletionTokens,
  )
 import Occam.Frontend.Edits.Expr (addScalarEdit, exprSpan, sliceExpr, visitExpr)
 import Occam.Frontend.Edits.Label qualified as L
@@ -34,6 +38,7 @@ import Occam.Frontend.Edits.Tokens (
     TokenIndex,
     columnOptionsSpan,
     enclosingParentheses,
+    findComma,
     isSignificantToken,
     isWordCI,
     nextSignificant,
@@ -426,7 +431,16 @@ visitAlterStmt :: (Located AST.Statement -> EditM ()) -> AST.AlterStmt -> EditM 
 visitAlterStmt visitStmt alter = do
     let visitQ = visitQuery visitStmt False
         visitE = visitExpr visitQ
-    when (AST.alterObject alter == AST.AlterObjectTable) $
+    when (AST.alterObject alter == AST.AlterObjectTable) $ do
+        ctx <- askCtx
+        ti <- askTokens
+        let spans = map (absTuple ctx . locSpan) (AST.alterActions alter)
+            commaBetween (_, end) (start, _) = isJust (findComma ti end start)
+        -- MySQL table options can be adjacent with no comma. These form a
+        -- single action group, not independent comma-separated actions.
+        when (and (zipWith commaBetween spans (drop 1 spans))) $
+            mapEmittedEdits (separateDeletionTokens ti (spanEnd (ctxUnitSpan ctx))) $
+                listEditRanges L.removeAlterAction spans
         forM_ (AST.alterActions alter) \case
             L _ (AST.AlterAddColumn _ cols _) -> mapM_ (addColumnDefEdits . locValue) cols
             _ -> pure ()
