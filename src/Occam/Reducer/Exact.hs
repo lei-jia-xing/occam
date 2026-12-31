@@ -522,7 +522,7 @@ reduceExactRewriteDomain failures reporter config logger pool sql = do
         timedReductionStage reporter logger StageExactSearch sql do
             parents <- traverse (const (newIORef Map.empty)) runtime
             emitTrace runtime (TraceExactBound ExactReachableRewrites 0 (BS.length sql))
-            best <- visit parents sql (HashSet.singleton sql) (Set.singleton (BS.length sql, sql))
+            best <- visit parents sql (HashSet.singleton sql) (Set.singleton (False, BS.length sql, sql))
             emitTrace runtime (TraceExactBound ExactReachableRewrites (BS.length best) (BS.length best))
             pure (best, ())
     pure (ReductionResult out (Just (ExactReductionEvidence out True RewriteDomain)))
@@ -531,7 +531,7 @@ reduceExactRewriteDomain failures reporter config logger pool sql = do
         options = columnParseOptions (reductionColumnMode config) (reductionDialect config)
         visit parents best seen frontier
             | BS.null best = pure best
-            | Just ((size, current), rest) <- Set.minView frontier = do
+            | Just ((_, size, current), rest) <- Set.minView frontier = do
                 (_, units, bundles) <- parseUnitsOrThrow (poolMetricsStore pool) options current
                 let statements = map unitStatement units
                 sources <- traverse readIORef parents
@@ -543,12 +543,14 @@ reduceExactRewriteDomain failures reporter config logger pool sql = do
                 for_ runtime $ \_ ->
                     when (BS.length improved < BS.length best) $
                         emitTrace runtime (TraceExactBound ExactReachableRewrites 0 (BS.length improved))
+                -- Prefer children of a verified incumbent; other descendants stay reachable.
+                let deferred = current /= improved
                 if BS.null improved
                     then pure improved
                     else case (,) <$> parents <*> sources of
                         Nothing ->
                             let candidates = children current statements units bundles (const id) (const id) (const id) (const id)
-                                (!seen', !frontier') = foldl' (enqueue size) (seen, rest) candidates
+                                (!seen', !frontier') = foldl' (enqueue deferred size) (seen, rest) candidates
                              in visit Nothing improved seen' frontier'
                         Just (ref, prior) -> do
                             let candidates =
@@ -564,7 +566,7 @@ reduceExactRewriteDomain failures reporter config logger pool sql = do
                                 add state@(!seenSoFar, !pending, !known) (bytes, origin)
                                     | alreadySeen size seenSoFar bytes = state
                                     | otherwise =
-                                        let (!seenAfter, !pendingAfter) = insertChild seenSoFar pending bytes
+                                        let (!seenAfter, !pendingAfter) = insertChild deferred seenSoFar pending bytes
                                             !updated = Map.insert bytes origin known
                                          in (seenAfter, pendingAfter, updated)
                                 (!seen', !frontier', !origins) =
@@ -602,12 +604,12 @@ reduceExactRewriteDomain failures reporter config logger pool sql = do
                     | otherwise = []
              in deletions ++ rewrites ++ columns ++ batches
 
-        enqueue parentSize pending@(seen, frontier) bytes
+        enqueue deferred parentSize pending@(seen, frontier) bytes
             | alreadySeen parentSize seen bytes = pending
-            | otherwise = insertChild seen frontier bytes
+            | otherwise = insertChild deferred seen frontier bytes
 
         alreadySeen parentSize seen bytes = BS.length bytes >= parentSize || HashSet.member bytes seen
-        insertChild seen frontier bytes = (HashSet.insert bytes seen, Set.insert (BS.length bytes, bytes) frontier)
+        insertChild deferred seen frontier bytes = (HashSet.insert bytes seen, Set.insert (deferred, BS.length bytes, bytes) frontier)
 
         testCandidate best bytes count draft = do
             let check = do

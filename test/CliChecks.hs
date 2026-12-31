@@ -2831,6 +2831,45 @@ tests =
                     assertBool
                         ("expected " ++ show probes ++ " distinct probes, got " ++ stdout ++ stderr)
                         (("\"probes\":" ++ show probes ++ ",") `isInfixOf` (stdout ++ stderr))
+        , testCase "budgeted exact rewrites retain useful accepted edits without claiming optimality" $ do
+            let sql =
+                    BSC.unlines
+                        [ "CREATE TABLE sales(region TEXT, amount INT);"
+                        , "INSERT INTO sales VALUES ('East', 10);"
+                        , "INSERT INTO sales VALUES ('West', 20);"
+                        , "SELECT region, SUM(amount) AS total FROM sales GROUP BY region ORDER BY region;"
+                        ]
+            withCLIInput sql $ \input output -> withCLIInput "" $ \statsFile _ -> do
+                (code, _, err) <-
+                    runOccamCLI
+                        [ input
+                        , "-d"
+                        , "sqlite"
+                        , "--result-oracle"
+                        , "--strategy"
+                        , "exact"
+                        , "--scope"
+                        , "syntax"
+                        , "--max-oracle-executions"
+                        , "40"
+                        , "--out"
+                        , output
+                        , "--stats"
+                        , statsFile
+                        , "--quiet"
+                        ]
+                assertEqual err (ExitFailure 124) code
+                saved <- BS.readFile output
+                assertBool "saved a shorter incumbent" (BS.length saved < BS.length sql)
+                contract <- generateSqliteContractTimeout 1000000 sql >>= either (assertFailure . show) pure
+                assertEqual "preserved query result" OracleAccepted
+                    =<< sqliteContractOracleTimeout 1000000 contract saved
+                stats <- eitherDecodeStrict' <$> BS.readFile statsFile
+                case stats of
+                    Left problem -> assertFailure problem
+                    Right session -> do
+                        assertEqual "interrupted" EvaluationExecutionBudget (cliStatus session)
+                        assertEqual "not proved" MinimalityNotEstablished (cliMetrics session).minimalityClaim
         , testCase "exact rewrite search crosses rejected intermediate snapshots" $
             withCLIInput "SELECT 12345, 67890;" $ \input outFile ->
                 withCLIInput "" $ \statsFile _ -> do
