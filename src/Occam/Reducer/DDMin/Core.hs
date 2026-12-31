@@ -6,15 +6,11 @@ module Occam.Reducer.DDMin.Core (
     DDMinOutcome,
     Feedback (..),
     LaneState (..),
-    SeedToken (..),
-    checkAndInsertSeenProjection,
-    classifyDDMinSeed,
-    commitSeedAcceptance,
     dedupIntSets,
     emptyLaneState,
     newFeedback,
     plainCandidate,
-    recordDDMinVerdict,
+    runSeedStream,
 ) where
 
 import Control.Monad (when)
@@ -48,6 +44,8 @@ import Occam.Pool (
     OraclePool,
     poolMetricsStore,
     poolTrace,
+    reportCandidateCount,
+    testOrderedGenerated,
  )
 import Occam.Reducer.Config (
     StatementLane (..),
@@ -60,7 +58,7 @@ import Occam.Reducer.Support (
     timeTaggedStatementBuild,
  )
 
-import Occam.Trace.Runtime (TraceDraft, deletionDraft)
+import Occam.Trace.Runtime (TraceDraft, deletionDraft, noteTraceCandidate)
 
 data CandidateVerdict
     = CandidateAccepted
@@ -145,6 +143,46 @@ recordDDMinVerdict env sql = \case
     OracleInconclusive -> pure ()
     where
         remember = rememberFeedback (ddFeedback env) sql
+
+{- | Feed the same bounded, ordered oracle window for fixed-lane and ranked searches.
+A memoized acceptance stops generation, but cannot beat an earlier in-flight seed.
+-}
+runSeedStream ::
+    DDMinEnv ->
+    Maybe (IORef (HashSet.HashSet IntSet.IntSet)) ->
+    [Statement] ->
+    IntSet.IntSet ->
+    Int ->
+    [(StatementLane, FamilyTag, IntSet.IntSet)] ->
+    IO DDMinOutcome
+runSeedStream env seenProjections current currentInts currentLen seeds = do
+    pendingBytes <- newIORef HashSet.empty
+    cachedAcceptance <- newIORef Nothing
+    let pool = ddPool env
+        next [] = pure Nothing
+        next ((lane, tag, seed) : rest) = do
+            token <- classifyDDMinSeed env seenProjections lane tag current currentInts currentLen seed
+            case token of
+                Nothing -> next rest
+                Just (SeedAccepted kept saved) ->
+                    writeIORef cachedAcceptance (Just (lane, tag, kept, saved)) >> pure Nothing
+                Just (SeedFresh kept count bytes draft) -> do
+                    pending <- readIORef pendingBytes
+                    if HashSet.member bytes pending
+                        then next rest
+                        else do
+                            writeIORef pendingBytes (HashSet.insert bytes pending)
+                            noteTraceCandidate (poolTrace pool) bytes draft
+                            reportCandidateCount pool bytes count
+                            pure (Just ((tag, bytes, (lane, tag, kept)), rest))
+        retire _ (lane, tag, kept) bytes (outcome, _) = do
+            modifyIORef' pendingBytes (HashSet.delete bytes)
+            recordDDMinVerdict env bytes outcome
+            pure
+                (if outcome == OracleAccepted then Just (lane, tag, kept, currentLen - BS.length bytes) else Nothing)
+    tested <- testOrderedGenerated pool next retire Nothing seeds
+    accepted <- maybe (readIORef cachedAcceptance) (pure . Just) tested
+    traverse (\(lane, tag, kept, saved) -> commitSeedAcceptance pool lane tag (kept, saved)) accepted
 
 -- | Project, early-reject, deduplicate, and classify one candidate seed before oracle testing.
 classifyDDMinSeed ::

@@ -16,7 +16,7 @@ module Occam.Reducer.DDMin (
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.HashSet qualified as HashSet
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (newIORef)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
 import Data.Text (Text)
@@ -25,7 +25,7 @@ import Occam.Certificate (
     EarlyRejectTracker,
     newEarlyRejectTracker,
  )
-import Occam.Core.Oracle (OracleOutcome (..), oracleAccepts)
+import Occam.Core.Oracle (oracleAccepts)
 import Occam.Core.Types (ResultTrace, Statement (..), StatementId (..))
 import Occam.Facts (StatementUnit (..))
 import Occam.Metrics (FamilyTag (..))
@@ -35,9 +35,6 @@ import Occam.Pool (
     poolCacheMode,
     poolMetricsStore,
     poolOracle,
-    poolTrace,
-    reportCandidateCount,
-    testOrderedGenerated,
  )
 import Occam.Reducer.Config (
     StatementLane (..),
@@ -50,13 +47,10 @@ import Occam.Reducer.DDMin.Core (
     DDMinOutcome,
     Feedback (..),
     LaneState (..),
-    SeedToken (..),
-    classifyDDMinSeed,
-    commitSeedAcceptance,
     emptyLaneState,
     newFeedback,
     plainCandidate,
-    recordDDMinVerdict,
+    runSeedStream,
  )
 import Occam.Reducer.DDMin.Ranked (buildRankedSchedule)
 import Occam.Reducer.Statement (
@@ -72,8 +66,6 @@ import Occam.Reducer.Support (
     buildCertifierTracked,
     parseStatementsFast,
  )
-
-import Occam.Trace.Runtime (noteTraceCandidate)
 
 searchStatementsWithCert ::
     Text ->
@@ -259,32 +251,7 @@ tryDDMinSeeds ::
     IO DDMinOutcome
 tryDDMinSeeds env lane tag current currentInts currentLen seeds = do
     seenProjections <- newIORef HashSet.empty
-    pendingBytes <- newIORef HashSet.empty
-    cachedAcceptance <- newIORef Nothing
-    let pool = ddPool env
-        next [] = pure Nothing
-        next (seed : rest) = do
-            token <- classifyDDMinSeed env (Just seenProjections) lane tag current currentInts currentLen seed
-            case token of
-                Nothing -> next rest
-                Just (SeedAccepted kept saved) ->
-                    writeIORef cachedAcceptance (Just (kept, saved)) >> pure Nothing
-                Just (SeedFresh kept count bytes draft) -> do
-                    pending <- readIORef pendingBytes
-                    if HashSet.member bytes pending
-                        then next rest
-                        else do
-                            writeIORef pendingBytes (HashSet.insert bytes pending)
-                            noteTraceCandidate (poolTrace pool) bytes draft
-                            reportCandidateCount pool bytes count
-                            pure (Just ((tag, bytes, kept), rest))
-        retire _ kept bytes (outcome, _) = do
-            modifyIORef' pendingBytes (HashSet.delete bytes)
-            recordDDMinVerdict env bytes outcome
-            pure (if outcome == OracleAccepted then Just (kept, currentLen - BS.length bytes) else Nothing)
-    tested <- testOrderedGenerated pool next retire Nothing seeds
-    accepted <- maybe (readIORef cachedAcceptance) (pure . Just) tested
-    traverse (commitSeedAcceptance pool lane tag) accepted
+    runSeedStream env (Just seenProjections) current currentInts currentLen (map (lane,tag,) seeds)
 
 -- | Graph-free statement ddmin over original top-level statement byte spans.
 statementDdmin :: SQLDialect -> OraclePool -> ByteString -> IO ByteString

@@ -1,5 +1,6 @@
 module ReductionChecks.StatementSearchChecks (checks) where
 
+import Control.Concurrent.MVar (newEmptyMVar, readMVar, tryPutMVar)
 import Data.Aeson (Value (Number))
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
@@ -55,6 +56,7 @@ import Occam.Reducer (
     statementRanked,
  )
 import ReductionChecks.Support (outcomePool, predicatePool)
+import System.Timeout (timeout)
 import Test.Tasty (TestTree)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
 
@@ -547,6 +549,25 @@ checks =
         pool <- predicatePool (\candidate -> candidate == original || candidate == suffix)
         reduced <- statementDdminWithOrder statementRanked SQLite pool original
         assertEqual "the ranked subset lane is still searched" suffix reduced
+    , testCase "Ranked search refills a retired slot without waiting for the whole batch" $ do
+        let original = "SELECT 10;SELECT 20;SELECT 30;SELECT 40;SELECT 50;SELECT 60;SELECT 70;SELECT 80;"
+            reduce pool = statementDdminWithOrder StatementRanked SQLite pool original
+        attempts <- newIORef []
+        _ <-
+            withPredicatePool 1 True (\sql -> modifyIORef' attempts (sql :) >> pure (sql == original)) reduce
+        probes <- reverse . filter (/= original) <$> readIORef attempts
+        case probes of
+            _ : second : third : _ -> do
+                thirdStarted <- newEmptyMVar
+                let accepts sql
+                        | sql == second = readMVar thirdStarted >> pure True
+                        | sql == third = tryPutMVar thirdStarted () >> pure False
+                        | otherwise = pure (sql == original)
+                -- A fixed batch deadlocks: the second probe cannot finish until
+                -- the slot retired by the first probe is used to start the third.
+                result <- timeout 5_000_000 (withPredicatePool 2 True accepts reduce)
+                assertEqual "refill unblocks the earlier winner" (Just second) result
+            _ -> assertFailure "expected at least three distinct ranked probes"
     , testCase "Bounded lane preference preserves subset lane opportunities" $ do
         let original = "SELECT 10;SELECT 20;SELECT 30;SELECT 40;SELECT 50;SELECT 60;SELECT 70;SELECT 80;"
             suffix = "SELECT 70;SELECT 80;"

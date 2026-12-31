@@ -6,45 +6,21 @@ module Occam.Reducer.DDMin.Ranked (
     buildRankedSchedule,
 ) where
 
-import Control.Monad (forM_)
-import Data.ByteString (ByteString)
-import Data.ByteString qualified as BS
-import Data.HashSet qualified as HashSet
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntSet qualified as IntSet
 import Data.List (sortOn)
-import Data.Maybe (listToMaybe)
 import Data.Ord (Down (..))
-import Occam.Core.Oracle (OracleOutcome (..))
 import Occam.Core.Types (Statement (..), StatementId (..))
-import Occam.Metrics (
-    FamilyTag (..),
-    recordAcceptedBytesSaved,
- )
-import Occam.Pool (
-    poolJobCount,
-    poolMetricsStore,
-    poolTrace,
-    reportCandidateCount,
-    testOrderedTagged,
- )
+import Occam.Metrics (FamilyTag (..))
 import Occam.Reducer.Config (StatementLane (..))
 import Occam.Reducer.DDMin.Core (
-    DDMinEnv (..),
+    DDMinEnv,
     DDMinOutcome,
     LaneState (..),
-    SeedToken (..),
-    classifyDDMinSeed,
     dedupIntSets,
-    recordDDMinVerdict,
+    runSeedStream,
  )
 import Occam.Reducer.Statement (statementIdsInt)
-
-import Occam.Trace.Runtime (TraceDraft, noteTraceCandidate)
-
-type ScheduledSeed = (StatementLane, FamilyTag, IntSet.IntSet)
-type MixedBatchItem = (StatementLane, FamilyTag, [Statement], Int, ByteString, TraceDraft)
-type MixedBarrier = (StatementLane, FamilyTag, [Statement], Int)
 
 mergeWeightedLanes :: [(Int, [a])] -> [a]
 mergeWeightedLanes = go False []
@@ -70,7 +46,7 @@ buildRankedSchedule ::
     [[[Statement]]] ->
     [(Int, Bool, IO DDMinOutcome)]
 buildRankedSchedule env laneState current currentInts weights currentLen partitions =
-    [(2, True, tryScheduledStream env current currentInts currentLen scheduled)]
+    [(2, True, runSeedStream env Nothing current currentInts currentLen scheduled)]
     where
         weightOf sid = IntMap.findWithDefault 0 sid weights
         retainedBytes = IntSet.foldl' (\total sid -> total + weightOf sid) 0
@@ -126,54 +102,3 @@ interleaveBoundedPreference laneState laneQueue = case lsLastAcceptedLane laneSt
             baseOrder = [LaneComplement, LaneSingleton, LaneSubset]
             others = [(1, laneQueue l) | l <- baseOrder, l /= winLane]
          in mergeWeightedLanes ((winQuota, laneQueue winLane) : others)
-
--- Unwindowed ranked stream supporting ordered concurrency (`jobs >= 1`).
-tryScheduledStream ::
-    DDMinEnv -> [Statement] -> IntSet.IntSet -> Int -> [ScheduledSeed] -> IO DDMinOutcome
-tryScheduledStream env current currentInts currentLen = pull
-    where
-        jobs = poolJobCount (ddPool env)
-        pull [] = pure Nothing
-        pull seeds = collect jobs [] HashSet.empty seeds
-        collect _ acc _ [] = testAndContinue (reverse acc) [] Nothing
-        collect 0 acc _ rest = testAndContinue (reverse acc) rest Nothing
-        collect n acc seen ((lane, tag, seedInts) : rest) = do
-            token <- classifyDDMinSeed env Nothing lane tag current currentInts currentLen seedInts
-            case token of
-                Nothing -> collect n acc seen rest
-                Just (SeedAccepted kept saved) ->
-                    testAndContinue (reverse acc) rest (Just (lane, tag, kept, saved))
-                Just (SeedFresh kept count sql draft)
-                    | HashSet.member sql seen -> collect n acc seen rest
-                    | otherwise ->
-                        collect (n - 1) ((lane, tag, kept, count, sql, draft) : acc) (HashSet.insert sql seen) rest
-        testAndContinue batch rest barrier =
-            resolveMixedBatch env currentLen batch barrier (pull rest)
-
-resolveMixedBatch ::
-    DDMinEnv -> Int -> [MixedBatchItem] -> Maybe MixedBarrier -> IO DDMinOutcome -> IO DDMinOutcome
-resolveMixedBatch env currentLen batch barrier onMiss = do
-    accepted <- testMixedBatch env currentLen batch
-    case (accepted, barrier) of
-        (Just result, _) -> pure (Just result)
-        (Nothing, Just (lane, tag, kept, saved)) -> do
-            recordAcceptedBytesSaved (poolMetricsStore (ddPool env)) tag saved
-            pure (Just (lane, kept, saved))
-        (Nothing, Nothing) -> onMiss
-
-testMixedBatch :: DDMinEnv -> Int -> [MixedBatchItem] -> IO DDMinOutcome
-testMixedBatch _ _ [] = pure Nothing
-testMixedBatch env currentLen batch = do
-    let pool = ddPool env
-    forM_ batch \(_, _, _, count, sql, draft) -> do
-        noteTraceCandidate (poolTrace pool) sql draft
-        reportCandidateCount pool sql count
-    outcomes <- testOrderedTagged pool [(tag, sql) | (_, tag, _, _, sql, _) <- batch]
-    let retired = zip batch outcomes
-    mapM_ (\((_, _, _, _, sql, _), (outcome, _)) -> recordDDMinVerdict env sql outcome) retired
-    case listToMaybe [candidate | (candidate, (outcome, _)) <- retired, outcome == OracleAccepted] of
-        Just (lane, tag, kept, _, sql, _) -> do
-            let saved = currentLen - BS.length sql
-            recordAcceptedBytesSaved (poolMetricsStore pool) tag saved
-            pure (Just (lane, kept, saved))
-        Nothing -> pure Nothing
