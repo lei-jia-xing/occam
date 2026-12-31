@@ -1667,7 +1667,7 @@ triggerEffectsFromFacts facts =
                     ( Core.ScopedBarrier
                         Core.GlobalScope
                         Core.UnsupportedTriggerBodyBarrier
-                        (Just "DDL in trigger body")
+                        (Just "unmodeled operation in trigger body")
                     )
                 ]
 

@@ -100,6 +100,21 @@ tests =
         "Pure-Haskell frontend semantics"
         [ viewAndLineageTests
         , triggerTests
+        , testCase "external COPY explains the direction without weakening its barrier" do
+            forM_
+                [ ("COPY t TO 'fixture.csv';", "COPY t TO STDOUT;", "COPY writes to an external destination")
+                , ("COPY t FROM 'fixture.csv';", "COPY t FROM STDIN;", "COPY reads from an external source")
+                ]
+                $ \(external, stream, detail) -> do
+                    facts <- parseSingleFacts PostgreSQL external
+                    streamFacts <- parseSingleFacts PostgreSQL stream
+                    assertEqual
+                        "external fence"
+                        [ScopedBarrier GlobalScope UnknownStatementBarrier (Just detail)]
+                        (factBarriers facts)
+                    assertEqual "standard stream has no external fence" [] (factBarriers streamFacts)
+                    assertBool "table operation present" (not (null (factOps facts)))
+                    assertEqual "table operation identical to stream control" (factOps streamFacts) (factOps facts)
         , sequenceAndPureTableTests
         , mysqlAndMariaDbTests
         , mysqlFamilyWithPlacementTests
@@ -379,6 +394,20 @@ triggerTests =
                     assertEqual "events" [TriggerUpdate []] (triggerEvents tr)
                     assertEqual "function body" (TriggerFunction (Name [Ident "audit_fn"]) []) (triggerBody tr)
                 other -> assertFailure ("expected 1 trigger def, got " <> show other)
+        , testCase "MySQL trigger session reads remain fenced without claiming they are DDL" do
+            facts <-
+                parseSingleFacts
+                    MySQL
+                    "CREATE TRIGGER tr AFTER INSERT ON src FOR EACH ROW INSERT INTO audit VALUES(LAST_INSERT_ID());"
+            case map triggerBody (triggerDefs facts) of
+                [TriggerInline effs] ->
+                    assertBool
+                        "unmodeled operation has a global fence"
+                        ( TriggerBarrier
+                            (ScopedBarrier GlobalScope UnsupportedTriggerBodyBarrier (Just "unmodeled operation in trigger body"))
+                            `elem` effs
+                        )
+                other -> assertFailure ("expected one inline trigger, got " <> show other)
         , testCase "MySQL trigger with DDL in body emits UnsupportedTriggerBodyBarrier inside inline effects" do
             facts <-
                 parseSingleFacts

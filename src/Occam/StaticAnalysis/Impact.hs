@@ -111,12 +111,13 @@ instance ToJSON ImpactDependency where
                    ]
             ]
 
-data ImpactBoundary = ImpactBoundary !FindingLocation !Text !Text !(Maybe Text)
+-- barrierDetail may contain a verbatim SQL statement; keep it out of both reports.
+data ImpactBoundary = ImpactBoundary !FindingLocation !Text !Text
     deriving (Eq, Show)
 
 instance ToJSON ImpactBoundary where
-    toJSON (ImpactBoundary location reason scope detail) =
-        object ["location" .= location, "reason" .= reason, "scope" .= scope, "detail" .= detail]
+    toJSON (ImpactBoundary location reason scope) =
+        object ["location" .= location, "reason" .= reason, "scope" .= scope]
 
 data ImpactReport = ImpactReport
     { impactDialect :: !SQLDialect
@@ -231,7 +232,6 @@ analyzeImpact dialect initialSession files =
                 loc
                 (barrierReasonName (barrierReason b))
                 (barrierScopeName (barrierScope b))
-                (barrierDetail b)
             | (StatementId sid, observed) <- Map.toAscList barriers
             , b <- observed
             , Just loc <- [location sid]
@@ -351,8 +351,8 @@ renderImpactText ImpactReport {..} =
                 <> label via
                 <> "; "
                 <> renderDependencyWitnesses witness
-        renderBoundary (ImpactBoundary loc reason scope detail) =
-            "  " <> label loc <> ": " <> reason <> " (" <> scope <> ")" <> maybe "" (": " <>) detail
+        renderBoundary (ImpactBoundary loc reason scope) =
+            "  " <> label loc <> ": " <> reason <> " (" <> scope <> ")"
         renderNote (ContextNote loc note) = "  " <> label loc <> ": " <> note
         label loc =
             maybe "" ((<> ":") . displayFileLabel) (locFile loc)

@@ -815,6 +815,25 @@ impactTests =
                     assertContains "selected attempt" "create table t" out
                     assertContains "opaque context location" (context ++ ":1:1 (#1)") out
                     assertContains "context parse failure location" (context ++ ":2:") out
+        , testCase "impact reports conservative boundaries without repeating source SQL" $ do
+            let sql = "UPDATE (t JOIN u USING(id)) SET t.v='private_fixture_literal';"
+                run format = runOccamCLIWithStdin ["-d", "mariadb", "--impact", format, "-"] sql
+            (textCode, out, err) <- run "text"
+            assertEqual err ExitSuccess textCode
+            assertContains
+                "source location, reason and scope"
+                "<stdin>:1:1 (#1): UnknownDMLBarrier (global)"
+                out
+            (jsonCode, json, jsonErr) <- run "json"
+            assertEqual jsonErr ExitSuccess jsonCode
+            assertContains "structured reason" "\"reason\":\"UnknownDMLBarrier\"" json
+            assertContains "structured scope" "\"scope\":\"global\"" json
+            assertContains "structured location" "\"line\":1" json
+            assertBool "no raw boundary detail field" (not ("\"detail\":" `isInfixOf` json))
+            forM_ [out, json] $ \report ->
+                assertBool
+                    "statement literal is not report metadata"
+                    (not ("private_fixture_literal" `isInfixOf` report))
         , testCase "impact validates its format and conflicts" $ do
             forM_
                 [ ["--impact", "sarif"]
@@ -3114,8 +3133,30 @@ tests =
                 (code, out, err) <-
                     runOccamCLIWithStdin ["-", "-d", "sqlite", "-c", acceptOnce, "-o", output] "SELECT 1;"
                 assertEqual err (ExitFailure 1, "") (code, out)
-                assertBool err ("Failed final validation" `isInfixOf` err && not (output `isInfixOf` err))
+                assertContains
+                    "reports rejection rather than infrastructure failure"
+                    "Failed final validation: oracle rejected the candidate"
+                    err
+                assertBool "unwritten destination not advertised" (not (output `isInfixOf` err))
                 assertEqual "rejected output not written" False =<< doesFileExist output
+        , testCase "a final reset failure is distinguished from predicate rejection" $
+            withCLIInput "" $ \calls output -> do
+                -- Allow the preflight and single reduction probe; fail only on the final rechecks.
+                let reset =
+                        "printf x >> "
+                            ++ show calls
+                            ++ "; test $(wc -c < "
+                            ++ show calls
+                            ++ ") -le 2 || { echo PRIVATE_FIXTURE >&2; exit 41; }"
+                (code, out, err) <-
+                    runOccamCLIWithStdin ["-", "-d", "sqlite", "-c", "true", "--reset", reset, "-o", output] "SELECT 1;"
+                assertEqual err (ExitFailure 1, "") (code, out)
+                assertContains
+                    "only the observed kind is reported"
+                    "Failed final validation: oracle or reset command failed"
+                    err
+                assertBool "no external command output" (not ("PRIVATE_FIXTURE" `isInfixOf` err))
+                assertEqual "failed output not written" False =<< doesFileExist output
         , testCase "selected strategies own their preflight and execution budget" $
             withCLIInput "SELECT 1; SELECT 2;" $ \input outRoot ->
                 withCLIInput "" $ \calls _ -> do

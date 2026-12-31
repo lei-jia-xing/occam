@@ -29,7 +29,7 @@ import Occam.Evaluation (
     EvaluationStatus (..),
     Stats (..),
  )
-import Occam.Oracle (OracleStatus (Rejected))
+import Occam.Oracle (OracleStatus (InfrastructureError, Rejected, TimedOut))
 import System.Console.ANSI (
     Color (..),
     ColorIntensity (..),
@@ -420,6 +420,13 @@ printSummary useColor FinishSummary {..} = do
                 (maybe "Candidate" (const "Checkpoint") finishMinimalPath)
                 (resultSize stats ++ output ++ statsInfo)
         failed reason = line Red "Failed" (reason ++ output ++ statsInfo)
+        failedValidation
+            | Map.member Rejected metrics.validationOutcomes =
+                failed "final validation: oracle rejected the candidate"
+            | Map.member TimedOut metrics.validationOutcomes = failed "final validation: check timed out"
+            | Map.member InfrastructureError metrics.validationOutcomes =
+                failed "final validation: oracle or reset command failed"
+            | otherwise = failed "final validation"
     case stats.status of
         EvaluationCompleted
             | metrics.validationPassed -> do
@@ -440,11 +447,11 @@ printSummary useColor FinishSummary {..} = do
                         ++ output
                         ++ statsInfo
                     )
-            | otherwise -> failed "final validation"
+            | otherwise -> failedValidation
         EvaluationTimeout -> stopped "time budget exhausted"
         EvaluationExecutionBudget -> stopped "oracle budget exhausted"
         EvaluationError -> failed "runtime error"
-        EvaluationValidationFailed -> failed "final validation"
+        EvaluationValidationFailed -> failedValidation
         EvaluationValidationIncomplete -> failed "validation incomplete"
     forM_ finishNotes \FinishNote {..} -> case noteKind of
         NoteBarrier -> line Yellow "Barrier" (T.unpack noteText)

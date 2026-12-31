@@ -923,8 +923,11 @@ copyFacts ::
     Core.SemanticFacts ->
     Core.SemanticFacts
 copyFacts analyzeStmt ctx visitor cp baseFacts =
-    let extBarriers =
-            [ Core.ScopedBarrier Core.GlobalScope Core.UnknownStatementBarrier (Just "external COPY effects")
+    let externalEffect = case AST.copyDirection cp of
+            AST.CopyTo -> "COPY writes to an external destination"
+            AST.CopyFrom -> "COPY reads from an external source"
+        extBarriers =
+            [ Core.ScopedBarrier Core.GlobalScope Core.UnknownStatementBarrier (Just externalEffect)
             | isExternal (AST.copyTarget cp)
             ]
         acc0 = appendFactBarriers extBarriers baseFacts
