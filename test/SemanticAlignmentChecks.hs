@@ -5926,7 +5926,7 @@ duckdbSemanticTests =
                         [[Number 1, Number 7, Number 10, Number 20], [Number 2, Number 8, Null, Null]]
                         <=< execDuckOrFail
                     )
-        , testCase "nested simplified PIVOT and UNPIVOT retain their input without guessing dynamic outputs" $ do
+        , testCase "nested simplified PIVOT and UNPIVOT retain their input" $ do
             let setup =
                     [ "CREATE TABLE t(id INT, k VARCHAR, v INT, z INT);"
                     , "INSERT INTO t VALUES (1,'a',10,7),(1,'b',20,7),(2,'c',30,8);"

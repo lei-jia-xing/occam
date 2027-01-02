@@ -82,15 +82,15 @@ tests =
         , boundaryRegressions
         , oracleProofTests
         , builtinFunctionParserTests
-        , phase4GrammarParserTests
-        , round2AuditParserTests
+        , ddlAndUtilityParserTests
+        , specialBuiltinAndTransactionParserTests
         ]
 
-round2AuditParserTests :: TestTree
-round2AuditParserTests =
+specialBuiltinAndTransactionParserTests :: TestTree
+specialBuiltinAndTransactionParserTests =
     testGroup
-        "Round 2 audit: special built-ins, call modifiers, SQL/JSON, XMLTABLE, and transactions"
-        [ testCase "accepts newly audited valid syntax across all 6 dialects" $ do
+        "Special built-ins, call modifiers, SQL/JSON, XMLTABLE, and transactions"
+        [ testCase "accepts dialect-specific built-in, JSON, XML, and transaction syntax" $ do
             let acceptValid d sql = do
                     let prof = dialectProfile d
                         bs = BSC.pack sql
@@ -916,7 +916,7 @@ lexerTests =
                 , Nothing
                 ]
                 (map wordKw duckRes)
-        , testCase "numeric, range, hex, and exponent edge cases lex cleanly" $ do
+        , testCase "numeric, range, hex, and exponent edge cases lex with valid spans" $ do
             let toks = map locValue (nonTriviaTokens (lexSQL (dialectProfile PostgreSQL) "1..2, 1.e2, 0x, 1e+a"))
             assertEqual
                 "numeric boundary tokens"
@@ -1117,7 +1117,7 @@ splitterTests =
                         (sliceUnit sql u0)
                     assertEqual "second unit slice" "SELECT 3" (sliceUnit sql u1)
                 Right units -> assertFailure ("expected 2 units, got " <> show (length units))
-        , testCase "tracks BEGIN ... END, nested CASE ... END, and transactions accurately" $ do
+        , testCase "tracks BEGIN ... END, nested CASE ... END, and transactions" $ do
             let sqliteSql =
                     "BEGIN; INSERT INTO t VALUES (1); COMMIT;\n"
                         <> "CREATE TRIGGER tr AFTER INSERT ON t BEGIN "
@@ -1215,7 +1215,7 @@ splitterTests =
                 Left err -> assertFailure (show err)
                 Right [_, u1] -> assertEqual "MariaDB BEGIN NOT ATOMIC trailing select" "SELECT 3" (sliceUnit mariaAnon u1)
                 Right units -> assertFailure ("expected 2 units, got " <> show (length units))
-        , testCase "supports MySQL/MariaDB client DELIMITER directives cleanly" $ do
+        , testCase "supports MySQL/MariaDB client DELIMITER directives" $ do
             let sql =
                     "DELIMITER //\n"
                         <> "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END//\n"
@@ -1310,7 +1310,7 @@ splitterTests =
 builtinFunctionParserTests :: TestTree
 builtinFunctionParserTests =
     testGroup
-        "Phase 3 built-in function syntax & AST invariants"
+        "Built-in function syntax & AST invariants"
         [ testCase
             "PostgreSQL special keyword functions, XML, SQL/JSON, VARIADIC, and named args pass + validate invariants"
             $ do
@@ -1451,10 +1451,10 @@ builtinFunctionParserTests =
                 rejectInvalid SQLite "START TRANSACTION;"
         ]
 
-phase4GrammarParserTests :: TestTree
-phase4GrammarParserTests =
+ddlAndUtilityParserTests :: TestTree
+ddlAndUtilityParserTests =
     testGroup
-        "Phase 4 grammar alignment and AST invariants"
+        "Dialect DDL, utility, and transaction grammar invariants"
         [ testCase "ABORT accepts only the dialect's full rollback forms" $ do
             let accepts dialect sql =
                     assertBool (show dialect <> " accepts " <> BSC.unpack sql) $
@@ -1561,7 +1561,7 @@ phase4GrammarParserTests =
                     rejectInvalid d "SELECT [x FOR x IN [1, 2]];"
                     rejectInvalid d "SELECT a FROM t LIMIT 2 BY a;"
                     rejectInvalid d "SELECT a FROM t GROUP BY a WITH TOTALS;"
-        , testCase "Phase 4 DDL and utility statements enforce dialect gating and invariants" do
+        , testCase "DDL and utility statements enforce dialect gating and invariants" do
             let acceptValid d sql =
                     case parseScript (dialectProfile d) sql of
                         Left err -> assertFailure (show d <> " failed on valid " <> BSC.unpack sql <> ": " <> show err)

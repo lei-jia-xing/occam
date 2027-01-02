@@ -359,7 +359,7 @@ explainSliceTests =
                 out
             assertContains "write contribution shown" "#4 -> #3: modeled relation write:" out
             assertContains "written column shown" "written columns: x" out
-        , testCase "dynamic trigger barrier is displayed without claiming an edge reason" $ do
+        , testCase "dynamic trigger barrier displays as a statement barrier with no edge reason" $ do
             let sql = dependencyTriggerSQL
             parsedResult <- parseSQL (defaultParseOptions SQLite) sql
             parsed <- either (assertFailure . show) pure parsedResult
@@ -786,7 +786,7 @@ impactTests =
                 "reader witnesses the rename, not just the original creation"
                 "<stdin>:3:1 (#3): change <stdin>:2:1 (#2); via <stdin>:2:1 (#2); modeled relation read:"
                 out
-        , testCase "rolled back drop remains an attempt without claiming a later broken reference" $ do
+        , testCase "rolled back drop stays an attempted drop with no broken reference" $ do
             let sql = "CREATE TABLE t(a INT,b TEXT); BEGIN; ALTER TABLE t DROP COLUMN b; ROLLBACK; SELECT b FROM t;"
             (code, out, err) <- runOccamCLIWithStdin ["-d", "postgresql", "--impact", "text", "-"] sql
             assertEqual err ExitSuccess code
@@ -2831,7 +2831,7 @@ tests =
                     assertBool
                         ("expected " ++ show probes ++ " distinct probes, got " ++ stdout ++ stderr)
                         (("\"probes\":" ++ show probes ++ ",") `isInfixOf` (stdout ++ stderr))
-        , testCase "budgeted exact rewrites retain useful accepted edits without claiming optimality" $ do
+        , testCase "budgeted exact rewrites keep accepted edits and omit optimality claim" $ do
             let sql =
                     BSC.unlines
                         [ "CREATE TABLE sales(region TEXT, amount INT);"

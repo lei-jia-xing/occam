@@ -131,8 +131,8 @@ SELECT j1.k
 FROM seed_ch_j1 AS j1
 GLOBAL ANY LEFT JOIN seed_ch_j2 AS j2 ON j1.k = j2.k;
 
--- Phase 4 ClickHouse wildcard modifiers, WITH TOTALS, LIMIT BY, generated cols, TTL INTERVAL, EXCHANGE/EXISTS/DROP DICTIONARY
--- @case: clickhouse_phase4_generated_ttl_wildcard
+-- ClickHouse wildcard modifiers, WITH TOTALS, LIMIT BY, generated cols, TTL INTERVAL, EXCHANGE/EXISTS/DROP DICTIONARY
+-- @case: clickhouse_generated_ttl_wildcard
 -- @dialects: clickhouse
 -- @units: sql=;,sql=;,sql=;
 CREATE TABLE seed_ch_gen (
@@ -147,7 +147,7 @@ SELECT * EXCEPT (a) REPLACE (id + 1 AS id) FROM seed_ch_gen FORMAT Null;
 -- @unit
 SELECT id, count() FROM seed_ch_gen GROUP BY id WITH TOTALS ORDER BY id LIMIT 1 BY id FORMAT Null;
 
--- @case: clickhouse_phase4_exchange_exists_dict
+-- @case: clickhouse_exchange_exists_dict
 -- @dialects: clickhouse
 -- @units: sql=;,sql=;,sql=;,sql=;,sql=;
 CREATE TABLE seed_ch_ex1 (id UInt64) ENGINE = MergeTree ORDER BY id;

@@ -137,7 +137,7 @@ checks =
         recovered <- executeSqliteCandidateDetailedTimeout 1000000 "SELECT 42;"
         assertEqual "subsequent SQLite run succeeds" (Right [[Number 42]]) recovered
     , testCase
-        "Early-rejection exact-prefix certificate distinguishes mismatching and matching SQLite prefixes"
+        "Early rejection exact-prefix certificate distinguishes mismatching and matching SQLite prefixes"
         $ do
             let sql =
                     BSC.unlines

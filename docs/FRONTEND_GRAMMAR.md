@@ -11,8 +11,8 @@ span-annotated AST.
 - **Explicit dialect dispatch:** a `DialectProfile` selects lexical rules,
   keywords, identifier folding, and a declarative `GrammarProfile`
   (`Occam.Parser.Grammar`). Constructs marked `Unsupported` or outside the
-  active dialect fail with `ParseUnsupported` or `ParseUnexpectedToken`; there
-  is no cross-dialect fallback grammar.
+  active dialect fail with `ParseUnsupported` or `ParseUnexpectedToken`, with
+  no cross-dialect fallback grammar.
 - **Committed expression dispatch:** dialect-specific forms select their
   production from their distinguishing prefix without backtracking to an
   identifier on failure. For `INTERVAL`:
@@ -116,7 +116,7 @@ Canonical latest-stable reference points per dialect:
   tokens.
 - Statement spans run from the first to the last substantive token, excluding
   leading/trailing trivia and the delimiter while keeping internal comments.
-- Expression and node spans include internal comments (e.g., `a /* c */ + b`).
+- Expression and node spans include internal comments (for example, `a /* c */ + b`).
 - Missing tokens at end of input produce a zero-width span at the unit end.
 - `OpaqueBody` records the consumed byte range without parsing its contents.
 - Identifiers preserve `namePartRaw` (including quotes) and `namePartQuoted`;

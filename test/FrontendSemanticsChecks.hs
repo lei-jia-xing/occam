@@ -147,15 +147,15 @@ tests =
         , clickhouseSemanticsTests
         , clickhouseOrderByAllReads
         , builtinFunctionSemanticsTests
-        , phase4And5ScopedBarrierTests
-        , round2AuditSemanticsTests
+        , scopedBarrierSemanticsTests
+        , transactionAndSpecialBuiltinSemanticsTests
         , grammarRegressionSemantics
         ]
 
 grammarRegressionSemantics :: TestTree
 grammarRegressionSemantics =
     testGroup
-        "dependencies of reviewed grammar forms"
+        "DML conflict, assignment, and column-binding dependencies"
         [ testCase "SQLite visits every conflict arm and identifies its possible update" $ do
             facts <-
                 parseSingleFacts
@@ -204,7 +204,7 @@ grammarRegressionSemantics =
                     assertEqual "assigned columns belong to the target" [Ident "a", Ident "b"] (dataWriteColumns dw)
                     assertEqual "no competing SET target" [] (dataWriteUnqualifiedColumns dw)
                 other -> assertFailure ("expected one write, got " <> show other)
-        , testCase "DuckDB INSERT OR REPLACE is an update, not a delete" $ do
+        , testCase "DuckDB INSERT OR REPLACE records an update on conflict" $ do
             facts <- parseSingleFacts DuckDB "INSERT OR REPLACE INTO t BY NAME SELECT 1 AS k, 2 AS p;"
             case writeFacts facts of
                 [ins, update] -> do
@@ -220,10 +220,10 @@ grammarRegressionSemantics =
                 other -> assertFailure ("expected one write, got " <> show other)
         ]
 
-round2AuditSemanticsTests :: TestTree
-round2AuditSemanticsTests =
+transactionAndSpecialBuiltinSemanticsTests :: TestTree
+transactionAndSpecialBuiltinSemanticsTests =
     testGroup
-        "Round 2 audit semantics"
+        "Transaction mode and special built-in semantics"
         [ testCase "DuckDB BEGIN/START TRANSACTION READ ONLY/WRITE sets TxSetReadOnly semantics" $ do
             fBegin <- parseSingleFacts DuckDB "BEGIN READ ONLY;"
             assertEqual "BEGIN READ ONLY preTx" [TxBegin BeginError] (factPreTx fBegin)
@@ -237,7 +237,7 @@ round2AuditSemanticsTests =
                 "SET SESSION CHARACTERISTICS READ ONLY"
                 [SetVariable ScopeSession (Name [Ident "default_transaction_read_only"]) (SessionBool True)]
                 (factSession fRo)
-        , testCase "Round 2 special built-ins preserve read column lineage across clauses" $ do
+        , testCase "special built-ins preserve read column lineage across clauses" $ do
             fPg <-
                 parseSingleFacts
                     PostgreSQL
@@ -394,7 +394,7 @@ triggerTests =
                     assertEqual "events" [TriggerUpdate []] (triggerEvents tr)
                     assertEqual "function body" (TriggerFunction (Name [Ident "audit_fn"]) []) (triggerBody tr)
                 other -> assertFailure ("expected 1 trigger def, got " <> show other)
-        , testCase "MySQL trigger session reads remain fenced without claiming they are DDL" do
+        , testCase "MySQL trigger session reads stay fenced outside DDL ops" do
             facts <-
                 parseSingleFacts
                     MySQL
@@ -730,7 +730,7 @@ mysqlAndMariaDbTests =
                 False
                 (any (\b -> barrierScope b == GlobalScope) (factBarriers facts))
             assertEqual "reads only t" [plainRef [Ident "t"]] (map readSource (readFacts facts))
-        , testCase "double-quoted SET string literal unquotes cleanly on MySQL" do
+        , testCase "double-quoted SET string literal unquotes on MySQL" do
             facts <- parseSingleFacts MySQL "SET optimizer_switch=\"semijoin=off\";"
             assertEqual
                 "unquoted session text"
@@ -1485,7 +1485,7 @@ clickhouseSemanticsTests =
 builtinFunctionSemanticsTests :: TestTree
 builtinFunctionSemanticsTests =
     testGroup
-        "Phase 3 built-in semantics & barrier discipline"
+        "Built-in semantics and barrier discipline"
         [ testCase
             "pure deterministic, volatile read-only, ClickHouse combinators, and keyword built-ins emit zero global barriers"
             do
@@ -1693,10 +1693,10 @@ builtinFunctionSemanticsTests =
                         (factSession facts)
         ]
 
-phase4And5ScopedBarrierTests :: TestTree
-phase4And5ScopedBarrierTests =
+scopedBarrierSemanticsTests :: TestTree
+scopedBarrierSemanticsTests =
     testGroup
-        "Phase 4 semantics and Phase 5 scoped barrier audit"
+        "Extended syntax semantics and scoped barriers"
         [ testCase "wildcard modifiers, list comprehensions, LIMIT BY, WITH TOTALS, and CH generated columns" do
             fWild <- parseSingleFacts DuckDB "SELECT * EXCLUDE (a) REPLACE (b + 1 AS b) FROM t;"
             assertEqual "wildcard modifier emits no barriers" [] (factBarriers fWild)

@@ -47,7 +47,7 @@ tests =
         [ testCase "computeAttemptAuc returns 1.0 for empty or invalid inputs" do
             assertEqual "zero initial bytes" 1.0 (computeAttemptAuc 0 [] 10)
             assertEqual "negative attempts" 1.0 (computeAttemptAuc 1000 [] 0)
-        , testCase "computeAttemptAuc integrates discrete AUC correctly" do
+        , testCase "computeAttemptAuc integrates discrete AUC" do
             let curve =
                     [ EvaluationPoint 1.0 1 1000 Nothing False True
                     , EvaluationPoint 2.0 2 500 Nothing False True

@@ -44,6 +44,6 @@ tests =
             "batch --local-embedded with real occam covers all 6 profiles, budgets, aggregate-only, and hash resume"
             testBatchLocalEmbeddedRealOccam
         , testCase
-            "batch --local-embedded handles SIGINT (exit 130) and resumes cleanly to 2/2 completed"
+            "batch --local-embedded handles SIGINT (exit 130) and resumes to 2/2 completed"
             testBatchLocalEmbeddedSigintResume
         ]

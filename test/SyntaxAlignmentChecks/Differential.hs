@@ -217,7 +217,7 @@ differentialFuzzTests pgAvail extraOracles =
 grammarRegressionTests :: Maybe ExtraOracles -> TestTree
 grammarRegressionTests oracles =
     testGroup
-        "reviewed grammar regressions"
+        "Cross-dialect grammar regressions"
         ( [ checkEngine "SQLite" sqliteProfile (sqliteProbe <$ oracles) sqliteAccepted sqliteRejected
           , checkEngine "DuckDB" duckdbProfile (duckdbExtractOne <$ oracles) duckAccepted duckRejected
           , checkEngine

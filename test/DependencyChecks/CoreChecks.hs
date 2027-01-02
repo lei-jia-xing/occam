@@ -1280,7 +1280,7 @@ checks =
             ["CREATE TABLE snap(a INT);", "INSERT INTO snap VALUES(17);"]
             "CREATE TABLE IF NOT EXISTS snap AS SELECT a FROM t;"
             False
-    , testCase "DuckDB bound aliases preserve representative reads without assuming skipped types" $ do
+    , testCase "DuckDB bound aliases preserve representative reads while skipping unmodeled types" $ do
         let check declarations typ values query expect = do
                 let stmts =
                         declarations
@@ -1481,7 +1481,7 @@ checks =
             [pk, "CREATE TABLE copied AS SELECT * FROM t;"]
             "ALTER TABLE copied ALTER COLUMN a TYPE BIGINT;"
             False
-    , testCase "DuckDB DROP COLUMN retains a known table-owned key rejection without guessing ownership" $ do
+    , testCase "DuckDB DROP COLUMN retains a known table-owned key rejection" $ do
         let check setup statement raises = do
                 let stmts = setup ++ [statement, "SELECT 42;"]
                     root = StatementId (length stmts)
@@ -4792,7 +4792,7 @@ checks =
             [source, view, "SAVEPOINT s;", "DROP VIEW t;", table, "ROLLBACK TO s;", "RELEASE s;"]
             rename
             True
-    , testCase "SQLite ALTER TABLE preserves errors at a just-dropped exact source" $ do
+    , testCase "SQLite ALTER TABLE preserves errors at a recently dropped exact source" $ do
         let check setup alter raises = do
                 let stmts = setup ++ [alter, "SELECT 42;"]
                     root = StatementId (length stmts)

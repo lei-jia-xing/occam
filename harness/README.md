@@ -91,7 +91,7 @@ PostgreSQL log files default to mode `0600`, which is not readable from a non-ro
 
 ### Embedded DBMS Targets (`sqlite`, `duckdb`)
 
-SQLite and DuckDB execute **statelessly per probe** against `:memory:` in a fresh engine process — either inside a target container via `docker exec -i <container> occam-exec` (when `--container-name` is passed) or directly via local `sqlite3` / `duckdb` (`-batch :memory:`).
+SQLite and DuckDB execute **statelessly per probe** against `:memory:` in a fresh engine process, either inside a target container via `docker exec -i <container> occam-exec` (when `--container-name` is passed) or directly via local `sqlite3` / `duckdb` (`-batch :memory:`).
 
 - No `--log-file` is needed or used for embedded targets.
 - Crash verdicts combine POSIX process termination signals (`SIGABRT`, `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, etc.) with sanitized engine stderr evidence (C `assert()`, ASan/UBSan reports, and DuckDB `INTERNAL Error` / `FATAL Error: database has been invalidated`).
@@ -162,7 +162,7 @@ docker run -d --name occam-target-clickhouse --restart unless-stopped \
 
 ### SQLite (`Dockerfile.target-sqlite`) & DuckDB (`Dockerfile.target-duckdb`)
 
-Both images run `occam-idle` (`target_idle.sh`) and execute probes in fresh `:memory:` processes via `/usr/local/bin/occam-exec` (`target_exec_embedded.sh`), with optional `SANITIZER=asan` (`ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:disable_coredump=1:symbolize=1"`). SQLite supports both release amalgamation zips (`SQLITE_VERSION` / `SQLITE_YEAR`) and Fossil snapshots (`SQLITE_REF`, e.g., `trunk:2020-02-10`).
+Both images run `occam-idle` (`target_idle.sh`) and execute probes in fresh `:memory:` processes via `/usr/local/bin/occam-exec` (`target_exec_embedded.sh`), with optional `SANITIZER=asan` (`ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:disable_coredump=1:symbolize=1"`). SQLite supports both release amalgamation zips (`SQLITE_VERSION` / `SQLITE_YEAR`) and Fossil snapshots (`SQLITE_REF`, for example `trunk:2020-02-10`).
 
 ```bash
 docker build -t occam-target-sqlite -f harness/Dockerfile.target-sqlite .
@@ -188,7 +188,7 @@ docker run -d --name occam-target-duckdb --restart unless-stopped occam-target-d
 - `--password`: DBMS password (prefer `PGPASSWORD` / `MYSQL_PWD` / `MARIADB_PWD` / `CLICKHOUSE_PASSWORD` env vars).
 - `--dbname`: Target test database (default: `occam_test`; `:memory:` for embedded).
 - `--engine-bin`: Override embedded engine executable (`sqlite3` / `duckdb` locally, or `occam-exec` inside `--container-name`).
-- `--expected-signature`: Regex or literal substring to match in fault evidence (e.g., `TRAP: FailedAssertion` or `subselect.c:2883`). Invalid regexes fall back to literal matching and are marked in the decision log.
+- `--expected-signature`: Regex or literal substring to match in fault evidence (for example `TRAP: FailedAssertion` or `subselect.c:2883`). Invalid regexes fall back to literal matching and are marked in the decision log.
 - `--log-file`: Host path to the server log (server DBMSes).
 - `--container-name`: Docker container name (reads logs for server DBMSes; runs `occam-exec` for embedded DBMSes).
 - `--container-log`: Server log path inside the container.
@@ -251,7 +251,7 @@ occam-harness reset --dbms clickhouse --container-name occam-target-clickhouse
 occam-harness reset --dbms sqlite --container-name occam-target-sqlite
 ```
 
-**Limitations.** Server resets are database-level, not cluster-level: roles, external extensions, other databases, and non-read-only global variables persist across candidates unless using fresh containers or template datadir restores.
+**Limitations.** Server resets only recreate the target database: roles, external extensions, other databases, and non-read-only global variables persist across candidates unless using fresh containers or template datadir restores.
 
 **Concurrency.** Server-based targets are designed for `--jobs 1` when sharing `occam_test`; embedded targets (`sqlite`, `duckdb`) are stateless per probe, though container orchestration should still use per-worker containers or isolated databases when scaling `--jobs`.
 
@@ -269,7 +269,7 @@ occam /path/to/crash_repro.sql \
   --out /tmp/occam-reduced.sql
 ```
 
-`--timeout 10` belongs to Occam. Do not also pass a smaller `--timeout` to `occam-harness oracle`; a nonzero oracle exit is a rejection, not a timeout.
+`--timeout 10` belongs to Occam. Do not also pass a smaller `--timeout` to `occam-harness oracle`; a nonzero oracle exit rejects the candidate instead of signaling a timeout.
 
 ---
 

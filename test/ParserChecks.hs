@@ -18,7 +18,7 @@ import Occam.Parser.Dialect (
  )
 import ParserChecks.AstAndScriptChecks (
     dialectAstTests,
-    grammarGapTests,
+    dialectProductionTests,
     realFuzzCorpusTests,
     reviewedRegressions,
     scriptTests,
@@ -37,7 +37,7 @@ tests =
         , dialectTests
         , dialectAstTests
         , reviewedRegressions
-        , grammarGapTests
+        , dialectProductionTests
         , scriptTests
         , realFuzzCorpusTests
         ]
@@ -219,7 +219,7 @@ expressionTests =
                         other -> assertFailure ("expected left-nested subtraction, got " <> show other)
                     assertColumn "c" right
                 other -> assertFailure ("expected subtraction at the root, got " <> show other)
-        , testCase "IS NOT NULL and IS DISTINCT FROM are predicates, not binary tokens" $ do
+        , testCase "IS NOT NULL and IS DISTINCT FROM parse as unary/comparison predicates" $ do
             core <-
                 parseSelect postgresqlProfile (BSC.pack "SELECT a IS NOT NULL, b IS DISTINCT FROM c FROM t;")
             case selectItems core of
@@ -289,7 +289,7 @@ errorTests =
                     assertEqual "span" (ByteSpan 7 11) (parseErrorSpan err)
                     assertSlice sql (parseErrorSpan err) "FROM"
                 Right _ -> assertFailure "expected raw garbage to fail"
-        , testCase "unknown statement heads are rejected, not swallowed" $ do
+        , testCase "unknown statement heads return parse errors" $ do
             let sql = BSC.pack "FROBNICATE t;"
             case parseScript sqliteProfile sql of
                 Left err -> do

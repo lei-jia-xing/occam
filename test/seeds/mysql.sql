@@ -112,15 +112,15 @@ SELECT _utf8mb4'héllo' AS label,
        CONCAT(_utf8mb4'héllo', '!') AS joined
 ORDER BY label COLLATE utf8mb4_unicode_ci;
 
--- Phase 4 DO + INTERVAL(expr, unit)
--- @case: mysql_phase4_do_interval_expr
+-- DO + INTERVAL(expr, unit)
+-- @case: mysql_do_interval_expr
 -- @dialects: mysql,mariadb
 -- @units: sql=;,sql=;
 DO 1 + 1;
 -- @unit
 SELECT DATE_ADD('2025-01-01', INTERVAL (1 + 1) DAY) AS next_day;
 
--- Phase 6 GROUP_CONCAT SEPARATOR
+-- GROUP_CONCAT SEPARATOR
 -- @case: mysql_group_concat_separator
 -- @dialects: mysql,mariadb
 -- @units: sql=;

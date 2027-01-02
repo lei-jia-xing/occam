@@ -87,7 +87,7 @@ SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY a) FROM seed_invalid_t;
 -- @units: sql=;
 SELECT t.a FROM t CROSS JOIN u ON t.a = u.a;
 
--- Phase 4 dialect isolation negatives
+-- Dialect isolation negatives
 -- @case: invalid_star_exclude_non_duckdb
 -- @dialects: postgresql,mysql,mariadb,sqlite,clickhouse
 -- @units: sql=;
@@ -128,7 +128,7 @@ VACUUM () t;
 -- @units: sql=;
 SELECT [x + 1 FOR x IN xs];
 
--- Phase 3 special built-in & transaction negatives
+-- Special built-in & transaction negatives
 -- @case: invalid_normalize_bad_form
 -- @dialects: postgresql
 -- @units: sql=;

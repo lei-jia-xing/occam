@@ -527,7 +527,7 @@ tests =
 
                 report <- BSL.readFile (outDir </> "aggregated_stats.json")
                 assertEqual "persisted report" (Just (toJSON agg)) (decode report)
-        , testCase "aggregateOutDir decodes minimal partial curve points cleanly" do
+        , testCase "aggregateOutDir decodes minimal partial curve points" do
             withTempDir "occam-partial-curve" \outDir -> do
                 let rdir = outDir </> "runs" </> "j_partial"
                 createDirectoryIfMissing True rdir
@@ -692,7 +692,7 @@ tests =
             assertBool "strips DROP DATABASE" (not ("DROP DATABASE" `T.isInfixOf` sqlTxt))
             assertBool "strips CREATE DATABASE" (not ("CREATE DATABASE" `T.isInfixOf` sqlTxt))
             assertBool "strips USE" (not ("USE \"testdb1\"" `T.isInfixOf` sqlTxt))
-        , testCase "occam-harness CLI parser and binary subcommands execute cleanly" do
+        , testCase "occam-harness CLI parser and binary subcommands execute" do
             case parseHarnessArgs ["check-config", "config/generated/harness.json"] of
                 Success (CmdCheckConfig (Just "config/generated/harness.json")) -> pure ()
                 other -> assertFailure ("Unexpected parse result: " ++ show other)

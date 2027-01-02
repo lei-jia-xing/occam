@@ -90,8 +90,8 @@ SELECT _utf8mb4'héllo' AS label,
        CONCAT(_utf8mb4'héllo', '!') AS joined
 ORDER BY label COLLATE utf8mb4_unicode_ci;
 
--- Phase 4 MariaDB temporal row start/end
--- @case: mariadb_phase4_system_versioned
+-- MariaDB temporal row start/end
+-- @case: mariadb_system_versioned
 -- @dialects: mariadb
 -- @units: sql=;,sql=;
 CREATE TABLE seed_maria_ver (
@@ -103,7 +103,7 @@ CREATE TABLE seed_maria_ver (
 -- @unit
 DO 1 + 1;
 
--- Phase 6 MariaDB GROUP_CONCAT LIMIT + PASSWORD()
+-- MariaDB GROUP_CONCAT LIMIT + PASSWORD()
 -- @case: mariadb_group_concat_limit_password
 -- @dialects: mariadb
 -- @units: sql=;

@@ -1,9 +1,0 @@
-extends: existence
-message: "Avoid changelog or diff-style wording ('%s') in reference documentation."
-level: error
-ignorecase: true
-tokens:
-  - '(?:is|are|remains?) unchanged'
-  - '(?:now supports?|now takes?|now accepts?|now rejects?|now distinguishes?|are now gated|is now rejected|no longer guesses)'
-  - 'down from \d+'
-  - '(?:new cases|newly added)'

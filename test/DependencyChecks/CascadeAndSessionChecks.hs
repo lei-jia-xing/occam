@@ -200,7 +200,7 @@ checks =
             assertBool "DROP COLUMN c does not depend on v1 definition" (not (has (StatementId 2) alterDeps))
             assertBool "DROP COLUMN c does not depend on v2 definition" (not (has (StatementId 3) alterDeps))
             assertBool "unaffected view v2 is not dropped by CASCADE" (has (StatementId 3) v2QueryDeps)
-    , testCase "transitive column aliasing across views correctly tracks source column" $ do
+    , testCase "transitive column aliasing across views tracks source column" $ do
         let sql =
                 BSC.unlines
                     [ "CREATE TABLE t (a INT, b INT);"

@@ -746,8 +746,8 @@ assembleColumnsTests =
 mariaDBHistoryCutoffColumnsTests :: TestTree
 mariaDBHistoryCutoffColumnsTests =
     testGroup
-        "MariaDB DELETE HISTORY cutoff preserves"
-        [ testCase "the source column but not unrelated padding" $ do
+        "MariaDB DELETE HISTORY cutoff column edits"
+        [ testCase "cutoff preserves the source column while allowing padding edits" $ do
             targets <- isolateCutoff "SELECT cutoff FROM cfg"
             pad <- findTarget targets "padding"
             assertEqual "unrelated cutoff-table column is still editable" Nothing (targetBlocked pad)
@@ -758,7 +758,7 @@ mariaDBHistoryCutoffColumnsTests =
             assertEqual "the required cutoff column is not a deletion candidate" (Just "column-read-elsewhere")
                 . targetBlocked
                 =<< findTarget targets "cutoff"
-        , testCase "a nested star's shape" $ do
+        , testCase "cutoff preserves a nested star projection" $ do
             targets <- isolateCutoff "SELECT cutoff FROM (SELECT * FROM cfg) AS s"
             forM_
                 ["cutoff", "padding"]

@@ -204,7 +204,7 @@ checks =
             "an inconclusive round preserves both bounds and counts as a probe"
             (Right result {scopedSearchStatus = ScopedSearchInconclusive, scopedSearchProbes = 2})
             unknown
-    , testCase "Interrupted scoped search can certify just a lower bound" $ do
+    , testCase "Interrupted scoped search can certify only a lower bound" $ do
         let weights = IntMap.singleton 1 4
             blocks = [ScopedBlock (IntSet.singleton 1) IntSet.null]
             search budget = searchScopedBlocksFromAcceptedWithBudget (Just budget) weights blocks

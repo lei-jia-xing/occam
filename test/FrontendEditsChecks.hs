@@ -56,7 +56,7 @@ tests =
                 L.removeCaseElse
                 ["SELECT CASE n WHEN 1 THEN CASE WHEN flag THEN 'WHEN' END WHEN 2 THEN 'two' END FROM t;"]
                 edits
-        , testCase "ALTER TABLE drops whole actions, never the only action" $ do
+        , testCase "ALTER TABLE drops individual actions while keeping at least one" $ do
             let input = "ALTER TABLE t ADD COLUMN n numeric(8,2), ADD COLUMN i int, DROP COLUMN j;"
                 targets = filter ((== editLabelText L.removeAlterAction) . parserEditLabel)
             (_, edits) <- firstUnitEdits PostgreSQL False input

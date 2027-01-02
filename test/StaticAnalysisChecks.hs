@@ -237,7 +237,7 @@ tests =
             let before = ["CREATE TABLE noise(i);", "SELECT 1;"] ++ setup ++ [reseed]
             assertEqual "backward root precedes the explicit access" [2] =<< sliced before 2
         , testCase
-            "SQLite explicit rollback uncertainty keeps an exact replay without assuming a transaction result"
+            "SQLite explicit rollback uncertainty keeps the exact transaction prefix"
             $ do
                 let setup = ["CREATE TABLE t(x UNIQUE);", "INSERT INTO t VALUES(1);", "CREATE TABLE m(v);"]
                     witness = "SELECT count(*) FROM m;"
@@ -1508,7 +1508,7 @@ tests =
                 | f <- lintFindings report
                 , let loc = findingLocation f
                 ]
-        , testCase "lint suppresses internal barrier noise and reports parse-error cleanly" $ do
+        , testCase "lint suppresses internal barrier noise and reports parse-error" $ do
             let sql =
                     "SET statement_timeout = 0;\n"
                         <> "CREATE TABLE t (x INT, y INT);\n"

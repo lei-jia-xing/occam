@@ -52,7 +52,7 @@ contributions per edge; barrier labels mark statements with conservative fences.
 3. **Audit and syntax refinement.** The statement audit retries singleton
    deletions after each accepted shrink. With syntax edits enabled, the audit
    and exact-span edits interleave until convergence, reparsing after accepted
-   changes to expose new candidates. A completed audit guarantees
+   changes to expose new candidates. A completed audit establishes
    statement-deletion 1-minimality under the tested predicate.
 4. **Fresh validation.** When budget permits, Occam reserves up to two uncached
    checks for the final accepted SQL and reports their outcome. An interrupted
@@ -100,7 +100,7 @@ and uses signed certificates backed by native evidence to prune failing prefixes
 and prerequisites. Supported native fragments can partition by the last
 result-producing statement. The
 [Lean frontier model](../proofs/Proofs/ExactSearch.lean) formalizes the
-completeness and lower-bound guarantees under deterministic verdicts and sound
+completeness and lower-bound properties under deterministic verdicts and sound
 certificates.
 
 On validated completion, `--stats` reports `original-statement-deletion-optimal`.

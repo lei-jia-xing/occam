@@ -194,8 +194,8 @@ CREATE TABLE seed_pg_copy (id INT, label TEXT);
 -- @unit
 COPY seed_pg_copy (id, label) TO STDOUT WITH (FORMAT csv);
 
--- Phase 4 metadata / utility / barrier alignment
--- @case: pg_phase4_metadata_vacuum_reindex
+-- Metadata / utility / barrier alignment
+-- @case: pg_metadata_vacuum_reindex
 -- @dialects: postgresql
 -- @units: sql=;,sql=;,sql=;,sql=;,sql=;,sql=;
 CREATE TABLE seed_pg_meta (id INT PRIMARY KEY, a INT, b INT);
@@ -210,7 +210,7 @@ VACUUM (ANALYZE) seed_pg_meta (a);
 -- @unit
 REINDEX TABLE seed_pg_meta;
 
--- @case: pg_phase4_comment_type_policy
+-- @case: pg_comment_type_policy
 -- @dialects: postgresql
 -- @units: sql=;,sql=;,sql=;,sql=;,sql=;
 CREATE TYPE seed_pg_mood AS ENUM ('sad', 'happy');
@@ -223,7 +223,7 @@ CREATE POLICY seed_pg_pol2_p ON seed_pg_pol2 FOR SELECT USING (grp > 0);
 -- @unit
 DROP POLICY seed_pg_pol2_p ON seed_pg_pol2;
 
--- @case: pg_phase6_type_domain_stats
+-- @case: pg_type_domain_stats
 -- @dialects: postgresql
 -- @units: sql=;,sql=;,sql=;,sql=;,sql=;,sql=;,sql=;
 CREATE TYPE seed_pg_comp AS (a INT, b TEXT COLLATE "C");

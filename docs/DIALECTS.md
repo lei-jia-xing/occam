@@ -247,7 +247,7 @@ the dependency model tracks scan-order sensitivity for SQLite and DuckDB:
 - **Counters, defaults, and conflict DML:** `AUTO_INCREMENT` (and `SERIAL`)
   tracks counter advances across rollbacks and savepoints (`LIKE` owns a
   separate counter; `TRUNCATE` resets it). `SET y = DEFAULT` reads local inputs
-  of `y`'s expression default. `UPDATE IGNORE`, `DELETE IGNORE`, and `INSERT
+  of the expression default for `y`. `UPDATE IGNORE`, `DELETE IGNORE`, and `INSERT
   IGNORE` retain prior row values and unique-key probes; `REPLACE` models a
   prior conflict delete (direct `DELETE` triggers and FK cascades, without
   child triggers). `ON DUPLICATE KEY UPDATE` tracks declared unique-key probes
@@ -328,7 +328,7 @@ the dependency model tracks scan-order sensitivity for SQLite and DuckDB:
     indexed/generated-referenced/last-physical columns, renaming missing or
     conflicting columns, and renaming views. `DROP COLUMN` retains prior
     releases of indexes, views, and triggers referencing that column (plus
-    live readers validated by SQLite, and views with just-released sources in
+    live readers validated by SQLite, and views with recently released sources in
     the target database or `TEMP`).
   - SQLite 3.54 `ADD CHECK`, `DROP CONSTRAINT`, and `SET NOT NULL ON CONFLICT`
     resolve named constraints in declaration order; unvalidated changes over
@@ -474,7 +474,7 @@ dependency slicing and semantic facts against in-process SQLite 3 and DuckDB
 
 The static registry in `Occam.Parser.Builtins` is authoritative; this audit
 compares it against live DuckDB and PostgreSQL catalogs to surface new
-overloads or stability discrepancies for manual review (exiting cleanly without
+overloads or stability discrepancies for manual review (exiting `0` without
 auto-failing).
 
 Build the test binary:

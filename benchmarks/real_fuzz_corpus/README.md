@@ -160,7 +160,7 @@ This directory contains **71 multi-statement DBMS crash cases** collected from u
 - **Target**: PostgreSQL 11-devel (commit `1b957e59b92dc44c14708762f882d7910463a9ac`), compiled with `--enable-cassert --enable-debug`.
 - **SQL Structure** (22 statements, 4616 bytes):
   - 3 initial `DROP TABLE IF EXISTS` cleanup statements.
-  - 2 completely irrelevant table definitions (`actualizar_sistema`, `anexos`) created as background database schema.
+  - 2 unrelated table definitions (`actualizar_sistema`, `anexos`) created as background database schema.
   - 1 range-partitioned table (`radicado`) with nested hash subpartitions (`radicado2013`, `radicado2014`, `radicado2015`, `radicado2016` each having `part00` and `part01`).
   - 1 synthetic bulk insert using `generate_series(1, 1000000)`.
   - 1 crashing complex query featuring `tablesample bernoulli (9.7)`, scalar subqueries against the irrelevant tables in the `SELECT` projection list, and a compound `WHERE` filter.

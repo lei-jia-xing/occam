@@ -325,7 +325,7 @@ checks =
                         [saved | editsToApply <- subsequences available, Just saved <- [renderedSavings editsToApply]]
                 actual = if null selected then Just 0 else renderedSavings selected
             assertEqual ("available edits: " <> show available) (Just best) actual
-    , testCase "ColumnAtomic refreshes bundles cleanly after EditList and AST batching in same statement" $ do
+    , testCase "ColumnAtomic refreshes bundles after EditList and AST batching in same statement" $ do
         let sql =
                 BSC.unlines
                     [ "CREATE TABLE t (a INT, b VARCHAR(40) NOT NULL);"

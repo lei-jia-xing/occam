@@ -421,7 +421,7 @@ clickhouseMergeModelTests =
                     (BSC.unpack sql)
                     (IntSet.fromList expected)
                     (fst (relaxedBackwardSlice sql parsed graph root))
-        , testCase "omitted ClickHouse columns replay stored reads at INSERT, not just CREATE" $ do
+        , testCase "omitted ClickHouse columns replay stored reads at both CREATE and INSERT" $ do
             let statements insert =
                     [ "CREATE TABLE default.j(k UInt64,v UInt64) ENGINE=Join(ANY,LEFT,k);"
                     , "CREATE FUNCTION myVal AS x -> joinGet('default.j','v',toUInt64(x));"

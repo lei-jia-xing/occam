@@ -148,7 +148,7 @@ tests =
             assertBool
                 "native aggregate names retained"
                 (all (`Set.member` names) ["stddev", "percentile_cont", "string_agg"])
-        , testCase "table generator absence is a review candidate, not a purity inference" do
+        , testCase "table generator absence reports as a review candidate" do
             let observations = Map.singleton "pg_get_keywords" (Set.singleton (Table, Statement))
                 lines' = report PostgreSQL observations
             assertBool

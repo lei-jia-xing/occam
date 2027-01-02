@@ -2,7 +2,7 @@
 module ParserChecks.AstAndScriptChecks (
     dialectAstTests,
     reviewedRegressions,
-    grammarGapTests,
+    dialectProductionTests,
     scriptTests,
     realFuzzCorpusTests,
 ) where
@@ -503,7 +503,7 @@ zeroColumnSelectTests =
           , testCase "commas are not recovered as omitted targets" $ do
                 reject postgresqlProfile "SELECT , FROM t" ","
                 reject postgresqlProfile "SELECT 1, FROM t" "FROM"
-          , testCase "a quoted clause word is an expression, not an empty target list" $ do
+          , testCase "a quoted clause word parses as a projection expression" $ do
                 expr <- singleSelectExpr postgresqlProfile "SELECT \"from\" FROM t;"
                 assertColumn "\"from\"" expr
           ]
@@ -1131,7 +1131,7 @@ shareModeLockTests =
                 case parseScript profile "SELECT a FROM t LOCK IN SHARE MODE;" of
                     Left _ -> pure ()
                     Right parsed -> assertFailure ("unexpected legacy lock: " <> show parsed)
-        , testCase "quoted LOCK remains an alias, not a legacy lock clause" $ do
+        , testCase "quoted LOCK parses as a table alias" $ do
             core <- parseSelect mysqlProfile "SELECT a FROM t AS `lock`;"
             ref <- expectSingleFromRef core
             case tableRefAlias ref of
@@ -3126,7 +3126,7 @@ duckdbFilterTests =
                         , Just (WindowRefSpec _) <- functionOver fn ->
                             assertSlice sql predicateSp "p > 0"
                     other -> assertFailure (show other)
-        , testCase "quoted WHERE remains a predicate, not the optional keyword" $ do
+        , testCase "quoted WHERE parses as a predicate expression" $ do
             let sql = "SELECT count(*) FILTER(\"where\") FROM t;"
             e <- singleSelectExpr duckdbProfile sql
             case locValue e of
@@ -4490,7 +4490,7 @@ dialectAstTests =
 reviewedRegressions :: TestTree
 reviewedRegressions =
     testGroup
-        "frontend audit regressions"
+        "Parser edge-case regressions"
         [ testCase "type suffixes preserve order, quotes and spans" $ do
             forM_
                 [ (postgresqlProfile, "TIMESTAMP WITHOUT TIME ZONE", ["WITHOUT", "TIME", "ZONE"])
@@ -5092,13 +5092,13 @@ expressionAndSetRegressions =
         ]
 
 -- ---------------------------------------------------------------------------
--- Grammar-gap regressions (AST structure, spans, and dialect gating)
+-- Dialect-specific productions (AST structure, spans, and dialect gating)
 -- ---------------------------------------------------------------------------
 
-grammarGapTests :: TestTree
-grammarGapTests =
+dialectProductionTests :: TestTree
+dialectProductionTests =
     testGroup
-        "grammar-gap productions"
+        "Dialect-specific productions and gating"
         [ testCase "SQLite INSERT OR <action> and dialect gating" $ do
             forM_
                 [ ("INSERT OR IGNORE INTO t (a) VALUES (1)", InsertOrIgnore)
@@ -5723,7 +5723,7 @@ corpusProfileFor file
 
 realFuzzCorpusTests :: TestTree
 realFuzzCorpusTests =
-    testCase "all 71 benchmarks/real_fuzz_corpus/*.sql parse cleanly" $ do
+    testCase "all 71 benchmarks/real_fuzz_corpus/*.sql parse with zero errors" $ do
         let dir = "benchmarks/real_fuzz_corpus"
         exists <- doesDirectoryExist dir
         assertBool (dir <> " directory must exist") exists

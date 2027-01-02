@@ -160,7 +160,7 @@ retained by the selected slice, using the same roots and graph as `--slice`.
 | Anonymize identifiers and literals after reduction | `--anonymize` (oracle-verified; comments stay intact, review before sharing) |
 | Change statement search order | `--statement-order ranked` (default for `full` is `bisect`) |
 | Bound work and record metrics | `--timeout` (default 10 s), `--budget`, `--max-oracle-executions`, `--stats FILE` |
-| Load a JSON configuration profile | `--config FILE` (e.g. `config/generated/profiles/`; CLI flags override) |
+| Load a JSON configuration profile | `--config FILE` (for example `config/generated/profiles/`; CLI flags override) |
 
 `--strategy ddmin-only` and `--strategy audit-only` run in statement-only scope
 and reject incompatible `--scope` flags.
@@ -277,7 +277,7 @@ cabal run --project-file=cabal.tui.project occam-tui -- replay run.jsonl
 
 You can also record a trace directly with `occam --trace-out run.jsonl`.
 
-Keybindings: `j`/`k` or `↓`/`↑` to navigate the timeline, `Enter`/`Tab`/`Esc`
+Keybindings: `j`/`k` or `↓`/`↑` to move through the timeline, `Enter`/`Tab`/`Esc`
 to switch panes, `v` for diff vs. full SQL, `p` for statement relationships,
 `s` for summary and shrink sparkline, `f` to filter events, `/` to search,
 `Space` to pause live following, `?` for help, and `q` to quit.

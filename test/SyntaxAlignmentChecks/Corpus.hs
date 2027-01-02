@@ -269,12 +269,12 @@ regressionCorpusAlignment pgAvail extraOracles =
 
 mysqlOnlyRegressionIds :: [Text]
 mysqlOnlyRegressionIds =
-    [ "rust:tests:mysql_duplicate_key_reads_cover_keys_and_set_sources:4" -- INSERT ... VALUES ... AS new
-    , "rust:tests:stored_calls_fence_conservatively:5" -- MySQL rejects unparenthesized DEFAULT abs(5); MariaDB allows it
-    , "rust:tests:mysql_index_prefix_lifts_but_real_index_calls_fence:8" -- MySQL ((lower(b))) functional index
-    , "rust:tests:mysql_index_prefix_lifts_but_real_index_calls_fence:9" -- MySQL ((f(b))) functional index
-    , "rust:tests:mysql_index_prefix_lifts_but_real_index_calls_fence:14" -- MySQL rejects unparenthesized DEFAULT f(1); MariaDB allows it
-    , "rust:tests:user_variables_are_excluded_from_table_reads_and_scoped:11" -- MariaDB aborts mid-parse SP lookup (1327: TEMPORARY) before rejecting @x
+    [ "regression:mysql_duplicate_key_reads_cover_keys_and_set_sources:4" -- INSERT ... VALUES ... AS new
+    , "regression:stored_calls_fence_conservatively:5" -- MySQL rejects unparenthesized DEFAULT abs(5); MariaDB allows it
+    , "regression:mysql_index_prefix_lifts_but_real_index_calls_fence:8" -- MySQL ((lower(b))) functional index
+    , "regression:mysql_index_prefix_lifts_but_real_index_calls_fence:9" -- MySQL ((f(b))) functional index
+    , "regression:mysql_index_prefix_lifts_but_real_index_calls_fence:14" -- MySQL rejects unparenthesized DEFAULT f(1); MariaDB allows it
+    , "regression:user_variables_are_excluded_from_table_reads_and_scoped:11" -- MariaDB aborts mid-parse SP lookup (1327: TEMPORARY) before rejecting @x
     ]
 
 collectPgMismatches :: [CorpusCase] -> IO [String]

@@ -238,7 +238,7 @@ opaqueTriggerTests :: TestTree
 opaqueTriggerTests =
     testGroup
         "opaque trigger-body contract"
-        [ testCase "MySQL-family reports exact UTF-8 raw regions, not body validation" do
+        [ testCase "MySQL-family reports exact UTF-8 raw trigger-body spans" do
             forM_ [MySQL, MariaDB] \dialect ->
                 forM_ [encodeUtf8 "'触发'", ","] \payload -> do
                     let prefix = encodeUtf8 "SELECT '前';\nDELIMITER //\nCREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW\n"
@@ -426,7 +426,7 @@ opaqueTriggerTests =
                                     [Nothing, Nothing]
                                     (map unitParseError [firstUnit, lastUnit])
                         other -> assertFailure ("expected a classified trigger error: " <> show other)
-        , testCase "PostgreSQL trigger is a typed invocation, not a raw body" do
+        , testCase "PostgreSQL trigger parses as a typed EXECUTE invocation" do
             let sql = "CREATE TRIGGER tr AFTER INSERT ON t EXECUTE FUNCTION audit(1);"
             strict <- expectRight (parseScript (dialectProfile PostgreSQL) sql)
             case parsedScriptStatements strict of

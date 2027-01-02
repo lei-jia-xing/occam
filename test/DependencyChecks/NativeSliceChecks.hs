@@ -205,7 +205,7 @@ nativeSliceChecks =
                 "SELECT 1 AS a,1 AS g;"
                 [1]
                 []
-        , testCase "SQLite DROP COLUMN rejects a live view of a just-dropped source" $ do
+        , testCase "SQLite DROP COLUMN rejects a live view of a recently dropped source" $ do
             let input =
                     [ "CREATE TABLE main.t(a INT,b INT);"
                     , "CREATE VIEW main.inner_v AS SELECT 1 AS a;"
@@ -2638,7 +2638,7 @@ duckdbNativeSliceChecks =
                 "SELECT 1 AS k,7 AS v,8 AS g UNION ALL SELECT 2,9,10 UNION ALL SELECT 3,9,10 ORDER BY k;"
                 [1]
                 []
-        , testCase "DuckDB preserves duplicate explicit write targets without guessing source names" $ do
+        , testCase "DuckDB preserves duplicate explicit write targets" $ do
             let table = "CREATE TABLE t(a INT,b INT);"
                 terminal = "SELECT 42 AS result;"
                 checkError setup operation diagnostic = do

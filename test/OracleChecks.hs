@@ -136,7 +136,7 @@ posixTests =
                 threadDelay 1200000
                 leaked <- doesFileExist sentinel
                 assertBool "a timed-out descendant survived the process-group cleanup" (not leaked)
-        , testCase "unread stdin with a full pipe and flooded output still times out cleanly" $
+        , testCase "unread stdin with a full pipe and flooded output times out" $
             withSentinelPath $ \sentinel -> do
                 let input = BS.replicate (2 * 1024 * 1024) 65
                     command =

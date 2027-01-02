@@ -126,8 +126,8 @@ FROM (VALUES (1, 10), (1, 20), (2, 30)) AS t(a, b)
 GROUP BY GROUPING SETS ((a), (b), ())
 ORDER BY a NULLS LAST, b NULLS LAST;
 
--- Phase 4 DuckDB wildcard modifiers, list comprehension, SUMMARIZE, VACUUM options
--- @case: duckdb_phase4_wildcard_listcomp
+-- DuckDB wildcard modifiers, list comprehension, SUMMARIZE, VACUUM options
+-- @case: duckdb_wildcard_listcomp
 -- @dialects: duckdb
 -- @units: sql=;,sql=;,sql=;
 CREATE TABLE seed_duck_wild (a INT, b INT, xs INT[]);
@@ -136,7 +136,7 @@ INSERT INTO seed_duck_wild VALUES (1, 2, [10, 20]);
 -- @unit
 SELECT * EXCLUDE (b) REPLACE (a + 1 AS a), [x * 2 FOR x IN xs IF x > 10] AS doubled FROM seed_duck_wild;
 
--- @case: duckdb_phase4_summarize_vacuum
+-- @case: duckdb_summarize_vacuum
 -- @dialects: duckdb
 -- @units: sql=;,sql=;,sql=;
 CREATE TABLE seed_duck_sum (id INT, v INT);
@@ -145,8 +145,8 @@ SUMMARIZE seed_duck_sum;
 -- @unit
 VACUUM (ANALYZE) seed_duck_sum (v);
 
--- Phase 6 DuckDB STRUCT/UNION & ENUM query types
--- @case: duckdb_phase6_struct_enum_query
+-- DuckDB STRUCT/UNION & ENUM query types
+-- @case: duckdb_struct_enum_query
 -- @dialects: duckdb
 -- @units: sql=;,sql=;,sql=;
 CREATE OR REPLACE TEMP TYPE seed_duck_enum AS ENUM (SELECT a FROM t);

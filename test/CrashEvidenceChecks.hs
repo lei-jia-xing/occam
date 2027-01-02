@@ -300,7 +300,7 @@ tests =
                 (True, MatchMismatch, Just True)
                 (svSlipped diffSlip, svMatchType diffSlip, svCategoryChanged diffSlip)
             assertBool "CrashSignature JSON encodes" (not (BSLC.null (encode baseSig)))
-        , testCase "Every expected_signature in real_fuzz_corpus compiles cleanly under Thompson NFA" do
+        , testCase "Every expected_signature in real_fuzz_corpus compiles under Thompson NFA" do
             let corpusDir = "benchmarks/real_fuzz_corpus"
             hasCorpus <- doesDirectoryExist corpusDir
             assertBool "benchmarks/real_fuzz_corpus directory present" hasCorpus
