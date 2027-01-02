@@ -3,7 +3,7 @@ import Proofs.MaskUtils
 /-!
 # Exact Reduction with Scoped Oracle Observations
 
-Formalizes the three scoped-oracle theorems from `TODO.org`:
+Formalizes three scoped-oracle complexity theorems:
 1. Disjoint blocks scalar tight bound `∑_i (2^{b_i} - 1)` beyond `allKept`.
 2. Scoped vector oracle & conflict-graph `2^c` covering-array recovery
    (plus `2^b - 1` disjoint-block bound when all blocks have size `≤ b`).

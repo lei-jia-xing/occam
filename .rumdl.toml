@@ -1,0 +1,21 @@
+[global]
+exclude = [
+  "buck2",
+  "third-party",
+  "dist-newstyle",
+  "dist-newstyle-tui",
+  "buck-out",
+  ".stack-work",
+  "proofs/.lake",
+]
+disable = [
+  # Line length (tables, URLs, and SQL examples routinely exceed 80 chars).
+  "MD013",
+  # Inline HTML (used for README header layout, explicit anchors, and table line breaks).
+  "MD033",
+  # First line H1 (README opens with centered logo markup).
+  "MD041",
+]
+
+[MD024]
+siblings-only = true

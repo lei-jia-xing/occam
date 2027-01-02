@@ -1,21 +1,25 @@
 # Occam Crash Oracle & Isolation Harness
 
-This directory provides the crash reproduction oracle, target DBMS container definitions, and candidate state reset scripts for validating Occam on authentic multi-statement DBMS crashes across **PostgreSQL**, **MySQL**, **MariaDB**, **ClickHouse**, **SQLite**, and **DuckDB**.
+This directory contains the crash oracle, target DBMS Dockerfiles, and state
+reset helpers for reproducing multi-statement DBMS crashes across **PostgreSQL**,
+**MySQL**, **MariaDB**, **ClickHouse**, **SQLite**, and **DuckDB**.
 
 ---
 
 ## 1. Occam Predicate Contract
 
-Occam communicates with external test harnesses using standard POSIX stream and exit-code semantics:
+Occam communicates with external harnesses using POSIX stdin and exit codes:
 
 | Contract Component | Protocol Specification |
 | :--- | :--- |
-| **`--oracle <cmd>`** | Candidate SQL is piped into `sys.stdin` of `<cmd>`.<br>• **Exit 0**: Accepted / interesting.<br>• **Any nonzero exit**: Rejected. Occam does not reserve predicate exit codes, so **124 is not a timeout signal**; it is just another rejection. |
-| **`--reset <cmd>`** | Executed before candidate evaluation when specified.<br>• PostgreSQL: drops and recreates `occam_test` from `template_occam`.<br>• MySQL: clears `super_read_only` / `read_only`, drops and recreates `occam_test`.<br>• MariaDB: clears `read_only`, drops and recreates `occam_test`.<br>• ClickHouse: synchronously drops (`DROP DATABASE ... SYNC`) and recreates `occam_test`.<br>• SQLite / DuckDB: stateless `:memory:` per-probe execution; if `--container-name` is passed, restarts/verifies the idle target container.<br>• Restarts or waits for the server/container after a crash.<br>• **Exit 0**: State cleanly reset and target ready.<br>• **Exit non-zero**: Infrastructure failure. This is the only clean infrastructure-error channel in Occam's predicate contract. |
-| **`OCCAM_WORKDIR`** | Occam provides a clean candidate temporary directory in `OCCAM_WORKDIR`, `TMPDIR`, `TMP`, and `TEMP`. The oracle uses it as the client working directory. |
+| **`--oracle <cmd>`** | Candidate SQL is piped into `stdin` of `<cmd>`.<br>• **Exit 0**: Accepted / interesting.<br>• **Any nonzero exit** (including `124`): Rejected. |
+| **`--reset <cmd>`** | Executed before candidate evaluation when specified.<br>• PostgreSQL: drops and recreates `occam_test` from `template_occam`.<br>• MySQL: clears `super_read_only` / `read_only`, drops and recreates `occam_test`.<br>• MariaDB: clears `read_only`, drops and recreates `occam_test`.<br>• ClickHouse: synchronously drops (`DROP DATABASE ... SYNC`) and recreates `occam_test`.<br>• SQLite / DuckDB: stateless `:memory:` per-probe execution; if `--container-name` is passed, restarts/verifies the idle target container.<br>• Restarts or waits for the server/container after a crash.<br>• **Exit 0**: State reset and target ready.<br>• **Any nonzero exit**: Infrastructure failure. |
+| **`OCCAM_WORKDIR`** | Occam provides a fresh candidate temp directory in `OCCAM_WORKDIR`, `TMPDIR`, `TMP`, and `TEMP`. The oracle runs clients with this working directory. |
 
-**Timeout ownership.** `occam-harness oracle` disables its own client timeout by default (`--timeout 0`). Under Occam, leave it disabled and let Occam's `--timeout` kill the whole process group. Occam starts its timer before reset, so an internal oracle timeout that fires first would turn an inconclusive candidate into a rejection. Pass `--timeout` only for standalone use.
-
+**Timeout ownership.** `occam-harness oracle` disables its own client timeout by
+default (`--timeout 0`). Under Occam, leave it disabled so Occam's `--timeout`
+kills the whole process group (an internal oracle timeout firing first would turn
+a timeout into a rejection). Pass `--timeout` only for standalone invocations.
 
 ### Reduce a fixture without changing the application query
 
@@ -62,11 +66,10 @@ occam fixture.sql -d sqlite --scope syntax --oracle 'python3 check.py' -o small.
 python3 check.py < small.sql
 ```
 
-Each check opens a fresh in-memory database. The two queries are outside
-the candidate SQL, so Occam cannot replace them with a simpler query that
-returns the same result. SQL errors reject a candidate. This example also
-allows schema simplification; use statement-only scope or check any required
-schema constraints in the predicate if they are part of the regression.
+Each check opens a fresh in-memory database. Because the two queries live
+outside the candidate SQL, Occam shrinks only the fixture data and schema. Use
+`--scope statements` (or check required schema constraints inside `check.py`) if
+the table schema itself must stay fixed.
 
 ---
 
@@ -82,7 +85,7 @@ A verdict is accepted only from the **DBMS server log**. Client stderr is used o
   - `mysql` / `mariadb`: `/var/log/mysql/error.log`
   - `clickhouse`: `/var/log/clickhouse-server/clickhouse-server.err.log`
 - `--decision-log` appends one JSON verdict record per invocation. This is useful because Occam discards oracle stdout/stderr.
-- `--allow-stderr-only` is available for trusted, log-less setups. It is explicitly unsafe and should not be used for reduction.
+- `--allow-stderr-only` falls back to client stderr for log-less setups (unsafe for untrusted reduction because echoed SQL can spoof crash strings).
 
 PostgreSQL log files default to mode `0600`, which is not readable from a non-root host user. The target images keep logs readable (`0644`) across PostgreSQL, MySQL, MariaDB, and ClickHouse. If a bind-mounted log is still unreadable, use `--container-name` instead.
 
@@ -358,13 +361,17 @@ GitHub Actions runs `make dhall-check` with the Dhall tools from the pinned Nix 
 
 ## 10. Security
 
-This harness executes untrusted SQL and is **not a sandbox**.
+Run this harness only against disposable databases in isolated containers and
+networks:
 
-- Target containers use passwordless/trust authentication; bind published ports to `127.0.0.1`, not all interfaces.
-- `occam-harness oracle` rejects line-leading psql backslash meta-commands by default, and passes `--binary-mode` to MySQL/MariaDB clients to disable `system`/`source`. `--allow-psql-meta` disables the psql protection.
-- Server-side commands (`COPY ... FROM PROGRAM`, file/table functions) can still execute with DBMS process privileges. Use isolated containers and networks for untrusted corpora.
-- Passwords should be supplied through environment variables (`PGPASSWORD`, `MYSQL_PWD`, `MARIADB_PWD`, `CLICKHOUSE_PASSWORD`) rather than CLI `--password`.
-- Do not run this against a database you care about.
+- Target containers use trust authentication; bind published ports to `127.0.0.1`.
+- `occam-harness oracle` rejects line-leading `psql` backslash meta-commands by
+  default (`--allow-psql-meta` overrides this) and passes `--binary-mode` to
+  MySQL/MariaDB clients to disable `system`/`source`.
+- Server-side SQL (`COPY ... FROM PROGRAM`, file/table functions) still runs
+  with DBMS process privileges.
+- Pass credentials through environment variables (`PGPASSWORD`, `MYSQL_PWD`,
+  `MARIADB_PWD`, `CLICKHOUSE_PASSWORD`) rather than `--password`.
 
 ---
 

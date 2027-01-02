@@ -1,25 +1,24 @@
 # Real DBMS Fuzz Crash Corpus (PostgreSQL, MySQL, MariaDB, ClickHouse, SQLite & DuckDB)
 
-This directory contains **71 authentic, unreduced, multi-statement fuzz crash cases** extracted from official DBMS defect trackers and fuzzer reports across all 6 DBMS targets supported by [`harness/`](../../harness/README.md).
+This directory contains **71 multi-statement DBMS crash cases** collected from upstream bug trackers and fuzzer reports across the 6 DBMS targets supported by [`harness/`](../../harness/README.md).
 
-| DBMS | Occam Dialect | Case Count | Target Image / Version Focus | Local Live-5/5 Verification |
+| DBMS | Occam Dialect | Case Count | Target Image / Version Focus | Local 5/5 Replay Verification |
 | :--- | :--- | :---: | :--- | :--- |
-| PostgreSQL (`postgres`) | `postgres` | 12 | PostgreSQL `13.0` / `12.0` (`--enable-cassert --enable-debug`) | Upstream-provenance (no local PG container) |
-| MySQL (`mysql`) | `mysql` | 15 | MySQL `8.0.20-debug` (`-DWITH_DEBUG=1`), `8.0.1`–`8.0.12-debug` | Upstream-provenance (no local MySQL container) |
-| MariaDB (`mariadb`) | `mysql` | 12 | MariaDB `10.5.8-debug` (`-DCMAKE_BUILD_TYPE=Debug`) | Upstream-provenance (no local MariaDB container) |
-| ClickHouse (`clickhouse`) | `clickhouse` | 10 | ClickHouse `26.8.44.3` release, `25.8` LTS, `26.x-debug` (`LOGICAL_ERROR`) | Upstream-provenance (no local CH container) |
-| SQLite (`sqlite`) | `sqlite` | 12 | SQLite `3.31.0-debug` (`-DSQLITE_DEBUG=1`), `3.30.0` | **9 new cases verified 5/5 live** on `localhost/occam-target-sqlite:latest` |
-| DuckDB (`duckdb`) | `duckdb` | 10 | DuckDB `v1.5.5` & `v1.1.3` (`-DFORCE_ASSERT=1`) | **2 `v1.5.5` cases verified 5/5 live** on local `duckdb` `v1.5.5`; 8 `v1.1.3` upstream-provenance |
+| PostgreSQL (`postgres`) | `postgres` | 12 | PostgreSQL `13.0` / `12.0` (`--enable-cassert --enable-debug`) | Upstream provenance |
+| MySQL (`mysql`) | `mysql` | 15 | MySQL `8.0.20-debug` (`-DWITH_DEBUG=1`), `8.0.1`–`8.0.12-debug` | Upstream provenance |
+| MariaDB (`mariadb`) | `mysql` | 12 | MariaDB `10.5.8-debug` (`-DCMAKE_BUILD_TYPE=Debug`) | Upstream provenance |
+| ClickHouse (`clickhouse`) | `clickhouse` | 10 | ClickHouse `26.8.44.3` release, `25.8` LTS, `26.x-debug` (`LOGICAL_ERROR`) | Upstream provenance |
+| SQLite (`sqlite`) | `sqlite` | 12 | SQLite `3.31.0-debug` (`-DSQLITE_DEBUG=1`), `3.30.0` | **9 cases verified 5/5 live** on `localhost/occam-target-sqlite:latest` |
+| DuckDB (`duckdb`) | `duckdb` | 10 | DuckDB `v1.5.5` & `v1.1.3` (`-DFORCE_ASSERT=1`) | **2 `v1.5.5` cases verified 5/5 live** on local `duckdb` `v1.5.5`; 8 `v1.1.3` upstream provenance |
 
 ---
 
-## 1. Selection Criteria & Methodology
+## 1. Selection Criteria
 
-All cases follow four criteria:
-1. **Authentic Provenance**: Every case originates directly from official DBMS bug trackers or commit regression tests (PostgreSQL `pgsql-bugs`/`pgsql-hackers`, MySQL Bugs & commits, MariaDB Jira `MDEV-*`, ClickHouse GitHub Issues & AST fuzzer, SQLite Fossil timeline/tickets, DuckDB GitHub Issues), discovered by leading DBMS fuzzers and bug-finding tools (**SQUIRREL**, **SQLsmith**, **SQLancer**, **pquery/RQG**, **ClickHouse AST fuzzer**, **OSS-Fuzz**).
-2. **Multi-Statement Dependency**: Every case in the corpus is an ordered multi-statement sequence (`statement_count >= 2`, typically 3–27 statements) combining schema setup (`CREATE TABLE`, `CREATE VIEW`, `CREATE INDEX`), state mutations (`INSERT`, `UPDATE`, `ALTER`), settings/views/rules, and a triggering query/DML. None are isolated 1-line crashes.
-3. **Deterministic Crash Signature & Self-Containment**: Each case specifies an `expected_signature` regex compatible with `occam-harness oracle` (`Occam.Harness.Regex`), and avoids harness-incompatible state (no `USE test;`, no `default.` ClickHouse DB qualifiers, no mysqltest directives, no psql backslash meta-commands, and no global role/policy state that leaks past `occam-harness reset`).
-4. **5-Replay Reproducibility Protocol & Verification Scope**: All 9 new SQLite `3.31.0` cases (`localhost/occam-target-sqlite:latest`) and both local DuckDB `v1.5.5` cases (`duckdb` in PATH) were live-verified across **5 consecutive clean replays**, producing identical deterministic crash signatures (`5/5`). Server-DBMS (`postgres`, `mysql`, `mariadb`, `clickhouse`) and `v1.1.3` DuckDB additions lack local target builds in this environment and are grounded in upstream bug-tracker provenance plus verification against `Occam.Harness.Evidence` regexes, `occam` parsing, and `occam-harness batch --dry-run`.
+1. **Upstream provenance:** cases come from official DBMS bug trackers or regression tests (PostgreSQL `pgsql-bugs`/`pgsql-hackers`, MySQL Bugs, MariaDB Jira `MDEV-*`, ClickHouse GitHub Issues, SQLite Fossil, DuckDB GitHub Issues), found by SQUIRREL, SQLsmith, SQLancer, pquery/RQG, ClickHouse AST fuzzer, and OSS-Fuzz.
+2. **Multi-statement dependencies:** every case has 2–27 statements combining schema setup, state mutations, and a triggering query or DML statement.
+3. **Harness compatibility:** each `.meta.json` carries an `expected_signature` regex for `occam-harness oracle` (`Occam.Harness.Regex`) and avoids client meta-commands (`psql` backslashes, `mysqltest` directives) or global state leaking past `occam-harness reset`.
+4. **Verification:** 9 SQLite `3.31.0` cases (`localhost/occam-target-sqlite:latest`) and 2 DuckDB `v1.5.5` cases passed 5 consecutive clean local replays (`5/5`). The remaining cases rely on upstream provenance and are checked against `Occam.Harness.Evidence` regexes, `occam` parsing, and `occam-harness batch --dry-run`.
 
 ---
 
@@ -29,7 +28,7 @@ All cases follow four criteria:
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `pg_aftertriggers_convslot_uaf` | PostgreSQL | [Commit 262eb990c7 (AfterTriggersTableData.storeslot UAF)](https://www.postgresql.org/message-id/flat/39a71864-b120-5a5c-8cc5-c632b6f16761@amazon.com)<br>PostgreSQL Hackers Bug Report (commit 262eb990c7) | 10 / 795B | 13.0<br>`./configure --enable-cassert --enable-debug` | `DELETE FROM parent;` | `Use-after-free SIGSEGV in execute_attr_map_slot (tupconvert.c:193)` | Upstream |
 | `pg_fuzzer_mcv_clauses` | PostgreSQL | [Failed assertion clauses != NIL](https://www.postgresql.org/message-id/flat/20191119125051.GA2021%40gmail.com)<br>SQLancer / PQS DBMS fuzzer (OSDI 2020) | 5 / 194B | 12.0<br>`./configure --enable-cassert --enable-debug` | `SELECT * FROM t0 WHERE t0.c2 OR t0.c1 OR t0.c0;` | `!(clauses != ((List *) ((void *)0)))` | Upstream |
-| `pg_fuzzer_mcv_enhanced` | PostgreSQL | [Failed assertion clauses != NIL](https://www.postgresql.org/message-id/flat/20191119125051.GA2021%40gmail.com)<br>SQLancer / PQS DBMS fuzzer (OSDI 2020) + Redundancy Augmentation (Thesis Section 6.1) | 22 / 2277B | 12.0<br>`./configure --prefix=/usr/local/pgsql --enable-cassert --enable-debug CFLAGS="-O1 -g -fno-omit-frame-pointer"` | `SELECT * FROM t0 WHERE t0.c2 OR t0.c1 OR t0.c0;` | `FailedAssertion.*mcv\.c` | Upstream |
+| `pg_fuzzer_mcv_enhanced` | PostgreSQL | [Failed assertion clauses != NIL](https://www.postgresql.org/message-id/flat/20191119125051.GA2021%40gmail.com)<br>SQLancer / PQS + redundancy augmentation | 22 / 2277B | 12.0<br>`./configure --prefix=/usr/local/pgsql --enable-cassert --enable-debug CFLAGS="-O1 -g -fno-omit-frame-pointer"` | `SELECT * FROM t0 WHERE t0.c2 OR t0.c1 OR t0.c0;` | `FailedAssertion.*mcv\.c` | Upstream |
 | `pg_generated_like_defaults_segfault` | PostgreSQL | [sqlancer/bugs PostgreSQL #136](https://github.com/sqlancer/bugs)<br>SQLancer (OSDI 2020) | 3 / 154B | 12 Beta 2<br>`./configure --enable-cassert --enable-debug` | `INSERT INTO t1(c0) VALUES(NULL);` | `INSERT INTO causes segfault on LIKE ... INCLUDING DEFAULTS with STORED generated column` | Upstream |
 | `pg_nocols_lateral_values_segfault` | PostgreSQL | [BUG #17477](https://www.postgresql.org/message-id/flat/17477-0af3c6ac6b0a6ae0@postgresql.org)<br>Fuzz / PostgreSQL Bug #17477 (commit 91a3a74c65) | 3 / 112B | 13.0<br>`./configure --enable-cassert --enable-debug` | `SELECT * FROM nocols n, LATERAL (VALUES(n.*)) v;` | `SEGV on null read in transformValuesClause (analyze.c:1512)` | Upstream |
 | `pg_result_rte_lateral_assert` | PostgreSQL | [BUG #17097](https://www.postgresql.org/message-id/flat/17097-3372ef9f798fc94f@postgresql.org)<br>Grammar Fuzzer (PostgreSQL Bug #17097, commit 9807b9aedc) | 7 / 1072B | 13.0<br>`./configure --enable-cassert --enable-debug` | `CREATE TEMP VIEW v0 AS SELECT * FROM v0 WHERE...` | `FailedAssertion("false", File: "(?:prepjointree\|initsplan)\.c")` | Upstream |
@@ -104,9 +103,13 @@ All cases follow four criteria:
 ## 3. Case Details & Dependency Analysis
 
 ### 3.1 `mysql_squirrel_bug99421` (MySQL)
+
 - **Origin**: Reported by Yongheng Chen (SQUIRREL co-author, S3 team) on `bugs.mysql.com` and catalogued in the [SQUIRREL Bug List](https://github.com/s3team/Squirrel/wiki/Bug-List).
+
 - **Target**: MySQL 8.0.19-debug / 8.0.20-debug, compiled with cmake `-DWITH_DEBUG=1`.
+
 - **SQL Structure** (5 statements):
+
   ```sql
   CREATE TABLE v0 ( v1 INT ) ;
   INSERT INTO v0 ( v1 ) VALUES ( 44 ) ;
@@ -114,16 +117,19 @@ All cases follow four criteria:
   INSERT INTO v0 ( v1 ) VALUES ( 0 ) , ( 82 ) ;
   CREATE INDEX v2 ON v0 ( ( v1 = 127 ) , ( v1 + v1 ) , v1 , ( v1 + - -1 ) , ( v1 > 26 ) ) ;
   ```
-- **Why It Is Authentic**:
-  - Generated during automated coverage-guided fuzzing of MySQL 8.0.
-  - Represents an assertion failure in InnoDB's virtual column index dictionary cache (`dict_index_add_to_cache_w_vcol` calling `dict_table_get_v_col_name_mysql`).
-  - SQUIRREL's multi-statement mutator synthesized table mutations before attempting an inplace index creation on composite virtual expressions.
-  - Reducer challenges: The reducer must retain `CREATE TABLE v0` and the crashing `CREATE INDEX`, while determining whether the intermediate `INSERT`s and `UPDATE` are necessary to trigger the dictionary index bug.
+
+- **Bug & dependencies**:
+  - Assertion failure in InnoDB's virtual column index dictionary cache (`dict_index_add_to_cache_w_vcol` calling `dict_table_get_v_col_name_mysql`).
+  - The reducer must keep `CREATE TABLE v0` and the crashing `CREATE INDEX` while testing whether the intermediate `INSERT`s and `UPDATE` are needed.
 
 ### 3.2 `pg_fuzzer_mcv_clauses` (PostgreSQL)
+
 - **Origin**: Reported by Manuel Rigger (author of SQLancer / PQS, USENIX OSDI 2020) to `pgsql-bugs` (Nov 19, 2019; diagnosed and fixed by Tomas Vondra).
+
 - **Target**: PostgreSQL 12.0 (`REL_12_0`), compiled with `./configure --enable-cassert --enable-debug`.
+
 - **SQL Structure** (5 statements):
+
   ```sql
   CREATE TABLE t0(c0 boolean, c1 boolean, c2 boolean);
   INSERT INTO t0 VALUES(FALSE, FALSE, FALSE);
@@ -131,14 +137,13 @@ All cases follow four criteria:
   ANALYZE;
   SELECT * FROM t0 WHERE t0.c2 OR t0.c1 OR t0.c0;
   ```
-- **Why It Is Authentic**:
-  - Discovered by fuzz testing the multivariate MCV (Most Common Values) extended statistics engine introduced in PostgreSQL 12.
-  - Extended statistic `s0` covers columns `(c0, c2)`, but the query predicate contains `t0.c2 OR t0.c1 OR t0.c0`. The statistics clause-matching logic incorrectly matched the OR clause because it referenced at least two attributes, but crashed on assertion `clauses != NIL` in `src/backend/statistics/mcv.c:1551` because column `c1` was not covered by the statistic.
-  - Strong cross-statement dependencies:
-    - `t0` defined by statement 1, used by statements 2, 3, 5.
-    - `s0` defined by statement 3, populated by `ANALYZE` (statement 4).
-    - If `CREATE STATISTICS` or `ANALYZE` is removed, the query executes normally without crashing.
+
+- **Bug & dependencies**:
+  - Extended statistic `s0` covers `(c0, c2)`, while the query predicate `t0.c2 OR t0.c1 OR t0.c0` references uncovered column `c1`, tripping assertion `clauses != NIL` in `src/backend/statistics/mcv.c:1551`.
+  - Cross-statement chain: `t0` (stmt 1) → `INSERT` (stmt 2) & `CREATE STATISTICS s0` (stmt 3) → `ANALYZE` (stmt 4) → trigger `SELECT` (stmt 5). Dropping either `CREATE STATISTICS` or `ANALYZE` prevents the crash.
+
 ### 3.3 `pg_fuzzer_mcv_enhanced` (PostgreSQL)
+
 - **Origin**: Redundancy-augmented variant embedding the 5-statement `pg_fuzzer_mcv_clauses` core into 22 realistic multi-statement operations (unrelated tables, inserts, views, indexes, and extra columns/expressions) with a known ground-truth core.
 - **Target**: PostgreSQL 12.0 (`REL_12_0`), compiled with `--enable-cassert --enable-debug`.
 - **SQL Structure** (22 statements):
@@ -146,11 +151,11 @@ All cases follow four criteria:
   - **Sensor Telemetry & Indexing**: `CREATE TABLE sensor_readings`, `INSERT`, `CREATE INDEX`, `SELECT AVG(...)`.
   - **Inventory Subsystem & Mutation**: `CREATE TABLE inventory_items`, `INSERT`, `DELETE FROM orders`.
   - **Authentic Crash Core with Redundant Attributes**: `CREATE TABLE t0 (..., c_extra INT)`, 2 `INSERT` statements, `CREATE STATISTICS s0 ON c0, c2 FROM t0`, unreferenced subquery probing `SELECT COUNT(*)`, `ANALYZE;`, and the trigger query `SELECT * FROM t0 WHERE t0.c2 OR t0.c1 OR t0.c0;`.
-- **Why It Is Useful**:
-  - Previously verified on PostgreSQL 12.0 (`occam-target-pg12`) across 5 consecutive clean replays (`FailedAssertion.*mcv.c:1553`); listed as `Upstream` in the catalog above when no local PG container is present.
-  - Provides an exact known ground-truth core for evaluating dependency slicing, statement-level ddmin, and IR-level column reduction against a realistic background database schema.
+- **Notes**:
+  - Provides a known 5-statement ground-truth core for evaluating dependency slicing, statement ddmin, and column reduction against a multi-table background schema.
 
 ### 3.4 `pg_sqlsmith_partprune` (PostgreSQL)
+
 - **Origin**: Reported by Jaime Casanova (2ndQuadrant) to `pgsql-hackers` (Jul 24, 2018; diagnosed and fixed by Tom Lane in commit `59ef49d26d2`).
 - **Target**: PostgreSQL 11-devel (commit `1b957e59b92dc44c14708762f882d7910463a9ac`), compiled with `--enable-cassert --enable-debug`.
 - **SQL Structure** (22 statements, 4616 bytes):
@@ -159,14 +164,17 @@ All cases follow four criteria:
   - 1 range-partitioned table (`radicado`) with nested hash subpartitions (`radicado2013`, `radicado2014`, `radicado2015`, `radicado2016` each having `part00` and `part01`).
   - 1 synthetic bulk insert using `generate_series(1, 1000000)`.
   - 1 crashing complex query featuring `tablesample bernoulli (9.7)`, scalar subqueries against the irrelevant tables in the `SELECT` projection list, and a compound `WHERE` filter.
-- **Why It Is Authentic**:
-  - Direct raw unreduced output of SQLsmith fuzzing against an existing relational schema.
-  - Exercises multi-statement reduction across unreferenced tables (`actualizar_sistema`, `anexos`), unnecessary partition branches, and redundant projections while preserving the exact planner assertion failure (`!(relid_subplan_map[rti] == 0)` in `partprune.c:244`).
+- **Bug & dependencies**:
+  - Unreduced SQLsmith output exercising reduction across unreferenced tables (`actualizar_sistema`, `anexos`), unused partitions, and redundant projections while preserving planner assertion `!(relid_subplan_map[rti] == 0)` in `partprune.c:244`.
 
 ### 3.5 `mysql_bug_91975` (MySQL)
+
 - **Origin**: Reported by Roel Van de Paar on `bugs.mysql.com`.
+
 - **Target**: MySQL 8.0.12-debug / 8.0.13-debug, compiled with `-DWITH_DEBUG=1`.
+
 - **SQL Structure** (5 statements):
+
   ```sql
   CREATE TABLE t1(c1 TIME, c2 CHAR(1), c3 INT(1), c4 VARCHAR(1) PRIMARY KEY, c5 TIME UNIQUE KEY, c6 NUMERIC(0,0) DEFAULT 3.141592);
   SET @@global.super_read_only = TRUE;
@@ -174,9 +182,9 @@ All cases follow four criteria:
   CREATE TEMPORARY TABLE t3(f INT);
   RENAME TABLE t1 TO t3;
   ```
-- **Why It Is Authentic**:
-  - Exercises interactions between transactional catalog metadata, global server state (`super_read_only`), and temporary tables.
-  - Crashes mysqld with SIGABRT on assertion `dict0dd.cc:1071:!fail` inside `dict_table_rename_in_cache`.
+
+- **Bug & dependencies**:
+  - Combines transactional catalog metadata, `super_read_only`, and temporary tables, aborting `mysqld` on assertion `dict0dd.cc:1071:!fail` inside `dict_table_rename_in_cache`.
 
 ---
 
@@ -196,6 +204,5 @@ occam benchmarks/real_fuzz_corpus/pg_fuzzer_mcv_clauses.sql \
   --out /tmp/occam-reduced.sql
 ```
 
-The oracle requires `--log-file` or `--container-name`; it does not treat client
-stderr as crash evidence. Use `--jobs 1` because all workers would share
-`occam_test`.
+Pass `--log-file` or `--container-name` so the oracle reads server logs, and
+use `--jobs 1` when sharing `occam_test`.

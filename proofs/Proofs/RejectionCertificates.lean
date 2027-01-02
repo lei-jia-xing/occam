@@ -3,7 +3,7 @@ import Proofs.MaskUtils
 /-!
 # Verified Signed Partial-Assignment Rejection Certificates & Benders Bounds
 
-Formalizes `TODO.org` items under Query bounds and verified rejection certificates:
+Formalizes signed rejection certificates and Benders query bounds:
 1. Signed partial assignment (`mustKeep` / `mustDelete` / `unpinned`), completion check
    (`matchesCert`), width (`certWidth`), fallback exact certificate (`exactCert`),
    and validity (`ValidCert`).

@@ -3,7 +3,7 @@ import Proofs.MaskUtils
 /-!
 # Query Bounds for Black-Box and Upward-Closed Reduction
 
-Formalizes the core query complexity theorems from `TODO.org`:
+Formalizes the core query complexity theorems:
 1. Black-box global-optimality lower bound (`2^n - 1` queries beyond `allKept`).
 2. Certified QuickXplain (`O(k log(n / k) + k)` queries and `≤ 2n` upper bound,
    inclusion-minimality within a declared edit domain).

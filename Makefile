@@ -1,4 +1,4 @@
-.PHONY: all build buck2-gen buck2-test build-check cabal-check test parser-check syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check harness-check census-check proof-check check hooks dev example clean completions install-completions
+.PHONY: all build buck2-gen buck2-test build-check cabal-check test parser-check syntax-check bench microbench bench-product flamegraph fmt fmt-check lint weeder stan dhall-gen dhall-check doc-check harness-check census-check proof-check check hooks dev example clean completions install-completions
 
 all: build
 
@@ -157,10 +157,36 @@ dhall-check:
 		nix develop .#dhall --command bash -c "$$chk_cmd"; \
 	fi
 
+DOC_FILES := \
+	README.md \
+	docs/ARCHITECTURE.md \
+	docs/DIALECTS.md \
+	docs/FRONTEND_GRAMMAR.md \
+	docs/RELEASING.md \
+	benchmarks/README.md \
+	benchmarks/real_fuzz_corpus/README.md \
+	harness/README.md \
+	packaging/aur/occam-bin/README.md \
+	proofs/README.md
+
+doc-check:
+	@doc_cmd=' \
+		set -euo pipefail; \
+		rumdl check $(DOC_FILES); \
+		lychee --config .lychee.toml $(DOC_FILES); \
+		vale --config .vale.ini $(DOC_FILES); \
+		typos --config .typos.toml $(DOC_FILES); \
+	'; \
+	if command -v rumdl >/dev/null 2>&1 && command -v lychee >/dev/null 2>&1 && command -v vale >/dev/null 2>&1 && command -v typos >/dev/null 2>&1; then \
+		bash -c "$$doc_cmd"; \
+	else \
+		nix develop .#docs --command bash -c "$$doc_cmd"; \
+	fi
+
 census-check:
 	cabal run -v0 occam-harness -- barrier-census benchmarks/real_fuzz_corpus --check > /dev/null
 
-check: cabal-check fmt-check lint build-check weeder stan dhall-check test harness-check census-check proof-check
+check: cabal-check fmt-check lint build-check weeder stan dhall-check doc-check test harness-check census-check proof-check
 
 
 hooks:

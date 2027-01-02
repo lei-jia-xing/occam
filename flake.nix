@@ -63,6 +63,7 @@
             echo "Occam dev environment ready (GHC $(ghc --numeric-version), Cabal $(cabal --numeric-version))"
           '';
           dhallInputs = with pkgs; [ dhall dhall-json ];
+          docInputs = with pkgs; [ lychee rumdl vale typos ];
           # The Buck2 generator still uses Cabal to solve dependencies.
           # Keep the Cabal fallback on Darwin, where the experimental
           # Haskell per-module workflow has not been validated.
@@ -85,12 +86,17 @@
             sqlite
             pkg-config
             bashInteractive
-          ] ++ [ duckdb ] ++ dhallInputs ++ buildTools;
+          ] ++ [ duckdb ] ++ dhallInputs ++ docInputs ++ buildTools;
         in
         {
           dhall = pkgs.mkShell {
             name = "occam-dhall";
             nativeBuildInputs = dhallInputs;
+          };
+
+          docs = pkgs.mkShell {
+            name = "occam-docs";
+            nativeBuildInputs = docInputs;
           };
 
           default = pkgs.mkShell {

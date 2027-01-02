@@ -1,0 +1,22 @@
+[files]
+extend-exclude = [
+  "buck2/**",
+  "third-party/**",
+  "dist-newstyle/**",
+  "dist-newstyle-tui/**",
+  "buck-out/**",
+  ".stack-work/**",
+  "proofs/.lake/**",
+  "benchmarks/real_fuzz_corpus/*.sql",
+  "benchmarks/real_fuzz_corpus/*.meta.json",
+  "test/seeds/**",
+  "config/generated/**",
+]
+
+[default]
+# Ignore hexadecimal commit hashes / addresses (e.g., c35b714caf, 94c4e70daa)
+# and proper nouns like 2ndQuadrant.
+extend-ignore-re = [
+  "\\b[0-9a-f]{7,40}\\b",
+  "\\b2ndQuadrant\\b",
+]

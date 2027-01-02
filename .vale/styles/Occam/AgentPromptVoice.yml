@@ -1,0 +1,6 @@
+extends: existence
+message: "Avoid agent-spec imperative phrasing ('%s'); describe modeled behavior declaratively."
+level: error
+ignorecase: true
+tokens:
+  - 'do not (?:infer|guess|assume)'

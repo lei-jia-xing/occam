@@ -1,0 +1,14 @@
+# Offline link and anchor check for Occam documentation.
+offline = true
+include_fragments = "anchor-only"
+format = "compact"
+
+exclude_path = [
+  "buck2",
+  "third-party",
+  "dist-newstyle",
+  "dist-newstyle-tui",
+  "buck-out",
+  ".stack-work",
+  "proofs/.lake",
+]

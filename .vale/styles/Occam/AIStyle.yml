@@ -1,0 +1,15 @@
+extends: existence
+message: "Avoid generic AI filler phrasing ('%s')."
+level: warning
+ignorecase: true
+tokens:
+  - 'delve into'
+  - 'harness the power'
+  - 'seamless(?:ly)?'
+  - 'cutting-edge'
+  - 'leverage(?:s|d|ing)?'
+  - 'comprehensive guide'
+  - 'robust solution'
+  - 'spans? \w+ distinct tiers?'
+  - 'why it is authentic'
+  - 'it is (?:worth noting|important to note) that'

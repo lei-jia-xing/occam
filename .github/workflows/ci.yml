@@ -24,6 +24,14 @@ jobs:
       - uses: cachix/install-nix-action@v32
       - run: nix develop .#dhall --command make dhall-check
 
+  docs-check:
+    name: Check documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix develop .#docs --command make doc-check
+
   build-and-test:
     name: Build & Test (Linux x86_64)
     runs-on: ubuntu-latest
